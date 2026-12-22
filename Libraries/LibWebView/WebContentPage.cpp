@@ -3682,6 +3682,8 @@ void WebContentPage::set_audibility(Audio::Audibility audibility)
         return;
     m_audibility = audibility;
     update_system_sleep_inhibitor();
+    if (m_client)
+        m_client->update_scheduling_priority();
     if (m_traversable) {
         if (auto view = m_traversable->view(); view.has_value())
             view->update_audibility({});
