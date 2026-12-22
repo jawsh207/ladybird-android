@@ -9,6 +9,8 @@ explains how releases are made.
 
 ### Changed
 - The Ladybird engine as of the evening of 22 December 2026, which frees the memory of hidden tabs sooner.
+- Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Animations made
+  with JavaScript should be smoother. Tabs in the background give way to the one on screen, unless they play sound.
 
 ### Fixed
 - The app rarely closed itself right after it was opened, most likely on the first start after an update.

@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.util.Log
+import java.util.ArrayDeque
 import java.util.concurrent.Executor
 
 /**
@@ -65,6 +66,43 @@ class IsolatedHelperService : Service() {
         /** Processes whose connection the Hub has and hasn't used yet. */
         private var ready = 0
         private val connections = mutableSetOf<ServiceConnection>()
+        /** The boosts of the ready processes, in the order that the Hub takes them. */
+        private val boosts = ArrayDeque<Boost>()
+
+        /**
+         * Has Android schedule an isolated process with the app on screen, on the phone's fast cores, where a plain
+         * binding leaves it among the other processes in the foreground. The helper is forked from the process, and
+         * keeps the scheduling group that the process is in then: Android only moves the threads of the process itself.
+         * So the boost has to be there before the helper starts, and can go once it has. Held for longer, it would have
+         * Android value every tab as much as the app itself when memory runs out.
+         */
+        private inner class Boost(private val instance: String) : ServiceConnection {
+            private var bound = false
+
+            fun bind() {
+                bound = try {
+                    context.bindIsolatedService(
+                        Intent(context, IsolatedHelperService::class.java), Context.BIND_IMPORTANT, instance, executor, this)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Could not boost an isolated process: $e")
+                    false
+                }
+                // NB: A connection has to be unbound after a bind that failed, too.
+                if (!bound)
+                    runCatching { context.unbindService(this) }
+            }
+
+            fun release() {
+                if (!bound)
+                    return
+                bound = false
+                runCatching { context.unbindService(this) }
+            }
+
+            override fun onServiceConnected(name: ComponentName, service: IBinder) {}
+            override fun onServiceDisconnected(name: ComponentName) = release()
+            override fun onBindingDied(name: ComponentName) = release()
+        }
 
         /**
          * Makes processes ready until [SPARE] are, and [extra] more. The Hub takes some while it starts, when the UI
@@ -74,9 +112,10 @@ class IsolatedHelperService : Service() {
             handler.post { fillNow(SPARE + extra) }
         }
 
-        /** The Hub started a helper in one. */
+        /** The Hub is about to start a helper in one, the one that has been ready for longest. */
         fun taken() {
             handler.post {
+                boosts.poll()?.let { boost -> handler.postDelayed({ boost.release() }, HELPER_START_MS) }
                 if (ready > 0)
                     ready--
                 fillNow()
@@ -98,6 +137,8 @@ class IsolatedHelperService : Service() {
                 return false
             }
             starting++
+            val instance = "helper${nextInstance++}"
+            val boost = Boost(instance)
             val connection = object : ServiceConnection {
                 var started = false
 
@@ -112,6 +153,7 @@ class IsolatedHelperService : Service() {
                         service.transact(TRANSACTION_START, data, null, 0)
                         giveToHub(hubEnd.detachFd())
                         ready++
+                        boosts.add(boost)
                     } catch (e: Exception) {
                         Log.w(TAG, "Could not start an isolated process: $e")
                         hubEnd.close()
@@ -134,6 +176,7 @@ class IsolatedHelperService : Service() {
                         hubEnd.close()
                         launcherEnd.close()
                     }
+                    boost.release()
                     if (connections.remove(connection))
                         runCatching { context.unbindService(connection) }
                 }
@@ -142,7 +185,7 @@ class IsolatedHelperService : Service() {
                 context.bindIsolatedService(
                     Intent(context, IsolatedHelperService::class.java),
                     Context.BIND_AUTO_CREATE,
-                    "helper${nextInstance++}",
+                    instance,
                     executor,
                     connection,
                 )
@@ -152,6 +195,7 @@ class IsolatedHelperService : Service() {
             }
             if (bound) {
                 connections.add(connection)
+                boost.bind()
             } else {
                 starting--
                 hubEnd.close()
@@ -163,6 +207,8 @@ class IsolatedHelperService : Service() {
         companion object {
             /** Enough for a new tab's page and its image decoder. */
             const val SPARE = 2
+            /** How long the Hub waits for a launcher to start its helper (IsolatedProcessesAndroid.cpp). */
+            private const val HELPER_START_MS = 10_000L
         }
     }
 }

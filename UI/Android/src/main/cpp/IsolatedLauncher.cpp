@@ -20,6 +20,7 @@
 #include <string.h>
 #include <string>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -34,6 +35,7 @@ enum MessageType : uint32_t {
     Signal = 2,
     Spawned = 3,
     Exited = 4,
+    Priority = 5,
 };
 
 struct [[gnu::packed]] MessageHeader {
@@ -218,6 +220,8 @@ int32_t spawn(std::vector<char> const& payload, std::vector<int> const& descript
         return -errno;
     if (pid == 0)
         run_child(executable.c_str(), argv.data(), envp.data(), descriptors.data(), targets.data(), descriptors.size());
+    // The child does this too. Whichever comes first, the group is there once the Hub hears of the helper.
+    setpgid(pid, pid);
     return pid;
 }
 
@@ -225,6 +229,21 @@ void close_all(std::vector<int> const& descriptors)
 {
     for (auto descriptor : descriptors)
         close(descriptor);
+}
+
+// Sets the nice value of every thread of the helper, which leads a process group of its own. The helper's sandbox keeps
+// it from doing that by itself, and Android only knows of the isolated process that it was started from.
+void set_helper_priority(int nice_value)
+{
+    // NB: A process may only lower a nice value again within this limit, which is 40 for Android's apps. Without it, a
+    //     tab that was in the background would stay slow once it is shown.
+    rlimit limit {};
+    if (getrlimit(RLIMIT_NICE, &limit) < 0 || (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < 20)) {
+        LOG("The helper keeps its priority, as it could not be raised again");
+        return;
+    }
+    if (setpriority(PRIO_PGRP, static_cast<id_t>(s_child), nice_value) < 0)
+        LOG("Could not set the helper's priority: %s", strerror(errno));
 }
 
 // Takes the spawn request: its header comes with the descriptors.
@@ -290,18 +309,20 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jc
     if (!write_message(Spawned, pid) || pid <= 0)
         _exit(0);
 
-    // The Hub asks for signals for the helper, and the launcher ends with the connection.
+    // The Hub asks for signals and priorities for the helper, and the launcher ends with the connection.
     for (;;) {
         MessageHeader header {};
         if (!read_exactly(&header, sizeof(header)))
             break;
-        if (header.type != Signal || header.length != sizeof(int32_t))
+        if ((header.type != Signal && header.type != Priority) || header.length != sizeof(int32_t))
             break;
-        int32_t signal_number = 0;
-        if (!read_exactly(&signal_number, sizeof(signal_number)))
+        int32_t value = 0;
+        if (!read_exactly(&value, sizeof(value)))
             break;
-        if (signal_number == SIGTERM || signal_number == SIGKILL)
-            kill(s_child, signal_number);
+        if (header.type == Priority)
+            set_helper_priority(value);
+        else if (value == SIGTERM || value == SIGKILL)
+            kill(s_child, value);
     }
     kill(s_child, SIGKILL);
     _exit(0);

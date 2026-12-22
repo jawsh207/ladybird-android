@@ -65,6 +65,9 @@
 #include <LibWebView/WebDriverBiDi.h>
 #include <LibWebView/WebUI.h>
 #include <LibWebView/WorkerAgentManager.h>
+#if defined(AK_OS_ANDROID)
+#    include <LibWebView/IsolatedProcessesAndroid.h>
+#endif
 
 namespace WebView {
 
@@ -338,6 +341,7 @@ void WebContentClient::set_hosted_extension_uuid(String uuid)
         return;
     }
     m_hosted_extension_uuid = move(uuid);
+    update_scheduling_priority();
     // NB: The process builds the API of the extension's pages from this, which it gets before any of them is created,
     //     so the process acts for the extension as it is now. An extension that loads again, as with a changed manifest,
     //     gets processes of its own.
@@ -414,8 +418,31 @@ bool WebContentClient::all_tabs_are_hidden() const
     return has_open_page;
 }
 
+void WebContentClient::update_scheduling_priority()
+{
+#if defined(AK_OS_ANDROID)
+    auto runs_in_background = [&] {
+        // NB: The tab on screen waits for extensions, such as for a content blocker's answer to each of its requests.
+        if (m_hosted_extension_uuid.has_value() || !all_tabs_are_hidden())
+            return false;
+        // Sound that the user hears from a hidden tab must not stutter.
+        for (auto const& [page_id, page] : m_pages) {
+            if (page->audibility() != Audio::Audibility::Inaudible)
+                return false;
+            if (!page->is_open() || !page->has_traversable())
+                continue;
+            if (auto view = page->traversable().view(); view.has_value() && view->is_capturing(CaptureDevice::Microphone))
+                return false;
+        }
+        return true;
+    }();
+    IsolatedProcesses::set_runs_in_background(pid(), runs_in_background);
+#endif
+}
+
 void WebContentClient::did_change_visibility_of_a_tab()
 {
+    update_scheduling_priority();
     if (!all_tabs_are_hidden()) {
         if (m_release_memory_of_hidden_tabs_timer)
             m_release_memory_of_hidden_tabs_timer->stop();
