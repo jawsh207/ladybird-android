@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
+  background give way to the one on screen, unless they play sound.
+
 ## 0.4.3.1 (2026-12-24)
 
 ### Added
