@@ -3,8 +3,7 @@ name: Android emulator run
 # Runs the smoke test with the APKs that an earlier run of "Android emulator test" built, and prints what crashed.
 
 on:
-  push:
-    branches: [android-liballocator-emulator]
+  workflow_dispatch:
 
 permissions:
   contents: read

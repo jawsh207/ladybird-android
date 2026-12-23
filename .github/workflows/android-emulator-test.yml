@@ -3,7 +3,8 @@ name: Android emulator test
 # Runs the smoke test, which loads a page, with LibAllocator on the x86_64 emulator, and keeps Android's log.
 
 on:
-  workflow_dispatch:
+  push:
+    branches: [android-liballocator-emulator]
 
 permissions:
   contents: read
@@ -16,6 +17,7 @@ jobs:
     env:
       LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=ON
       ABI: x86_64
+      ANDROID_AVD_HOME: ${{ github.workspace }}/avd
       CCACHE_DIR: ${{ github.workspace }}/../ccache
       CCACHE_MAXSIZE: 4G
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -108,41 +110,50 @@ jobs:
           retention-days: 7
           compression-level: 0
 
+      - name: Gather the APKs
+        run: mkdir apks && cp UI/Android/build/outputs/apk/debug/Ladybird-debug.apk UI/Android/build/outputs/apk/androidTest/debug/Ladybird-debug-androidTest.apk apks/
+
       - name: Start the emulator
         run: |
-          set -euo pipefail
+          set -uo pipefail
           sudo chmod 666 /dev/kvm
-          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          mkdir -p "$ANDROID_AVD_HOME"
+          df -h . /mnt || true
           image='system-images;android-34;google_apis;x86_64'
-          (yes || true) | "$sdkmanager" emulator platform-tools "$image" > /dev/null
+          (yes 2> /dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" emulator platform-tools "$image" > /dev/null
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name test --package "$image" --device pixel_6
+          "$ANDROID_HOME/emulator/emulator" -list-avds
           nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot \
-            -gpu swiftshader_indirect -memory 4096 -cores 4 > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          adb="$ANDROID_HOME/platform-tools/adb"
-          timeout 300 "$adb" wait-for-device
-          timeout 600 sh -c "until [ \"\$($adb shell getprop sys.boot_completed | tr -d '\r')\" = 1 ]; do sleep 5; done"
+            -gpu swiftshader_indirect -memory 4096 -cores 4 -partition-size 4096 > emulator.log 2>&1 &
+          emulator=$!
+          for i in $(seq 120); do
+            if [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then
+              echo "Started after $((i * 5)) s"; exit 0
+            fi
+            kill -0 "$emulator" 2> /dev/null || { echo 'The emulator ended'; break; }
+            sleep 5
+          done
+          cat emulator.log
+          exit 1
 
       - name: Load a page
         run: |
           set -uo pipefail
           adb="$ANDROID_HOME/platform-tools/adb"
-          "$adb" install -r UI/Android/build/outputs/apk/debug/Ladybird-debug.apk || exit 1
-          "$adb" install -r UI/Android/build/outputs/apk/androidTest/debug/Ladybird-debug-androidTest.apk || exit 1
-          "$adb" logcat -G 16M
-          "$adb" logcat -c
+          "$adb" install -r "$(find apks -name Ladybird-debug.apk)" || exit 1
+          "$adb" install -r "$(find apks -name Ladybird-debug-androidTest.apk)" || exit 1
+          "$adb" logcat -G 16M; "$adb" logcat -c
           timeout 900 "$adb" shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner | tee result.txt
-          "$adb" logcat -d > logcat.txt
-          echo '=== CRASH LINES ==='
-          grep -nE 'CRASH|VERIFICATION|panicked|Fatal signal|LadybirdIsolated|SIGSYS|avc: +denied.*ladybird|#[0-9]+ ' logcat.txt | head -400
+          "$adb" logcat -d > logcat.txt; wc -l logcat.txt
+          echo '=== REPORT ==='
+          grep -E ' (Serenity|libc|DEBUG|linker) *:' logcat.txt | grep -v 'avc:' | cut -c1-300 > report.txt; head -75 report.txt
+          echo '=== SYMBOLS ==='
+          "$adb" pull /apex/com.android.runtime/lib64/bionic/libc.so libc.so > /dev/null || true
+          sudo apt-get install -y -qq llvm unzip > /dev/null 2>&1
+          mkdir -p so && unzip -qo "$(find apks -name Ladybird-debug.apk)" 'lib/x86_64/*' -d so
+          for f in so/lib/x86_64/*.so; do echo "$(readelf -n "$f" 2> /dev/null | sed -n 's/.*Build ID: //p') $f"; done > ids.txt; echo "$(readelf -n libc.so | sed -n 's/.*Build ID: //p') libc.so" >> ids.txt
+          grep -oE '#[0-9]+ [0-9a-f]{20,} 0x[0-9a-f]+' logcat.txt | awk '{n=substr($1,2)} n==0{c++} c<=1' | while read -r n id address; do
+            f=$(awk -v i="$id" '$1==i{print $2}' ids.txt)
+            echo "$n $(basename "$f") $(llvm-symbolizer --obj="$f" "$address" 2> /dev/null | paste -sd' ' | cut -c1-900)"
+          done || true
           grep -q '^OK (' result.txt
-
-      - name: Keep the logs
-        if: always()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: emulator-logs-${{ github.sha }}
-          path: |
-            logcat.txt
-            result.txt
-            ${{ runner.temp }}/emulator.log
-          retention-days: 7
