@@ -13,6 +13,8 @@ explains how releases are made.
 ### Fixed
 - Every page crashed on phones with some Linux kernels older than 6.7, as the pages couldn't read the list of fonts.
 - The app rarely closed itself right after it was opened, most likely on the first start after an update.
+- Pages that try to open their app while they load, such as Instagram, stopped loading and their buttons did nothing. This
+  was fixed before, and came back with the engine of 0.4.1.7.
 - Sound stuttered and videos played at half speed on phones that take sound in large blocks, such as the Poco F9 Ultra
   (#15).
 - Opening a link from another app while the app was closed took over 10 seconds with an extension installed. The same wait
