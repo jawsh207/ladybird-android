@@ -7,6 +7,13 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- The menu is shorter, and fits most screens without scrolling. Find in page is now an icon in its top row, and Reader
+  view, Add to home screen and Print are under "More options".
+  - "Extensions" moved to Settings › General, and "Recently closed tabs" to the top of the history. The latter is also
+    still in the tab switcher's menu.
+  - "Copy link" is gone, as Android's share sheet has it: tap Share, then the copy button.
+
 ## 0.4.2 (2026-12-23)
 
 This release brings the changes of the prereleases 0.4.1.3 to 0.4.1.10.

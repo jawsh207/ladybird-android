@@ -3310,7 +3310,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun showMenu() {
         val tab = activeTab ?: return
         val content = layoutInflater.inflate(R.layout.view_menu, binding.root, false)
-        val popup = PopupWindow(content, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true)
+        // As wide in every language, and wider with a large font.
+        val width = (dp(304) * resources.configuration.fontScale.coerceAtLeast(1f)).toInt().coerceAtMost(binding.root.width - dp(16))
+        val popup = PopupWindow(content, width, ViewGroup.LayoutParams.WRAP_CONTENT, true)
         popup.elevation = dp(10).toFloat()
         popup.setBackgroundDrawable(getDrawable(R.drawable.bg_menu))
         menuPopup = popup
@@ -3334,6 +3336,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val added = store.toggleBookmark(tab.url, tab.title)
             Snackbar.make(binding.content, if (added) getString(R.string.bookmarked) else getString(R.string.bookmark_removed), Snackbar.LENGTH_SHORT).show()
         }
+        iconButton(R.id.menu_find, hasPage) { showFindBar() }
         iconButton(R.id.menu_info, hasPage) { showPageInfo() }
         iconButton(R.id.menu_reload, hasPage) { tab.view?.impl?.reload() }
 
@@ -3382,26 +3385,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             add(R.drawable.ic_incognito, R.string.new_incognito_tab) { createTab(null, activate = true, incognito = true) }
             divider()
             add(R.drawable.ic_history, R.string.history) { showHistory() }
-            add(R.drawable.ic_tab_reopen, R.string.recently_closed_tabs) { showRecentlyClosedTabs() }
-            add(R.drawable.ic_download, R.string.downloads) { showDownloads() }
             add(R.drawable.ic_star_border, R.string.bookmarks) { showBookmarks() }
-            add(R.drawable.ic_extension, R.string.extensions) { showExtensions() }
+            add(R.drawable.ic_download, R.string.downloads) { showDownloads() }
             divider()
         }
         if (hasPage) {
-            add(R.drawable.ic_find_in_page, R.string.find_in_page) { showFindBar() }
-            if (!tab.isReaderView)
-                add(R.drawable.ic_list, R.string.reader_view) { openReaderView(tab) }
             if (tab.translation.translated)
                 add(R.drawable.ic_public, R.string.show_original) { tab.view?.impl?.showOriginal() }
             else if (tab.translation.offered)
                 add(R.drawable.ic_public, R.string.translate_page) { translatePage(tab) }
             if (customTab?.isShareable != false)
                 add(R.drawable.ic_share, R.string.share) { shareUrl(tab.pageUrl, tab.title) }
-            add(R.drawable.ic_content_copy, R.string.copy_link) { copyToClipboard(tab.pageUrl) }
-            if (!tab.isIncognito && !isWebApp && customTab == null)
-                add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
-            add(R.drawable.ic_print, R.string.print) { printPage(tab) }
 
             // Zoom: "−  100%  +" inline. Pinching the page changes the same zoom level.
             val zoomRow = menuRow(R.drawable.ic_zoom_in, getString(R.string.zoom)) {}
@@ -3432,31 +3426,58 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             trailing.addView(zoomButton(R.drawable.ic_add, 1))
             items.addView(zoomRow)
         }
-        if (isWebApp || customTab != null) {
-            showMenuPopup(popup, content)
-            return
-        }
-        val desktopRow = add(R.drawable.ic_desktop, R.string.desktop_site) {
-            store.desktopSiteByDefault = !store.desktopSiteByDefault
-            WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
-            for (t in tabs)
-                t.view?.desktopLayout = store.desktopSiteByDefault
-            tab.view?.impl?.reload()
-        }
-        desktopRow.findViewById<LinearLayout>(R.id.menu_item_trailing).addView(CheckBox(this).apply {
-            isChecked = store.desktopSiteByDefault
-            isClickable = false
-        })
-        add(R.drawable.ic_settings, R.string.settings) { showSettings() }
 
-        showMenuPopup(popup, content)
+        fun addDesktopSite() {
+            val row = add(R.drawable.ic_desktop, R.string.desktop_site) {
+                store.desktopSiteByDefault = !store.desktopSiteByDefault
+                WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
+                for (t in tabs)
+                    t.view?.desktopLayout = store.desktopSiteByDefault
+                tab.view?.impl?.reload()
+            }
+            row.findViewById<LinearLayout>(R.id.menu_item_trailing).addView(CheckBox(this).apply {
+                isChecked = store.desktopSiteByDefault
+                isClickable = false
+            })
+        }
+        val inBrowser = !isWebApp && customTab == null
+        if (inBrowser)
+            addDesktopSite()
+        if (hasPage) {
+            // What's used less takes the place of the other items, under a row that leads back to them.
+            val moreRow = menuRow(R.drawable.ic_more_vert, getString(R.string.more_options)) {
+                val mainItems = (0 until items.childCount).map { items.getChildAt(it) }
+                items.removeAllViews()
+                items.addView(menuRow(R.drawable.ic_arrow_back, getString(R.string.more_options)) {
+                    items.removeAllViews()
+                    mainItems.forEach { items.addView(it) }
+                    fitMenuPopup(popup, content)
+                })
+                divider()
+                if (!tab.isReaderView)
+                    add(R.drawable.ic_list, R.string.reader_view) { openReaderView(tab) }
+                if (!tab.isIncognito && inBrowser)
+                    add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
+                add(R.drawable.ic_print, R.string.print) { printPage(tab) }
+                fitMenuPopup(popup, content)
+            }
+            items.addView(moreRow)
+        }
+        if (inBrowser) {
+            divider()
+            add(R.drawable.ic_settings, R.string.settings) { showSettings() }
+        }
+
+        fitMenuPopup(popup, content)
+        popup.showAsDropDown(binding.menuButton, 0, -binding.menuButton.height + dp(4), Gravity.END)
     }
 
     /**
-     * Shows the menu over its button. On a short screen, or with a large font or display size, the menu is taller than
-     * the room below the button: it's then given that room's height, and its items scroll under the icon row.
+     * Gives the menu its height, before it shows and when its items change. On a short screen, or with a large font or
+     * display size, it's taller than the room below its button: it's then given that room's height, and its items
+     * scroll under the icon row.
      */
-    private fun showMenuPopup(popup: PopupWindow, content: View) {
+    private fun fitMenuPopup(popup: PopupWindow, content: View) {
         val anchor = binding.menuButton
         val frame = android.graphics.Rect()
         anchor.getWindowVisibleDisplayFrame(frame)
@@ -3464,10 +3485,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         anchor.getLocationOnScreen(location)
         val top = location[1] + dp(4)
         val room = frame.bottom - top - dp(8)
-        content.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-        if (content.measuredHeight > room)
-            popup.height = room
-        popup.showAsDropDown(anchor, 0, -anchor.height + dp(4), Gravity.END)
+        content.measure(View.MeasureSpec.makeMeasureSpec(popup.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        popup.height = if (content.measuredHeight > room) room else ViewGroup.LayoutParams.WRAP_CONTENT
+        if (popup.isShowing)
+            popup.update(anchor, popup.width, popup.height)
     }
 
     private fun menuRow(icon: Int, label: String, action: () -> Unit): View {
@@ -3478,7 +3499,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         row.findViewById<TextView>(R.id.menu_item_text).text = label
         row.setOnClickListener { action() }
-        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         return row
     }
 
@@ -3644,6 +3665,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 store.closeTabsOnExit = it
                 saveTabs()
             }
+
+            link(R.drawable.ic_extension, getString(R.string.extensions)) { showExtensions() }
 
             header(getString(R.string.settings_privacy))
             toggle(R.drawable.ic_shield, getString(R.string.block_ads_trackers), null, settings.contentBlockingEnabled) {
@@ -4540,7 +4563,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun showHistory() {
         showListScreen(getString(R.string.history), getString(R.string.clear_data), getString(R.string.history_empty), {
-            store.history.map { h ->
+            val lastClosed = store.closedTabs.firstOrNull()
+            val recentlyClosed = lastClosed?.let {
+                ListEntry(getString(R.string.recently_closed_tabs), "", it.title.ifBlank { it.url }, icon = R.drawable.ic_tab_reopen, onOpen = { showRecentlyClosedTabs() }, onRemove = null)
+            }
+            listOfNotNull(recentlyClosed) + store.history.map { h ->
                 ListEntry(h.title.ifBlank { h.url }, h.url,
                     "${BrowserStore.hostOf(h.url)} · ${DateUtils.getRelativeTimeSpanString(h.lastVisit)}") { store.removeHistory(h) }
             }
@@ -4949,6 +4976,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             adapter.notifyDataSetChanged()
             empty.isVisible = adapter.entries.isEmpty()
         }
+        val refreshListBelow = refreshList
         refreshList = refresh
         recycler.adapter = adapter
         if (onMove != null) {
@@ -5024,7 +5052,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.setOnShowListener { root.postDelayed(ticker, 1000) }
         }
         dialog.show()
-        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove) })
+        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove) }, onClosed = {
+            // The history lists what was closed lately, which its own screen over it can change.
+            refreshList = refreshListBelow
+            refreshListBelow()
+        })
     }
 
     // --- Screens that are dialogs ---
