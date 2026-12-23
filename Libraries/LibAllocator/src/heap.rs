@@ -37,7 +37,11 @@ impl Layout {
     const MIN: Self = Self {
         slab_stride: 2 * bins::SLAB_SIZE,
     };
-    const MAX: Self = Self { slab_stride: 1 << 30 };
+    // Many Android kernels give a process 39 bits of addresses, 512 GiB in
+    // all, which LibGC's region and cage take much of. Leave them the room.
+    const MAX: Self = Self {
+        slab_stride: if cfg!(target_os = "android") { 1 << 29 } else { 1 << 30 },
+    };
 
     const fn run_stride(self) -> usize {
         4 * self.slab_stride

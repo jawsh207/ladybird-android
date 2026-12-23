@@ -1,7 +1,8 @@
 # LibAllocator
 
 [LibAllocator](../Libraries/LibAllocator/src/lib.rs) provides Ladybird's
-default heap on 64-bit Linux, macOS and Windows with 4 or 16 KiB pages.
+default heap on 64-bit Linux, Android, macOS and Windows with 4 or 16 KiB
+pages.
 AK and the Rust crates that link it share one process heap. Ladybird
 uses the system allocator on unsupported platforms and in builds with
 ASan, MSan or TSan. On Linux, AK checks the page size at runtime so a
@@ -120,7 +121,8 @@ An [allocator](../Libraries/LibAllocator/src/heap.rs) chooses a layout
 on first use. Each of the 13 domains gets up to 1 GiB for slabs and
 4 GiB for runs, including guards. The largest layout occupies about
 68 GiB of virtual address space including side metadata. The OS supplies
-physical pages on demand. On Linux, the heap opts out of transparent
+physical pages on demand. On Android, where a process may only have 512 GiB
+of addresses, the regions are half as large. On Linux, the heap opts out of transparent
 huge pages. Each domain touches a few pages at a time in ranges far
 apart, and each of those could otherwise cost 2 MiB. Windows charges memory when a process commits
 it, so there the heap reserves the layout and commits each part as it is

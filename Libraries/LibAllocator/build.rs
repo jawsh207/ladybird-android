@@ -17,7 +17,7 @@ fn main() {
         && std::env::var_os("CARGO_CFG_MIRI").is_none()
         && matches!(
             std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
-            Ok("linux" | "macos" | "windows")
+            Ok("linux" | "android" | "macos" | "windows")
         )
         && std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").as_deref() == Ok("64")
     {
