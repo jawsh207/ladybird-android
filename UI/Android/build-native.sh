@@ -34,7 +34,7 @@ if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
         -DLADYBIRD_VCPKG_TYPE=release -DVCPKG_TARGET_ANDROID=ON -DLADYBIRD_CACHE_DIR="$SOURCE_DIR/Build/caches" \
         -DBUILD_SHARED_LIBS=ON -DCMAKE_SKIP_INSTALL_RULES=ON \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO=RelWithDebInfo;Release;None;NOCONFIG;" \
-        -DCMAKE_CXX_FLAGS=-std=c++23
+        -DCMAKE_CXX_FLAGS=-std=c++23 ${LADYBIRD_CMAKE_ARGS:-}
 fi
 
 HELPERS=$(sed -n '/^set(ladybird_helper_processes/,/^)/p' Meta/CMake/ladybird_helper_processes.cmake | grep -v '[()]' | tr -d ' ')
