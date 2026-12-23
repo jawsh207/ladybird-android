@@ -59,13 +59,14 @@ jobs:
           timeout 900 "$adb" shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner | tee result.txt
           "$adb" logcat -d > logcat.txt; wc -l logcat.txt
           echo '=== REPORT ==='
-          grep -E ' (Serenity|libc|DEBUG|linker) *:' logcat.txt | grep -v 'avc:' | cut -c1-500 | head -260
+          grep -E ' (Serenity|libc|DEBUG|linker) *:' logcat.txt | grep -v 'avc:' | cut -c1-300 > report.txt; head -75 report.txt
           echo '=== SYMBOLS ==='
+          "$adb" pull /apex/com.android.runtime/lib64/bionic/libc.so libc.so > /dev/null || true
           sudo apt-get install -y -qq llvm unzip > /dev/null 2>&1
           mkdir -p so && unzip -qo "$(find apks -name Ladybird-debug.apk)" 'lib/x86_64/*' -d so
-          for f in so/lib/x86_64/*.so; do echo "$(readelf -n "$f" 2> /dev/null | sed -n 's/.*Build ID: //p') $f"; done > ids.txt
-          grep -oE '#[0-9]+ [0-9a-f]{20,} 0x[0-9a-f]+' logcat.txt | awk '{n=substr($1,2)} n==0{c++} c<=2' | while read -r n id address; do
+          for f in so/lib/x86_64/*.so; do echo "$(readelf -n "$f" 2> /dev/null | sed -n 's/.*Build ID: //p') $f"; done > ids.txt; echo "$(readelf -n libc.so | sed -n 's/.*Build ID: //p') libc.so" >> ids.txt
+          grep -oE '#[0-9]+ [0-9a-f]{20,} 0x[0-9a-f]+' logcat.txt | awk '{n=substr($1,2)} n==0{c++} c<=1' | while read -r n id address; do
             f=$(awk -v i="$id" '$1==i{print $2}' ids.txt)
-            echo "$n $(basename "$f") $(llvm-symbolizer --obj="$f" "$address" 2> /dev/null | paste -sd' ' | cut -c1-500)"
-          done
+            echo "$n $(basename "$f") $(llvm-symbolizer --obj="$f" "$address" 2> /dev/null | paste -sd' ' | cut -c1-900)"
+          done || true
           grep -q '^OK (' result.txt
