@@ -45,7 +45,7 @@ fn cache_slot<R>(f: impl FnOnce(&Cell<*mut Cache>) -> R) -> R {
 #[inline(always)]
 fn cache_slot<R>(f: impl FnOnce(&Cell<*mut Cache>) -> R) -> R {
     unsafe extern "C" {
-        fn ladybird_allocator_thread_cache_slot() -> *mut *mut Cache;
+        fn ladybird_allocator_thread_cache_slot() -> *mut *mut core::ffi::c_void;
     }
     // SAFETY: The slot starts out null, only this thread uses it, and it has
     // no destructor, so it lasts as long as the thread. Cell<T> has the
