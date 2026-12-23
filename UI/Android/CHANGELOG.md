@@ -12,6 +12,8 @@ explains how releases are made.
 
 ### Fixed
 - The app rarely closed itself right after it was opened, most likely on the first start after an update.
+- Sound stuttered and videos played at half speed on phones that take sound in large blocks, such as the Poco F9 Ultra
+  (#15).
 
 ## 0.4.1.9 (2026-12-22)
 

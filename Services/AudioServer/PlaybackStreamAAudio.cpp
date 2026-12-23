@@ -25,6 +25,11 @@ static constexpr i32 SAMPLE_RATE = 48000;
 static constexpr i32 CHANNEL_COUNT = 2;
 static constexpr i32 PERIOD_FRAMES = SAMPLE_RATE / 100;
 
+// A device may take what it plays in large blocks, such as 120 ms at once, which is more than the clients keep ready. So
+// the room that a block leaves is filled over some time, for the clients to follow, but faster than the device plays.
+static constexpr i64 SHORTEST_REQUEST_INTERVAL_NS = 7'500'000;
+static_assert(SHORTEST_REQUEST_INTERVAL_NS < static_cast<i64>(PERIOD_FRAMES) * 1'000'000'000 / SAMPLE_RATE);
+
 static constexpr i64 WRITE_TIMEOUT_NS = 1'000'000'000;
 static constexpr i64 LONGEST_DRAIN_NS = 900'000'000;
 static constexpr i64 LOST_STREAM_REOPEN_DELAY_NS = 100'000'000;
@@ -237,6 +242,9 @@ private:
                     m_reopen_at_ns = MonotonicTime::now().nanoseconds() + REOPEN_INTERVAL_NS;
             }
 
+            sleep_for_nanoseconds(m_last_request_at_ns + SHORTEST_REQUEST_INTERVAL_NS - MonotonicTime::now().nanoseconds());
+            m_last_request_at_ns = MonotonicTime::now().nanoseconds();
+
             auto data = m_data_request_callback(m_buffer.span(), MonotonicTime::now() + time_until_next_write_plays());
             auto sample_count = min(data.size(), m_buffer.size());
             for (size_t i = 0; i < sample_count; ++i)
@@ -274,6 +282,7 @@ private:
         Vector<float> m_buffer;
         float m_volume { 1 };
         i64 m_reopen_at_ns { 0 };
+        i64 m_last_request_at_ns { 0 };
 
         Mutex m_mutex;
         ConditionVariable m_wake_condition { m_mutex };
