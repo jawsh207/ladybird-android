@@ -33,8 +33,9 @@ class IsolatedHelperService : Service() {
                 return super.onTransact(code, data, reply, flags)
             // Only the app itself can bind this service, as it isn't exported.
             val connection = data.readFileDescriptor() ?: return false
+            val pool = data.readStrongBinder() ?: return false
             val fd = connection.detachFd()
-            Thread({ nativeRunLauncher(fd) }, "Launcher").start()
+            Thread({ nativeRunLauncher(fd) { tellTaken(pool) } }, "Launcher").start()
             return true
         }
     }
@@ -44,12 +45,25 @@ class IsolatedHelperService : Service() {
     companion object {
         private const val TAG = "LadybirdIsolated"
         private const val TRANSACTION_START = IBinder.FIRST_CALL_TRANSACTION
+        private const val TRANSACTION_TAKEN = IBinder.FIRST_CALL_TRANSACTION + 1
 
         init {
             System.loadLibrary("ladybird_launcher")
         }
 
-        @JvmStatic private external fun nativeRunLauncher(fd: Int)
+        /** Runs [onTaken] once the Hub asks for a helper, before the helper starts. */
+        @JvmStatic private external fun nativeRunLauncher(fd: Int, onTaken: Runnable)
+
+        private fun tellTaken(pool: IBinder) {
+            val data = Parcel.obtain()
+            try {
+                pool.transact(TRANSACTION_TAKEN, data, null, IBinder.FLAG_ONEWAY)
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not tell the app that an isolated process is in use: $e")
+            } finally {
+                data.recycle()
+            }
+        }
     }
 
     /**
@@ -63,8 +77,23 @@ class IsolatedHelperService : Service() {
         private var nextInstance = 0L
         private var starting = 0
         /** Processes whose connection the Hub has and hasn't used yet. */
-        private var ready = 0
+        private val ready = mutableSetOf<ServiceConnection>()
         private val connections = mutableSetOf<ServiceConnection>()
+
+        /**
+         * Whether the app is on screen. Android ends processes that wait to be used when it needs memory, mostly while
+         * the app is in the background. Making others there would only have it end those too, so they wait until the user
+         * is back.
+         */
+        private var onScreen = true
+
+        fun setOnScreen(value: Boolean) {
+            handler.post {
+                onScreen = value
+                if (value)
+                    fillNow()
+            }
+        }
 
         /**
          * Makes processes ready until [SPARE] are, and [extra] more. The Hub takes some while it starts, when the UI
@@ -74,17 +103,29 @@ class IsolatedHelperService : Service() {
             handler.post { fillNow(SPARE + extra) }
         }
 
-        /** The Hub started a helper in one. */
+        /** The Hub took a process, which may have ended by then. */
         fun taken() {
-            handler.post {
-                if (ready > 0)
-                    ready--
-                fillNow()
+            handler.post { fillNow() }
+        }
+
+        /**
+         * What a process tells when the Hub takes it. The Hub tells of it too, but through the UI thread, which may be
+         * waiting for the Hub while the Hub waits for another process.
+         */
+        private inner class TakenListener(private val connection: ServiceConnection) : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code != TRANSACTION_TAKEN)
+                    return super.onTransact(code, data, reply, flags)
+                handler.post {
+                    if (ready.remove(connection))
+                        fillNow()
+                }
+                return true
             }
         }
 
         private fun fillNow(count: Int = SPARE) {
-            while (ready + starting < count) {
+            while (ready.size + starting < count) {
                 if (!startOne())
                     break
             }
@@ -109,9 +150,10 @@ class IsolatedHelperService : Service() {
                     val data = Parcel.obtain()
                     try {
                         data.writeFileDescriptor(launcherEnd.fileDescriptor)
+                        data.writeStrongBinder(TakenListener(this))
                         service.transact(TRANSACTION_START, data, null, 0)
                         giveToHub(hubEnd.detachFd())
-                        ready++
+                        ready.add(this)
                     } catch (e: Exception) {
                         Log.w(TAG, "Could not start an isolated process: $e")
                         hubEnd.close()
@@ -136,6 +178,8 @@ class IsolatedHelperService : Service() {
                     }
                     if (connections.remove(connection))
                         runCatching { context.unbindService(connection) }
+                    if (ready.remove(connection) && onScreen)
+                        fillNow()
                 }
             }
             val bound = try {

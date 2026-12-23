@@ -264,6 +264,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // This comes before onStart(), and opening the page may need a process that Android ended in the meantime.
+        isolatedProcesses?.setOnScreen(true)
         if (sharedSiteNotifications?.handleClick(intent) == true)
             return
         // The browser's own icon opens the browser, even where an installed site was on screen.
@@ -424,8 +426,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
     }
 
+    override fun onStart() {
+        super.onStart()
+        isolatedProcesses?.setOnScreen(true)
+    }
+
     override fun onStop() {
         super.onStop()
+        isolatedProcesses?.setOnScreen(false)
         trimEngineLog()
         // Such as when the picture-in-picture window was closed, which stops the activity without pausing it again.
         activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)

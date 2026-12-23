@@ -264,11 +264,11 @@ bool receive_spawn_request(std::vector<char>& payload, std::vector<int>& descrip
 
 }
 
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jclass, jint fd);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jclass, jint fd, jobject on_taken);
 
 // Serves the Hub on the connection until it goes, then ends the isolated process.
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jclass, jint fd)
+Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env, jclass, jint fd, jobject on_taken)
 {
     s_fd = fd;
     std::vector<char> payload;
@@ -278,6 +278,12 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jc
         LOG("No helper to start");
         _exit(0);
     }
+    // The app makes another process ready. The Hub tells it too, but only the UI thread hears that, and it may be waiting
+    // for the Hub.
+    auto* run = env->GetMethodID(env->GetObjectClass(on_taken), "run", "()V");
+    env->CallVoidMethod(on_taken, run);
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
     auto pid = spawn(payload, descriptors);
     close_all(descriptors);
     if (pid > 0) {
