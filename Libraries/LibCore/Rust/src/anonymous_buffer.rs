@@ -305,17 +305,21 @@ mod platform {
             Access::ReadOnly => libc::PROT_READ,
             Access::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
         };
-        // SAFETY: This maps an open file wherever the system chooses.
-        let address = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                protection,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
+        let map_with = |flags| {
+            // SAFETY: This maps an open file wherever the system chooses.
+            unsafe { libc::mmap(std::ptr::null_mut(), size, protection, flags, file.as_raw_fd(), 0) }
         };
+        #[allow(unused_mut)]
+        let mut address = map_with(libc::MAP_SHARED);
+        // Linux before 6.7 refuses to map a write-sealed memfd shared, even read-only. Its contents can't change, so a
+        // private mapping reads the same bytes.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if address == libc::MAP_FAILED
+            && matches!(access, Access::ReadOnly)
+            && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            address = map_with(libc::MAP_PRIVATE);
+        }
         if address == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }

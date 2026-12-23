@@ -11,6 +11,7 @@ explains how releases are made.
 - The Ladybird engine as of the evening of 22 December 2026, which frees the memory of hidden tabs sooner.
 
 ### Fixed
+- Every page crashed on phones with some Linux kernels older than 6.7, as the pages couldn't read the list of fonts.
 - The app rarely closed itself right after it was opened, most likely on the first start after an update.
 - Sound stuttered and videos played at half speed on phones that take sound in large blocks, such as the Poco F9 Ultra
   (#15).
