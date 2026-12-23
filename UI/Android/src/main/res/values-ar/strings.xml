@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">محو بيانات التصفح</string>
     <string name="clear_browsing_data_summary">السجلّ، ملفات تعريف الارتباط وبيانات المواقع، الملفات المخزنة مؤقتًا</string>
     <string name="settings_advanced">متقدّم</string>
-    <string name="show_advanced">عرض الإعدادات المتقدّمة</string>
-    <string name="show_advanced_summary">وضع الحماية، الشبكة المنزلية، الشهادات، الرمز الجديد، علامات التبويب، التنزيلات</string>
     <string name="sandbox_summary_on">يُبقي الصفحات بعيدًا عن بياناتك على هذا الهاتف</string>
     <string name="sandbox_summary_off">متوقف: يمكن لصفحة تخترق المحرك قراءة بياناتك</string>
     <string name="sandbox">وضع الحماية</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">عدد الاتصالات لكل تنزيل</string>
     <string name="connections_per_download_summary">%1$s. إذا توقفت التنزيلات الكبيرة وأُوقفت مؤقتًا، كما يحدث مع بعض شبكات VPN، فجرّب 1. ينطبق على التنزيلات الجديدة.</string>
     <string name="developer_tools">أدوات المطوّرين</string>
+    <string name="show_developer_tools">عرض أدوات المطوّرين</string>
+    <string name="show_developer_tools_summary">عمليات علامات التبويب، والعرض، وWebGL، ومعدّل الإطارات</string>
     <string name="same_subdomain">النطاق الفرعي نفسه</string>
     <string name="same_site">الموقع نفسه</string>
     <string name="tab_processes">السماح لعلامات التبويب بمشاركة عملية</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">من يصنعه، والتراخيص</string>
     <string name="version">الإصدار</string>
     <string name="version_alpha">%1$s (ألفا)</string>
-    <string name="developer_tools_on">أدوات المطوّرين مفعّلة</string>
-    <string name="developer_tools_taps">المتبقي من النقرات لأدوات المطوّرين: %1$s</string>
     <string name="theme_dark">داكن</string>
     <string name="theme_light">فاتح</string>
     <string name="theme_system">حسب النظام</string>

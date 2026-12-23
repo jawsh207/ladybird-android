@@ -13,6 +13,8 @@ explains how releases are made.
   - "Extensions" moved to Settings › General, and "Recently closed tabs" to the top of the history. The latter is also
     still in the tab switcher's menu.
   - "Copy link" is gone, as Android's share sheet has it: tap Share, then the copy button.
+- Settings show the advanced ones at once, and always have a "Developer tools" section, which is folded away until you
+  open it. Tapping the version five times is no longer needed.
 
 ## 0.4.2 (2026-12-23)
 

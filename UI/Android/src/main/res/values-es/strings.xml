@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Borrar datos de navegación</string>
     <string name="clear_browsing_data_summary">Historial, cookies y datos de sitios, archivos en caché</string>
     <string name="settings_advanced">Avanzado</string>
-    <string name="show_advanced">Mostrar ajustes avanzados</string>
-    <string name="show_advanced_summary">Sandbox, red doméstica, certificados, código nuevo, pestañas, descargas</string>
     <string name="sandbox_summary_on">Mantiene las páginas lejos de tus datos en este teléfono</string>
     <string name="sandbox_summary_off">Desactivado: una página que ataque el motor puede leer tus datos</string>
     <string name="sandbox">Sandbox</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Conexiones por descarga</string>
     <string name="connections_per_download_summary">%1$s. Si las descargas grandes se atascan y se pausan, como con algunas VPN, prueba con 1. Se aplica a las descargas nuevas.</string>
     <string name="developer_tools">Herramientas para desarrolladores</string>
+    <string name="show_developer_tools">Mostrar herramientas para desarrolladores</string>
+    <string name="show_developer_tools_summary">Procesos de pestañas, renderizado, WebGL, tasa de fotogramas</string>
     <string name="same_subdomain">Mismo subdominio</string>
     <string name="same_site">Mismo sitio</string>
     <string name="tab_processes">Dejar que las pestañas compartan un proceso</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Quién lo hace y licencias</string>
     <string name="version">Versión</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">Las herramientas para desarrolladores están activadas</string>
-    <string name="developer_tools_taps">%1$s toques más para las herramientas para desarrolladores</string>
     <string name="theme_dark">Oscuro</string>
     <string name="theme_light">Claro</string>
     <string name="theme_system">Predeterminado del sistema</string>

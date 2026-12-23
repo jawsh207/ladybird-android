@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Очистить историю</string>
     <string name="clear_browsing_data_summary">История, файлы cookie и данные сайтов, кешированные файлы</string>
     <string name="settings_advanced">Дополнительно</string>
-    <string name="show_advanced">Показать дополнительные настройки</string>
-    <string name="show_advanced_summary">Песочница, домашняя сеть, сертификаты, новый код, вкладки, загрузки</string>
     <string name="sandbox_summary_on">Не пускает страницы к вашим данным на этом телефоне</string>
     <string name="sandbox_summary_off">Отключена: страница, взломавшая движок, может прочитать ваши данные</string>
     <string name="sandbox">Песочница</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Подключений на загрузку</string>
     <string name="connections_per_download_summary">%1$s. Если большие загрузки зависают и приостанавливаются, например с некоторыми VPN, попробуйте 1. Действует для новых загрузок.</string>
     <string name="developer_tools">Инструменты разработчика</string>
+    <string name="show_developer_tools">Показать инструменты разработчика</string>
+    <string name="show_developer_tools_summary">Процессы вкладок, отрисовка, WebGL, частота кадров</string>
     <string name="same_subdomain">Тот же поддомен</string>
     <string name="same_site">Тот же сайт</string>
     <string name="tab_processes">Разрешить вкладкам общий процесс</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Кто его делает и лицензии</string>
     <string name="version">Версия</string>
     <string name="version_alpha">%1$s (альфа)</string>
-    <string name="developer_tools_on">Инструменты разработчика включены</string>
-    <string name="developer_tools_taps">Осталось нажатий до инструментов разработчика: %1$s</string>
     <string name="theme_dark">Тёмная</string>
     <string name="theme_light">Светлая</string>
     <string name="theme_system">Как в системе</string>

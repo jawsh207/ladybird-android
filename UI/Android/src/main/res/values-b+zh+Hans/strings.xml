@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">清除浏览数据</string>
     <string name="clear_browsing_data_summary">历史记录、Cookie 和网站数据、缓存文件</string>
     <string name="settings_advanced">高级</string>
-    <string name="show_advanced">显示高级设置</string>
-    <string name="show_advanced_summary">沙盒、家庭网络、证书、新代码、标签页、下载</string>
     <string name="sandbox_summary_on">让网页无法接触您手机上的数据</string>
     <string name="sandbox_summary_off">已关闭：攻破引擎的网页可以读取您的数据</string>
     <string name="sandbox">沙盒</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">每个下载的连接数</string>
     <string name="connections_per_download_summary">%1$s。如果大文件下载卡住并暂停（例如使用某些 VPN 时），请尝试 1。适用于新的下载。</string>
     <string name="developer_tools">开发者工具</string>
+    <string name="show_developer_tools">显示开发者工具</string>
+    <string name="show_developer_tools_summary">标签页进程、渲染、WebGL、帧率</string>
     <string name="same_subdomain">相同子域名</string>
     <string name="same_site">相同网站</string>
     <string name="tab_processes">让标签页共享一个进程</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">开发者和许可证</string>
     <string name="version">版本</string>
     <string name="version_alpha">%1$s（alpha 版）</string>
-    <string name="developer_tools_on">开发者工具已开启</string>
-    <string name="developer_tools_taps">再点按 %1$s 次即可开启开发者工具</string>
     <string name="theme_dark">深色</string>
     <string name="theme_light">浅色</string>
     <string name="theme_system">跟随系统</string>

@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Wyczyść dane przeglądania</string>
     <string name="clear_browsing_data_summary">Historia, pliki cookie i dane witryn, pliki w pamięci podręcznej</string>
     <string name="settings_advanced">Zaawansowane</string>
-    <string name="show_advanced">Pokaż ustawienia zaawansowane</string>
-    <string name="show_advanced_summary">Piaskownica, sieć domowa, certyfikaty, nowy kod, karty, pobieranie</string>
     <string name="sandbox_summary_on">Trzyma strony z dala od Twoich danych na tym telefonie</string>
     <string name="sandbox_summary_off">Wyłączona: strona, która włamie się do silnika, może odczytać Twoje dane</string>
     <string name="sandbox">Piaskownica</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Połączenia na pobieranie</string>
     <string name="connections_per_download_summary">%1$s. Jeśli duże pobieranie zatrzymuje się i wstrzymuje, np. przy niektórych VPN, spróbuj 1. Dotyczy nowych pobrań.</string>
     <string name="developer_tools">Narzędzia dla programistów</string>
+    <string name="show_developer_tools">Pokaż narzędzia dla programistów</string>
+    <string name="show_developer_tools_summary">Procesy kart, renderowanie, WebGL, liczba klatek</string>
     <string name="same_subdomain">Ta sama subdomena</string>
     <string name="same_site">Ta sama witryna</string>
     <string name="tab_processes">Pozwól kartom współdzielić proces</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Kto go tworzy i licencje</string>
     <string name="version">Wersja</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">Narzędzia dla programistów są włączone</string>
-    <string name="developer_tools_taps">Jeszcze %1$s dotknięć do narzędzi dla programistów</string>
     <string name="theme_dark">Ciemny</string>
     <string name="theme_light">Jasny</string>
     <string name="theme_system">Domyślny systemu</string>

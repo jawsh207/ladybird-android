@@ -38,7 +38,7 @@ class SettingsPage(
 ) {
     sealed class Item {
         class Header(val text: String) : Item()
-        class Link(val icon: Int?, val title: String, val summary: String?, val onClick: () -> Unit) : Item()
+        class Link(val icon: Int?, val title: String, val summary: String?, val onClick: (() -> Unit)?) : Item()
         class Toggle(val icon: Int?, val title: String, val summary: String?, val checked: Boolean, val onToggle: (Boolean) -> Unit) : Item()
         class Note(val text: String) : Item()
     }
@@ -46,7 +46,8 @@ class SettingsPage(
     class Builder {
         val items = mutableListOf<Item>()
         fun header(text: String) = items.add(Item.Header(text))
-        fun link(icon: Int?, title: String, summary: String? = null, onClick: () -> Unit) = items.add(Item.Link(icon, title, summary, onClick))
+        /** A row that opens something, or without [onClick] only tells something. */
+        fun link(icon: Int?, title: String, summary: String? = null, onClick: (() -> Unit)? = null) = items.add(Item.Link(icon, title, summary, onClick))
         fun toggle(icon: Int?, title: String, summary: String? = null, checked: Boolean, onToggle: (Boolean) -> Unit) =
             items.add(Item.Toggle(icon, title, summary, checked, onToggle))
         fun note(text: String) = items.add(Item.Note(text))
@@ -165,7 +166,8 @@ private class SettingsRowsAdapter(private val activity: Activity) : RecyclerView
             is SettingsPage.Item.Note -> (view as TextView).text = item.text
             is SettingsPage.Item.Link -> {
                 bindRow(view, item.icon, item.title, item.summary)
-                view.setOnClickListener { item.onClick() }
+                view.setOnClickListener(item.onClick?.let { onClick -> View.OnClickListener { onClick() } })
+                view.isClickable = item.onClick != null
             }
             is SettingsPage.Item.Toggle -> {
                 bindRow(view, item.icon, item.title, item.summary)

@@ -152,11 +152,6 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("showFrameRate", false)
         set(value) = prefs.edit().putBoolean("showFrameRate", value).apply()
 
-    /** Whether the settings show the developer tools, which tapping the version five times turns on. */
-    var developerTools: Boolean
-        get() = prefs.getBoolean("developerTools", false)
-        set(value) = prefs.edit().putBoolean("developerTools", value).apply()
-
     // --- History ---
 
     fun recordVisit(url: String, title: String) {

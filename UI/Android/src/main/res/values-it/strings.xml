@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Cancella dati di navigazione</string>
     <string name="clear_browsing_data_summary">Cronologia, cookie e dati dei siti, file nella cache</string>
     <string name="settings_advanced">Avanzate</string>
-    <string name="show_advanced">Mostra impostazioni avanzate</string>
-    <string name="show_advanced_summary">Sandbox, rete domestica, certificati, nuovo codice, schede, download</string>
     <string name="sandbox_summary_on">Tiene le pagine lontane dai tuoi dati su questo telefono</string>
     <string name="sandbox_summary_off">Disattivata: una pagina che viola il motore può leggere i tuoi dati</string>
     <string name="sandbox">Sandbox</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Connessioni per download</string>
     <string name="connections_per_download_summary">%1$s. Se i download grandi si bloccano e vanno in pausa, come con alcune VPN, prova 1. Vale per i nuovi download.</string>
     <string name="developer_tools">Strumenti per sviluppatori</string>
+    <string name="show_developer_tools">Mostra strumenti per sviluppatori</string>
+    <string name="show_developer_tools_summary">Processi delle schede, rendering, WebGL, frequenza fotogrammi</string>
     <string name="same_subdomain">Stesso sottodominio</string>
     <string name="same_site">Stesso sito</string>
     <string name="tab_processes">Consenti alle schede di condividere un processo</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Chi lo realizza e licenze</string>
     <string name="version">Versione</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">Gli strumenti per sviluppatori sono attivi</string>
-    <string name="developer_tools_taps">Ancora %1$s tocchi per gli strumenti per sviluppatori</string>
     <string name="theme_dark">Scuro</string>
     <string name="theme_light">Chiaro</string>
     <string name="theme_system">Predefinito di sistema</string>

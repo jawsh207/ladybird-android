@@ -186,8 +186,6 @@
     <string name="clear_browsing_data">Browsegegevens wissen</string>
     <string name="clear_browsing_data_summary">Geschiedenis, cookies en sitegegevens, bestanden in cache</string>
     <string name="settings_advanced">Geavanceerd</string>
-    <string name="show_advanced">Geavanceerde instellingen tonen</string>
-    <string name="show_advanced_summary">Sandbox, thuisnetwerk, certificaten, nieuwe code, tabbladen, downloads</string>
     <string name="sandbox_summary_on">Houd pagina\'s weg bij je gegevens op deze telefoon</string>
     <string name="sandbox_summary_off">Uit: een pagina die de engine kraakt, kan je gegevens lezen</string>
     <string name="sandbox">Sandbox</string>
@@ -211,6 +209,8 @@
     <string name="connections_per_download">Verbindingen per download</string>
     <string name="connections_per_download_summary">%1$s. Als grote downloads vastlopen en pauzeren, zoals via sommige vpn\'s, probeer dan 1. Geldt voor nieuwe downloads.</string>
     <string name="developer_tools">Ontwikkelaarstools</string>
+    <string name="show_developer_tools">Ontwikkelaarstools tonen</string>
+    <string name="show_developer_tools_summary">Tabbladprocessen, weergave, WebGL, framesnelheid</string>
     <string name="same_subdomain">Zelfde subdomein</string>
     <string name="same_site">Zelfde site</string>
     <string name="tab_processes">Tabbladen een proces laten delen</string>
@@ -227,8 +227,6 @@
     <string name="about_ladybird_summary">Wie het maakt, en de licenties</string>
     <string name="version">Versie</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">De ontwikkelaarstools staan aan</string>
-    <string name="developer_tools_taps">Nog %1$s keer tikken voor de ontwikkelaarstools</string>
     <string name="theme_dark">Donker</string>
     <string name="theme_light">Licht</string>
     <string name="theme_system">Systeemstandaard</string>

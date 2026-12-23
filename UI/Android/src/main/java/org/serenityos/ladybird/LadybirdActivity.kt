@@ -3643,14 +3643,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
-    /** Whether the settings show the advanced ones, which they fold away each time they open. */
-    private var showsAdvancedSettings = false
-    private var versionTaps = 0
+    /** Whether the settings show the developer tools, which they fold away each time they open. */
+    private var showsDeveloperTools = false
 
-    private fun showSettings(advanced: Boolean = false) {
-        showsAdvancedSettings = advanced
-        versionTaps = 0
-        openSettingsPage(getString(R.string.settings), reopen = { showSettings(showsAdvancedSettings) }) {
+    private fun showSettings(developerTools: Boolean = false) {
+        showsDeveloperTools = developerTools
+        openSettingsPage(getString(R.string.settings), reopen = { showSettings(showsDeveloperTools) }) {
             val settings = engineSettings
 
             header(getString(R.string.settings_general))
@@ -3694,44 +3692,42 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             link(R.drawable.ic_delete, getString(R.string.clear_browsing_data), getString(R.string.clear_browsing_data_summary)) { showClearBrowsingData() }
 
             header(getString(R.string.settings_advanced))
-            if (!showsAdvancedSettings) {
-                link(R.drawable.ic_keyboard_arrow_down, getString(R.string.show_advanced), getString(R.string.show_advanced_summary)) {
-                    showsAdvancedSettings = true
+            val sandboxSummary = when {
+                store.sandbox != engineIsSandboxed -> getString(if (store.sandbox) R.string.sandbox_pending_on else R.string.sandbox_pending_off)
+                store.sandbox -> getString(R.string.sandbox_summary_on)
+                else -> getString(R.string.sandbox_summary_off)
+            }
+            toggle(R.drawable.ic_shield, getString(R.string.sandbox), sandboxSummary, store.sandbox) { setSandbox(it) }
+            toggle(R.drawable.ic_home, getString(R.string.guard_local_network), getString(R.string.guard_local_network_summary), store.guardLocalNetwork) {
+                store.guardLocalNetwork = it
+            }
+            toggle(R.drawable.ic_check_circle, getString(R.string.require_ct), getString(R.string.require_ct_summary), store.certificateTransparency) {
+                store.certificateTransparency = it
+            }
+            toggle(R.drawable.ic_code, getString(R.string.forbid_new_code), getString(R.string.forbid_new_code_summary), store.forbidNewCode) { store.forbidNewCode = it }
+            if (nativeSupportsMemoryTagging()) {
+                toggle(R.drawable.ic_memory, getString(R.string.memory_tagging), getString(R.string.memory_tagging_summary), store.memoryTagging) {
+                    store.memoryTagging = it
+                }
+            }
+            note(getString(R.string.advanced_restart_note))
+            link(R.drawable.ic_tab, getString(R.string.unload_tabs), getString(R.string.unload_tabs_summary, unloadTabsName(settings.unloadTabsAfterMinutes))) {
+                chooseSetting(getString(R.string.unload_tabs), arrayOf(getString(R.string.never), getString(R.string.after_30_minutes), getString(R.string.after_1_hour), getString(R.string.after_2_hours), getString(R.string.after_4_hours), getString(R.string.after_8_hours)),
+                    listOf(0, 30, 60, 120, 240, 480), settings.unloadTabsAfterMinutes) { settings.setUnloadTabsAfterMinutes(it) }
+            }
+            val connections = settings.connectionsPerDownload
+            link(R.drawable.ic_download, getString(R.string.connections_per_download),
+                getString(R.string.connections_per_download_summary, connections)) {
+                chooseSetting(getString(R.string.connections_per_download), arrayOf("1", "2", "4"), listOf(1, 2, 4), connections) { settings.setConnectionsPerDownload(it) }
+            }
+
+            header(getString(R.string.developer_tools))
+            if (!showsDeveloperTools) {
+                link(R.drawable.ic_keyboard_arrow_down, getString(R.string.show_developer_tools), getString(R.string.show_developer_tools_summary)) {
+                    showsDeveloperTools = true
                     refreshSettingsPages()
                 }
             } else {
-                val sandboxSummary = when {
-                    store.sandbox != engineIsSandboxed -> getString(if (store.sandbox) R.string.sandbox_pending_on else R.string.sandbox_pending_off)
-                    store.sandbox -> getString(R.string.sandbox_summary_on)
-                    else -> getString(R.string.sandbox_summary_off)
-                }
-                toggle(R.drawable.ic_shield, getString(R.string.sandbox), sandboxSummary, store.sandbox) { setSandbox(it) }
-                toggle(R.drawable.ic_home, getString(R.string.guard_local_network), getString(R.string.guard_local_network_summary), store.guardLocalNetwork) {
-                    store.guardLocalNetwork = it
-                }
-                toggle(R.drawable.ic_check_circle, getString(R.string.require_ct), getString(R.string.require_ct_summary), store.certificateTransparency) {
-                    store.certificateTransparency = it
-                }
-                toggle(R.drawable.ic_code, getString(R.string.forbid_new_code), getString(R.string.forbid_new_code_summary), store.forbidNewCode) { store.forbidNewCode = it }
-                if (nativeSupportsMemoryTagging()) {
-                    toggle(R.drawable.ic_memory, getString(R.string.memory_tagging), getString(R.string.memory_tagging_summary), store.memoryTagging) {
-                        store.memoryTagging = it
-                    }
-                }
-                note(getString(R.string.advanced_restart_note))
-                link(R.drawable.ic_tab, getString(R.string.unload_tabs), getString(R.string.unload_tabs_summary, unloadTabsName(settings.unloadTabsAfterMinutes))) {
-                    chooseSetting(getString(R.string.unload_tabs), arrayOf(getString(R.string.never), getString(R.string.after_30_minutes), getString(R.string.after_1_hour), getString(R.string.after_2_hours), getString(R.string.after_4_hours), getString(R.string.after_8_hours)),
-                        listOf(0, 30, 60, 120, 240, 480), settings.unloadTabsAfterMinutes) { settings.setUnloadTabsAfterMinutes(it) }
-                }
-                val connections = settings.connectionsPerDownload
-                link(R.drawable.ic_download, getString(R.string.connections_per_download),
-                    getString(R.string.connections_per_download_summary, connections)) {
-                    chooseSetting(getString(R.string.connections_per_download), arrayOf("1", "2", "4"), listOf(1, 2, 4), connections) { settings.setConnectionsPerDownload(it) }
-                }
-            }
-
-            if (store.developerTools) {
-                header(getString(R.string.developer_tools))
                 val processes = mapOf("perTab" to getString(R.string.never), "perOrigin" to getString(R.string.same_subdomain), "perSite" to getString(R.string.same_site))
                 link(R.drawable.ic_memory, getString(R.string.tab_processes), getString(R.string.tab_processes_summary, processes[settings.tabProcesses] ?: settings.tabProcesses)) {
                     chooseSetting(getString(R.string.tab_processes), processes.values.toTypedArray(), processes.keys.toList(), settings.tabProcesses) { settings.setTabProcesses(it) }
@@ -3744,39 +3740,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     store.showFrameRate = it
                     updateFrameRateOverlay()
                 }
-                link(R.drawable.ic_close, getString(R.string.hide_developer_tools)) {
-                    store.developerTools = false
+                link(R.drawable.ic_keyboard_arrow_up, getString(R.string.hide_developer_tools)) {
+                    showsDeveloperTools = false
                     refreshSettingsPages()
                 }
             }
 
             header(getString(R.string.settings_about))
             link(R.drawable.ic_info, getString(R.string.about_ladybird), getString(R.string.about_ladybird_summary)) { showAbout() }
-            link(null, getString(R.string.version), getString(R.string.version_alpha, BuildConfig.VERSION_NAME)) { countVersionTap() }
-        }
-    }
-
-    /** Tapping the version five times shows the developer tools, as on Android itself. */
-    private var versionToast: Toast? = null
-
-    private fun countVersionTap() {
-        fun say(text: String) {
-            // Each message replaces the last, rather than waiting for it to go.
-            versionToast?.cancel()
-            versionToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
-        }
-        if (store.developerTools) {
-            say(getString(R.string.developer_tools_on))
-            return
-        }
-        versionTaps++
-        when {
-            versionTaps >= 5 -> {
-                store.developerTools = true
-                say(getString(R.string.developer_tools_on))
-                refreshSettingsPages()
-            }
-            versionTaps >= 2 -> say(getString(R.string.developer_tools_taps, 5 - versionTaps))
+            link(null, getString(R.string.version), getString(R.string.version_alpha, BuildConfig.VERSION_NAME))
         }
     }
 

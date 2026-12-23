@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Browserdaten löschen</string>
     <string name="clear_browsing_data_summary">Verlauf, Cookies und Websitedaten, zwischengespeicherte Dateien</string>
     <string name="settings_advanced">Erweitert</string>
-    <string name="show_advanced">Erweiterte Einstellungen anzeigen</string>
-    <string name="show_advanced_summary">Sandbox, Heimnetzwerk, Zertifikate, neuer Code, Tabs, Downloads</string>
     <string name="sandbox_summary_on">Hält Seiten von deinen Daten auf diesem Telefon fern</string>
     <string name="sandbox_summary_off">Aus: Eine Seite, die die Engine knackt, kann deine Daten lesen</string>
     <string name="sandbox">Sandbox</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Verbindungen pro Download</string>
     <string name="connections_per_download_summary">%1$s. Wenn große Downloads stocken und pausieren, etwa über manche VPNs, versuche 1. Gilt für neue Downloads.</string>
     <string name="developer_tools">Entwicklertools</string>
+    <string name="show_developer_tools">Entwicklertools anzeigen</string>
+    <string name="show_developer_tools_summary">Tab-Prozesse, Rendering, WebGL, Bildrate</string>
     <string name="same_subdomain">Gleiche Subdomain</string>
     <string name="same_site">Gleiche Website</string>
     <string name="tab_processes">Tabs einen Prozess teilen lassen</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Wer es macht, und die Lizenzen</string>
     <string name="version">Version</string>
     <string name="version_alpha">%1$s (Alpha)</string>
-    <string name="developer_tools_on">Die Entwicklertools sind aktiv</string>
-    <string name="developer_tools_taps">Noch %1$s Mal tippen für die Entwicklertools</string>
     <string name="theme_dark">Dunkel</string>
     <string name="theme_light">Hell</string>
     <string name="theme_system">Systemstandard</string>

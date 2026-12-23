@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Διαγραφή δεδομένων περιήγησης</string>
     <string name="clear_browsing_data_summary">Ιστορικό, cookies και δεδομένα ιστοτόπων, αρχεία προσωρινής μνήμης</string>
     <string name="settings_advanced">Για προχωρημένους</string>
-    <string name="show_advanced">Εμφάνιση ρυθμίσεων για προχωρημένους</string>
-    <string name="show_advanced_summary">Sandbox, οικιακό δίκτυο, πιστοποιητικά, νέος κώδικας, καρτέλες, λήψεις</string>
     <string name="sandbox_summary_on">Κρατά τις σελίδες μακριά από τα δεδομένα σας σε αυτό το τηλέφωνο</string>
     <string name="sandbox_summary_off">Απενεργοποιημένο: μια σελίδα που παραβιάζει τη μηχανή μπορεί να διαβάσει τα δεδομένα σας</string>
     <string name="sandbox">Sandbox</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Συνδέσεις ανά λήψη</string>
     <string name="connections_per_download_summary">%1$s. Αν οι μεγάλες λήψεις κολλάνε και μπαίνουν σε παύση, όπως μέσω ορισμένων VPN, δοκιμάστε 1. Ισχύει για νέες λήψεις.</string>
     <string name="developer_tools">Εργαλεία προγραμματιστών</string>
+    <string name="show_developer_tools">Εμφάνιση εργαλείων προγραμματιστών</string>
+    <string name="show_developer_tools_summary">Διεργασίες καρτελών, απόδοση γραφικών, WebGL, ρυθμός καρέ</string>
     <string name="same_subdomain">Ίδιος υποτομέας</string>
     <string name="same_site">Ίδιος ιστότοπος</string>
     <string name="tab_processes">Κοινή διεργασία για καρτέλες</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Ποιος το φτιάχνει και οι άδειες χρήσης</string>
     <string name="version">Έκδοση</string>
     <string name="version_alpha">%1$s (alpha)</string>
-    <string name="developer_tools_on">Τα εργαλεία προγραμματιστών είναι ενεργά</string>
-    <string name="developer_tools_taps">Ακόμη %1$s πατήματα για τα εργαλεία προγραμματιστών</string>
     <string name="theme_dark">Σκούρο</string>
     <string name="theme_light">Ανοιχτό</string>
     <string name="theme_system">Προεπιλογή συστήματος</string>

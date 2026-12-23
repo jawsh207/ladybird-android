@@ -184,8 +184,6 @@
     <string name="clear_browsing_data">Limpar dados de navegação</string>
     <string name="clear_browsing_data_summary">Histórico, cookies e dados de sites, arquivos em cache</string>
     <string name="settings_advanced">Avançado</string>
-    <string name="show_advanced">Mostrar configurações avançadas</string>
-    <string name="show_advanced_summary">Sandbox, rede doméstica, certificados, código novo, guias, downloads</string>
     <string name="sandbox_summary_on">Mantém as páginas longe dos seus dados neste telefone</string>
     <string name="sandbox_summary_off">Desativado: uma página que invada o motor pode ler seus dados</string>
     <string name="sandbox">Sandbox</string>
@@ -209,6 +207,8 @@
     <string name="connections_per_download">Conexões por download</string>
     <string name="connections_per_download_summary">%1$s. Se downloads grandes travarem e pausarem, como com algumas VPNs, tente 1. Vale para novos downloads.</string>
     <string name="developer_tools">Ferramentas para desenvolvedores</string>
+    <string name="show_developer_tools">Mostrar ferramentas para desenvolvedores</string>
+    <string name="show_developer_tools_summary">Processos das guias, renderização, WebGL, taxa de quadros</string>
     <string name="same_subdomain">Mesmo subdomínio</string>
     <string name="same_site">Mesmo site</string>
     <string name="tab_processes">Permitir que guias compartilhem um processo</string>
@@ -222,8 +222,6 @@
     <string name="about_ladybird_summary">Quem faz e licenças</string>
     <string name="version">Versão</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">As ferramentas para desenvolvedores estão ativadas</string>
-    <string name="developer_tools_taps">Mais %1$s toques para as ferramentas para desenvolvedores</string>
     <string name="theme_dark">Escuro</string>
     <string name="theme_light">Claro</string>
     <string name="theme_system">Padrão do sistema</string>
