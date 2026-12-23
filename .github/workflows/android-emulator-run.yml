@@ -58,8 +58,14 @@ jobs:
           "$adb" logcat -G 16M; "$adb" logcat -c
           timeout 900 "$adb" shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner | tee result.txt
           "$adb" logcat -d > logcat.txt; wc -l logcat.txt
-          echo '=== CRASH LINES ==='
-          grep -E ' F (libc|linker|DEBUG|Serenity)|CANNOT LINK|abort|CRASH|VERIFICATION|panicked|Fatal signal' logcat.txt | head -150
-          echo '=== BEFORE THE FIRST TWO ==='
-          grep -B120 -A5 -m2 'The helper ended with signal' logcat.txt | grep -vE 'WindowManager|AppsFilter|gms|avc:' | cut -c1-600 | tail -220
+          echo '=== REPORT ==='
+          grep -E ' (Serenity|libc|DEBUG|linker) *:' logcat.txt | grep -v 'avc:' | cut -c1-500 | head -260
+          echo '=== SYMBOLS ==='
+          sudo apt-get install -y -qq llvm unzip > /dev/null 2>&1
+          mkdir -p so && unzip -qo "$(find apks -name Ladybird-debug.apk)" 'lib/x86_64/*' -d so
+          for f in so/lib/x86_64/*.so; do echo "$(readelf -n "$f" 2> /dev/null | sed -n 's/.*Build ID: //p') $f"; done > ids.txt
+          grep -oE '#[0-9]+ [0-9a-f]{20,} 0x[0-9a-f]+' logcat.txt | awk '{n=substr($1,2)} n==0{c++} c<=2' | while read -r n id address; do
+            f=$(awk -v i="$id" '$1==i{print $2}' ids.txt)
+            echo "$n $(basename "$f") $(llvm-symbolizer --obj="$f" "$address" 2> /dev/null | paste -sd' ' | cut -c1-500)"
+          done
           grep -q '^OK (' result.txt
