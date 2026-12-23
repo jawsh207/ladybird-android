@@ -20,6 +20,10 @@ explains how releases are made.
 - Settings show the advanced ones at once, and always have a "Developer tools" section, which is folded away until you
   open it. Tapping the version five times is no longer needed.
 
+### Fixed
+- The faster JavaScript engine, which the app uses once you turn off "Block new code in pages", was missing from the
+  phone version of every release so far, although an earlier release announced it. It's in this one.
+
 ## 0.4.2 (2026-12-23)
 
 This release brings the changes of the prereleases 0.4.1.3 to 0.4.1.10.
