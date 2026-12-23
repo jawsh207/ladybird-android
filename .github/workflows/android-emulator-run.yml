@@ -59,7 +59,7 @@ jobs:
           timeout 900 "$adb" shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner | tee result.txt
           "$adb" logcat -d > logcat.txt; wc -l logcat.txt
           echo '=== CRASH LINES ==='
-          grep -nE 'CRASH|VERIFICATION|panicked|Fatal signal|LadybirdIsolated|SIGSYS|avc: +denied.*unllock|#[0-9]+ ' logcat.txt | head -300
-          echo '=== LADYBIRD LINES ==='
-          grep -niE 'ladybird|WebContent' logcat.txt | grep -vE 'ActivityTaskManager|PackageManager|dex2oat' | head -400
+          grep -E ' F (libc|linker|DEBUG|Serenity)|CANNOT LINK|abort|CRASH|VERIFICATION|panicked|Fatal signal' logcat.txt | head -150
+          echo '=== BEFORE THE FIRST TWO ==='
+          grep -B120 -A5 -m2 'The helper ended with signal' logcat.txt | grep -vE 'WindowManager|AppsFilter|gms|avc:' | cut -c1-600 | tail -220
           grep -q '^OK (' result.txt
