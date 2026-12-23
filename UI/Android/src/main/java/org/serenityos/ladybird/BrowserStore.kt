@@ -257,6 +257,19 @@ class BrowserStore(context: Context) {
         saveBookmarks()
     }
 
+    fun changeBookmark(bookmark: Bookmark, title: String, url: String) {
+        val index = bookmarks.indexOf(bookmark)
+        if (index < 0)
+            return
+        bookmarks[index] = bookmark.copy(title = title, url = url)
+        saveBookmarks()
+    }
+
+    fun moveBookmark(from: Int, to: Int) {
+        bookmarks.add(to, bookmarks.removeAt(from))
+        saveBookmarks()
+    }
+
     private fun saveBookmarks() {
         val array = JSONArray()
         bookmarks.forEach { array.put(JSONObject().put("url", it.url).put("title", it.title).put("added", it.added)) }

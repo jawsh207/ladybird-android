@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">علامات التبويب المغلقة مؤخرًا</string>
     <string name="recently_closed_tabs_empty">لم تُغلق أي علامة تبويب مؤخرًا</string>
     <string name="bookmarks_empty">لا توجد إشارات مرجعية. انقر على ☆ في القائمة لإضافة صفحة.</string>
+    <string name="edit_bookmark">تعديل الإشارة المرجعية</string>
+    <string name="address">العنوان</string>
+    <string name="move_up">نقل لأعلى</string>
+    <string name="move_down">نقل لأسفل</string>
+    <string name="bookmark_address_invalid">أدخل عنوان موقع، مثل example.com</string>
+    <string name="bookmark_address_taken">توجد إشارة مرجعية أخرى بهذا العنوان</string>
     <string name="extensions">الإضافات</string>
     <string name="extensions_empty">لا توجد إضافات. افتح إضافة على addons.mozilla.org، واعرض جميع الإصدارات ونزّل الملف، ثم انقر على \"تثبيت\" هنا.</string>
     <string name="manage_extensions">إدارة الإضافات</string>

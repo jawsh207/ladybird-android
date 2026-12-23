@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">最近关闭的标签页</string>
     <string name="recently_closed_tabs_empty">最近没有关闭的标签页</string>
     <string name="bookmarks_empty">没有书签。点按菜单中的 ☆ 即可为网页添加书签。</string>
+    <string name="edit_bookmark">修改书签</string>
+    <string name="address">网址</string>
+    <string name="move_up">上移</string>
+    <string name="move_down">下移</string>
+    <string name="bookmark_address_invalid">请输入网址，例如 example.com</string>
+    <string name="bookmark_address_taken">已有其他书签使用此网址</string>
     <string name="extensions">扩展程序</string>
     <string name="extensions_empty">没有扩展程序。请在 addons.mozilla.org 上打开一个扩展程序，查看所有版本并下载文件，然后点按此处的“安装”。</string>
     <string name="manage_extensions">管理扩展程序</string>

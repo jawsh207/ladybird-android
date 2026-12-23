@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Недавно закрытые вкладки</string>
     <string name="recently_closed_tabs_empty">Нет недавно закрытых вкладок</string>
     <string name="bookmarks_empty">Закладок нет. Нажмите ☆ в меню, чтобы добавить страницу в закладки.</string>
+    <string name="edit_bookmark">Изменить закладку</string>
+    <string name="address">Адрес</string>
+    <string name="move_up">Переместить вверх</string>
+    <string name="move_down">Переместить вниз</string>
+    <string name="bookmark_address_invalid">Введите адрес сайта, например example.com</string>
+    <string name="bookmark_address_taken">Этот адрес уже есть в другой закладке</string>
     <string name="extensions">Расширения</string>
     <string name="extensions_empty">Расширений нет. Откройте расширение на addons.mozilla.org, перейдите к списку всех версий и скачайте файл, а затем нажмите здесь «Установить».</string>
     <string name="manage_extensions">Управление расширениями</string>

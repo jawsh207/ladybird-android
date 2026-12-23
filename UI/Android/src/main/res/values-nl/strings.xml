@@ -302,6 +302,12 @@
     <string name="recently_closed_tabs">Recent gesloten tabbladen</string>
     <string name="recently_closed_tabs_empty">Geen recent gesloten tabbladen</string>
     <string name="bookmarks_empty">Nog geen bladwijzers. Tik op ☆ in het menu om een pagina als bladwijzer op te slaan.</string>
+    <string name="edit_bookmark">Bladwijzer bewerken</string>
+    <string name="address">Adres</string>
+    <string name="move_up">Omhoog</string>
+    <string name="move_down">Omlaag</string>
+    <string name="bookmark_address_invalid">Typ een webadres, zoals example.com</string>
+    <string name="bookmark_address_taken">Een andere bladwijzer heeft dit adres</string>
     <string name="extensions">Extensies</string>
     <string name="extensions_empty">Nog geen extensies. Open een extensie op addons.mozilla.org, bekijk alle versies en download het bestand. Tik daarna hier op \"Installeren\".</string>
     <string name="manage_extensions">Extensies beheren</string>

@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Kürzlich geschlossene Tabs</string>
     <string name="recently_closed_tabs_empty">Keine kürzlich geschlossenen Tabs</string>
     <string name="bookmarks_empty">Noch keine Lesezeichen. Tippe im Menü auf ☆, um eine Seite als Lesezeichen zu speichern.</string>
+    <string name="edit_bookmark">Lesezeichen bearbeiten</string>
+    <string name="address">Adresse</string>
+    <string name="move_up">Nach oben</string>
+    <string name="move_down">Nach unten</string>
+    <string name="bookmark_address_invalid">Gib eine Webadresse ein, z. B. example.com</string>
+    <string name="bookmark_address_taken">Ein anderes Lesezeichen hat diese Adresse</string>
     <string name="extensions">Erweiterungen</string>
     <string name="extensions_empty">Noch keine Erweiterungen. Öffne auf addons.mozilla.org eine Erweiterung, zeige alle Versionen an, lade die Datei herunter und tippe dann hier auf „Installieren“.</string>
     <string name="manage_extensions">Erweiterungen verwalten</string>

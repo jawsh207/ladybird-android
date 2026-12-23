@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">हाल ही में बंद किए गए टैब</string>
     <string name="recently_closed_tabs_empty">हाल ही में कोई टैब बंद नहीं किया गया</string>
     <string name="bookmarks_empty">कोई बुकमार्क नहीं। किसी पेज को बुकमार्क करने के लिए मेन्यू में ☆ पर टैप करें।</string>
+    <string name="edit_bookmark">बुकमार्क में बदलाव करें</string>
+    <string name="address">पता</string>
+    <string name="move_up">ऊपर ले जाएं</string>
+    <string name="move_down">नीचे ले जाएं</string>
+    <string name="bookmark_address_invalid">वेब पता लिखें, जैसे example.com</string>
+    <string name="bookmark_address_taken">यह पता किसी दूसरे बुकमार्क में है</string>
     <string name="extensions">एक्सटेंशन</string>
     <string name="extensions_empty">कोई एक्सटेंशन नहीं। addons.mozilla.org पर कोई एक्सटेंशन खोलें, उसके सभी वर्शन देखें और फ़ाइल डाउनलोड करें, फिर यहां \"इंस्टॉल करें\" पर टैप करें।</string>
     <string name="manage_extensions">एक्सटेंशन प्रबंधित करें</string>

@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Onglets récemment fermés</string>
     <string name="recently_closed_tabs_empty">Aucun onglet fermé récemment</string>
     <string name="bookmarks_empty">Aucun favori. Appuyez sur ☆ dans le menu pour ajouter une page aux favoris.</string>
+    <string name="edit_bookmark">Modifier le favori</string>
+    <string name="address">Adresse</string>
+    <string name="move_up">Déplacer vers le haut</string>
+    <string name="move_down">Déplacer vers le bas</string>
+    <string name="bookmark_address_invalid">Saisissez une adresse web, par exemple example.com</string>
+    <string name="bookmark_address_taken">Un autre favori a cette adresse</string>
     <string name="extensions">Extensions</string>
     <string name="extensions_empty">Aucune extension. Sur addons.mozilla.org, ouvrez une extension, affichez toutes ses versions et téléchargez le fichier, puis appuyez ici sur « Installer ».</string>
     <string name="manage_extensions">Gérer les extensions</string>

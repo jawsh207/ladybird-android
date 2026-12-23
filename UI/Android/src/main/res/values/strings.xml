@@ -307,6 +307,12 @@
     <string name="recently_closed_tabs">Recently closed tabs</string>
     <string name="recently_closed_tabs_empty">No tabs closed lately</string>
     <string name="bookmarks_empty">No bookmarks yet. Tap ☆ in the menu to bookmark a page.</string>
+    <string name="edit_bookmark">Edit bookmark</string>
+    <string name="address">Address</string>
+    <string name="move_up">Move up</string>
+    <string name="move_down">Move down</string>
+    <string name="bookmark_address_invalid">Enter a web address, such as example.com</string>
+    <string name="bookmark_address_taken">Another bookmark has this address</string>
     <string name="extensions">Extensions</string>
     <string name="extensions_empty">No extensions yet. On addons.mozilla.org, open an extension, choose \"See all versions\" and download its file, then tap Install here.</string>
     <string name="manage_extensions">Manage extensions</string>

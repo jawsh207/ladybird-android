@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Pestañas cerradas recientemente</string>
     <string name="recently_closed_tabs_empty">No has cerrado pestañas recientemente</string>
     <string name="bookmarks_empty">No hay marcadores. Toca ☆ en el menú para añadir una página a marcadores.</string>
+    <string name="edit_bookmark">Editar marcador</string>
+    <string name="address">Dirección</string>
+    <string name="move_up">Subir</string>
+    <string name="move_down">Bajar</string>
+    <string name="bookmark_address_invalid">Escribe una dirección web, por ejemplo example.com</string>
+    <string name="bookmark_address_taken">Otro marcador tiene esta dirección</string>
     <string name="extensions">Extensiones</string>
     <string name="extensions_empty">No hay extensiones. En addons.mozilla.org, abre una extensión, consulta todas las versiones y descarga el archivo; después, toca «Instalar» aquí.</string>
     <string name="manage_extensions">Gestionar extensiones</string>

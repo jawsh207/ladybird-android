@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Added
+- Bookmarks can be changed: ⋮ next to one edits its name and address, moves it up or down, or removes it. Touching and
+  holding a bookmark drags it to another place in the list (#19).
+
 ### Changed
 - The Ladybird engine as of the evening of 22 December 2026, which frees the memory of hidden tabs sooner.
 
