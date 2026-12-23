@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.1.10 (2026-12-23)
+
 ### Added
 - Bookmarks can be changed: ⋮ next to one edits its name and address, moves it up or down, or removes it. Touching and
   holding a bookmark drags it to another place in the list (#19).
