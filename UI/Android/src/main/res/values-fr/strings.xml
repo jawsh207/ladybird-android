@@ -300,6 +300,13 @@
     <string name="move_down">Déplacer vers le bas</string>
     <string name="bookmark_address_invalid">Saisissez une adresse web, par exemple example.com</string>
     <string name="bookmark_address_taken">Un autre favori a cette adresse</string>
+    <string name="import_bookmarks">Importer depuis un fichier</string>
+    <string name="export_bookmarks">Exporter vers un fichier</string>
+    <string name="bookmarks_added">Favoris ajoutés : %1$s</string>
+    <string name="no_bookmarks_in_file">Ce fichier ne contient aucun favori</string>
+    <string name="no_new_bookmarks_in_file">Vous avez déjà tous les favoris de ce fichier</string>
+    <string name="bookmarks_exported">Favoris exportés</string>
+    <string name="bookmarks_export_failed">Impossible d\'exporter les favoris</string>
     <string name="extensions">Extensions</string>
     <string name="extensions_empty">Aucune extension. Sur addons.mozilla.org, ouvrez une extension, affichez toutes ses versions et téléchargez le fichier, puis appuyez ici sur « Installer ».</string>
     <string name="manage_extensions">Gérer les extensions</string>

@@ -300,6 +300,13 @@
     <string name="move_down">Nach unten</string>
     <string name="bookmark_address_invalid">Gib eine Webadresse ein, z. B. example.com</string>
     <string name="bookmark_address_taken">Ein anderes Lesezeichen hat diese Adresse</string>
+    <string name="import_bookmarks">Aus Datei importieren</string>
+    <string name="export_bookmarks">In Datei exportieren</string>
+    <string name="bookmarks_added">Hinzugefügte Lesezeichen: %1$s</string>
+    <string name="no_bookmarks_in_file">Diese Datei enthält keine Lesezeichen</string>
+    <string name="no_new_bookmarks_in_file">Du hast bereits alle Lesezeichen dieser Datei</string>
+    <string name="bookmarks_exported">Lesezeichen exportiert</string>
+    <string name="bookmarks_export_failed">Die Lesezeichen konnten nicht exportiert werden</string>
     <string name="extensions">Erweiterungen</string>
     <string name="extensions_empty">Noch keine Erweiterungen. Öffne auf addons.mozilla.org eine Erweiterung, zeige alle Versionen an, lade die Datei herunter und tippe dann hier auf „Installieren“.</string>
     <string name="manage_extensions">Erweiterungen verwalten</string>

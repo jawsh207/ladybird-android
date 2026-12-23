@@ -300,6 +300,13 @@
     <string name="move_down">نقل لأسفل</string>
     <string name="bookmark_address_invalid">أدخل عنوان موقع، مثل example.com</string>
     <string name="bookmark_address_taken">توجد إشارة مرجعية أخرى بهذا العنوان</string>
+    <string name="import_bookmarks">استيراد من ملف</string>
+    <string name="export_bookmarks">تصدير إلى ملف</string>
+    <string name="bookmarks_added">الإشارات المرجعية المضافة: %1$s</string>
+    <string name="no_bookmarks_in_file">لا توجد إشارات مرجعية في هذا الملف</string>
+    <string name="no_new_bookmarks_in_file">لديك بالفعل كل الإشارات المرجعية في هذا الملف</string>
+    <string name="bookmarks_exported">تم تصدير الإشارات المرجعية</string>
+    <string name="bookmarks_export_failed">تعذّر تصدير الإشارات المرجعية</string>
     <string name="extensions">الإضافات</string>
     <string name="extensions_empty">لا توجد إضافات. افتح إضافة على addons.mozilla.org، واعرض جميع الإصدارات ونزّل الملف، ثم انقر على \"تثبيت\" هنا.</string>
     <string name="manage_extensions">إدارة الإضافات</string>

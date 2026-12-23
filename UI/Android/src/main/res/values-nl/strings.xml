@@ -305,6 +305,13 @@
     <string name="move_down">Omlaag</string>
     <string name="bookmark_address_invalid">Typ een webadres, zoals example.com</string>
     <string name="bookmark_address_taken">Een andere bladwijzer heeft dit adres</string>
+    <string name="import_bookmarks">Importeren uit een bestand</string>
+    <string name="export_bookmarks">Exporteren naar een bestand</string>
+    <string name="bookmarks_added">Toegevoegde bladwijzers: %1$s</string>
+    <string name="no_bookmarks_in_file">Dit bestand bevat geen bladwijzers</string>
+    <string name="no_new_bookmarks_in_file">Je hebt alle bladwijzers uit dit bestand al</string>
+    <string name="bookmarks_exported">Bladwijzers geëxporteerd</string>
+    <string name="bookmarks_export_failed">De bladwijzers konden niet worden geëxporteerd</string>
     <string name="extensions">Extensies</string>
     <string name="extensions_empty">Nog geen extensies. Open een extensie op addons.mozilla.org, bekijk alle versies en download het bestand. Tik daarna hier op \"Installeren\".</string>
     <string name="manage_extensions">Extensies beheren</string>

@@ -300,6 +300,13 @@
     <string name="move_down">Переместить вниз</string>
     <string name="bookmark_address_invalid">Введите адрес сайта, например example.com</string>
     <string name="bookmark_address_taken">Этот адрес уже есть в другой закладке</string>
+    <string name="import_bookmarks">Импортировать из файла</string>
+    <string name="export_bookmarks">Экспортировать в файл</string>
+    <string name="bookmarks_added">Добавлено закладок: %1$s</string>
+    <string name="no_bookmarks_in_file">В этом файле нет закладок</string>
+    <string name="no_new_bookmarks_in_file">У вас уже есть все закладки из этого файла</string>
+    <string name="bookmarks_exported">Закладки экспортированы</string>
+    <string name="bookmarks_export_failed">Не удалось экспортировать закладки</string>
     <string name="extensions">Расширения</string>
     <string name="extensions_empty">Расширений нет. Откройте расширение на addons.mozilla.org, перейдите к списку всех версий и скачайте файл, а затем нажмите здесь «Установить».</string>
     <string name="manage_extensions">Управление расширениями</string>

@@ -300,6 +300,13 @@
     <string name="move_down">नीचे ले जाएं</string>
     <string name="bookmark_address_invalid">वेब पता लिखें, जैसे example.com</string>
     <string name="bookmark_address_taken">यह पता किसी दूसरे बुकमार्क में है</string>
+    <string name="import_bookmarks">फ़ाइल से इंपोर्ट करें</string>
+    <string name="export_bookmarks">फ़ाइल में एक्सपोर्ट करें</string>
+    <string name="bookmarks_added">जोड़े गए बुकमार्क: %1$s</string>
+    <string name="no_bookmarks_in_file">इस फ़ाइल में कोई बुकमार्क नहीं है</string>
+    <string name="no_new_bookmarks_in_file">इस फ़ाइल के सभी बुकमार्क आपके पास पहले से हैं</string>
+    <string name="bookmarks_exported">बुकमार्क एक्सपोर्ट किए गए</string>
+    <string name="bookmarks_export_failed">बुकमार्क एक्सपोर्ट नहीं किए जा सके</string>
     <string name="extensions">एक्सटेंशन</string>
     <string name="extensions_empty">कोई एक्सटेंशन नहीं। addons.mozilla.org पर कोई एक्सटेंशन खोलें, उसके सभी वर्शन देखें और फ़ाइल डाउनलोड करें, फिर यहां \"इंस्टॉल करें\" पर टैप करें।</string>
     <string name="manage_extensions">एक्सटेंशन प्रबंधित करें</string>

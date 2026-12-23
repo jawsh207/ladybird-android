@@ -300,6 +300,13 @@
     <string name="move_down">下移</string>
     <string name="bookmark_address_invalid">请输入网址，例如 example.com</string>
     <string name="bookmark_address_taken">已有其他书签使用此网址</string>
+    <string name="import_bookmarks">从文件导入</string>
+    <string name="export_bookmarks">导出到文件</string>
+    <string name="bookmarks_added">已添加书签：%1$s</string>
+    <string name="no_bookmarks_in_file">此文件中没有书签</string>
+    <string name="no_new_bookmarks_in_file">此文件中的书签您都已有</string>
+    <string name="bookmarks_exported">书签已导出</string>
+    <string name="bookmarks_export_failed">无法导出书签</string>
     <string name="extensions">扩展程序</string>
     <string name="extensions_empty">没有扩展程序。请在 addons.mozilla.org 上打开一个扩展程序，查看所有版本并下载文件，然后点按此处的“安装”。</string>
     <string name="manage_extensions">管理扩展程序</string>

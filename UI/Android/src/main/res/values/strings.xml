@@ -310,6 +310,13 @@
     <string name="move_down">Move down</string>
     <string name="bookmark_address_invalid">Enter a web address, such as example.com</string>
     <string name="bookmark_address_taken">Another bookmark has this address</string>
+    <string name="import_bookmarks">Import from a file</string>
+    <string name="export_bookmarks">Export to a file</string>
+    <string name="bookmarks_added">Bookmarks added: %1$s</string>
+    <string name="no_bookmarks_in_file">This file has no bookmarks</string>
+    <string name="no_new_bookmarks_in_file">You already have all bookmarks of this file</string>
+    <string name="bookmarks_exported">Bookmarks exported</string>
+    <string name="bookmarks_export_failed">The bookmarks couldn\'t be exported</string>
     <string name="extensions">Extensions</string>
     <string name="extensions_empty">No extensions yet. On addons.mozilla.org, open an extension, choose \"See all versions\" and download its file, then tap Install here.</string>
     <string name="manage_extensions">Manage extensions</string>

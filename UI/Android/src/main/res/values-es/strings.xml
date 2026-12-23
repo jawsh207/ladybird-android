@@ -300,6 +300,13 @@
     <string name="move_down">Bajar</string>
     <string name="bookmark_address_invalid">Escribe una dirección web, por ejemplo example.com</string>
     <string name="bookmark_address_taken">Otro marcador tiene esta dirección</string>
+    <string name="import_bookmarks">Importar desde un archivo</string>
+    <string name="export_bookmarks">Exportar a un archivo</string>
+    <string name="bookmarks_added">Marcadores añadidos: %1$s</string>
+    <string name="no_bookmarks_in_file">Este archivo no tiene marcadores</string>
+    <string name="no_new_bookmarks_in_file">Ya tienes todos los marcadores de este archivo</string>
+    <string name="bookmarks_exported">Marcadores exportados</string>
+    <string name="bookmarks_export_failed">No se han podido exportar los marcadores</string>
     <string name="extensions">Extensiones</string>
     <string name="extensions_empty">No hay extensiones. En addons.mozilla.org, abre una extensión, consulta todas las versiones y descarga el archivo; después, toca «Instalar» aquí.</string>
     <string name="manage_extensions">Gestionar extensiones</string>

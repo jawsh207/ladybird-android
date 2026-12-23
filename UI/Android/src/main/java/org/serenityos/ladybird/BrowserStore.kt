@@ -247,6 +247,17 @@ class BrowserStore(context: Context) {
         return existing == null
     }
 
+    /** Adds those of [added] whose address has no bookmark yet after the others, and returns how many. */
+    fun addBookmarks(added: List<Bookmark>): Int {
+        val known = bookmarks.mapTo(HashSet()) { it.url }
+        val new = added.filter { known.add(it.url) }
+        if (new.isNotEmpty()) {
+            bookmarks.addAll(new)
+            saveBookmarks()
+        }
+        return new.size
+    }
+
     fun removeBookmark(bookmark: Bookmark) {
         bookmarks.remove(bookmark)
         saveBookmarks()

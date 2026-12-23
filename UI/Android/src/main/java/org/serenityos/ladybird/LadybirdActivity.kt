@@ -4575,7 +4575,58 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     )
                 }, onRemove = null)
             }
-        }, null, onMove = { from, to -> store.moveBookmark(from, to) })
+        }, null, onMove = { from, to -> store.moveBookmark(from, to) }, menu = {
+            listOfNotNull(
+                // Providers don't always know an HTML file for one.
+                R.string.import_bookmarks to { bookmarkImportPicker.launch(arrayOf("text/html", "application/xhtml+xml", "text/plain", "application/octet-stream")) },
+                (R.string.export_bookmarks to { bookmarkExportPicker.launch("vedalia-bookmarks-${java.time.LocalDate.now()}.html") }).takeIf { store.bookmarks.isNotEmpty() },
+            )
+        })
+    }
+
+    private val bookmarkImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@registerForActivityResult
+        Thread {
+            val html = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytesUpTo(MAX_BOOKMARK_FILE_SIZE) } }
+                .onFailure { android.util.Log.w("Ladybird", "The file of bookmarks can't be read: ${it.message}") }.getOrNull()?.decodeToString()
+            val bookmarks = html?.let { BookmarkFile.read(it, System.currentTimeMillis()) }
+            runOnUiThread {
+                val added = bookmarks?.let { store.addBookmarks(it) } ?: 0
+                Toast.makeText(this, when {
+                    html == null -> getString(R.string.extension_install_failed)
+                    bookmarks.isNullOrEmpty() -> getString(R.string.no_bookmarks_in_file)
+                    added == 0 -> getString(R.string.no_new_bookmarks_in_file)
+                    else -> getString(R.string.bookmarks_added, java.text.NumberFormat.getIntegerInstance().format(added))
+                }, Toast.LENGTH_LONG).show()
+                refreshList()
+            }
+        }.start()
+    }
+
+    private val bookmarkExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/html")) { uri ->
+        uri ?: return@registerForActivityResult
+        val html = BookmarkFile.write(store.bookmarks)
+        Thread {
+            // "t" empties a file that the user chose to replace.
+            val written = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(html.encodeToByteArray()) } }
+                .onFailure { android.util.Log.w("Ladybird", "The bookmarks can't be exported: ${it.message}") }.isSuccess
+            runOnUiThread {
+                Toast.makeText(this, if (written) R.string.bookmarks_exported else R.string.bookmarks_export_failed, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    private fun java.io.InputStream.readBytesUpTo(limit: Int): ByteArray {
+        val bytes = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        while (true) {
+            val count = read(buffer)
+            if (count < 0)
+                return bytes.toByteArray()
+            bytes.write(buffer, 0, count)
+            if (bytes.size() > limit)
+                throw java.io.IOException("It's larger than $limit bytes")
+        }
     }
 
     private fun editBookmark(bookmark: Bookmark, title: String = bookmark.title, url: String = bookmark.url) {
@@ -4840,9 +4891,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     @SuppressLint("NotifyDataSetChanged")
     /**
      * [action] is given what shows the list again, for once it has changed. With [onMove], touching and holding an entry
-     * picks it up, to drop it at another place in the list.
+     * picks it up, to drop it at another place in the list. [menu] is what a button in the bar offers.
      */
-    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "", onMove: ((from: Int, to: Int) -> Unit)? = null) {
+    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "", onMove: ((from: Int, to: Int) -> Unit)? = null, menu: (() -> List<Pair<Int, () -> Unit>>)? = null) {
         val dialog = Dialog(this, R.style.Theme_Ladybird_FullScreenDialog)
         dialog.setContentView(R.layout.dialog_list_screen)
         dialog.window?.let {
@@ -4930,15 +4981,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val menu = v.findViewById<View>(R.id.entry_menu)
                 menu.isVisible = e.menu != null
                 menu.setOnClickListener { anchor ->
-                    val items = e.menu?.invoke(search.text.isBlank()) ?: return@setOnClickListener
-                    val popup = androidx.appcompat.widget.PopupMenu(this@LadybirdActivity, anchor)
-                    items.forEachIndexed { i, (label, _) -> popup.menu.add(0, i, i, label) }
-                    popup.setOnMenuItemClickListener {
-                        items[it.itemId].second()
-                        refresh()
-                        true
-                    }
-                    popup.show()
+                    showItemsPopup(anchor, e.menu?.invoke(search.text.isBlank()) ?: return@setOnClickListener) { refresh() }
                 }
             }
         }
@@ -5008,6 +5051,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         } else {
             actionButton.isVisible = false
         }
+        dialog.findViewById<View>(R.id.list_menu).apply {
+            isVisible = menu != null
+            setOnClickListener { anchor -> menu?.let { showItemsPopup(anchor, it()) {} } }
+        }
         search.setText(query)
         refresh()
 
@@ -5024,11 +5071,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.setOnShowListener { root.postDelayed(ticker, 1000) }
         }
         dialog.show()
-        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove) }, onClosed = {
+        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove, menu) }, onClosed = {
             // The history lists what was closed lately, which its own screen over it can change.
             refreshList = refreshListBelow
             refreshListBelow()
         })
+    }
+
+    /** A popup at [anchor] with [items], each a label and what it does, after which it calls [then]. */
+    private fun showItemsPopup(anchor: View, items: List<Pair<Int, () -> Unit>>, then: () -> Unit) {
+        val popup = androidx.appcompat.widget.PopupMenu(this, anchor)
+        items.forEachIndexed { i, (label, _) -> popup.menu.add(0, i, i, label) }
+        popup.setOnMenuItemClickListener {
+            items[it.itemId].second()
+            then()
+            true
+        }
+        popup.show()
     }
 
     // --- Screens that are dialogs ---
@@ -5644,6 +5703,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         /** The tab whose page waits for the files that the user picks. */
         private var pendingFilePickerTab: Tab? = null
+
+        // Icons make up most of a file of bookmarks: thousands of them come to a few megabytes.
+        private const val MAX_BOOKMARK_FILE_SIZE = 64 * 1024 * 1024
 
         /** The colors that the color picker offers, as Material's palette has them, then grays. */
         private val COLOR_SWATCHES = intArrayOf(

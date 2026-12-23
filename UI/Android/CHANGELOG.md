@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Added
+- Bookmarks can be imported from and exported to an HTML file, as other browsers do: ⋮ at the top of the bookmarks. The
+  app has no folders, so it adds the bookmarks of all folders to one list, and skips those you already have.
+
 ### Changed
 - The menu is shorter, and fits most screens without scrolling. Find in page is now an icon in its top row, and Reader
   view, Add to home screen and Print are under "More options".
