@@ -1,0 +1,6 @@
+- Edit bookmarks and change their order: tap ⋮, or hold and drag.
+- Fixed: every page crashed on some phones with an older Linux kernel.
+- Fixed: stuttering sound and slow videos on some phones.
+- Fixed: pages that try to open their app, such as Instagram, stopped loading.
+- Fixed: links from other apps opened slowly with an extension installed.
+- A newer Ladybird engine.
