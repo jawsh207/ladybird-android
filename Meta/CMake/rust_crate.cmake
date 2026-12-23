@@ -132,8 +132,9 @@ function(import_rust_crate)
         endif()
     endforeach()
 
-    if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
-        # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first.
+    if ((LINUX OR ANDROID OR BSD) AND BUILD_SHARED_LIBS)
+        # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first. The copy
+        # in AK allocates with the system's allocator and the others with AK's, so memory would go back to the wrong one.
         target_link_options(${ARG_CRATE_NAME} INTERFACE "LINKER:--version-script=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rust_crate_symbols.map")
     endif()
 
