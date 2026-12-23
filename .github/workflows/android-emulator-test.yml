@@ -3,8 +3,7 @@ name: Android emulator test
 # Runs the smoke test, which loads a page, with LibAllocator on the x86_64 emulator, and keeps Android's log.
 
 on:
-  push:
-    branches: [android-liballocator-emulator]
+  workflow_dispatch:
 
 permissions:
   contents: read

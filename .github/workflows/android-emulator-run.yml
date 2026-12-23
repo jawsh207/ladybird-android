@@ -1,0 +1,65 @@
+name: Android emulator run
+
+# Runs the smoke test with the APKs that an earlier run of "Android emulator test" built, and prints what crashed.
+
+on:
+  push:
+    branches: [android-liballocator-emulator]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  run:
+    if: github.repository == 'jawsh207/ladybird-android'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      APK_RUN: '51438224703'
+      ANDROID_AVD_HOME: ${{ github.workspace }}/avd
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Get the APKs
+        run: |
+          set -euo pipefail
+          gh run download "$APK_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'Vedalia-emulator-*' --dir apks
+          find apks -name '*.apk'
+
+      - name: Start the emulator
+        run: |
+          set -uo pipefail
+          sudo chmod 666 /dev/kvm
+          mkdir -p "$ANDROID_AVD_HOME"
+          df -h . /mnt || true
+          image='system-images;android-34;google_apis;x86_64'
+          (yes 2> /dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" emulator platform-tools "$image" > /dev/null
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name test --package "$image" --device pixel_6
+          "$ANDROID_HOME/emulator/emulator" -list-avds
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect -memory 4096 -cores 4 -partition-size 4096 > emulator.log 2>&1 &
+          emulator=$!
+          for i in $(seq 120); do
+            if [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then
+              echo "Started after $((i * 5)) s"; exit 0
+            fi
+            kill -0 "$emulator" 2> /dev/null || { echo 'The emulator ended'; break; }
+            sleep 5
+          done
+          cat emulator.log
+          exit 1
+
+      - name: Load a page
+        run: |
+          set -uo pipefail
+          adb="$ANDROID_HOME/platform-tools/adb"
+          "$adb" install -r "$(find apks -name Ladybird-debug.apk)" || exit 1
+          "$adb" install -r "$(find apks -name Ladybird-debug-androidTest.apk)" || exit 1
+          "$adb" logcat -G 16M; "$adb" logcat -c
+          timeout 900 "$adb" shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner | tee result.txt
+          "$adb" logcat -d > logcat.txt; wc -l logcat.txt
+          echo '=== CRASH LINES ==='
+          grep -nE 'CRASH|VERIFICATION|panicked|Fatal signal|LadybirdIsolated|SIGSYS|avc: +denied.*unllock|#[0-9]+ ' logcat.txt | head -300
+          echo '=== LADYBIRD LINES ==='
+          grep -niE 'ladybird|WebContent' logcat.txt | grep -vE 'ActivityTaskManager|PackageManager|dex2oat' | head -400
+          grep -q '^OK (' result.txt
