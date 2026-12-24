@@ -428,9 +428,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
     }
 
+    /** When the app last came to the screen. */
+    private var startedAt = 0L
+
     override fun onStart() {
         super.onStart()
         isolatedProcesses?.setOnScreen(true)
+        startedAt = android.os.SystemClock.elapsedRealtime()
+        activeTab?.let { reloadUnloadedTab(it) }
     }
 
     override fun onStop() {
@@ -1178,7 +1183,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         activeTab = tab
         tab.lastActive = android.os.SystemClock.elapsedRealtime()
         // A discarded tab reloads its page when it is shown again.
-        if (tab.view == null && !tab.isCrashed && tab.url != Tab.NEW_TAB_URL)
+        if (tab.isUnloaded)
             tab.load(this, tab.pageUrl)
         tab.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
         showActiveTab()
@@ -1684,6 +1689,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         showActiveTab()
     }
 
+    /** Loads the page of the active tab again if Android ended its process while the app was in the background. */
+    private fun reloadUnloadedTab(tab: Tab) {
+        if (tab !== activeTab || !tab.isUnloaded)
+            return
+        tab.load(this, tab.pageUrl)
+        showActiveTab()
+    }
+
     private fun saveTabs() {
         if (!::store.isInitialized)
             return
@@ -2005,8 +2018,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onTabCrashed(tab: Tab) {
         if (tab === fullscreenTab)
             exitFullscreen(byUser = false)
-        if (tab === activeTab)
-            showActiveTab()
+        if (tab !== activeTab)
+            return
+        showActiveTab()
+        // This is called from inside the native view's own callback, so another view is made after it.
+        if (!tab.isCrashed && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            binding.root.post { reloadUnloadedTab(tab) }
+    }
+
+    /**
+     * Android can freeze the app while it's in the background, which then hears only once it's back that a page's process
+     * ended meanwhile. The user didn't see that happen to a page from before.
+     */
+    override fun isTabOnScreen(tab: Tab): Boolean {
+        if (tab !== activeTab || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            return false
+        val justBack = android.os.SystemClock.elapsedRealtime() - startedAt < LATE_NEWS_MS
+        return !(justBack && tab.viewCreatedAt < startedAt)
     }
 
     override fun onTabContextMenu(tab: Tab, kind: Int, url: String?, hasImage: Boolean) {
@@ -5622,12 +5650,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** The user turned the app away from a device. Android may not ask them again, so the app doesn't this session. */
         private val captureDeniedThisSession = BooleanArray(CAPTURE_DEVICES.count())
         private val reportedCaptureAuthorizations = IntArray(CAPTURE_DEVICES.count()) { -1 }
-        /** On an intent of a shortcut that the user put on the home screen. */
         /** How long the buttons that allow something ignore taps after the dialog shows (holdAllowingButtons()). */
         private const val DIALOG_BUTTON_DELAY_MS = 500L
+        /** How long after the app is back on screen it can still hear of what happened before (isTabOnScreen()). */
+        private const val LATE_NEWS_MS = 5_000L
         private const val MAX_ENGINE_LOG_BYTES = 8L * 1024 * 1024
         /** What shortcuts carried before [EXTRA_SHORTCUT_TOKEN], which any app could send. */
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
+        /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_SHORTCUT_TOKEN = "org.serenityos.ladybird.SHORTCUT_TOKEN"
         /** A web address in shared text, which ends at the first space. */
         private val SHARED_LINK = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)

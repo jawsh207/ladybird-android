@@ -35,7 +35,10 @@ interface TabHost {
     fun onTabCancelPermissionPrompt(tab: Tab)
     fun onTabPasskeyChoice(tab: Tab, answerId: Long, kind: Int, rpId: String, options: Array<String>)
     fun onTabDismissPasskeyPrompt(tab: Tab)
+    /** The process of the tab's page ended, by a crash if [Tab.isCrashed], or else while the user wasn't looking at it. */
     fun onTabCrashed(tab: Tab)
+    /** Whether the user can see the page of the tab, and so would see it crash. */
+    fun isTabOnScreen(tab: Tab): Boolean
     fun isTabActive(tab: Tab): Boolean
     fun onTabFindResult(tab: Tab, currentIndex: Int, totalMatches: Int)
     fun onTabFullscreenWindow(tab: Tab, enter: Boolean)
@@ -73,6 +76,11 @@ class Tab(
     var isLoading = false
     var loadProgress = 0f
     var isCrashed = false
+    /** When the view was made, in [SystemClock.elapsedRealtime]. */
+    var viewCreatedAt = 0L
+        private set
+    /** Whether the page ended while the user wasn't looking at it, or was discarded, and loads again once it's shown. */
+    val isUnloaded get() = view == null && !isCrashed && url != NEW_TAB_URL
     /** The page failed to load and Ladybird shows its error page (whose own URL is about:error). */
     var isErrorPage = false
     /** The page whose article the tab shows in reader view, while it's on the reader page. */
@@ -146,6 +154,7 @@ class Tab(
         }
         newView.isIncognito = isIncognito
         view = newView
+        viewCreatedAt = SystemClock.elapsedRealtime()
         isCrashed = false
         host.configureNewView(this, newView)
         return newView
@@ -376,11 +385,18 @@ class Tab(
     override fun onWebContentCrashed() {
         if (isCrashed)
             return
-        isCrashed = true
+        // Android ends the processes of pages that aren't on screen when it needs memory, which isn't a crash to tell the
+        // user of. Such a tab loads its page again once it's shown, as a discarded one does. A page that really crashes
+        // does so again then, on screen.
+        isCrashed = host.isTabOnScreen(this)
         isLoading = false
+        canGoForward = false
         failPageContentRequests()
         view?.let {
             view = null
+            // The engine closes a view that it can't start another process for, as when Android just ended all that were
+            // ready. That mustn't close the tab.
+            it.client = null
             // This can be called from inside the native view's own callback; free it afterwards.
             mainHandler.post { it.dispose() }
         }
