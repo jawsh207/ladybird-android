@@ -45,6 +45,9 @@ extern "C" {
 #    include <sys/prctl.h>
 #    include <sys/syscall.h>
 #endif
+#if defined(AK_OS_ANDROID)
+#    include <android/api-level.h>
+#endif
 #if defined(AK_OS_FREEBSD)
 #    include <sys/user.h>
 #endif
@@ -285,10 +288,21 @@ static Optional<int> close_undeclared_descriptors_one_by_one(ReadonlySpan<int> d
     return {};
 }
 
+#if defined(AK_OS_ANDROID)
+// Before Android 13, the filter that Android puts on apps ends a process that calls close_range(), rather than refusing
+// the call. This is found before any child is spawned, as a child may only make system calls.
+static bool const s_android_allows_close_range = android_get_device_api_level() >= 33;
+#endif
+
 // Closes every descriptor above stderr that was not declared. Anything the parent forgot to mark close-on-exec would
 // otherwise reach the child, including descriptors that other threads opened while we were spawning.
 static Optional<int> close_undeclared_descriptors(ReadonlySpan<int> declared_descriptors)
 {
+#if defined(AK_OS_ANDROID)
+    if (!s_android_allows_close_range)
+        return close_undeclared_descriptors_one_by_one(declared_descriptors);
+#endif
+
     auto close_range = [](unsigned first, unsigned last) -> Optional<int> {
         if (first <= last && syscall(__NR_close_range, first, last, 0) < 0)
             return errno;
