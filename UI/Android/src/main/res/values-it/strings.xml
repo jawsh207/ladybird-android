@@ -92,6 +92,13 @@
     <string name="download_failed">Impossibile scaricare %1$s</string>
     <string name="action_open">Apri</string>
     <string name="start_failed">Vedalia non è riuscito ad avviare il suo processo di navigazione</string>
+    <string name="crash_report">Rapporto di arresto anomalo</string>
+    <string name="view_crash_report">Vedi il rapporto di arresto anomalo</string>
+    <string name="crash_offer_title">Vedalia si è interrotto l\'ultima volta</string>
+    <string name="crash_offer_text">Un rapporto di arresto anomalo aiuta a trovare la causa. Puoi prima leggerlo e poi scegliere se condividerlo.</string>
+    <string name="crash_report_text">Questo è il rapporto completo: il modello del telefono, le versioni dell\'app e di Android e il punto in cui Vedalia si è interrotto. Gli indirizzi delle pagine non sono inclusi. Non viene inviato nulla in automatico: sei tu a condividerlo o a inviarlo come segnalazione pubblica su GitHub.</string>
+    <string name="crash_report_github">Segnala su GitHub</string>
+    <string name="crash_report_open_app">Apri Vedalia</string>
     <string name="search_with">Cerca con %1$s</string>
     <string name="ctx_open_image_incognito">Apri immagine in una scheda in incognito</string>
     <string name="ctx_open_incognito">Apri in una scheda in incognito</string>

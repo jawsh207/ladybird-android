@@ -98,6 +98,13 @@
     <string name="download_failed">Couldn\'t download %1$s</string>
     <string name="action_open">Open</string>
     <string name="start_failed">Vedalia couldn\'t start its browser process</string>
+    <string name="crash_report">Crash report</string>
+    <string name="view_crash_report">View crash report</string>
+    <string name="crash_offer_title">Vedalia stopped last time</string>
+    <string name="crash_offer_text">A crash report helps to find the cause. You can read it first and choose whether to share it.</string>
+    <string name="crash_report_text">This is the whole report: your phone model, the versions of the app and of Android, and where Vedalia stopped. The addresses of pages are left out. Nothing is sent by itself: you share it, or send it as a public issue on GitHub.</string>
+    <string name="crash_report_github">Report on GitHub</string>
+    <string name="crash_report_open_app">Open Vedalia</string>
     <string name="search_with">%1$s Search</string>
     <string name="ctx_open_image_incognito">Open image in incognito tab</string>
     <string name="ctx_open_incognito">Open in incognito tab</string>

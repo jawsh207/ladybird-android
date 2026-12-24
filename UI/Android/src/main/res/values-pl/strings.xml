@@ -92,6 +92,13 @@
     <string name="download_failed">Nie udało się pobrać %1$s</string>
     <string name="action_open">Otwórz</string>
     <string name="start_failed">Vedalia nie mógł uruchomić procesu przeglądania</string>
+    <string name="crash_report">Raport o awarii</string>
+    <string name="view_crash_report">Zobacz raport o awarii</string>
+    <string name="crash_offer_title">Vedalia ostatnio przestał działać</string>
+    <string name="crash_offer_text">Raport o awarii pomaga znaleźć przyczynę. Możesz go najpierw przeczytać i zdecydować, czy go udostępnić.</string>
+    <string name="crash_report_text">To cały raport: model telefonu, wersje aplikacji i Androida oraz miejsce, w którym Vedalia przestał działać. Adresy stron są pominięte. Nic nie jest wysyłane automatycznie: raport udostępniasz samodzielnie lub wysyłasz jako publiczne zgłoszenie na GitHubie.</string>
+    <string name="crash_report_github">Zgłoś na GitHubie</string>
+    <string name="crash_report_open_app">Otwórz Vedalia</string>
     <string name="search_with">Szukaj w %1$s</string>
     <string name="ctx_open_image_incognito">Otwórz obraz w karcie incognito</string>
     <string name="ctx_open_incognito">Otwórz w karcie incognito</string>

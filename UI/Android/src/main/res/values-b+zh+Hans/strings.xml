@@ -92,6 +92,13 @@
     <string name="download_failed">无法下载 %1$s</string>
     <string name="action_open">打开</string>
     <string name="start_failed">Vedalia 无法启动浏览进程</string>
+    <string name="crash_report">崩溃报告</string>
+    <string name="view_crash_report">查看崩溃报告</string>
+    <string name="crash_offer_title">Vedalia 上次意外停止</string>
+    <string name="crash_offer_text">崩溃报告有助于查找原因。您可以先阅读，再决定是否分享。</string>
+    <string name="crash_report_text">这是报告的全部内容：您的手机型号、应用和 Android 的版本，以及 Vedalia 停止的位置。报告不包含网页地址。不会自动发送任何内容：由您自行分享，或在 GitHub 上作为公开 issue 提交。</string>
+    <string name="crash_report_github">在 GitHub 上报告</string>
+    <string name="crash_report_open_app">打开 Vedalia</string>
     <string name="search_with">使用 %1$s 搜索</string>
     <string name="ctx_open_image_incognito">在无痕标签页中打开图片</string>
     <string name="ctx_open_incognito">在无痕标签页中打开</string>

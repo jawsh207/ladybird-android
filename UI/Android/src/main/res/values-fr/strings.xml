@@ -92,6 +92,13 @@
     <string name="download_failed">Impossible de télécharger %1$s</string>
     <string name="action_open">Ouvrir</string>
     <string name="start_failed">Vedalia n\'a pas pu démarrer son processus de navigation</string>
+    <string name="crash_report">Rapport de plantage</string>
+    <string name="view_crash_report">Voir le rapport de plantage</string>
+    <string name="crash_offer_title">Vedalia s\'est arrêté la dernière fois</string>
+    <string name="crash_offer_text">Un rapport de plantage aide à trouver la cause. Vous pouvez d\'abord le lire, puis choisir de le partager ou non.</string>
+    <string name="crash_report_text">Voici le rapport complet : le modèle de votre téléphone, les versions de l\'application et d\'Android, et l\'endroit où Vedalia s\'est arrêté. Les adresses des pages n\'y figurent pas. Rien n\'est envoyé automatiquement : c\'est vous qui le partagez ou l\'envoyez comme ticket public sur GitHub.</string>
+    <string name="crash_report_github">Signaler sur GitHub</string>
+    <string name="crash_report_open_app">Ouvrir Vedalia</string>
     <string name="search_with">Rechercher avec %1$s</string>
     <string name="ctx_open_image_incognito">Ouvrir l\'image dans un onglet privé</string>
     <string name="ctx_open_incognito">Ouvrir dans un onglet privé</string>

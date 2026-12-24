@@ -92,6 +92,13 @@
     <string name="download_failed">Не удалось загрузить %1$s</string>
     <string name="action_open">Открыть</string>
     <string name="start_failed">Vedalia не удалось запустить процесс браузера</string>
+    <string name="crash_report">Отчёт о сбое</string>
+    <string name="view_crash_report">Посмотреть отчёт о сбое</string>
+    <string name="crash_offer_title">В прошлый раз работа Vedalia прервалась</string>
+    <string name="crash_offer_text">Отчёт о сбое помогает найти причину. Вы можете сначала прочитать его, а затем решить, делиться ли им.</string>
+    <string name="crash_report_text">Это весь отчёт: модель телефона, версии приложения и Android и место, где прервалась работа Vedalia. Адресов страниц в нём нет. Ничего не отправляется автоматически: вы сами делитесь отчётом или отправляете его как публичное обращение на GitHub.</string>
+    <string name="crash_report_github">Сообщить на GitHub</string>
+    <string name="crash_report_open_app">Открыть Vedalia</string>
     <string name="search_with">Искать в %1$s</string>
     <string name="ctx_open_image_incognito">Открыть изображение во вкладке инкогнито</string>
     <string name="ctx_open_incognito">Открыть во вкладке инкогнито</string>

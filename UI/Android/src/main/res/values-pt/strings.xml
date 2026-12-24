@@ -92,6 +92,13 @@
     <string name="download_failed">Não foi possível baixar %1$s</string>
     <string name="action_open">Abrir</string>
     <string name="start_failed">O Vedalia não conseguiu iniciar o processo de navegação</string>
+    <string name="crash_report">Relatório de falha</string>
+    <string name="view_crash_report">Ver relatório de falha</string>
+    <string name="crash_offer_title">O Vedalia parou da última vez</string>
+    <string name="crash_offer_text">Um relatório de falha ajuda a encontrar a causa. Você pode lê-lo primeiro e decidir se quer compartilhá-lo.</string>
+    <string name="crash_report_text">Este é o relatório completo: o modelo do seu telefone, as versões do app e do Android e onde o Vedalia parou. Os endereços das páginas não são incluídos. Nada é enviado automaticamente: você o compartilha ou o envia como uma issue pública no GitHub.</string>
+    <string name="crash_report_github">Relatar no GitHub</string>
+    <string name="crash_report_open_app">Abrir o Vedalia</string>
     <string name="search_with">Pesquisar com %1$s</string>
     <string name="ctx_open_image_incognito">Abrir imagem em guia anônima</string>
     <string name="ctx_open_incognito">Abrir em guia anônima</string>

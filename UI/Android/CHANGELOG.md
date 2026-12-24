@@ -7,6 +7,11 @@ explains how releases are made.
 
 ## Unreleased
 
+### Added
+- After a crash, or when the app can't start, you can read a crash report, share it with the app of your choice or open a
+  GitHub issue with it filled in. It has your phone model, the versions of the app and of Android, and where the app
+  stopped, and leaves out the addresses of pages. Nothing is sent by itself.
+
 ### Removed
 - The note that Ladybird for Android is called Vedalia now, which an update from a version before the rename showed once.
 

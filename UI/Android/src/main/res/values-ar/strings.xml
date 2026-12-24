@@ -92,6 +92,13 @@
     <string name="download_failed">تعذّر تنزيل %1$s</string>
     <string name="action_open">فتح</string>
     <string name="start_failed">تعذّر على Vedalia بدء عملية التصفح</string>
+    <string name="crash_report">تقرير التعطّل</string>
+    <string name="view_crash_report">عرض تقرير التعطّل</string>
+    <string name="crash_offer_title">توقّف Vedalia في المرة السابقة</string>
+    <string name="crash_offer_text">يساعد تقرير التعطّل في العثور على السبب. يمكنك قراءته أولاً ثم اختيار مشاركته أو عدم مشاركته.</string>
+    <string name="crash_report_text">هذا هو التقرير الكامل: طراز هاتفك وإصدار التطبيق وإصدار Android والموضع الذي توقّف فيه Vedalia. لا يتضمن عناوين الصفحات. لا يُرسَل أي شيء تلقائيًا: أنت من يشاركه أو يرسله كبلاغ علني على GitHub.</string>
+    <string name="crash_report_github">الإبلاغ على GitHub</string>
+    <string name="crash_report_open_app">فتح Vedalia</string>
     <string name="search_with">البحث باستخدام %1$s</string>
     <string name="ctx_open_image_incognito">فتح الصورة في علامة تبويب متخفية</string>
     <string name="ctx_open_incognito">فتح في علامة تبويب متخفية</string>

@@ -92,6 +92,13 @@
     <string name="download_failed">%1$s डाउनलोड नहीं हो सका</string>
     <string name="action_open">खोलें</string>
     <string name="start_failed">Vedalia अपनी ब्राउज़िंग प्रोसेस शुरू नहीं कर सका</string>
+    <string name="crash_report">क्रैश रिपोर्ट</string>
+    <string name="view_crash_report">क्रैश रिपोर्ट देखें</string>
+    <string name="crash_offer_title">पिछली बार Vedalia बंद हो गया था</string>
+    <string name="crash_offer_text">क्रैश रिपोर्ट से वजह ढूँढने में मदद मिलती है। आप पहले इसे पढ़ सकते हैं और फिर तय कर सकते हैं कि इसे शेयर करना है या नहीं।</string>
+    <string name="crash_report_text">यह पूरी रिपोर्ट है: आपके फ़ोन का मॉडल, ऐप और Android के वर्शन, और Vedalia कहाँ बंद हुआ। इसमें पेजों के पते नहीं हैं। अपने-आप कुछ भी नहीं भेजा जाता: आप इसे खुद शेयर करते हैं या GitHub पर सार्वजनिक issue के रूप में भेजते हैं।</string>
+    <string name="crash_report_github">GitHub पर रिपोर्ट करें</string>
+    <string name="crash_report_open_app">Vedalia खोलें</string>
     <string name="search_with">%1$s से खोजें</string>
     <string name="ctx_open_image_incognito">इमेज को गुप्त टैब में खोलें</string>
     <string name="ctx_open_incognito">गुप्त टैब में खोलें</string>

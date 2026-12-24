@@ -143,6 +143,14 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("askedToNotifyOfIncognitoTabs", false)
         set(value) = prefs.edit().putBoolean("askedToNotifyOfIncognitoTabs", value).apply()
 
+    /** When the app last ended by a crash whose report it offered (CrashReports.kt). */
+    var crashSeen: Long
+        get() = prefs.getLong("crashSeen", 0)
+        // Written at once, as the app may crash again right after.
+        set(value) {
+            prefs.edit().putLong("crashSeen", value).commit()
+        }
+
     /** Whether the shortcuts made before they carried [shortcutToken] have it now. */
     var shortcutsHaveToken: Boolean
         get() = prefs.getBoolean("shortcutsHaveToken", false)
