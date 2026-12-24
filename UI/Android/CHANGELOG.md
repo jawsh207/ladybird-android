@@ -23,6 +23,8 @@ explains how releases are made.
 ### Fixed
 - The faster JavaScript engine, which the app uses once you turn off "Block new code in pages", was missing from the
   phone version of every release so far, although an earlier release announced it. It's in this one.
+- Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
+  driver crashed (#21, by @jawsh207).
 
 ## 0.4.2 (2026-12-23)
 
