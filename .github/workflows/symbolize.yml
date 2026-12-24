@@ -1,0 +1,30 @@
+name: Name the functions of a crash
+on:
+  push:
+    branches: [symbolize]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -uo pipefail
+          gh run download 51455306252 --repo "$GITHUB_REPOSITORY" --pattern 'Vedalia-liballocator-*' --dir apks
+          sudo apt-get update -qq; sudo apt-get install -y -qq llvm unzip binutils-aarch64-linux-gnu > /dev/null 2>&1
+          mkdir so && unzip -qo "$(find apks -name '*.apk')" 'lib/arm64-v8a/*' -d so
+          cd so/lib/arm64-v8a
+          for f in libladybird-gpu.so liblagom-core.so; do ls -l $f; readelf -n $f | grep 'Build ID'; readelf -SW $f | grep -E 'debug|symtab|dynsym'; done
+          echo '=== STACK ==='
+          for a in 0x37677f 0x374d4b 0x3467df 0x3eaf33 0x3f1203 0x3588e3 0x3886cf 0x335fdf 0x39543b 0x3354db; do
+            echo "gpu $a"; llvm-symbolizer --obj=libladybird-gpu.so "$a" | sed 's/^/    /' | cut -c1-600
+          done
+          for a in 0x46cdf 0x498f3; do echo "core $a"; llvm-symbolizer --obj=liblagom-core.so "$a" | sed 's/^/    /' | cut -c1-600; done
+          echo '=== CODE ==='
+          for a in 0x37677f 0x374d4b 0x3467df; do
+            echo "--- $a"
+            aarch64-linux-gnu-objdump -dC --start-address=$((a - 400)) --stop-address=$((a + 24)) libladybird-gpu.so | tail -n +7 | cut -c1-200
+          done
