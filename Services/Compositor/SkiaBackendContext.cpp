@@ -7,6 +7,7 @@
 #include <AK/AnyOf.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/RefCounted.h>
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 #include <Compositor/PaintingSurface.h>
@@ -128,21 +129,43 @@ static GrSemaphoresSubmitted flush_surface(SkiaBackendContext& backend_context, 
 
 #if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
 // A semaphore that the GPU signals once it is done, which becomes a sync file that Android's compositor waits on.
-static VkSemaphore create_semaphore_exported_as_sync_file(VulkanContext const& vulkan_context)
-{
-    if (!vulkan_context.get_semaphore_fd)
-        return VK_NULL_HANDLE;
-    VkExportSemaphoreCreateInfo export_info {};
-    export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
-    export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-    VkSemaphoreCreateInfo create_info {};
-    create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-    create_info.pNext = &export_info;
-    VkSemaphore semaphore = VK_NULL_HANDLE;
-    if (vkCreateSemaphore(vulkan_context.logical_device, &create_info, nullptr, &semaphore) != VK_SUCCESS)
-        return VK_NULL_HANDLE;
-    return semaphore;
-}
+class SemaphoreExportedAsSyncFile final : public RefCounted<SemaphoreExportedAsSyncFile> {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    static RefPtr<SemaphoreExportedAsSyncFile> try_create(VulkanContext const& vulkan_context)
+    {
+        if (!vulkan_context.get_semaphore_fd)
+            return {};
+        VkExportSemaphoreCreateInfo export_info {};
+        export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+        export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        VkSemaphoreCreateInfo create_info {};
+        create_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        create_info.pNext = &export_info;
+        VkSemaphore semaphore = VK_NULL_HANDLE;
+        if (vkCreateSemaphore(vulkan_context.logical_device, &create_info, nullptr, &semaphore) != VK_SUCCESS)
+            return {};
+        return adopt_ref(*new SemaphoreExportedAsSyncFile(vulkan_context.logical_device, semaphore));
+    }
+
+    ~SemaphoreExportedAsSyncFile()
+    {
+        vkDestroySemaphore(m_device, m_semaphore, nullptr);
+    }
+
+    VkSemaphore semaphore() const { return m_semaphore; }
+
+private:
+    SemaphoreExportedAsSyncFile(VkDevice device, VkSemaphore semaphore)
+        : m_device(device)
+        , m_semaphore(semaphore)
+    {
+    }
+
+    VkDevice m_device { VK_NULL_HANDLE };
+    VkSemaphore m_semaphore { VK_NULL_HANDLE };
+};
 
 // NB: The GPU work that signals the semaphore must have been submitted already.
 static int export_sync_file(VulkanContext const& vulkan_context, VkSemaphore semaphore)
@@ -181,15 +204,15 @@ void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Functi
     GrFlushInfo flush_info {};
     flush_info.fFinishedProc = invoke_async_flush_callback;
 #if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
-    auto semaphore = acquire_fence && surface.wraps_shared_image() ? create_semaphore_exported_as_sync_file(vulkan_context()) : VK_NULL_HANDLE;
+    auto semaphore = acquire_fence && surface.wraps_shared_image() ? SemaphoreExportedAsSyncFile::try_create(vulkan_context()) : nullptr;
     GrBackendSemaphore backend_semaphore;
-    if (semaphore != VK_NULL_HANDLE) {
-        // NB: The semaphore goes once the work that signals it is done.
-        callback = [callback = move(callback), device = vulkan_context().logical_device, semaphore] {
-            vkDestroySemaphore(device, semaphore, nullptr);
+    if (semaphore) {
+        // NB: The semaphore has to outlive the work that signals it. That work can be done before the submission below
+        //     returns, which then calls this already, so the semaphore also has to stay until it was exported.
+        callback = [callback = move(callback), semaphore] {
             callback();
         };
-        backend_semaphore = GrBackendSemaphores::MakeVk(semaphore);
+        backend_semaphore = GrBackendSemaphores::MakeVk(semaphore->semaphore());
         flush_info.fNumSemaphores = 1;
         flush_info.fSignalSemaphores = &backend_semaphore;
     }
@@ -201,8 +224,8 @@ void SkiaBackendContext::flush_and_submit_async(PaintingSurface& surface, Functi
     if (acquire_fence) {
         *acquire_fence = -1;
 #if defined(AK_OS_ANDROID) && defined(USE_VULKAN)
-        if (semaphore != VK_NULL_HANDLE && semaphores_submitted == GrSemaphoresSubmitted::kYes)
-            *acquire_fence = export_sync_file(vulkan_context(), semaphore);
+        if (semaphore && semaphores_submitted == GrSemaphoresSubmitted::kYes)
+            *acquire_fence = export_sync_file(vulkan_context(), semaphore->semaphore());
 #endif
     }
 
