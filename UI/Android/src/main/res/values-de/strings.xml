@@ -24,7 +24,6 @@
     <string name="share">Teilen…</string>
     <string name="share_selection">Teilen</string>
     <string name="web_search">Websuche</string>
-    <string name="copy_link">Link kopieren</string>
     <string name="add_to_home_screen">Zum Startbildschirm hinzufügen</string>
     <string name="open_in_browser">In Vedalia öffnen</string>
     <string name="install_app">App installieren</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">Links aus anderen Apps inkognito öffnen</string>
     <string name="close_tabs_on_exit">Tabs beim Beenden schließen</string>
     <string name="close_tabs_on_exit_summary">Ohne die Tabs vom letzten Mal starten</string>
+    <string name="settings_appearance">Darstellung</string>
+    <string name="address_bar">Adressleiste</string>
+    <string name="address_bar_top">Oben</string>
+    <string name="address_bar_bottom">Unten</string>
+    <string name="address_bar_first_button">Adressleiste: erste Schaltfläche</string>
+    <string name="address_bar_second_button">Adressleiste: zweite Schaltfläche</string>
+    <string name="address_bar_no_button">Keine</string>
     <string name="settings_privacy">Datenschutz und Sicherheit</string>
     <string name="filter_lists">Filterlisten</string>
     <string name="filter_lists_summary">%1$s aktiv · täglich aktualisiert</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">Browserdaten löschen</string>
     <string name="clear_browsing_data_summary">Verlauf, Cookies und Websitedaten, zwischengespeicherte Dateien</string>
     <string name="settings_advanced">Erweitert</string>
-    <string name="show_advanced">Erweiterte Einstellungen anzeigen</string>
-    <string name="show_advanced_summary">Sandbox, Heimnetzwerk, Zertifikate, neuer Code, Tabs, Downloads</string>
     <string name="sandbox_summary_on">Hält Seiten von deinen Daten auf diesem Telefon fern</string>
     <string name="sandbox_summary_off">Aus: Eine Seite, die die Engine knackt, kann deine Daten lesen</string>
     <string name="sandbox">Sandbox</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">Verbindungen pro Download</string>
     <string name="connections_per_download_summary">%1$s. Wenn große Downloads stocken und pausieren, etwa über manche VPNs, versuche 1. Gilt für neue Downloads.</string>
     <string name="developer_tools">Entwicklertools</string>
+    <string name="show_developer_tools">Entwicklertools anzeigen</string>
+    <string name="show_developer_tools_summary">Tab-Prozesse, Rendering, WebGL, Bildrate</string>
     <string name="same_subdomain">Gleiche Subdomain</string>
     <string name="same_site">Gleiche Website</string>
     <string name="tab_processes">Tabs einen Prozess teilen lassen</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">Wer es macht, und die Lizenzen</string>
     <string name="version">Version</string>
     <string name="version_alpha">%1$s (Alpha)</string>
-    <string name="developer_tools_on">Die Entwicklertools sind aktiv</string>
-    <string name="developer_tools_taps">Noch %1$s Mal tippen für die Entwicklertools</string>
     <string name="theme_dark">Dunkel</string>
     <string name="theme_light">Hell</string>
     <string name="theme_system">Systemstandard</string>
@@ -303,6 +307,13 @@
     <string name="move_down">Nach unten</string>
     <string name="bookmark_address_invalid">Gib eine Webadresse ein, z. B. example.com</string>
     <string name="bookmark_address_taken">Ein anderes Lesezeichen hat diese Adresse</string>
+    <string name="import_bookmarks">Aus Datei importieren</string>
+    <string name="export_bookmarks">In Datei exportieren</string>
+    <string name="bookmarks_added">Hinzugefügte Lesezeichen: %1$s</string>
+    <string name="no_bookmarks_in_file">Diese Datei enthält keine Lesezeichen</string>
+    <string name="no_new_bookmarks_in_file">Du hast bereits alle Lesezeichen dieser Datei</string>
+    <string name="bookmarks_exported">Lesezeichen exportiert</string>
+    <string name="bookmarks_export_failed">Die Lesezeichen konnten nicht exportiert werden</string>
     <string name="extensions">Erweiterungen</string>
     <string name="extensions_empty">Noch keine Erweiterungen. Öffne auf addons.mozilla.org eine Erweiterung, zeige alle Versionen an, lade die Datei herunter und tippe dann hier auf „Installieren“.</string>
     <string name="manage_extensions">Erweiterungen verwalten</string>

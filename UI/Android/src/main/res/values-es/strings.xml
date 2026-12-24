@@ -24,7 +24,6 @@
     <string name="share">Compartir…</string>
     <string name="share_selection">Compartir</string>
     <string name="web_search">Búsqueda web</string>
-    <string name="copy_link">Copiar enlace</string>
     <string name="add_to_home_screen">Añadir a la pantalla de inicio</string>
     <string name="open_in_browser">Abrir en Vedalia</string>
     <string name="install_app">Instalar aplicación</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">Abrir enlaces de otras aplicaciones en incógnito</string>
     <string name="close_tabs_on_exit">Cerrar pestañas al salir</string>
     <string name="close_tabs_on_exit_summary">Empezar sin las pestañas de la última vez</string>
+    <string name="settings_appearance">Apariencia</string>
+    <string name="address_bar">Barra de direcciones</string>
+    <string name="address_bar_top">Arriba</string>
+    <string name="address_bar_bottom">Abajo</string>
+    <string name="address_bar_first_button">Barra de direcciones: primer botón</string>
+    <string name="address_bar_second_button">Barra de direcciones: segundo botón</string>
+    <string name="address_bar_no_button">Ninguno</string>
     <string name="settings_privacy">Privacidad y seguridad</string>
     <string name="filter_lists">Listas de filtros</string>
     <string name="filter_lists_summary">%1$s activadas · se actualizan a diario</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">Borrar datos de navegación</string>
     <string name="clear_browsing_data_summary">Historial, cookies y datos de sitios, archivos en caché</string>
     <string name="settings_advanced">Avanzado</string>
-    <string name="show_advanced">Mostrar ajustes avanzados</string>
-    <string name="show_advanced_summary">Sandbox, red doméstica, certificados, código nuevo, pestañas, descargas</string>
     <string name="sandbox_summary_on">Mantiene las páginas lejos de tus datos en este teléfono</string>
     <string name="sandbox_summary_off">Desactivado: una página que ataque el motor puede leer tus datos</string>
     <string name="sandbox">Sandbox</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">Conexiones por descarga</string>
     <string name="connections_per_download_summary">%1$s. Si las descargas grandes se atascan y se pausan, como con algunas VPN, prueba con 1. Se aplica a las descargas nuevas.</string>
     <string name="developer_tools">Herramientas para desarrolladores</string>
+    <string name="show_developer_tools">Mostrar herramientas para desarrolladores</string>
+    <string name="show_developer_tools_summary">Procesos de pestañas, renderizado, WebGL, tasa de fotogramas</string>
     <string name="same_subdomain">Mismo subdominio</string>
     <string name="same_site">Mismo sitio</string>
     <string name="tab_processes">Dejar que las pestañas compartan un proceso</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">Quién lo hace y licencias</string>
     <string name="version">Versión</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">Las herramientas para desarrolladores están activadas</string>
-    <string name="developer_tools_taps">%1$s toques más para las herramientas para desarrolladores</string>
     <string name="theme_dark">Oscuro</string>
     <string name="theme_light">Claro</string>
     <string name="theme_system">Predeterminado del sistema</string>
@@ -303,6 +307,13 @@
     <string name="move_down">Bajar</string>
     <string name="bookmark_address_invalid">Escribe una dirección web, por ejemplo example.com</string>
     <string name="bookmark_address_taken">Otro marcador tiene esta dirección</string>
+    <string name="import_bookmarks">Importar desde un archivo</string>
+    <string name="export_bookmarks">Exportar a un archivo</string>
+    <string name="bookmarks_added">Marcadores añadidos: %1$s</string>
+    <string name="no_bookmarks_in_file">Este archivo no tiene marcadores</string>
+    <string name="no_new_bookmarks_in_file">Ya tienes todos los marcadores de este archivo</string>
+    <string name="bookmarks_exported">Marcadores exportados</string>
+    <string name="bookmarks_export_failed">No se han podido exportar los marcadores</string>
     <string name="extensions">Extensiones</string>
     <string name="extensions_empty">No hay extensiones. En addons.mozilla.org, abre una extensión, consulta todas las versiones y descarga el archivo; después, toca «Instalar» aquí.</string>
     <string name="manage_extensions">Gestionar extensiones</string>

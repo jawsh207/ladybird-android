@@ -58,6 +58,19 @@ class BrowserStore(context: Context) {
         get() = prefs.getInt("theme", 0)
         set(value) = prefs.edit().putInt("theme", value).apply()
 
+    /** Shows the address bar under the page instead of above it. */
+    var addressBarAtBottom: Boolean
+        get() = prefs.getBoolean("addressBarAtBottom", false)
+        set(value) = prefs.edit().putBoolean("addressBarAtBottom", value).apply()
+
+    /** The buttons between the address and the tab switcher's button, which are only the same if both are none. */
+    var firstToolbarButton: ToolbarButton
+        get() = ToolbarButton.of(prefs.getString("firstToolbarButton", null)) ?: ToolbarButton.NEW_TAB
+        set(value) = prefs.edit().putString("firstToolbarButton", value.key).apply()
+    var secondToolbarButton: ToolbarButton
+        get() = ToolbarButton.of(prefs.getString("secondToolbarButton", null)) ?: ToolbarButton.NONE
+        set(value) = prefs.edit().putString("secondToolbarButton", value.key).apply()
+
     var desktopSiteByDefault: Boolean
         get() = prefs.getBoolean("desktopSite", false)
         set(value) = prefs.edit().putBoolean("desktopSite", value).apply()
@@ -152,11 +165,6 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("showFrameRate", false)
         set(value) = prefs.edit().putBoolean("showFrameRate", value).apply()
 
-    /** Whether the settings show the developer tools, which tapping the version five times turns on. */
-    var developerTools: Boolean
-        get() = prefs.getBoolean("developerTools", false)
-        set(value) = prefs.edit().putBoolean("developerTools", value).apply()
-
     // --- History ---
 
     fun recordVisit(url: String, title: String) {
@@ -250,6 +258,17 @@ class BrowserStore(context: Context) {
             bookmarks.add(0, Bookmark(url, title, System.currentTimeMillis()))
         saveBookmarks()
         return existing == null
+    }
+
+    /** Adds those of [added] whose address has no bookmark yet after the others, and returns how many. */
+    fun addBookmarks(added: List<Bookmark>): Int {
+        val known = bookmarks.mapTo(HashSet()) { it.url }
+        val new = added.filter { known.add(it.url) }
+        if (new.isNotEmpty()) {
+            bookmarks.addAll(new)
+            saveBookmarks()
+        }
+        return new.size
     }
 
     fun removeBookmark(bookmark: Bookmark) {
@@ -355,6 +374,15 @@ class BrowserStore(context: Context) {
         fun isRecordable(url: String) = url.startsWith("http://") || url.startsWith("https://")
 
         fun stripScheme(url: String) = url.removePrefix("https://").removePrefix("http://").removePrefix("www.").removeSuffix("/")
+
+        /** The origin of a web page's address, written the way the engine writes origins. */
+        fun originOf(url: String): String? {
+            val uri = android.net.Uri.parse(url)
+            val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            val port = uri.port.takeIf { it != -1 && it != (if (scheme == "https") 443 else 80) }
+            return "$scheme://$host${port?.let { ":$it" } ?: ""}"
+        }
 
         fun hostOf(url: String): String = try {
             android.net.Uri.parse(url).host?.removePrefix("www.") ?: url

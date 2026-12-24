@@ -1,0 +1,9 @@
+- Starts on Android 11 and 12.
+- Smoother scrolling and flicks, and short animations.
+- Address bar at the top or bottom, with buttons you choose.
+- Import and export bookmarks.
+- Shorter menu, new Appearance settings.
+- YouTube's Shorts work by swiping.
+- Pages that Android stopped load again.
+- PowerVR phones such as the Pixel 10 use their GPU again.
+- Security fixes for dialogs and downloads.

@@ -33,6 +33,13 @@
             style="@style/Widget.Ladybird.Button.Text"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content" />
+
+        <ImageButton
+            android:id="@+id/list_menu"
+            style="@style/ToolbarIconButton"
+            android:contentDescription="@string/more_options"
+            android:src="@drawable/ic_more_vert"
+            android:visibility="gone" />
     </LinearLayout>
 
     <EditText

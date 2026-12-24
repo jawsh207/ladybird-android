@@ -8,6 +8,7 @@
 // keeps the isolated process's user, and tells the Hub when it ends. It links nothing of Ladybird, as the isolated
 // process only has to start the helper.
 
+#include <android/api-level.h>
 #include <android/log.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -117,6 +118,10 @@ struct Reader {
     }
 };
 
+// Before Android 13, the filter that Android puts on apps ends a process that calls close_range(), rather than refusing
+// the call. This is found before the child is forked, as reading it isn't async-signal-safe.
+bool const s_android_allows_close_range = android_get_device_api_level() >= 33;
+
 // Only async-signal-safe calls from here on: the isolated process has other threads, which the child does not have.
 [[noreturn]] void run_child(char const* executable, char* const* argv, char* const* envp, int const* descriptors, int const* targets, size_t count)
 {
@@ -151,7 +156,7 @@ struct Reader {
 #ifndef CLOSE_RANGE_CLOEXEC
 #    define CLOSE_RANGE_CLOEXEC (1U << 2)
 #endif
-    if (syscall(__NR_close_range, 0u, ~0u, CLOSE_RANGE_CLOEXEC) < 0) {
+    if (!s_android_allows_close_range || syscall(__NR_close_range, 0u, ~0u, CLOSE_RANGE_CLOEXEC) < 0) {
         for (int fd = 0; fd < 4096; ++fd)
             fcntl(fd, F_SETFD, FD_CLOEXEC);
     }

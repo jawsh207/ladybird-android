@@ -24,7 +24,6 @@
     <string name="share">مشاركة…</string>
     <string name="share_selection">مشاركة</string>
     <string name="web_search">البحث في الويب</string>
-    <string name="copy_link">نسخ الرابط</string>
     <string name="add_to_home_screen">إضافة إلى الشاشة الرئيسية</string>
     <string name="open_in_browser">فتح في Vedalia</string>
     <string name="install_app">تثبيت التطبيق</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">فتح الروابط من التطبيقات الأخرى في وضع التصفح المتخفي</string>
     <string name="close_tabs_on_exit">إغلاق علامات التبويب عند الخروج</string>
     <string name="close_tabs_on_exit_summary">البدء دون علامات التبويب من المرة السابقة</string>
+    <string name="settings_appearance">العرض</string>
+    <string name="address_bar">شريط العناوين</string>
+    <string name="address_bar_top">أعلى</string>
+    <string name="address_bar_bottom">أسفل</string>
+    <string name="address_bar_first_button">شريط العناوين: الزر الأول</string>
+    <string name="address_bar_second_button">شريط العناوين: الزر الثاني</string>
+    <string name="address_bar_no_button">لا شيء</string>
     <string name="settings_privacy">الخصوصية والأمان</string>
     <string name="filter_lists">قوائم الفلاتر</string>
     <string name="filter_lists_summary">مفعّلة: %1$s · تُحدَّث يوميًا</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">محو بيانات التصفح</string>
     <string name="clear_browsing_data_summary">السجلّ، ملفات تعريف الارتباط وبيانات المواقع، الملفات المخزنة مؤقتًا</string>
     <string name="settings_advanced">متقدّم</string>
-    <string name="show_advanced">عرض الإعدادات المتقدّمة</string>
-    <string name="show_advanced_summary">وضع الحماية، الشبكة المنزلية، الشهادات، الرمز الجديد، علامات التبويب، التنزيلات</string>
     <string name="sandbox_summary_on">يُبقي الصفحات بعيدًا عن بياناتك على هذا الهاتف</string>
     <string name="sandbox_summary_off">متوقف: يمكن لصفحة تخترق المحرك قراءة بياناتك</string>
     <string name="sandbox">وضع الحماية</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">عدد الاتصالات لكل تنزيل</string>
     <string name="connections_per_download_summary">%1$s. إذا توقفت التنزيلات الكبيرة وأُوقفت مؤقتًا، كما يحدث مع بعض شبكات VPN، فجرّب 1. ينطبق على التنزيلات الجديدة.</string>
     <string name="developer_tools">أدوات المطوّرين</string>
+    <string name="show_developer_tools">عرض أدوات المطوّرين</string>
+    <string name="show_developer_tools_summary">عمليات علامات التبويب، والعرض، وWebGL، ومعدّل الإطارات</string>
     <string name="same_subdomain">النطاق الفرعي نفسه</string>
     <string name="same_site">الموقع نفسه</string>
     <string name="tab_processes">السماح لعلامات التبويب بمشاركة عملية</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">من يصنعه، والتراخيص</string>
     <string name="version">الإصدار</string>
     <string name="version_alpha">%1$s (ألفا)</string>
-    <string name="developer_tools_on">أدوات المطوّرين مفعّلة</string>
-    <string name="developer_tools_taps">المتبقي من النقرات لأدوات المطوّرين: %1$s</string>
     <string name="theme_dark">داكن</string>
     <string name="theme_light">فاتح</string>
     <string name="theme_system">حسب النظام</string>
@@ -303,6 +307,13 @@
     <string name="move_down">نقل لأسفل</string>
     <string name="bookmark_address_invalid">أدخل عنوان موقع، مثل example.com</string>
     <string name="bookmark_address_taken">توجد إشارة مرجعية أخرى بهذا العنوان</string>
+    <string name="import_bookmarks">استيراد من ملف</string>
+    <string name="export_bookmarks">تصدير إلى ملف</string>
+    <string name="bookmarks_added">الإشارات المرجعية المضافة: %1$s</string>
+    <string name="no_bookmarks_in_file">لا توجد إشارات مرجعية في هذا الملف</string>
+    <string name="no_new_bookmarks_in_file">لديك بالفعل كل الإشارات المرجعية في هذا الملف</string>
+    <string name="bookmarks_exported">تم تصدير الإشارات المرجعية</string>
+    <string name="bookmarks_export_failed">تعذّر تصدير الإشارات المرجعية</string>
     <string name="extensions">الإضافات</string>
     <string name="extensions_empty">لا توجد إضافات. افتح إضافة على addons.mozilla.org، واعرض جميع الإصدارات ونزّل الملف، ثم انقر على \"تثبيت\" هنا.</string>
     <string name="manage_extensions">إدارة الإضافات</string>

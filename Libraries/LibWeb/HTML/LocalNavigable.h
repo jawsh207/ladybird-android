@@ -304,6 +304,8 @@ public:
 
     // What the Android port added, in LocalNavigableAndroid.cpp.
     void report_whether_scrolled_to_top(bool even_if_unchanged);
+    // Called as a finger lands on the document, whose style has to be up to date.
+    void note_whether_page_keeps_overscroll(DOM::Document const&);
     // The navigation hands its URL off to external software, so it doesn't abort the active document.
     void will_hand_off_navigation_to_external_software(Utf16String const& navigation_id);
     // Whether the navigation hands its URL off to external software, which it forgets after.
@@ -559,6 +561,7 @@ private:
     CSSPixelPoint m_viewport_scroll_offset;
     // The Android port's.
     bool m_reported_scrolled_to_top { true };
+    bool m_page_keeps_overscroll { false };
     HashTable<Utf16String> m_navigations_handed_off_to_external_software;
     struct PendingPersistedStateRestoration {
         GC::Weak<DOM::Document> document;

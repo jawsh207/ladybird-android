@@ -13,6 +13,7 @@
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
 #include <android/surface_control.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 namespace Ladybird {
@@ -52,6 +53,18 @@ void SurfaceControlPresenter::set_window(ANativeWindow* window)
     m_window = window;
     if (m_window)
         ANativeWindow_acquire(m_window);
+}
+
+// Has the system's compositor show each frame for a refresh of the display. By default it only shows the last one that
+// came in before a refresh. As frames don't take equally long to get here, two often come in between the same refreshes,
+// so that one of them would be dropped and the next refresh would have none, which makes scrolling stutter.
+static void show_every_frame(ASurfaceTransaction* transaction, ASurfaceControl* surface_control)
+{
+    // NB: This came with Android 12, so it is looked up for the app to run on Android 11 too.
+    using SetEnableBackPressure = void (*)(ASurfaceTransaction*, ASurfaceControl*, bool);
+    static auto const set_enable_back_pressure = reinterpret_cast<SetEnableBackPressure>(dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setEnableBackPressure"));
+    if (set_enable_back_pressure)
+        set_enable_back_pressure(transaction, surface_control, true);
 }
 
 bool SurfaceControlPresenter::create_surface_control()
@@ -130,6 +143,7 @@ void SurfaceControlPresenter::show(BufferID buffer_id, AHardwareBuffer* buffer, 
         ASurfaceTransaction_setBufferTransparency(transaction, m_surface_control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
         ASurfaceTransaction_setBufferDataSpace(transaction, m_surface_control, ADATASPACE_SRGB);
         ASurfaceTransaction_setVisibility(transaction, m_surface_control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        show_every_frame(transaction, m_surface_control);
     }
     auto* completion = new TransactionCompletion { m_shared_state, {} };
     if (replaces_buffer) {

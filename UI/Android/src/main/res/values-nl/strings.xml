@@ -25,7 +25,6 @@
     <string name="share">Delen…</string>
     <string name="share_selection">Delen</string>
     <string name="web_search">Zoeken op internet</string>
-    <string name="copy_link">Link kopiëren</string>
     <string name="add_to_home_screen">Toevoegen aan startscherm</string>
     <string name="open_in_browser">Openen in Vedalia</string>
     <string name="install_app">App installeren</string>
@@ -172,6 +171,13 @@
     <string name="external_links_incognito">Links uit andere apps incognito openen</string>
     <string name="close_tabs_on_exit">Tabbladen sluiten bij afsluiten</string>
     <string name="close_tabs_on_exit_summary">Starten zonder de tabbladen van de vorige keer</string>
+    <string name="settings_appearance">Uiterlijk</string>
+    <string name="address_bar">Adresbalk</string>
+    <string name="address_bar_top">Boven</string>
+    <string name="address_bar_bottom">Onder</string>
+    <string name="address_bar_first_button">Adresbalk: eerste knop</string>
+    <string name="address_bar_second_button">Adresbalk: tweede knop</string>
+    <string name="address_bar_no_button">Geen</string>
     <string name="settings_privacy">Privacy en beveiliging</string>
     <string name="filter_lists">Filterlijsten</string>
     <string name="filter_lists_summary">%1$s aan · dagelijks bijgewerkt</string>
@@ -187,8 +193,6 @@
     <string name="clear_browsing_data">Browsegegevens wissen</string>
     <string name="clear_browsing_data_summary">Geschiedenis, cookies en sitegegevens, bestanden in cache</string>
     <string name="settings_advanced">Geavanceerd</string>
-    <string name="show_advanced">Geavanceerde instellingen tonen</string>
-    <string name="show_advanced_summary">Sandbox, thuisnetwerk, certificaten, nieuwe code, tabbladen, downloads</string>
     <string name="sandbox_summary_on">Houd pagina\'s weg bij je gegevens op deze telefoon</string>
     <string name="sandbox_summary_off">Uit: een pagina die de engine kraakt, kan je gegevens lezen</string>
     <string name="sandbox">Sandbox</string>
@@ -212,6 +216,8 @@
     <string name="connections_per_download">Verbindingen per download</string>
     <string name="connections_per_download_summary">%1$s. Als grote downloads vastlopen en pauzeren, zoals via sommige vpn\'s, probeer dan 1. Geldt voor nieuwe downloads.</string>
     <string name="developer_tools">Ontwikkelaarstools</string>
+    <string name="show_developer_tools">Ontwikkelaarstools tonen</string>
+    <string name="show_developer_tools_summary">Tabbladprocessen, weergave, WebGL, framesnelheid</string>
     <string name="same_subdomain">Zelfde subdomein</string>
     <string name="same_site">Zelfde site</string>
     <string name="tab_processes">Tabbladen een proces laten delen</string>
@@ -228,8 +234,6 @@
     <string name="about_ladybird_summary">Wie het maakt, en de licenties</string>
     <string name="version">Versie</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">De ontwikkelaarstools staan aan</string>
-    <string name="developer_tools_taps">Nog %1$s keer tikken voor de ontwikkelaarstools</string>
     <string name="theme_dark">Donker</string>
     <string name="theme_light">Licht</string>
     <string name="theme_system">Systeemstandaard</string>
@@ -308,6 +312,13 @@
     <string name="move_down">Omlaag</string>
     <string name="bookmark_address_invalid">Typ een webadres, zoals example.com</string>
     <string name="bookmark_address_taken">Een andere bladwijzer heeft dit adres</string>
+    <string name="import_bookmarks">Importeren uit een bestand</string>
+    <string name="export_bookmarks">Exporteren naar een bestand</string>
+    <string name="bookmarks_added">Toegevoegde bladwijzers: %1$s</string>
+    <string name="no_bookmarks_in_file">Dit bestand bevat geen bladwijzers</string>
+    <string name="no_new_bookmarks_in_file">Je hebt alle bladwijzers uit dit bestand al</string>
+    <string name="bookmarks_exported">Bladwijzers geëxporteerd</string>
+    <string name="bookmarks_export_failed">De bladwijzers konden niet worden geëxporteerd</string>
     <string name="extensions">Extensies</string>
     <string name="extensions_empty">Nog geen extensies. Open een extensie op addons.mozilla.org, bekijk alle versies en download het bestand. Tik daarna hier op \"Installeren\".</string>
     <string name="manage_extensions">Extensies beheren</string>

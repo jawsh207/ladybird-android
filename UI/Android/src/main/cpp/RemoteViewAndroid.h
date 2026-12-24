@@ -85,7 +85,7 @@ public:
 
     void mouse_event(Web::MouseEvent::Type, float x, float y, float screen_x, float screen_y, Web::UIEvents::MouseButton, int wheel_delta_x, int wheel_delta_y, bool is_touch, int click_count);
     u64 touch_event(Web::MouseEvent::Type, float x, float y, float screen_x, float screen_y);
-    void scroll_gesture(Web::ScrollGesturePhase, float x, float y, float screen_x, float screen_y, double delta_x, double delta_y);
+    void scroll_gesture(Web::ScrollGesturePhase, float x, float y, float screen_x, float screen_y, double delta_x, double delta_y, int fling_duration_in_milliseconds);
     void key_event(Web::KeyEvent::Type, Web::UIEvents::KeyCode, Web::UIEvents::KeyModifier, u32 code_point);
 
     // Copies the frame on display into RGBA memory, such as an Android bitmap. Returns false if there is none yet.

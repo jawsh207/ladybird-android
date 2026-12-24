@@ -24,7 +24,6 @@
     <string name="share">Κοινοποίηση…</string>
     <string name="share_selection">Κοινοποίηση</string>
     <string name="web_search">Αναζήτηση στον ιστό</string>
-    <string name="copy_link">Αντιγραφή συνδέσμου</string>
     <string name="add_to_home_screen">Προσθήκη στην αρχική οθόνη</string>
     <string name="open_in_browser">Άνοιγμα στο Vedalia</string>
     <string name="install_app">Εγκατάσταση εφαρμογής</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">Άνοιγμα συνδέσμων από άλλες εφαρμογές σε ανώνυμη περιήγηση</string>
     <string name="close_tabs_on_exit">Κλείσιμο καρτελών κατά την έξοδο</string>
     <string name="close_tabs_on_exit_summary">Έναρξη χωρίς τις καρτέλες της προηγούμενης φοράς</string>
+    <string name="settings_appearance">Εμφάνιση</string>
+    <string name="address_bar">Γραμμή διευθύνσεων</string>
+    <string name="address_bar_top">Επάνω</string>
+    <string name="address_bar_bottom">Κάτω</string>
+    <string name="address_bar_first_button">Γραμμή διευθύνσεων: πρώτο κουμπί</string>
+    <string name="address_bar_second_button">Γραμμή διευθύνσεων: δεύτερο κουμπί</string>
+    <string name="address_bar_no_button">Κανένα</string>
     <string name="settings_privacy">Απόρρητο και ασφάλεια</string>
     <string name="filter_lists">Λίστες φίλτρων</string>
     <string name="filter_lists_summary">Ενεργές: %1$s · ενημερώνονται καθημερινά</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">Διαγραφή δεδομένων περιήγησης</string>
     <string name="clear_browsing_data_summary">Ιστορικό, cookies και δεδομένα ιστοτόπων, αρχεία προσωρινής μνήμης</string>
     <string name="settings_advanced">Για προχωρημένους</string>
-    <string name="show_advanced">Εμφάνιση ρυθμίσεων για προχωρημένους</string>
-    <string name="show_advanced_summary">Sandbox, οικιακό δίκτυο, πιστοποιητικά, νέος κώδικας, καρτέλες, λήψεις</string>
     <string name="sandbox_summary_on">Κρατά τις σελίδες μακριά από τα δεδομένα σας σε αυτό το τηλέφωνο</string>
     <string name="sandbox_summary_off">Απενεργοποιημένο: μια σελίδα που παραβιάζει τη μηχανή μπορεί να διαβάσει τα δεδομένα σας</string>
     <string name="sandbox">Sandbox</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">Συνδέσεις ανά λήψη</string>
     <string name="connections_per_download_summary">%1$s. Αν οι μεγάλες λήψεις κολλάνε και μπαίνουν σε παύση, όπως μέσω ορισμένων VPN, δοκιμάστε 1. Ισχύει για νέες λήψεις.</string>
     <string name="developer_tools">Εργαλεία προγραμματιστών</string>
+    <string name="show_developer_tools">Εμφάνιση εργαλείων προγραμματιστών</string>
+    <string name="show_developer_tools_summary">Διεργασίες καρτελών, απόδοση γραφικών, WebGL, ρυθμός καρέ</string>
     <string name="same_subdomain">Ίδιος υποτομέας</string>
     <string name="same_site">Ίδιος ιστότοπος</string>
     <string name="tab_processes">Κοινή διεργασία για καρτέλες</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">Ποιος το φτιάχνει και οι άδειες χρήσης</string>
     <string name="version">Έκδοση</string>
     <string name="version_alpha">%1$s (alpha)</string>
-    <string name="developer_tools_on">Τα εργαλεία προγραμματιστών είναι ενεργά</string>
-    <string name="developer_tools_taps">Ακόμη %1$s πατήματα για τα εργαλεία προγραμματιστών</string>
     <string name="theme_dark">Σκούρο</string>
     <string name="theme_light">Ανοιχτό</string>
     <string name="theme_system">Προεπιλογή συστήματος</string>
@@ -303,6 +307,13 @@
     <string name="move_down">Μετακίνηση κάτω</string>
     <string name="bookmark_address_invalid">Πληκτρολογήστε μια διεύθυνση ιστού, π.χ. example.com</string>
     <string name="bookmark_address_taken">Άλλος σελιδοδείκτης έχει αυτή τη διεύθυνση</string>
+    <string name="import_bookmarks">Εισαγωγή από αρχείο</string>
+    <string name="export_bookmarks">Εξαγωγή σε αρχείο</string>
+    <string name="bookmarks_added">Σελιδοδείκτες που προστέθηκαν: %1$s</string>
+    <string name="no_bookmarks_in_file">Αυτό το αρχείο δεν έχει σελιδοδείκτες</string>
+    <string name="no_new_bookmarks_in_file">Έχετε ήδη όλους τους σελιδοδείκτες αυτού του αρχείου</string>
+    <string name="bookmarks_exported">Έγινε εξαγωγή των σελιδοδεικτών</string>
+    <string name="bookmarks_export_failed">Δεν ήταν δυνατή η εξαγωγή των σελιδοδεικτών</string>
     <string name="extensions">Επεκτάσεις</string>
     <string name="extensions_empty">Δεν υπάρχουν επεκτάσεις ακόμη. Στο addons.mozilla.org ανοίξτε μια επέκταση, δείτε όλες τις εκδόσεις και κατεβάστε το αρχείο. Έπειτα πατήστε «Εγκατάσταση» εδώ.</string>
     <string name="manage_extensions">Διαχείριση επεκτάσεων</string>

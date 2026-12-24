@@ -708,8 +708,8 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_ui_info = {};
     s_ui_info.interface_color_scheme = dark_mode ? Web::CSS::PreferredColorScheme::Dark : Web::CSS::PreferredColorScheme::Light;
     s_ui_info.supports_private_browsing_windows = true;
-    // Flicks continue with Android's own fling, which the app reports as the momentum of the gesture.
-    s_ui_info.reports_scroll_momentum = true;
+    // The Compositor moves the page after a flick, in time with the frames that it draws.
+    s_ui_info.reports_scroll_momentum = false;
     // The languages the user set up Android with, which pages aren't offered translation from.
     s_ui_info.preferred_languages = {};
     if (auto languages = static_cast<jobjectArray>(env->CallObjectMethod(s_java_instance, s_preferred_languages_method))) {

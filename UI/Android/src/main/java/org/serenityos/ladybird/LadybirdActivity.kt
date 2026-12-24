@@ -6,6 +6,7 @@
 
 package org.serenityos.ladybird
 
+import android.animation.ValueAnimator
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
@@ -64,7 +65,9 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowManager
+import android.view.animation.AnimationUtils
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
@@ -77,6 +80,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -93,6 +97,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.core.view.isVisible
+import androidx.core.view.updateLayoutParams
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -155,11 +160,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val entry = downloads.entryFor(id) ?: return
             val status = downloads.status(entry) ?: return
             if (status.state == Downloads.State.Done) {
-                Snackbar.make(binding.content, getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
+                makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
                     .setAction(getString(R.string.action_open)) { openDownload(entry) }
                     .show()
             } else if (status.state == Downloads.State.Failed) {
-                Snackbar.make(binding.content, getString(R.string.download_failed, entry.fileName), Snackbar.LENGTH_LONG)
+                makeSnackbar(getString(R.string.download_failed, entry.fileName), Snackbar.LENGTH_LONG)
                     .setAction(R.string.downloads) { showDownloads() }
                     .show()
             }
@@ -247,7 +252,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val installed = packageManager.getPackageInfo(packageName, 0)
             if (installed.firstInstallTime == installed.lastUpdateTime) {
                 store.toldOfRename = true
-            } else if (!askedToBeDefaultBrowser && activeTab?.webApp == null && activeTab?.customTab == null) {
+            } else if (!askedToBeDefaultBrowser && activeTab?.hasOwnBar != true) {
                 store.toldOfRename = true
                 askedToBeDefaultBrowser = true
                 tellOfRename()
@@ -255,7 +260,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         // Every start of the app asks to be the default browser, until it is, but not each time Android rebuilds the
         // activity, nor over an installed site that the user opened, nor over a page that another app opened in a custom tab.
-        if (!askedToBeDefaultBrowser && activeTab?.webApp == null && activeTab?.customTab == null) {
+        if (!askedToBeDefaultBrowser && activeTab?.hasOwnBar != true) {
             askedToBeDefaultBrowser = true
             if (defaultBrowserStatus() == DEFAULT_BROWSER_NOT_DEFAULT)
                 askToBeDefaultBrowser()
@@ -382,7 +387,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** Goes from an installed site (or a custom tab) to the browser: to the tab used last, or a new one. */
     private fun leaveWebApp() {
-        val next = tabs.filter { it !== activeTab && it.webApp == null && it.customTab == null && !it.isIncognito }.maxByOrNull { it.lastActive }
+        val next = tabs.filter { it !== activeTab && !it.hasOwnBar && !it.isIncognito }.maxByOrNull { it.lastActive }
         if (next != null)
             activateTab(next)
         else
@@ -395,10 +400,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /**
-     * Closes the menu, the settings and other screens, and the tab switcher, for a tab that opens from elsewhere: a link
-     * in another app may come while any of them is open, and its page would load behind them.
+     * Closes the menu, the settings and other screens, the tab switcher and the address bar's suggestions, for a tab that
+     * opens from elsewhere: a link in another app may come while any of them is open, and its page would load behind them.
      */
     private fun closeEverythingOverTabs() {
+        if (isEditingUrl)
+            stopEditingUrl()
         menuPopup?.dismiss()
         closeScreens()
         hideTabSwitcherIfShown()
@@ -407,8 +414,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** Opens a new tab for the user to type in, as the app's shortcuts do. */
     private fun openEmptyTab(incognito: Boolean) {
         closeEverythingOverTabs()
+        openStartPage(incognito)
+    }
+
+    /** Opens a new tab that stays empty until the user goes somewhere, and with [typing] lets them type an address. */
+    private fun openStartPage(incognito: Boolean, typing: Boolean = true) {
         createTab(null, activate = true, incognito = incognito)
-        binding.urlField.requestFocus()
+        if (typing)
+            binding.urlField.requestFocus()
+        // This includes the suggestions, which cover the start page while the user types.
+        if (binding.content.isLaidOut)
+            animate(binding.content, R.anim.screen_open)
     }
 
     private fun openInNewTab(url: String, incognito: Boolean = false) {
@@ -426,9 +442,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             activeTab?.view?.impl?.takeIf { it.isInitialized }?.setVisible(false)
     }
 
+    /** When the app last came to the screen. */
+    private var startedAt = 0L
+
     override fun onStart() {
         super.onStart()
         isolatedProcesses?.setOnScreen(true)
+        startedAt = android.os.SystemClock.elapsedRealtime()
+        activeTab?.let { reloadUnloadedTab(it) }
     }
 
     override fun onStop() {
@@ -617,6 +638,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         if (switcherWasVisible) {
             showTabSwitcher(switcherShowsIncognito)
+            binding.tabSwitcher.root.clearAnimation()
             groupWasOpen?.takeIf { it in tabGroups }?.let { openGroupView(it) }
         } else if (editedUrl != null) {
             binding.urlField.requestFocus()
@@ -725,6 +747,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         window.setBackgroundDrawable(ColorDrawable(getColor(R.color.page_bg)))
         isEditingUrl = false
         isFinding = false
+        toolbarIsAtBottom = false
         // The pull to refresh indicator belonged to the views before.
         pullIndicator = null
         pullSpinner = null
@@ -735,12 +758,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val bottom = maxOf(bars.bottom, ime.bottom)
             // The toolbar reaches under the status bar so its color (theme color, incognito) fills it too. A page in
-            // full screen has all of the screen, the cutout too.
+            // full screen has all of the screen, the cutout too. At the bottom, the toolbar reaches under the navigation
+            // bar in the same way, unless the keyboard is there.
+            val toolbarInset = if (toolbarIsAtBottom && ime.bottom <= bars.bottom) bars.bottom else 0
             if (fullscreenTab != null)
                 binding.browserColumn.setPadding(0, 0, 0, ime.bottom)
             else
-                binding.browserColumn.setPadding(bars.left, 0, bars.right, bottom)
-            binding.toolbarContainer.setPadding(0, bars.top, 0, 0)
+                binding.browserColumn.setPadding(bars.left, 0, bars.right, bottom - toolbarInset)
+            binding.toolbarContainer.setPadding(0, if (toolbarIsAtBottom) 0 else bars.top, 0, toolbarInset)
+            binding.statusBarBackground.updateLayoutParams { height = if (toolbarIsAtBottom && fullscreenTab == null) bars.top else 0 }
             binding.tabSwitcher.root.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             WindowInsetsCompat.CONSUMED
         }
@@ -750,11 +776,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         ViewCompat.requestApplyInsets(binding.root)
 
         binding.closeButton.setOnClickListener { activeTab?.takeIf { it.customTab != null }?.let { closeCustomTab(it) } }
-        // As in Chrome, a new tab of the kind the user is in: normal or incognito.
-        binding.newTabButton.setOnClickListener {
-            createTab(null, activate = true, incognito = activeTab?.isIncognito == true)
-            binding.urlField.requestFocus()
-        }
+        binding.firstButton.setOnClickListener { runToolbarButton(store.firstToolbarButton) }
+        binding.secondButton.setOnClickListener { runToolbarButton(store.secondToolbarButton) }
         binding.tabSwitcherButton.setOnClickListener { showTabSwitcher() }
         binding.menuButton.setOnClickListener { showMenu() }
         binding.securityIcon.setOnClickListener { if (!isEditingUrl) showPageInfo() }
@@ -767,6 +790,105 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         setupTabSwitcher()
         applyChromeColors()
         updateFrameRateOverlay()
+    }
+
+    // --- The toolbar's place and buttons (Settings › Appearance) ---
+
+    /** Where the toolbar is now, above the page or under it. */
+    private var toolbarIsAtBottom = false
+
+    /**
+     * Puts the toolbar where the user wants it. An installed site and a custom tab keep it at the top, as their bar only
+     * tells whose page it is.
+     */
+    private fun placeToolbar() {
+        val tab = activeTab
+        val atBottom = store.addressBarAtBottom && tab?.hasOwnBar != true
+        if (atBottom == toolbarIsAtBottom)
+            return
+        toolbarIsAtBottom = atBottom
+        // The toolbar moves rather than the page, whose surface would go away with it.
+        val column = binding.browserColumn
+        column.removeView(binding.toolbarContainer)
+        column.addView(binding.toolbarContainer, if (atBottom) column.childCount else column.indexOfChild(binding.content))
+        // The line that shows how far a page has loaded is at the side of the page, and so is the best suggestion.
+        binding.progress.updateLayoutParams<FrameLayout.LayoutParams> { gravity = if (atBottom) Gravity.TOP else Gravity.BOTTOM }
+        (binding.suggestions.layoutManager as LinearLayoutManager).reverseLayout = atBottom
+        ViewCompat.requestApplyInsets(binding.root)
+    }
+
+    /** Shows the buttons that the user chose, while there's room for them. */
+    private fun updateToolbarButtons() {
+        val tab = activeTab
+        val hasRoom = !isEditingUrl && tab?.hasOwnBar == false
+        for ((view, button) in listOf(binding.firstButton to store.firstToolbarButton, binding.secondButton to store.secondToolbarButton)) {
+            view.isVisible = hasRoom && button != ToolbarButton.NONE
+            if (!view.isVisible)
+                continue
+            val works = when (button) {
+                ToolbarButton.BACK -> tab?.view != null && tab.canGoBack
+                ToolbarButton.FORWARD -> tab?.view != null && tab.canGoForward
+                ToolbarButton.RELOAD, ToolbarButton.SHARE, ToolbarButton.FIND_IN_PAGE -> tab?.view != null
+                ToolbarButton.READER_VIEW -> tab?.view != null && !tab.isReaderView
+                else -> true
+            }
+            view.isEnabled = works
+            view.alpha = if (works) 1f else 0.38f
+            if (view.tag != button) {
+                view.tag = button
+                view.setImageResource(button.icon)
+                view.contentDescription = getString(button.label)
+            }
+        }
+    }
+
+    private fun runToolbarButton(button: ToolbarButton) {
+        val tab = activeTab ?: return
+        when (button) {
+            ToolbarButton.NONE -> {}
+            // As in Chrome, a new tab of the kind the user is in: normal or incognito.
+            ToolbarButton.NEW_TAB -> openStartPage(incognito = tab.isIncognito)
+            ToolbarButton.NEW_INCOGNITO_TAB -> openStartPage(incognito = true, typing = false)
+            ToolbarButton.BACK -> tab.view?.impl?.traverseHistory(-1)
+            ToolbarButton.FORWARD -> tab.view?.impl?.traverseHistory(1)
+            ToolbarButton.RELOAD -> tab.view?.impl?.reload()
+            ToolbarButton.SHARE -> shareUrl(tab.pageUrl, tab.title)
+            ToolbarButton.FIND_IN_PAGE -> showFindBar()
+            ToolbarButton.READER_VIEW -> openReaderView(tab)
+            ToolbarButton.BOOKMARKS -> showBookmarks()
+            ToolbarButton.HISTORY -> showHistory()
+            ToolbarButton.DOWNLOADS -> showDownloads()
+        }
+    }
+
+    private fun toolbarChanged() {
+        updateToolbar()
+        applyChromeColors()
+        // The address is cut to the room it has, which the buttons take from.
+        binding.urlField.post { updateToolbar() }
+    }
+
+    private fun chooseAddressBarPosition() {
+        chooseSetting(getString(R.string.address_bar), arrayOf(getString(R.string.address_bar_top), getString(R.string.address_bar_bottom)),
+            listOf(false, true), store.addressBarAtBottom) {
+            store.addressBarAtBottom = it
+            toolbarChanged()
+        }
+    }
+
+    /** Asks what a button does, among what the [other] one doesn't do already. */
+    private fun chooseToolbarButton(title: String, current: ToolbarButton, other: ToolbarButton, onPick: (ToolbarButton) -> Unit) {
+        val choices = ToolbarButton.entries.filter { it == ToolbarButton.NONE || it != other }
+        chooseSetting(title, choices.map { getString(it.label) }.toTypedArray(), choices, current, icons = choices.map { it.icon }) {
+            onPick(it)
+            toolbarChanged()
+        }
+    }
+
+    /** A message at the bottom of the screen, or over the toolbar if that's there. */
+    private fun makeSnackbar(text: CharSequence, duration: Int) = Snackbar.make(binding.content, text, duration).apply {
+        if (toolbarIsAtBottom && binding.toolbarContainer.isVisible)
+            anchorView = binding.toolbarContainer
     }
 
     // --- Frame rate overlay (Settings › Show frame rate) ---
@@ -849,19 +971,24 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
 
         binding.toolbarContainer.setBackgroundColor(background)
+        binding.statusBarBackground.setBackgroundColor(background)
         // Every toolbar is colored now, so none needs a line between it and the page.
         binding.toolbarDivider.isVisible = false
         // An installed site's bar (and a custom tab's) has its name or address, but nothing to type in.
         binding.omnibox.background = if ((webApp != null || customTab != null) && !isFinding) null else omnibox
         updateTaskDescription(webApp, background)
         binding.findBox.background = omnibox.constantState?.newDrawable()?.mutate() ?: omnibox
-        binding.urlField.setTextColor(textColor)
+        if (binding.urlField.currentTextColor != textColor) {
+            binding.urlField.setTextColor(textColor)
+            // The red of "Not secure" goes with it.
+            updateToolbar()
+        }
         binding.urlField.setHintTextColor(hintColor)
         binding.findField.setTextColor(textColor)
         binding.findField.setHintTextColor(hintColor)
         binding.findCount.setTextColor(hintColor)
         val tint = ColorStateList.valueOf(foreground)
-        for (icon in listOf(binding.closeButton, binding.newTabButton, binding.menuButton, binding.securityIcon, binding.clearButton, binding.findIcon, binding.findPrevious, binding.findNext, binding.findClose))
+        for (icon in listOf(binding.closeButton, binding.firstButton, binding.secondButton, binding.menuButton, binding.securityIcon, binding.clearButton, binding.findIcon, binding.findPrevious, binding.findNext, binding.findClose))
             icon.imageTintList = tint
         binding.tabCount.setTextColor(foreground)
         (binding.tabCount.background.mutate() as? GradientDrawable)?.setStroke(dpf(1.6f).toInt(), foreground)
@@ -873,7 +1000,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = if (switcherVisible) !isNight else lightBars
-            isAppearanceLightNavigationBars = !isNight
+            isAppearanceLightNavigationBars = if (toolbarIsAtBottom && !switcherVisible && fullscreenTab == null) lightBars else !isNight
         }
     }
 
@@ -911,7 +1038,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val urlField = binding.urlField
         urlField.setOnFocusChangeListener { _, hasFocus -> setEditingUrl(hasFocus) }
         // An installed site's bar can't be typed in; it tells about the page instead.
-        urlField.setOnClickListener { if (activeTab?.webApp != null || activeTab?.customTab != null) showPageInfo() }
+        urlField.setOnClickListener { if (activeTab?.hasOwnBar == true) showPageInfo() }
         urlField.setOnEditorActionListener { textView, actionId, event ->
             val isEnter = event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEARCH || isEnter) {
@@ -941,7 +1068,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab
         // While editing, the address bar takes the whole toolbar and shows the full URL.
         binding.closeButton.isVisible = !editing && activeTab?.customTab != null
-        binding.newTabButton.isVisible = !editing && activeTab?.let { it.webApp == null && it.customTab == null } == true
+        updateToolbarButtons()
         binding.tabSwitcherButton.isVisible = !editing
         binding.menuButton.isVisible = !editing
         binding.suggestions.isVisible = editing
@@ -996,6 +1123,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 items.add(SuggestionItem(h.title.ifBlank { h.url }, BrowserStore.stripScheme(h.url), R.drawable.ic_history, h.url))
         }
         suggestionAdapter.submit(items)
+        binding.suggestions.scrollToPosition(0)
     }
 
     private data class SuggestionItem(val title: String, val subtitle: String, val icon: Int, val target: String)
@@ -1152,14 +1280,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         keepGroupsTogether()
         if (url != null)
             tab.load(this, url)
-        if (activate)
+        if (activate) {
             activateTab(tab)
-        else
+        } else {
             updateTabCount()
+        }
         return tab
     }
 
-    private fun activateTab(tab: Tab) {
+    /** Shows a tab. It slides in from the left if [slidesInFrom] is negative, from the right if it's positive. */
+    private fun activateTab(tab: Tab, slidesInFrom: Int = 0) {
         val previous = activeTab
         if (fullscreenTab != null && fullscreenTab !== tab)
             exitFullscreen(byUser = true)
@@ -1176,10 +1306,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         activeTab = tab
         tab.lastActive = android.os.SystemClock.elapsedRealtime()
         // A discarded tab reloads its page when it is shown again.
-        if (tab.view == null && !tab.isCrashed && tab.url != Tab.NEW_TAB_URL)
+        if (tab.isUnloaded)
             tab.load(this, tab.pageUrl)
         tab.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
         showActiveTab()
+        if (slidesInFrom != 0 && !binding.tabSwitcher.root.isVisible)
+            slideContentIn(slidesInFrom)
         reportWindowsToHub()
     }
 
@@ -1214,8 +1346,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val sameKind = tabs.filter { it.isIncognito == tab.isIncognito }
             val neighbour = sameKind.lastOrNull { tabs.indexOf(it) < index } ?: sameKind.firstOrNull()
             val next = opener ?: groupNeighbour ?: neighbour ?: tabs.lastOrNull { !it.isIncognito } ?: tabs.lastOrNull()
+            // Closing a custom tab goes back to the app it was opened from instead.
             if (next != null)
-                activateTab(next)
+                activateTab(next, slidesInFrom = if (tab.customTab != null) 0 else if (tabs.indexOf(next) < index) -1 else 1)
             else if (!binding.tabSwitcher.root.isVisible)
                 createTab(null, activate = true)
         }
@@ -1532,12 +1665,19 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.post { showWaitingPageDialogs() }
     }
 
+    /** From the first of December until Epiphany, the tab counter wears a hat. */
+    private fun isChristmasTime(): Boolean {
+        val today = java.time.LocalDate.now()
+        return today.monthValue == 12 || (today.monthValue == 1 && today.dayOfMonth <= 6)
+    }
+
     private fun updateTabCount() {
         // Like the switcher, the toolbar counts the tabs of the kind you're in.
         updateScreenshotPolicy()
         val incognito = activeTab?.isIncognito == true
         val count = tabs.count { it.isIncognito == incognito }
         binding.tabCount.text = if (count > 99) ":D" else count.toString()
+        binding.christmasHat.isVisible = isChristmasTime()
         val normal = tabs.count { !it.isIncognito }
         binding.tabSwitcher.switcherSegmentNormal.text = resources.getQuantityString(R.plurals.open_tabs, normal, normal)
         binding.tabSwitcher.switcherIncognitoCount.text = tabs.count { it.isIncognito }.toString()
@@ -1582,7 +1722,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val wasIncognito = activeTab?.isIncognito == true
         if (fullscreenTab?.isIncognito == true)
             exitFullscreen(byUser = true)
-        val next = if (wasIncognito) tabs.filter { !it.isIncognito && it.webApp == null && it.customTab == null }.maxByOrNull { it.lastActive } else null
+        val next = if (wasIncognito) tabs.filter { !it.isIncognito && !it.hasOwnBar }.maxByOrNull { it.lastActive } else null
         if (wasIncognito) {
             hideFindBar()
             // What the user was typing into the address bar was incognito too.
@@ -1606,12 +1746,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val webApp = tab.webApp
         // A custom tab's bar has the site, which can't be changed, and a button that closes it.
         val customTab = tab.customTab
-        val hasOwnBar = webApp != null || customTab != null
         binding.closeButton.isVisible = customTab != null && !isEditingUrl
-        binding.newTabButton.isVisible = !hasOwnBar && !isEditingUrl
-        binding.tabSwitcherButton.isVisible = !hasOwnBar && !isEditingUrl
-        binding.urlField.isFocusableInTouchMode = !hasOwnBar
-        binding.urlField.isFocusable = !hasOwnBar
+        placeToolbar()
+        updateToolbarButtons()
+        binding.tabSwitcherButton.isVisible = !tab.hasOwnBar && !isEditingUrl
+        binding.urlField.isFocusableInTouchMode = !tab.hasOwnBar
+        binding.urlField.isFocusable = !tab.hasOwnBar
         if (!isEditingUrl) {
             val url = tab.url
             binding.urlField.setText(when {
@@ -1678,6 +1818,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun reloadCrashedTab(tab: Tab) {
         tab.isCrashed = false
+        tab.load(this, tab.pageUrl)
+        showActiveTab()
+    }
+
+    /** Loads the page of the active tab again if Android ended its process while the app was in the background. */
+    private fun reloadUnloadedTab(tab: Tab) {
+        if (tab !== activeTab || !tab.isUnloaded)
+            return
         tab.load(this, tab.pageUrl)
         showActiveTab()
     }
@@ -1752,7 +1900,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 toolbarSwipe = null
                 if (!::binding.isInitialized || isEditingUrl || isFinding || binding.tabSwitcher.root.isVisible || menuPopup?.isShowing == true)
                     return false
-                if (activeTab?.webApp != null || activeTab?.customTab != null)
+                if (activeTab?.hasOwnBar == true)
                     return false
                 val bounds = android.graphics.Rect()
                 if (!binding.toolbarContainer.getGlobalVisibleRect(bounds) || !bounds.contains(event.rawX.toInt(), event.rawY.toInt()))
@@ -1813,16 +1961,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** Slides the page out to the side it was swiped to, and the tab from the other side in. */
     private fun slideToTab(target: Tab, direction: Int) {
         val content = binding.content
-        val width = content.width.toFloat()
         content.animate()
-            .translationX(-direction * width)
+            .translationX(-direction * content.width.toFloat())
             .setDuration(140)
             .withEndAction {
                 activateTab(target)
-                content.translationX = direction * width
-                content.animate().translationX(0f).setDuration(180).start()
+                slideContentIn(direction)
             }
             .start()
+    }
+
+    /** Slides what the active tab shows in, from the left if [direction] is negative or else from the right. */
+    private fun slideContentIn(direction: Int) {
+        val content = binding.content
+        content.animate().cancel()
+        content.translationX = direction * content.width.toFloat()
+        content.animate().translationX(0f).setDuration(180).start()
     }
 
     // --- Pull to refresh ---
@@ -1940,7 +2094,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         keepGroupsTogether()
         tab.ensureView(this, pageIndex)
         if (activate)
-            activateTab(tab)
+            activateTab(tab, slidesInFrom = 1)
         else
             updateTabCount()
         return tab
@@ -2003,8 +2157,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onTabCrashed(tab: Tab) {
         if (tab === fullscreenTab)
             exitFullscreen(byUser = false)
-        if (tab === activeTab)
-            showActiveTab()
+        if (tab !== activeTab)
+            return
+        showActiveTab()
+        // This is called from inside the native view's own callback, so another view is made after it.
+        if (!tab.isCrashed && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            binding.root.post { reloadUnloadedTab(tab) }
+    }
+
+    /**
+     * Android can freeze the app while it's in the background, which then hears only once it's back that a page's process
+     * ended meanwhile. The user didn't see that happen to a page from before.
+     */
+    override fun isTabOnScreen(tab: Tab): Boolean {
+        if (tab !== activeTab || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            return false
+        val justBack = android.os.SystemClock.elapsedRealtime() - startedAt < LATE_NEWS_MS
+        return !(justBack && tab.viewCreatedAt < startedAt)
     }
 
     override fun onTabContextMenu(tab: Tab, kind: Int, url: String?, hasImage: Boolean) {
@@ -2045,7 +2214,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
         item(R.drawable.ic_download, if (isImage) getString(R.string.ctx_download_image) else getString(R.string.ctx_download_link)) {
-            downloadFromTab(tab, url, "", "", byUser = true)
+            downloadFromTab(tab, url)
         }
         // The image's pixels, which the page reads when they're asked for: no download, and it works for images that
         // only the page could fetch.
@@ -2085,8 +2254,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun openInBackground(opener: Tab, url: String) {
         val tab = createTab(url, activate = false, opener = opener)
-        Snackbar.make(binding.content, if (tab.isIncognito) getString(R.string.opened_incognito_background) else getString(R.string.opened_background), Snackbar.LENGTH_LONG)
-            .setAction(getString(R.string.action_switch)) { activateTab(tab) }
+        makeSnackbar(if (tab.isIncognito) getString(R.string.opened_incognito_background) else getString(R.string.opened_background), Snackbar.LENGTH_LONG)
+            .setAction(getString(R.string.action_switch)) { activateTab(tab, slidesInFrom = 1) }
             .show()
     }
 
@@ -2135,7 +2304,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * more dialogs gets the answer of [dismiss] at once.
      */
     private fun showPageDialog(tab: Tab, dismiss: () -> Unit, show: () -> Unit) {
-        if (tab.blocksPageDialogs) {
+        if (tab.siteRequests.blocksDialogs) {
             dismiss()
             return
         }
@@ -2143,7 +2312,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             waitingPageDialogs.getOrPut(tab) { mutableListOf() }.add(WaitingPageDialog({ showPageDialog(tab, dismiss, show) }, dismiss))
             return
         }
-        tab.pageDialogCount++
+        tab.siteRequests.dialogCount++
         show()
     }
 
@@ -2154,11 +2323,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** From a page's second dialog on, a box that stops it from showing more, as a page could show them without end. */
     private fun stopDialogsBox(tab: Tab): CheckBox? =
-        if (tab.pageDialogCount > 1) CheckBox(this).apply { text = getString(R.string.block_more_dialogs) } else null
+        if (tab.siteRequests.dialogCount > 1) CheckBox(this).apply { text = getString(R.string.block_more_dialogs) } else null
 
     private fun stopDialogsIfChecked(tab: Tab, box: CheckBox?) {
         if (box?.isChecked == true)
-            tab.blocksPageDialogs = true
+            tab.siteRequests.blocksDialogs = true
     }
 
     private fun pageDialogView(vararg views: View?): View = LinearLayout(this).apply {
@@ -2196,7 +2365,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.postDelayed({ buttons.forEach { it.isEnabled = true } }, DIALOG_BUTTON_DELAY_MS)
     }
 
-    private fun dialogTitle(tab: Tab) = getString(R.string.page_dialog_title, BrowserStore.hostOf(tab.url))
+    private fun dialogTitle(tab: Tab) = getString(R.string.page_dialog_title, BrowserStore.hostOf(tab.documentUrl))
 
     override fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {
         var chosen = -1
@@ -2648,18 +2817,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     // --- Downloads ---
 
-    override fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String) {
-        downloadFromTab(tab, url, contentDisposition, mimeType, byUser = false)
-        // A tab opened only to fetch the file (a target=_blank link to it) has nothing to show; close it.
-        if (tab.hasNoPage && tab.openerId != null && tabs.any { it.id == tab.openerId })
-            binding.root.post { closeTab(tab) }
-    }
-
-    /** Downloads a file of a page, [byUser] when the user chose to rather than the page. */
-    private fun downloadFromTab(tab: Tab, url: String, contentDisposition: String, mimeType: String, byUser: Boolean) {
-        val referrer = tab.url
-        askBeforeDownload(tab, Downloads.fileNameFor(url, contentDisposition, mimeType), mimeType, byUser) {
-            startDownload(tab, url, contentDisposition, mimeType, referrer)
+    /** Downloads what a link or an image of a page leads to, which the user chose to. */
+    private fun downloadFromTab(tab: Tab, url: String) {
+        val referrer = tab.documentUrl
+        askBeforeDownload(tab, Downloads.fileNameFor(url, "", ""), "", byUser = true) {
+            startDownload(tab, url, "", "", referrer)
         }
     }
 
@@ -2669,10 +2831,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * an app. Then [keep] or [refuse] it.
      */
     private fun askBeforeDownload(tab: Tab?, fileName: String, mimeType: String, byUser: Boolean, refuse: () -> Unit = {}, keep: () -> Unit) {
-        val site = tab?.let { BrowserStore.hostOf(it.url) }
-        if (tab != null && !byUser && !tab.allowsPageDownloads && tab.pageDownloadCount > 0) {
-            if (tab.blocksPageDownloads) {
-                Snackbar.make(binding.content, getString(R.string.download_blocked, site), Snackbar.LENGTH_LONG).show()
+        val site = tab?.let { BrowserStore.hostOf(it.documentUrl) }
+        // The answer is for this site, even if the tab shows another once the user gives it.
+        val requests = tab?.siteRequests?.takeIf { !byUser }
+        if (requests != null && !requests.allowsDownloads && requests.downloadCount > 0) {
+            if (requests.blocksDownloads) {
+                makeSnackbar(getString(R.string.download_blocked, site), Snackbar.LENGTH_LONG).show()
                 refuse()
                 return
             }
@@ -2685,10 +2849,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 .create()
             dialog.setOnDismissListener {
                 if (allowed) {
-                    tab.allowsPageDownloads = true
-                    askBeforeDownload(tab, fileName, mimeType, byUser, refuse, keep)
+                    requests.allowsDownloads = true
+                    askBeforeInstallable(fileName, mimeType, refuse, keep)
                 } else {
-                    tab.blocksPageDownloads = true
+                    requests.blocksDownloads = true
                     refuse()
                 }
             }
@@ -2696,8 +2860,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.holdAllowingButtons()
             return
         }
-        if (tab != null && !byUser)
-            tab.pageDownloadCount++
+        if (requests != null)
+            requests.downloadCount++
+        askBeforeInstallable(fileName, mimeType, refuse, keep)
+    }
+
+    /** Asks before a file that can install an app goes into the Downloads folder, and then calls [keep] or [refuse]. */
+    private fun askBeforeInstallable(fileName: String, mimeType: String, refuse: () -> Unit, keep: () -> Unit) {
         if (Downloads.installsApp(fileName, mimeType)) {
             var accepted = false
             val dialog = menuDialog()
@@ -2720,11 +2889,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val userAgent = WebViewImplementation.userAgent(!store.desktopSiteByDefault)
         try {
             val entry = downloads.start(downloadUrl(tab, url), contentDisposition, mimeType, cookies, userAgent, referrer, tab.isIncognito)
-            Snackbar.make(binding.content, getString(R.string.downloading_file, entry.fileName), Snackbar.LENGTH_LONG)
+            makeSnackbar(getString(R.string.downloading_file, entry.fileName), Snackbar.LENGTH_LONG)
                 .setAction(R.string.downloads) { showDownloads() }
                 .show()
         } catch (e: Exception) {
-            Snackbar.make(binding.content, getString(R.string.download_error, e.message ?: url), Snackbar.LENGTH_LONG).show()
+            makeSnackbar(getString(R.string.download_error, e.message ?: url), Snackbar.LENGTH_LONG).show()
         }
     }
 
@@ -2836,34 +3005,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         switcher.switcherSegmentNormal.setOnClickListener { setSwitcherMode(false) }
         switcher.switcherSegmentIncognito.setOnClickListener { setSwitcherMode(true) }
         switcher.switcherMenu.setOnClickListener { anchor ->
-            val popup = androidx.appcompat.widget.PopupMenu(this, anchor)
             val group = openGroup
-            if (group != null) {
-                popup.menu.add(0, 4, 0, R.string.rename_group)
-                popup.menu.add(0, 5, 1, R.string.ungroup)
-                popup.menu.add(0, 6, 2, R.string.close_group)
+            showIconMenu(anchor, if (group != null) {
+                listOf(
+                    MenuItem(R.drawable.ic_edit, R.string.rename_group) { renameGroup(group) },
+                    MenuItem(R.drawable.ic_tab, R.string.ungroup) { ungroup(group) },
+                    MenuItem(R.drawable.ic_close, R.string.close_group) { closeGroup(group) },
+                )
             } else {
-                popup.menu.add(0, 1, 0, if (switcherShowsIncognito) R.string.close_incognito_tabs else R.string.close_all_tabs)
-                popup.menu.add(0, 3, 1, R.string.new_incognito_tab)
-                popup.menu.add(0, 7, 2, R.string.recently_closed_tabs)
-                popup.menu.add(0, 2, 3, R.string.settings)
-            }
-            popup.setOnMenuItemClickListener {
-                when (it.itemId) {
-                    1 -> closeAllTabs(switcherShowsIncognito)
-                    2 -> showSettings()
-                    3 -> {
+                listOf(
+                    MenuItem(R.drawable.ic_incognito, R.string.new_incognito_tab) {
                         hideTabSwitcher()
                         createTab(null, activate = true, incognito = true)
-                    }
-                    4 -> group?.let { renameGroup(it) }
-                    5 -> group?.let { ungroup(it) }
-                    6 -> group?.let { closeGroup(it) }
-                    7 -> showRecentlyClosedTabs()
-                }
-                true
-            }
-            popup.show()
+                    },
+                    MenuItem(R.drawable.ic_tab_reopen, R.string.recently_closed_tabs) { showRecentlyClosedTabs() },
+                    MenuItem(R.drawable.ic_history, R.string.history) { showHistory() },
+                    MenuItem(R.drawable.ic_close, if (switcherShowsIncognito) R.string.close_incognito_tabs else R.string.close_all_tabs) {
+                        closeAllTabs(switcherShowsIncognito)
+                    },
+                    MenuItem(R.drawable.ic_settings, R.string.settings) { showSettings() },
+                )
+            })
         }
         ItemTouchHelper(SwitcherTouchCallback()).attachToRecyclerView(switcher.switcherGrid)
     }
@@ -3081,13 +3243,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         activeTab?.captureThumbnail()
         updateTabCount()
         binding.tabSwitcher.root.isVisible = true
+        animate(binding.tabSwitcher.root, R.anim.tabs_open)
         updateScreenshotPolicy()
         setSwitcherMode(incognito)
         applyChromeColors()
     }
 
+    /** Runs a short animation, which also shows a view that was just hidden until it ends, unless the user turned them off. */
+    private fun animate(view: View, animation: Int) {
+        if (ValueAnimator.areAnimatorsEnabled())
+            view.startAnimation(AnimationUtils.loadAnimation(this, animation))
+    }
+
     private fun hideTabSwitcher() {
         binding.tabSwitcher.root.isVisible = false
+        // Incognito tabs go at once, as a screenshot could show them once a normal tab is on screen.
+        if (switcherShowsIncognito)
+            binding.tabSwitcher.root.clearAnimation()
+        else
+            animate(binding.tabSwitcher.root, R.anim.tabs_close)
         openGroup = null
         updateScreenshotPolicy()
         if (activeTab == null || tabs.isEmpty())
@@ -3310,10 +3484,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun showMenu() {
         val tab = activeTab ?: return
         val content = layoutInflater.inflate(R.layout.view_menu, binding.root, false)
-        val popup = PopupWindow(content, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true)
-        popup.elevation = dp(10).toFloat()
-        popup.setBackgroundDrawable(getDrawable(R.drawable.bg_menu))
-        menuPopup = popup
+        // As wide in every language, and wider with a large font.
+        val width = (dp(304) * resources.configuration.fontScale.coerceAtLeast(1f)).toInt().coerceAtMost(binding.root.width - dp(16))
+        val popup = makeMenuPopup(content, width, opensUp = toolbarIsAtBottom)
 
         fun iconButton(id: Int, enabled: Boolean, action: () -> Unit) {
             content.findViewById<ImageButton>(id).apply {
@@ -3331,9 +3504,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val bookmarkable = BrowserStore.isRecordable(tab.url)
         content.findViewById<ImageButton>(R.id.menu_bookmark).setImageResource(if (store.isBookmarked(tab.url)) R.drawable.ic_star else R.drawable.ic_star_border)
         iconButton(R.id.menu_bookmark, bookmarkable) {
-            val added = store.toggleBookmark(tab.url, tab.title)
-            Snackbar.make(binding.content, if (added) getString(R.string.bookmarked) else getString(R.string.bookmark_removed), Snackbar.LENGTH_SHORT).show()
+            val added = store.toggleBookmark(tab.url, tab.titleOfUrl)
+            makeSnackbar(if (added) getString(R.string.bookmarked) else getString(R.string.bookmark_removed), Snackbar.LENGTH_SHORT).show()
         }
+        iconButton(R.id.menu_find, hasPage) { showFindBar() }
         iconButton(R.id.menu_info, hasPage) { showPageInfo() }
         iconButton(R.id.menu_reload, hasPage) { tab.view?.impl?.reload() }
 
@@ -3375,33 +3549,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             divider()
         } else {
-            add(R.drawable.ic_add, R.string.new_tab) {
-                createTab(null, activate = true)
-                binding.urlField.requestFocus()
-            }
-            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { createTab(null, activate = true, incognito = true) }
+            add(R.drawable.ic_add, R.string.new_tab) { openStartPage(incognito = false) }
+            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { openStartPage(incognito = true, typing = false) }
             divider()
             add(R.drawable.ic_history, R.string.history) { showHistory() }
-            add(R.drawable.ic_tab_reopen, R.string.recently_closed_tabs) { showRecentlyClosedTabs() }
-            add(R.drawable.ic_download, R.string.downloads) { showDownloads() }
             add(R.drawable.ic_star_border, R.string.bookmarks) { showBookmarks() }
-            add(R.drawable.ic_extension, R.string.extensions) { showExtensions() }
+            add(R.drawable.ic_download, R.string.downloads) { showDownloads() }
             divider()
         }
         if (hasPage) {
-            add(R.drawable.ic_find_in_page, R.string.find_in_page) { showFindBar() }
-            if (!tab.isReaderView)
-                add(R.drawable.ic_list, R.string.reader_view) { openReaderView(tab) }
             if (tab.translation.translated)
                 add(R.drawable.ic_public, R.string.show_original) { tab.view?.impl?.showOriginal() }
             else if (tab.translation.offered)
                 add(R.drawable.ic_public, R.string.translate_page) { translatePage(tab) }
             if (customTab?.isShareable != false)
                 add(R.drawable.ic_share, R.string.share) { shareUrl(tab.pageUrl, tab.title) }
-            add(R.drawable.ic_content_copy, R.string.copy_link) { copyToClipboard(tab.pageUrl) }
-            if (!tab.isIncognito && !isWebApp && customTab == null)
-                add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
-            add(R.drawable.ic_print, R.string.print) { printPage(tab) }
 
             // Zoom: "−  100%  +" inline. Pinching the page changes the same zoom level.
             val zoomRow = menuRow(R.drawable.ic_zoom_in, getString(R.string.zoom)) {}
@@ -3432,42 +3594,112 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             trailing.addView(zoomButton(R.drawable.ic_add, 1))
             items.addView(zoomRow)
         }
-        if (isWebApp || customTab != null) {
-            showMenuPopup(popup, content)
-            return
-        }
-        val desktopRow = add(R.drawable.ic_desktop, R.string.desktop_site) {
-            store.desktopSiteByDefault = !store.desktopSiteByDefault
-            WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
-            for (t in tabs)
-                t.view?.desktopLayout = store.desktopSiteByDefault
-            tab.view?.impl?.reload()
-        }
-        desktopRow.findViewById<LinearLayout>(R.id.menu_item_trailing).addView(CheckBox(this).apply {
-            isChecked = store.desktopSiteByDefault
-            isClickable = false
-        })
-        add(R.drawable.ic_settings, R.string.settings) { showSettings() }
 
-        showMenuPopup(popup, content)
+        fun addDesktopSite() {
+            val row = add(R.drawable.ic_desktop, R.string.desktop_site) {
+                store.desktopSiteByDefault = !store.desktopSiteByDefault
+                WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
+                for (t in tabs)
+                    t.view?.desktopLayout = store.desktopSiteByDefault
+                tab.view?.impl?.reload()
+            }
+            row.findViewById<LinearLayout>(R.id.menu_item_trailing).addView(CheckBox(this).apply {
+                isChecked = store.desktopSiteByDefault
+                isClickable = false
+            })
+        }
+        val inBrowser = !isWebApp && customTab == null
+        if (inBrowser)
+            addDesktopSite()
+        if (hasPage) {
+            // What's used less takes the place of the other items, under a row that leads back to them.
+            val moreRow = menuRow(R.drawable.ic_more_vert, getString(R.string.more_options)) {
+                val mainItems = (0 until items.childCount).map { items.getChildAt(it) }
+                items.removeAllViews()
+                items.addView(menuRow(R.drawable.ic_arrow_back, getString(R.string.more_options)) {
+                    items.removeAllViews()
+                    mainItems.forEach { items.addView(it) }
+                    fitMenuPopup(popup, content)
+                })
+                divider()
+                if (!tab.isReaderView)
+                    add(R.drawable.ic_list, R.string.reader_view) { openReaderView(tab) }
+                if (!tab.isIncognito && inBrowser)
+                    add(R.drawable.ic_add_to_home_screen, R.string.add_to_home_screen) { addToHomeScreen(tab) }
+                add(R.drawable.ic_print, R.string.print) { printPage(tab) }
+                fitMenuPopup(popup, content)
+            }
+            items.addView(moreRow)
+        }
+        if (inBrowser) {
+            divider()
+            add(R.drawable.ic_settings, R.string.settings) { showSettings() }
+        }
+
+        fitMenuPopup(popup, content)
+        popup.showAsDropDown(binding.menuButton, 0, menuOffset(popup), Gravity.END)
     }
 
     /**
-     * Shows the menu over its button. On a short screen, or with a large font or display size, the menu is taller than
-     * the room below the button: it's then given that room's height, and its items scroll under the icon row.
+     * Gives the menu its height, before it shows and when its items change. On a short screen, or with a large font or
+     * display size, it's taller than the room below its button, or above it if the toolbar is at the bottom: it's then
+     * given that room's height, and its items scroll under the icon row.
      */
-    private fun showMenuPopup(popup: PopupWindow, content: View) {
+    private fun fitMenuPopup(popup: PopupWindow, content: View) {
         val anchor = binding.menuButton
         val frame = android.graphics.Rect()
         anchor.getWindowVisibleDisplayFrame(frame)
         val location = IntArray(2)
         anchor.getLocationOnScreen(location)
-        val top = location[1] + dp(4)
-        val room = frame.bottom - top - dp(8)
-        content.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-        if (content.measuredHeight > room)
-            popup.height = room
-        popup.showAsDropDown(anchor, 0, -anchor.height + dp(4), Gravity.END)
+        val room = if (toolbarIsAtBottom)
+            location[1] + anchor.height - dp(4) - frame.top - dp(8)
+        else
+            frame.bottom - (location[1] + dp(4)) - dp(8)
+        content.measure(View.MeasureSpec.makeMeasureSpec(popup.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        popup.height = when {
+            content.measuredHeight > room -> room
+            // Its place depends on its height there.
+            toolbarIsAtBottom -> content.measuredHeight
+            else -> ViewGroup.LayoutParams.WRAP_CONTENT
+        }
+        if (popup.isShowing)
+            popup.update(anchor, 0, menuOffset(popup), popup.width, popup.height)
+    }
+
+    /** How far the menu is from the bottom of its button: it covers the button, from the edge of the screen. */
+    private fun menuOffset(popup: PopupWindow) =
+        if (toolbarIsAtBottom) -popup.height - dp(4) else -binding.menuButton.height + dp(4)
+
+    /** The popup of a menu, not yet shown. There's one at a time. */
+    private fun makeMenuPopup(content: View, width: Int, opensUp: Boolean) =
+        PopupWindow(content, width, ViewGroup.LayoutParams.WRAP_CONTENT, true).apply {
+            elevation = dp(10).toFloat()
+            setBackgroundDrawable(getDrawable(R.drawable.bg_menu))
+            animationStyle = if (opensUp) R.style.Animation_Ladybird_MenuUp else R.style.Animation_Ladybird_Menu
+            menuPopup = this
+        }
+
+    private class MenuItem(val icon: Int, val label: Int, val action: () -> Unit)
+
+    /** A menu at a button at the top of the screen, which looks like the main one. */
+    private fun showIconMenu(anchor: View, items: List<MenuItem>) {
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val popup = makeMenuPopup(ScrollView(this).apply { addView(list) }, 0, opensUp = false)
+        for (item in items) {
+            list.addView(menuRow(item.icon, getString(item.label)) {
+                popup.dismiss()
+                item.action()
+            })
+        }
+        list.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        popup.width = list.measuredWidth.coerceIn(dp(224), (binding.root.width - dp(16)).coerceAtLeast(dp(224)))
+        val offset = -anchor.height + dp(4)
+        // On a short screen, its items scroll.
+        popup.height = list.measuredHeight.coerceAtMost(popup.getMaxAvailableHeight(anchor, offset))
+        popup.showAsDropDown(anchor, 0, offset, Gravity.END)
     }
 
     private fun menuRow(icon: Int, label: String, action: () -> Unit): View {
@@ -3478,7 +3710,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         row.findViewById<TextView>(R.id.menu_item_text).text = label
         row.setOnClickListener { action() }
-        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+        row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         return row
     }
 
@@ -3491,7 +3723,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         val secure = tab.url.startsWith("https://")
         val host = BrowserStore.hostOf(tab.url)
-        val origin = originOf(tab.url)
+        val origin = BrowserStore.originOf(tab.url)
         val (rows, refresh) = SettingsPage.rows(this) {
             val settings = engineSettings
             if (origin != null && settings.contentBlockingEnabled) {
@@ -3622,20 +3854,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
     }
 
-    /** Whether the settings show the advanced ones, which they fold away each time they open. */
-    private var showsAdvancedSettings = false
-    private var versionTaps = 0
+    /** Whether the settings show the developer tools, which they fold away each time they open. */
+    private var showsDeveloperTools = false
 
-    private fun showSettings(advanced: Boolean = false) {
-        showsAdvancedSettings = advanced
-        versionTaps = 0
-        openSettingsPage(getString(R.string.settings), reopen = { showSettings(showsAdvancedSettings) }) {
+    private fun showSettings(developerTools: Boolean = false) {
+        showsDeveloperTools = developerTools
+        openSettingsPage(getString(R.string.settings), reopen = { showSettings(showsDeveloperTools) }) {
             val settings = engineSettings
 
             header(getString(R.string.settings_general))
             link(R.drawable.ic_search, getString(R.string.search_engine), store.searchEngine) { chooseSearchEngine() }
-            link(R.drawable.ic_contrast, getString(R.string.theme), themeName(store.theme)) { chooseTheme() }
-            link(R.drawable.ic_zoom_in, getString(R.string.page_zoom), getString(R.string.page_zoom_summary, zoomPercent(settings.defaultZoom))) { choosePageZoom() }
             link(R.drawable.ic_play_circle, getString(R.string.autoplay), autoplayName(settings.autoplayPolicy)) { chooseAutoplay() }
             toggle(R.drawable.ic_incognito, getString(R.string.external_links_incognito), checked = store.openExternalLinksInIncognito) {
                 store.openExternalLinksInIncognito = it
@@ -3643,6 +3871,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             toggle(R.drawable.ic_close, getString(R.string.close_tabs_on_exit), getString(R.string.close_tabs_on_exit_summary), store.closeTabsOnExit) {
                 store.closeTabsOnExit = it
                 saveTabs()
+            }
+
+            link(R.drawable.ic_extension, getString(R.string.extensions)) { showExtensions() }
+
+            header(getString(R.string.settings_appearance))
+            link(R.drawable.ic_contrast, getString(R.string.theme), themeName(store.theme)) { chooseTheme() }
+            link(R.drawable.ic_zoom_in, getString(R.string.page_zoom), getString(R.string.page_zoom_summary, zoomPercent(settings.defaultZoom))) { choosePageZoom() }
+            link(R.drawable.ic_tab, getString(R.string.address_bar), getString(if (store.addressBarAtBottom) R.string.address_bar_bottom else R.string.address_bar_top)) {
+                chooseAddressBarPosition()
+            }
+            val firstButton = store.firstToolbarButton
+            val secondButton = store.secondToolbarButton
+            link(firstButton.icon.takeIf { it != 0 }, getString(R.string.address_bar_first_button), getString(firstButton.label)) {
+                chooseToolbarButton(getString(R.string.address_bar_first_button), firstButton, secondButton) { store.firstToolbarButton = it }
+            }
+            link(secondButton.icon.takeIf { it != 0 }, getString(R.string.address_bar_second_button), getString(secondButton.label)) {
+                chooseToolbarButton(getString(R.string.address_bar_second_button), secondButton, firstButton) { store.secondToolbarButton = it }
             }
 
             header(getString(R.string.settings_privacy))
@@ -3671,44 +3916,42 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             link(R.drawable.ic_delete, getString(R.string.clear_browsing_data), getString(R.string.clear_browsing_data_summary)) { showClearBrowsingData() }
 
             header(getString(R.string.settings_advanced))
-            if (!showsAdvancedSettings) {
-                link(R.drawable.ic_keyboard_arrow_down, getString(R.string.show_advanced), getString(R.string.show_advanced_summary)) {
-                    showsAdvancedSettings = true
+            val sandboxSummary = when {
+                store.sandbox != engineIsSandboxed -> getString(if (store.sandbox) R.string.sandbox_pending_on else R.string.sandbox_pending_off)
+                store.sandbox -> getString(R.string.sandbox_summary_on)
+                else -> getString(R.string.sandbox_summary_off)
+            }
+            toggle(R.drawable.ic_shield, getString(R.string.sandbox), sandboxSummary, store.sandbox) { setSandbox(it) }
+            toggle(R.drawable.ic_home, getString(R.string.guard_local_network), getString(R.string.guard_local_network_summary), store.guardLocalNetwork) {
+                store.guardLocalNetwork = it
+            }
+            toggle(R.drawable.ic_check_circle, getString(R.string.require_ct), getString(R.string.require_ct_summary), store.certificateTransparency) {
+                store.certificateTransparency = it
+            }
+            toggle(R.drawable.ic_code, getString(R.string.forbid_new_code), getString(R.string.forbid_new_code_summary), store.forbidNewCode) { store.forbidNewCode = it }
+            if (nativeSupportsMemoryTagging()) {
+                toggle(R.drawable.ic_memory, getString(R.string.memory_tagging), getString(R.string.memory_tagging_summary), store.memoryTagging) {
+                    store.memoryTagging = it
+                }
+            }
+            note(getString(R.string.advanced_restart_note))
+            link(R.drawable.ic_tab, getString(R.string.unload_tabs), getString(R.string.unload_tabs_summary, unloadTabsName(settings.unloadTabsAfterMinutes))) {
+                chooseSetting(getString(R.string.unload_tabs), arrayOf(getString(R.string.never), getString(R.string.after_30_minutes), getString(R.string.after_1_hour), getString(R.string.after_2_hours), getString(R.string.after_4_hours), getString(R.string.after_8_hours)),
+                    listOf(0, 30, 60, 120, 240, 480), settings.unloadTabsAfterMinutes) { settings.setUnloadTabsAfterMinutes(it) }
+            }
+            val connections = settings.connectionsPerDownload
+            link(R.drawable.ic_download, getString(R.string.connections_per_download),
+                getString(R.string.connections_per_download_summary, connections)) {
+                chooseSetting(getString(R.string.connections_per_download), arrayOf("1", "2", "4"), listOf(1, 2, 4), connections) { settings.setConnectionsPerDownload(it) }
+            }
+
+            header(getString(R.string.developer_tools))
+            if (!showsDeveloperTools) {
+                link(R.drawable.ic_keyboard_arrow_down, getString(R.string.show_developer_tools), getString(R.string.show_developer_tools_summary)) {
+                    showsDeveloperTools = true
                     refreshSettingsPages()
                 }
             } else {
-                val sandboxSummary = when {
-                    store.sandbox != engineIsSandboxed -> getString(if (store.sandbox) R.string.sandbox_pending_on else R.string.sandbox_pending_off)
-                    store.sandbox -> getString(R.string.sandbox_summary_on)
-                    else -> getString(R.string.sandbox_summary_off)
-                }
-                toggle(R.drawable.ic_shield, getString(R.string.sandbox), sandboxSummary, store.sandbox) { setSandbox(it) }
-                toggle(R.drawable.ic_home, getString(R.string.guard_local_network), getString(R.string.guard_local_network_summary), store.guardLocalNetwork) {
-                    store.guardLocalNetwork = it
-                }
-                toggle(R.drawable.ic_check_circle, getString(R.string.require_ct), getString(R.string.require_ct_summary), store.certificateTransparency) {
-                    store.certificateTransparency = it
-                }
-                toggle(R.drawable.ic_code, getString(R.string.forbid_new_code), getString(R.string.forbid_new_code_summary), store.forbidNewCode) { store.forbidNewCode = it }
-                if (nativeSupportsMemoryTagging()) {
-                    toggle(R.drawable.ic_memory, getString(R.string.memory_tagging), getString(R.string.memory_tagging_summary), store.memoryTagging) {
-                        store.memoryTagging = it
-                    }
-                }
-                note(getString(R.string.advanced_restart_note))
-                link(R.drawable.ic_tab, getString(R.string.unload_tabs), getString(R.string.unload_tabs_summary, unloadTabsName(settings.unloadTabsAfterMinutes))) {
-                    chooseSetting(getString(R.string.unload_tabs), arrayOf(getString(R.string.never), getString(R.string.after_30_minutes), getString(R.string.after_1_hour), getString(R.string.after_2_hours), getString(R.string.after_4_hours), getString(R.string.after_8_hours)),
-                        listOf(0, 30, 60, 120, 240, 480), settings.unloadTabsAfterMinutes) { settings.setUnloadTabsAfterMinutes(it) }
-                }
-                val connections = settings.connectionsPerDownload
-                link(R.drawable.ic_download, getString(R.string.connections_per_download),
-                    getString(R.string.connections_per_download_summary, connections)) {
-                    chooseSetting(getString(R.string.connections_per_download), arrayOf("1", "2", "4"), listOf(1, 2, 4), connections) { settings.setConnectionsPerDownload(it) }
-                }
-            }
-
-            if (store.developerTools) {
-                header(getString(R.string.developer_tools))
                 val processes = mapOf("perTab" to getString(R.string.never), "perOrigin" to getString(R.string.same_subdomain), "perSite" to getString(R.string.same_site))
                 link(R.drawable.ic_memory, getString(R.string.tab_processes), getString(R.string.tab_processes_summary, processes[settings.tabProcesses] ?: settings.tabProcesses)) {
                     chooseSetting(getString(R.string.tab_processes), processes.values.toTypedArray(), processes.keys.toList(), settings.tabProcesses) { settings.setTabProcesses(it) }
@@ -3721,39 +3964,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     store.showFrameRate = it
                     updateFrameRateOverlay()
                 }
-                link(R.drawable.ic_close, getString(R.string.hide_developer_tools)) {
-                    store.developerTools = false
+                link(R.drawable.ic_keyboard_arrow_up, getString(R.string.hide_developer_tools)) {
+                    showsDeveloperTools = false
                     refreshSettingsPages()
                 }
             }
 
             header(getString(R.string.settings_about))
             link(R.drawable.ic_info, getString(R.string.about_ladybird), getString(R.string.about_ladybird_summary)) { showAbout() }
-            link(null, getString(R.string.version), getString(R.string.version_alpha, BuildConfig.VERSION_NAME)) { countVersionTap() }
-        }
-    }
-
-    /** Tapping the version five times shows the developer tools, as on Android itself. */
-    private var versionToast: Toast? = null
-
-    private fun countVersionTap() {
-        fun say(text: String) {
-            // Each message replaces the last, rather than waiting for it to go.
-            versionToast?.cancel()
-            versionToast = Toast.makeText(this, text, Toast.LENGTH_SHORT).also { it.show() }
-        }
-        if (store.developerTools) {
-            say(getString(R.string.developer_tools_on))
-            return
-        }
-        versionTaps++
-        when {
-            versionTaps >= 5 -> {
-                store.developerTools = true
-                say(getString(R.string.developer_tools_on))
-                refreshSettingsPages()
-            }
-            versionTaps >= 2 -> say(getString(R.string.developer_tools_taps, 5 - versionTaps))
+            link(null, getString(R.string.version), getString(R.string.version_alpha, BuildConfig.VERSION_NAME))
         }
     }
 
@@ -3763,18 +3982,41 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         else -> getString(R.string.theme_system)
     }
 
-    /** Asks which of [labels] a setting should be, and gives [onPick] the matching one of [values]. */
-    private fun <T> chooseSetting(title: String, labels: Array<String>, values: List<T>, current: T, onPick: (T) -> Unit) {
+    /**
+     * Asks which of [labels] a setting should be, and gives [onPick] the matching one of [values]. With [icons], each has
+     * one, or an empty space for 0.
+     */
+    private fun <T> chooseSetting(title: String, labels: Array<String>, values: List<T>, current: T, icons: List<Int>? = null, onPick: (T) -> Unit) {
+        val pick = DialogInterface.OnClickListener { dialog, which ->
+            dialog.dismiss()
+            onPick(values[which])
+            refreshSettingsPages()
+        }
         menuDialog()
             .setTitle(title)
-            .setSingleChoiceItems(labels, values.indexOf(current)) { dialog, which ->
-                dialog.dismiss()
-                onPick(values[which])
-                refreshSettingsPages()
+            .apply {
+                if (icons == null)
+                    setSingleChoiceItems(labels, values.indexOf(current), pick)
+                else
+                    setSingleChoiceItems(choicesWithIcons(labels, icons), values.indexOf(current), pick)
             }
             .setNegativeButton(android.R.string.cancel, null)
-            .showAsScreen { chooseSetting(title, labels, values, current, onPick) }
+            .showAsScreen { chooseSetting(title, labels, values, current, icons, onPick) }
     }
+
+    private fun choicesWithIcons(labels: Array<String>, icons: List<Int>) =
+        object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_single_choice, labels) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val view = super.getView(position, convertView, parent) as TextView
+                val icon = icons[position].takeIf { it != 0 }?.let { getDrawable(it)!!.mutate() } ?: ColorDrawable(Color.TRANSPARENT)
+                icon.setTint(getColor(R.color.menu_icon))
+                icon.setBounds(0, 0, dp(24), dp(24))
+                view.setTextAppearance(R.style.TextAppearance_Ladybird_Body)
+                view.setCompoundDrawablesRelative(icon, null, null, null)
+                view.compoundDrawablePadding = dp(16)
+                return view
+            }
+        }
 
     private fun zoomPercent(factor: Double): String = java.text.NumberFormat.getPercentInstance().format(factor)
 
@@ -4010,15 +4252,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** A site's origin as the user knows it: without the scheme, unless that's all it has. */
     private fun siteName(origin: String) = origin.substringAfter("://").ifEmpty { origin }
 
-    /** The origin of a web page's address, written the way the engine writes origins. */
-    private fun originOf(url: String): String? {
-        val uri = Uri.parse(url)
-        val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return null
-        val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = uri.port.takeIf { it != -1 && it != (if (scheme == "https") 443 else 80) }
-        return "$scheme://$host${port?.let { ":$it" } ?: ""}"
-    }
-
     private fun showSitePermissions() {
         openSettingsPage(getString(R.string.site_permissions), getString(R.string.site_permissions_empty), { showSitePermissions() }) {
             val bySite = sitePermissionDecisions().groupBy { it.origin }.toSortedMap(compareBy { siteName(it) })
@@ -4062,7 +4295,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             applyFullscreenChrome(true)
             // Without the toolbar, a page could draw one of its own with any address; say whose page fills the screen. A
             // toast, which Android draws over everything, as a snackbar doesn't show over the page in full screen.
-            Toast.makeText(this, getString(R.string.fullscreen_message, BrowserStore.hostOf(tab.url)), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, getString(R.string.fullscreen_message, BrowserStore.hostOf(tab.documentUrl)), Toast.LENGTH_LONG).show()
         }
         // The page lays itself out for the screen once the window has its new size.
         binding.root.post { tab.view?.impl?.takeIf { it.isInitialized && tab === fullscreenTab }?.setIsFullscreen(true) }
@@ -4136,7 +4369,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun openReaderView(tab: Tab) {
         tab.requestPageContent { content ->
             if (content == null || content.html.isEmpty() || !BrowserStore.isRecordable(content.url)) {
-                Snackbar.make(binding.content, getString(R.string.reader_unavailable), Snackbar.LENGTH_LONG).show()
+                makeSnackbar(getString(R.string.reader_unavailable), Snackbar.LENGTH_LONG).show()
                 return@requestPageContent
             }
             if (isDestroyed)
@@ -4157,7 +4390,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun addToHomeScreen(tab: Tab) {
         val shortcuts = getSystemService(android.content.pm.ShortcutManager::class.java)
         if (shortcuts?.isRequestPinShortcutSupported != true) {
-            Snackbar.make(binding.content, getString(R.string.no_shortcuts), Snackbar.LENGTH_LONG).show()
+            makeSnackbar(getString(R.string.no_shortcuts), Snackbar.LENGTH_LONG).show()
             return
         }
         tab.requestPageContent { content ->
@@ -4291,7 +4524,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val impl = tab.view?.impl?.takeIf { it.isInitialized } ?: return
         val id = nextScreenshotRequest++
         screenshotRequests[id] = tab
-        Snackbar.make(binding.content, getString(R.string.print_preparing), Snackbar.LENGTH_SHORT).show()
+        makeSnackbar(getString(R.string.print_preparing), Snackbar.LENGTH_SHORT).show()
         impl.takeFullScreenshot(id)
     }
 
@@ -4307,7 +4540,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (requested == null || file == null || !file.exists()) {
             file?.delete()
             if (requested != null)
-                Snackbar.make(binding.content, getString(R.string.print_failed), Snackbar.LENGTH_LONG).show()
+                makeSnackbar(getString(R.string.print_failed), Snackbar.LENGTH_LONG).show()
             return
         }
         val name = tab.title.ifBlank { BrowserStore.hostOf(tab.url) }
@@ -4315,7 +4548,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         // No print job where Android can't show its print dialog, such as when its Print Spooler is turned off.
         if (runCatching { printManager.print(name, PagePrintAdapter(this, file, name), null) }.getOrNull() == null) {
             file.delete()
-            Snackbar.make(binding.content, getString(R.string.print_off), Snackbar.LENGTH_LONG).show()
+            makeSnackbar(getString(R.string.print_off), Snackbar.LENGTH_LONG).show()
         }
     }
 
@@ -4368,7 +4601,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 }
                 if (history.isChecked || siteData.isChecked || cache.isChecked) {
                     nativeClearBrowsingData(since, history.isChecked, cache.isChecked, siteData.isChecked)
-                    Snackbar.make(binding.content, getString(R.string.browsing_data_cleared), Snackbar.LENGTH_SHORT).show()
+                    makeSnackbar(getString(R.string.browsing_data_cleared), Snackbar.LENGTH_SHORT).show()
                     onCleared()
                 }
             }
@@ -4492,7 +4725,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     return@setSingleChoiceItems
                 store.cpuPainting = cpu
                 refreshSettingsPages()
-                Snackbar.make(binding.content, getString(if (cpu) R.string.render_cpu_pending else R.string.render_gpu_pending), Snackbar.LENGTH_LONG).show()
+                makeSnackbar(getString(if (cpu) R.string.render_cpu_pending else R.string.render_gpu_pending), Snackbar.LENGTH_LONG).show()
             }
             .showAsScreen { chooseRenderer() }
     }
@@ -4540,11 +4773,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun showHistory() {
         showListScreen(getString(R.string.history), getString(R.string.clear_data), getString(R.string.history_empty), {
-            store.history.map { h ->
+            val lastClosed = store.closedTabs.firstOrNull()
+            val recentlyClosed = lastClosed?.let {
+                ListEntry(getString(R.string.recently_closed_tabs), "", it.title.ifBlank { it.url }, icon = R.drawable.ic_tab_reopen, onOpen = { showRecentlyClosedTabs() }, onRemove = null)
+            }
+            // From among the tabs, a page opens in a tab of its own rather than in the one last looked at.
+            val opensInNewTab = binding.tabSwitcher.root.isVisible
+            listOfNotNull(recentlyClosed) + store.history.map { h ->
                 ListEntry(h.title.ifBlank { h.url }, h.url,
-                    "${BrowserStore.hostOf(h.url)} · ${DateUtils.getRelativeTimeSpanString(h.lastVisit)}") { store.removeHistory(h) }
+                    "${BrowserStore.hostOf(h.url)} · ${DateUtils.getRelativeTimeSpanString(h.lastVisit)}",
+                    onOpen = if (opensInNewTab) ({ openFromSwitcher(h.url) }) else null) { store.removeHistory(h) }
             }
         }, { refresh -> showClearBrowsingData(onCleared = refresh) })
+    }
+
+    /** Opens a page in a new tab of the kind that the tab switcher shows, normal or incognito. */
+    private fun openFromSwitcher(url: String) {
+        val incognito = switcherShowsIncognito
+        closeEverythingOverTabs()
+        createTab(url, activate = true, incognito = incognito)
     }
 
     /** The tabs closed lately, kept after the message offering to undo it goes; tapping one opens it in a new tab. */
@@ -4576,7 +4823,58 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     )
                 }, onRemove = null)
             }
-        }, null, onMove = { from, to -> store.moveBookmark(from, to) })
+        }, null, onMove = { from, to -> store.moveBookmark(from, to) }, menu = {
+            listOfNotNull(
+                // Providers don't always know an HTML file for one.
+                R.string.import_bookmarks to { bookmarkImportPicker.launch(arrayOf("text/html", "application/xhtml+xml", "text/plain", "application/octet-stream")) },
+                (R.string.export_bookmarks to { bookmarkExportPicker.launch("vedalia-bookmarks-${java.time.LocalDate.now()}.html") }).takeIf { store.bookmarks.isNotEmpty() },
+            )
+        })
+    }
+
+    private val bookmarkImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@registerForActivityResult
+        Thread {
+            val html = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytesUpTo(MAX_BOOKMARK_FILE_SIZE) } }
+                .onFailure { android.util.Log.w("Ladybird", "The file of bookmarks can't be read: ${it.message}") }.getOrNull()?.decodeToString()
+            val bookmarks = html?.let { BookmarkFile.read(it, System.currentTimeMillis()) }
+            runOnUiThread {
+                val added = bookmarks?.let { store.addBookmarks(it) } ?: 0
+                Toast.makeText(this, when {
+                    html == null -> getString(R.string.extension_install_failed)
+                    bookmarks.isNullOrEmpty() -> getString(R.string.no_bookmarks_in_file)
+                    added == 0 -> getString(R.string.no_new_bookmarks_in_file)
+                    else -> getString(R.string.bookmarks_added, java.text.NumberFormat.getIntegerInstance().format(added))
+                }, Toast.LENGTH_LONG).show()
+                refreshList()
+            }
+        }.start()
+    }
+
+    private val bookmarkExportPicker = registerForActivityResult(ActivityResultContracts.CreateDocument("text/html")) { uri ->
+        uri ?: return@registerForActivityResult
+        val html = BookmarkFile.write(store.bookmarks)
+        Thread {
+            // "t" empties a file that the user chose to replace.
+            val written = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(html.encodeToByteArray()) } }
+                .onFailure { android.util.Log.w("Ladybird", "The bookmarks can't be exported: ${it.message}") }.isSuccess
+            runOnUiThread {
+                Toast.makeText(this, if (written) R.string.bookmarks_exported else R.string.bookmarks_export_failed, Toast.LENGTH_LONG).show()
+            }
+        }.start()
+    }
+
+    private fun java.io.InputStream.readBytesUpTo(limit: Int): ByteArray {
+        val bytes = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        while (true) {
+            val count = read(buffer)
+            if (count < 0)
+                return bytes.toByteArray()
+            bytes.write(buffer, 0, count)
+            if (bytes.size() > limit)
+                throw java.io.IOException("It's larger than $limit bytes")
+        }
     }
 
     private fun editBookmark(bookmark: Bookmark, title: String = bookmark.title, url: String = bookmark.url) {
@@ -4841,9 +5139,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     @SuppressLint("NotifyDataSetChanged")
     /**
      * [action] is given what shows the list again, for once it has changed. With [onMove], touching and holding an entry
-     * picks it up, to drop it at another place in the list.
+     * picks it up, to drop it at another place in the list. [menu] is what a button in the bar offers.
      */
-    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "", onMove: ((from: Int, to: Int) -> Unit)? = null) {
+    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "", onMove: ((from: Int, to: Int) -> Unit)? = null, menu: (() -> List<Pair<Int, () -> Unit>>)? = null) {
         val dialog = Dialog(this, R.style.Theme_Ladybird_FullScreenDialog)
         dialog.setContentView(R.layout.dialog_list_screen)
         dialog.window?.let {
@@ -4931,15 +5229,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val menu = v.findViewById<View>(R.id.entry_menu)
                 menu.isVisible = e.menu != null
                 menu.setOnClickListener { anchor ->
-                    val items = e.menu?.invoke(search.text.isBlank()) ?: return@setOnClickListener
-                    val popup = androidx.appcompat.widget.PopupMenu(this@LadybirdActivity, anchor)
-                    items.forEachIndexed { i, (label, _) -> popup.menu.add(0, i, i, label) }
-                    popup.setOnMenuItemClickListener {
-                        items[it.itemId].second()
-                        refresh()
-                        true
-                    }
-                    popup.show()
+                    showItemsPopup(anchor, e.menu?.invoke(search.text.isBlank()) ?: return@setOnClickListener) { refresh() }
                 }
             }
         }
@@ -4949,6 +5239,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             adapter.notifyDataSetChanged()
             empty.isVisible = adapter.entries.isEmpty()
         }
+        val refreshListBelow = refreshList
         refreshList = refresh
         recycler.adapter = adapter
         if (onMove != null) {
@@ -5008,6 +5299,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         } else {
             actionButton.isVisible = false
         }
+        dialog.findViewById<View>(R.id.list_menu).apply {
+            isVisible = menu != null
+            setOnClickListener { anchor -> menu?.let { showItemsPopup(anchor, it()) {} } }
+        }
         search.setText(query)
         refresh()
 
@@ -5024,7 +5319,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.setOnShowListener { root.postDelayed(ticker, 1000) }
         }
         dialog.show()
-        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove) })
+        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove, menu) }, onClosed = {
+            // The history lists what was closed lately, which its own screen over it can change.
+            refreshList = refreshListBelow
+            refreshListBelow()
+        })
+    }
+
+    /** A popup at [anchor] with [items], each a label and what it does, after which it calls [then]. */
+    private fun showItemsPopup(anchor: View, items: List<Pair<Int, () -> Unit>>, then: () -> Unit) {
+        val popup = androidx.appcompat.widget.PopupMenu(this, anchor)
+        items.forEachIndexed { i, (label, _) -> popup.menu.add(0, i, i, label) }
+        popup.setOnMenuItemClickListener {
+            items[it.itemId].second()
+            then()
+            true
+        }
+        popup.show()
     }
 
     // --- Screens that are dialogs ---
@@ -5073,7 +5384,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun dpf(value: Float) = value * resources.displayMetrics.density
 
     private fun showKeyboard(view: View) {
-        view.post { getSystemService(InputMethodManager::class.java).showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
+        val show = Runnable { getSystemService(InputMethodManager::class.java).showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
+        if (view.hasWindowFocus()) {
+            view.post(show)
+            return
+        }
+        // Android ignores this while the menu that asked for it still has the focus, until it's gone.
+        view.viewTreeObserver.addOnWindowFocusChangeListener(object : ViewTreeObserver.OnWindowFocusChangeListener {
+            override fun onWindowFocusChanged(hasFocus: Boolean) {
+                if (!hasFocus)
+                    return
+                view.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+                if (view.hasFocus())
+                    view.post(show)
+            }
+        })
     }
 
     private fun hideKeyboard(view: View) {
@@ -5117,7 +5442,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             hubDownloadsAnnounced.add(id)
             // The Hub doesn't say which page started the download: take it for the one on screen.
             activeTab?.let { hubDownloadTabs[id] = it }
-            Snackbar.make(binding.content, getString(R.string.downloading_file_hub, File(destination).name), Snackbar.LENGTH_SHORT).show()
+            makeSnackbar(getString(R.string.downloading_file_hub, File(destination).name), Snackbar.LENGTH_SHORT).show()
         }
         when (status) {
             2 -> {
@@ -5128,11 +5453,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) {
                     try {
                         val entry = downloads.importFile(file, url, isPrivate)
-                        Snackbar.make(binding.content, getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
+                        makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
                             .setAction(getString(R.string.action_open)) { openDownload(entry) }
                             .show()
                     } catch (e: Exception) {
-                        Snackbar.make(binding.content, getString(R.string.save_failed, file.name, e.message), Snackbar.LENGTH_LONG).show()
+                        makeSnackbar(getString(R.string.save_failed, file.name, e.message), Snackbar.LENGTH_LONG).show()
                     }
                 }
             }
@@ -5140,7 +5465,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             // Its file is incomplete until it resumes: even its size is the final one from the start, as the parts
             // of a large download are written where they belong in it as they arrive.
             1 -> if (error != null && hubDownloadsPausedByError.add(id)) {
-                Snackbar.make(binding.content, getString(R.string.download_paused, File(destination).name, error), PAUSED_DOWNLOAD_MESSAGE_MS)
+                makeSnackbar(getString(R.string.download_paused, File(destination).name, error), PAUSED_DOWNLOAD_MESSAGE_MS)
                     .setAction(getString(R.string.resume)) { nativeResumeDownload(id) }
                     .apply { view.findViewById<TextView>(com.google.android.material.R.id.snackbar_text).maxLines = 4 }
                     .show()
@@ -5149,7 +5474,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 hubDownloadsAnnounced.remove(id)
                 hubDownloadTabs.remove(id)
                 if (status == 4)
-                    Snackbar.make(binding.content, getString(R.string.download_failed_hub, File(destination).name), Snackbar.LENGTH_LONG).show()
+                    makeSnackbar(getString(R.string.download_failed_hub, File(destination).name), Snackbar.LENGTH_LONG).show()
             }
         }
     }
@@ -5384,7 +5709,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 .show()
         }
         when (targets.size) {
-            0 -> Snackbar.make(binding.content, getString(R.string.translate_unsupported), Snackbar.LENGTH_LONG).show()
+            0 -> makeSnackbar(getString(R.string.translate_unsupported), Snackbar.LENGTH_LONG).show()
             1 -> translate(targets[0])
             else -> menuDialog()
                 .setTitle(R.string.translate_page)
@@ -5430,7 +5755,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         if (ExternalApps.intentFor(this, url) != null)
-            Snackbar.make(binding.content, getString(R.string.no_app_for_link), Snackbar.LENGTH_LONG).show()
+            makeSnackbar(getString(R.string.no_app_for_link), Snackbar.LENGTH_LONG).show()
     }
 
     private fun onConfirmExternalUrl(viewId: Long, answerId: Long, url: String, initiator: String, applicationName: String, isPrivate: Boolean) {
@@ -5566,12 +5891,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** The user turned the app away from a device. Android may not ask them again, so the app doesn't this session. */
         private val captureDeniedThisSession = BooleanArray(CAPTURE_DEVICES.count())
         private val reportedCaptureAuthorizations = IntArray(CAPTURE_DEVICES.count()) { -1 }
-        /** On an intent of a shortcut that the user put on the home screen. */
         /** How long the buttons that allow something ignore taps after the dialog shows (holdAllowingButtons()). */
         private const val DIALOG_BUTTON_DELAY_MS = 500L
+        /** How long after the app is back on screen it can still hear of what happened before (isTabOnScreen()). */
+        private const val LATE_NEWS_MS = 5_000L
         private const val MAX_ENGINE_LOG_BYTES = 8L * 1024 * 1024
         /** What shortcuts carried before [EXTRA_SHORTCUT_TOKEN], which any app could send. */
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"
+        /** On an intent of a shortcut that the user put on the home screen. */
         private const val EXTRA_SHORTCUT_TOKEN = "org.serenityos.ladybird.SHORTCUT_TOKEN"
         /** A web address in shared text, which ends at the first space. */
         private val SHARED_LINK = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
@@ -5641,6 +5968,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** The tab whose page waits for the files that the user picks. */
         private var pendingFilePickerTab: Tab? = null
 
+        // Icons make up most of a file of bookmarks: thousands of them come to a few megabytes.
+        private const val MAX_BOOKMARK_FILE_SIZE = 64 * 1024 * 1024
+
         /** The colors that the color picker offers, as Material's palette has them, then grays. */
         private val COLOR_SWATCHES = intArrayOf(
             0xfff44336.toInt(), 0xffe91e63.toInt(), 0xff9c27b0.toInt(), 0xff673ab7.toInt(),
@@ -5663,6 +5993,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         /** Public DNS resolvers that answer over TLS, by the addresses their certificates name. */
         private val DNS_PRESETS = listOf(
+            // This one also blocks ads, trackers and malicious sites. Its certificate is for its name, not its address.
+            "HaGeZi Root" to EngineSettings.DnsServer("root.hagezi.org", 853, overTls = true, dnssec = false),
             "Cloudflare" to EngineSettings.DnsServer("1.1.1.1", 853, overTls = true, dnssec = false),
             "Quad9" to EngineSettings.DnsServer("9.9.9.9", 853, overTls = true, dnssec = false),
             "Google" to EngineSettings.DnsServer("8.8.8.8", 853, overTls = true, dnssec = false),

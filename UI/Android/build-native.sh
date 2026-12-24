@@ -37,6 +37,11 @@ if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
         -DCMAKE_CXX_FLAGS=-std=c++23 ${LADYBIRD_CMAKE_ARGS:-}
 fi
 
+# A directory configured before Android had the JIT for JavaScript keeps it off, as CMake remembers an option's default.
+if grep -q '^ENABLE_JS_JIT:BOOL=OFF' "$BUILD_DIR/CMakeCache.txt"; then
+    cmake -S . -B "$BUILD_DIR" -DENABLE_JS_JIT=ON
+fi
+
 HELPERS=$(sed -n '/^set(ladybird_helper_processes/,/^)/p' Meta/CMake/ladybird_helper_processes.cmake | grep -v '[()]' | tr -d ' ')
 ninja -C "$BUILD_DIR" ladybird ladybird_launcher $HELPERS
 

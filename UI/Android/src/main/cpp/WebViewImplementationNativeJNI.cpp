@@ -290,6 +290,13 @@ LADYBIRD_JNI(jfloat, nativeZoom, JNIEnv*, jobject, jlong instance, jint directio
     return static_cast<jfloat>(view.state().zoom_level);
 }
 
+// The address of the page on screen, which the address bar can be ahead of while the page the user opened is on its way.
+LADYBIRD_JNI(jstring, nativeDocumentUrl, JNIEnv*, jobject, jlong instance)
+{
+    JavaEnvironment jenv(global_vm);
+    return jenv.jstring_from_ak_string(view_from(instance).state().url.to_string());
+}
+
 // The zoom level the Hub last told the view of: the site's own, the default one, or what the user chose.
 LADYBIRD_JNI(jfloat, nativeZoomLevel, JNIEnv*, jobject, jlong instance)
 {
@@ -302,22 +309,19 @@ LADYBIRD_JNI(void, nativePinch, JNIEnv*, jobject, jlong instance, jfloat focus_x
     view_from(instance).pinch(focus_x, focus_y, scale_delta, continues_gesture);
 }
 
-// A step of a touch scroll gesture: the finger moving, the finger lifting, or the momentum of a flick. Phases are mirrored
-// in WebViewImplementation.kt.
-LADYBIRD_JNI(void, nativeScrollGesture, JNIEnv*, jobject, jlong instance, jint phase, jfloat x, jfloat y, jfloat raw_x, jfloat raw_y, jfloat delta_x, jfloat delta_y)
+// A step of a touch scroll gesture: the finger moving, or the finger lifting, with the distance and the duration of its
+// fling if it was a flick. Phases are mirrored in WebViewImplementation.kt.
+LADYBIRD_JNI(void, nativeScrollGesture, JNIEnv*, jobject, jlong instance, jint phase, jfloat x, jfloat y, jfloat raw_x, jfloat raw_y, jfloat delta_x, jfloat delta_y, jint fling_duration)
 {
-    auto gesture_phase = Web::ScrollGesturePhase::Ongoing;
-    if (phase == 1)
-        gesture_phase = Web::ScrollGesturePhase::Ended;
-    else if (phase == 2)
-        gesture_phase = Web::ScrollGesturePhase::Momentum;
-    view_from(instance).scroll_gesture(gesture_phase, x, y, raw_x, raw_y, delta_x, delta_y);
+    auto gesture_phase = phase == 1 ? Web::ScrollGesturePhase::Ended : Web::ScrollGesturePhase::Ongoing;
+    view_from(instance).scroll_gesture(gesture_phase, x, y, raw_x, raw_y, delta_x, delta_y, fling_duration);
 }
 
-// The finger on the page: down, moving, lifted, or taken from the page. Types are mirrored in WebViewImplementation.kt.
+// The finger on the page: down, moving, lifted, taken from the page, or scrolling it. Types are mirrored in
+// WebViewImplementation.kt.
 LADYBIRD_JNI(jlong, nativeTouchEvent, JNIEnv*, jobject, jlong instance, jint event_type, jfloat x, jfloat y, jfloat raw_x, jfloat raw_y)
 {
-    static constexpr Web::MouseEvent::Type types[] { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseUp, Web::MouseEvent::Type::MouseCancel };
+    static constexpr Web::MouseEvent::Type types[] { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseUp, Web::MouseEvent::Type::MouseCancel, Web::MouseEvent::Type::MouseLeave };
     if (event_type < 0 || event_type >= static_cast<jint>(array_size(types)))
         return 0;
     return static_cast<jlong>(view_from(instance).touch_event(types[event_type], x, y, raw_x, raw_y));

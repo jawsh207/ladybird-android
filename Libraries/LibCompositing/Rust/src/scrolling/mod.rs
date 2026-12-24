@@ -10,6 +10,7 @@ pub mod display_list;
 pub mod elastic_overscroll;
 pub mod overlay_fade;
 pub mod scroll_fling;
+pub mod scroll_fling_android;
 pub mod scroll_snap_selection;
 pub mod scroll_state_snapshot;
 pub mod smooth_scroll_animation;

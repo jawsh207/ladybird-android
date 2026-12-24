@@ -17,7 +17,14 @@
         android:layout_height="match_parent"
         android:orientation="vertical">
 
-        <!-- Extends under the status bar (padding set at runtime) so a site's theme color fills both. -->
+        <!-- The status bar's background while the toolbar is at the bottom (height set at runtime). -->
+        <View
+            android:id="@+id/status_bar_background"
+            android:layout_width="match_parent"
+            android:layout_height="0dp" />
+
+        <!-- Extends under the status bar (padding set at runtime) so a site's theme color fills both. At the bottom, it
+             comes after the page instead (placeToolbar()), and extends under the navigation bar. -->
         <FrameLayout
             android:id="@+id/toolbar_container"
             android:layout_width="match_parent"
@@ -95,12 +102,21 @@
                         android:visibility="gone" />
                 </LinearLayout>
 
+                <!-- What these do is up to the user (ToolbarButton.kt). -->
                 <ImageButton
-                    android:id="@+id/new_tab_button"
+                    android:id="@+id/first_button"
                     style="@style/ToolbarIconButton"
                     android:layout_width="44dp"
                     android:contentDescription="@string/new_tab"
                     android:src="@drawable/ic_add" />
+
+                <ImageButton
+                    android:id="@+id/second_button"
+                    style="@style/ToolbarIconButton"
+                    android:layout_width="44dp"
+                    android:contentDescription="@string/new_tab"
+                    android:src="@drawable/ic_add"
+                    android:visibility="gone" />
 
                 <FrameLayout
                     android:id="@+id/tab_switcher_button"
@@ -120,6 +136,18 @@
                         android:text="1"
                         android:textColor="@color/icon_tint"
                         android:textSize="11sp" />
+
+                    <ImageView
+                        android:id="@+id/christmas_hat"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:layout_gravity="top|end"
+                        android:layout_marginTop="1dp"
+                        android:layout_marginEnd="4dp"
+                        android:importantForAccessibility="no"
+                        android:rotation="22"
+                        android:src="@drawable/christmas_hat"
+                        android:visibility="gone" />
                 </FrameLayout>
 
                 <ImageButton
@@ -235,7 +263,7 @@
                 android:id="@+id/web_container"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:background="@android:color/white" />
+                android:background="@color/page_bg" />
 
             <include
                 android:id="@+id/ntp"

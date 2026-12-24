@@ -555,7 +555,9 @@ void RemoteViewAndroid::did_finish_handling_touch_event(u64 input_id, Web::Event
     call_java(s_methods.on_touch_event_handled, static_cast<jlong>(input_id), static_cast<jint>(to_underlying(result)));
 }
 
-void RemoteViewAndroid::scroll_gesture(Web::ScrollGesturePhase phase, float x, float y, float screen_x, float screen_y, double delta_x, double delta_y)
+// The end of a flick brings the distance and the duration of its fling, which the Compositor scrolls by. The duration goes
+// as the click count, which wheel events don't have. See ScrollFlingController::fling_of_flick().
+void RemoteViewAndroid::scroll_gesture(Web::ScrollGesturePhase phase, float x, float y, float screen_x, float screen_y, double delta_x, double delta_y, int fling_duration_in_milliseconds)
 {
     Web::MouseEvent event {
         .type = Web::MouseEvent::Type::MouseWheel,
@@ -567,6 +569,7 @@ void RemoteViewAndroid::scroll_gesture(Web::ScrollGesturePhase phase, float x, f
         .wheel_tick_120ths_y = Web::wheel_tick_120ths_from_pixel_delta(delta_y, Web::WheelDeltaPrecision::Precise),
         .wheel_delta_precision = Web::WheelDeltaPrecision::Precise,
         .scroll_gesture_phase = phase,
+        .click_count = fling_duration_in_milliseconds,
     };
     HubConnection::the().async_view_enqueue_mouse_event(m_view_id, m_next_input_id++, event);
 }
@@ -834,8 +837,10 @@ void RemoteViewAndroid::did_start_loading()
     // of the same type focused in the new document would look like no change and bring up no keyboard.
     m_input_method_enabled = false;
     m_input_method_type = {};
+    // NB: The displayed URL is the one the user opened, while m_state.url stays that of the page on screen until the new
+    //     one takes its place.
     JavaEnvironment env(global_vm);
-    auto url = env.jstring_from_ak_string(m_state.url.to_string());
+    auto url = env.jstring_from_ak_string(m_state.displayed_url.to_string());
     env.get()->CallVoidMethod(m_java_instance, s_methods.on_load_start, url, false);
     env.get()->DeleteLocalRef(url);
 }

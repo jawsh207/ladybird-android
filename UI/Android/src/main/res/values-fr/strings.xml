@@ -24,7 +24,6 @@
     <string name="share">Partager…</string>
     <string name="share_selection">Partager</string>
     <string name="web_search">Recherche web</string>
-    <string name="copy_link">Copier le lien</string>
     <string name="add_to_home_screen">Ajouter à l\'écran d\'accueil</string>
     <string name="open_in_browser">Ouvrir dans Vedalia</string>
     <string name="install_app">Installer l\'application</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">Ouvrir les liens des autres applications en navigation privée</string>
     <string name="close_tabs_on_exit">Fermer les onglets en quittant</string>
     <string name="close_tabs_on_exit_summary">Démarrer sans les onglets de la dernière fois</string>
+    <string name="settings_appearance">Apparence</string>
+    <string name="address_bar">Barre d\'adresse</string>
+    <string name="address_bar_top">En haut</string>
+    <string name="address_bar_bottom">En bas</string>
+    <string name="address_bar_first_button">Barre d\'adresse : premier bouton</string>
+    <string name="address_bar_second_button">Barre d\'adresse : deuxième bouton</string>
+    <string name="address_bar_no_button">Aucun</string>
     <string name="settings_privacy">Confidentialité et sécurité</string>
     <string name="filter_lists">Listes de filtres</string>
     <string name="filter_lists_summary">%1$s activées · mises à jour chaque jour</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">Effacer les données de navigation</string>
     <string name="clear_browsing_data_summary">Historique, cookies et données des sites, fichiers en cache</string>
     <string name="settings_advanced">Avancé</string>
-    <string name="show_advanced">Afficher les paramètres avancés</string>
-    <string name="show_advanced_summary">Bac à sable, réseau domestique, certificats, nouveau code, onglets, téléchargements</string>
     <string name="sandbox_summary_on">Tient les pages à l\'écart de vos données sur ce téléphone</string>
     <string name="sandbox_summary_off">Désactivé : une page qui pirate le moteur peut lire vos données</string>
     <string name="sandbox">Bac à sable</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">Connexions par téléchargement</string>
     <string name="connections_per_download_summary">%1$s. Si les gros téléchargements bloquent et se mettent en pause, comme avec certains VPN, essayez 1. S\'applique aux nouveaux téléchargements.</string>
     <string name="developer_tools">Outils de développement</string>
+    <string name="show_developer_tools">Afficher les outils de développement</string>
+    <string name="show_developer_tools_summary">Processus des onglets, rendu, WebGL, fréquence d\'images</string>
     <string name="same_subdomain">Même sous-domaine</string>
     <string name="same_site">Même site</string>
     <string name="tab_processes">Laisser les onglets partager un processus</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">Qui le fait, et les licences</string>
     <string name="version">Version</string>
     <string name="version_alpha">%1$s (alpha)</string>
-    <string name="developer_tools_on">Les outils de développement sont activés</string>
-    <string name="developer_tools_taps">Encore %1$s appuis pour les outils de développement</string>
     <string name="theme_dark">Sombre</string>
     <string name="theme_light">Clair</string>
     <string name="theme_system">Valeur par défaut du système</string>
@@ -303,6 +307,13 @@
     <string name="move_down">Déplacer vers le bas</string>
     <string name="bookmark_address_invalid">Saisissez une adresse web, par exemple example.com</string>
     <string name="bookmark_address_taken">Un autre favori a cette adresse</string>
+    <string name="import_bookmarks">Importer depuis un fichier</string>
+    <string name="export_bookmarks">Exporter vers un fichier</string>
+    <string name="bookmarks_added">Favoris ajoutés : %1$s</string>
+    <string name="no_bookmarks_in_file">Ce fichier ne contient aucun favori</string>
+    <string name="no_new_bookmarks_in_file">Vous avez déjà tous les favoris de ce fichier</string>
+    <string name="bookmarks_exported">Favoris exportés</string>
+    <string name="bookmarks_export_failed">Impossible d\'exporter les favoris</string>
     <string name="extensions">Extensions</string>
     <string name="extensions_empty">Aucune extension. Sur addons.mozilla.org, ouvrez une extension, affichez toutes ses versions et téléchargez le fichier, puis appuyez ici sur « Installer ».</string>
     <string name="manage_extensions">Gérer les extensions</string>

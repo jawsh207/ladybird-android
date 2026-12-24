@@ -7,6 +7,63 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.3 (2026-12-24)
+
+### Added
+- Bookmarks can be imported from and exported to an HTML file, as other browsers do: ⋮ at the top of the bookmarks. The
+  app has no folders, so it adds the bookmarks of all folders to one list, and skips those you already have.
+- The address bar can be at the bottom of the screen: Settings › Appearance › Address bar. It stays at the top in installed
+  sites and in pages that another app opens in its own window.
+- You choose the buttons between the address and the tab counter, up to two: Settings › Appearance. One opens a new tab
+  unless you change it. Others go back or forward, reload, share, find in the page or open your bookmarks, for example.
+- HaGeZi's Root server among the DNS servers, which also blocks ads, trackers and malicious sites: Settings › DNS server.
+- The tab counter wears a red hat from 1 December to 6 January.
+
+### Changed
+- The menu, the tab switcher and screens such as the history and the settings open and close with a short animation. New
+  tabs fade in, and a tab that you switch to slides in. Turning animations off on your phone turns off these too.
+- Flicks scroll as in Firefox: when you flick again while the page still moves fast, it goes faster, so that long pages take
+  fewer flicks. How far a flick goes no longer depends on the phone's brand, so on Samsung phones a gentle one stops sooner.
+- The menu is shorter, and fits most screens without scrolling. Find in page is now an icon in its top row, and Reader
+  view, Add to home screen and Print are under "More options".
+  - "Extensions" moved to Settings › General, and "Recently closed tabs" to the top of the history. The latter is also
+    still in the tab switcher's menu.
+  - "Copy link" is gone, as Android's share sheet has it: tap Share, then the copy button.
+- The tab switcher's menu has icons, as the main menu does, and the history. A page that you open from there gets a new tab.
+- Settings have an "Appearance" section, with the theme and the page zoom, which were under "General", and the address bar.
+- Settings show the advanced ones at once, and always have a "Developer tools" section, which is folded away until you
+  open it. Tapping the version five times is no longer needed.
+
+### Fixed
+- The app starts on Android 11 and 12. It never did, as it made a system call that these versions end an app for: it
+  closed at once, or opened and closed over and over.
+- The app no longer stays on its start screen for up to a minute on phones with Android 12 or later whose translation
+  service doesn't answer.
+- The faster JavaScript engine, which the app uses once you turn off "Block new code in pages", was missing from the
+  phone version of every release so far, although an earlier release announced it. It's in this one.
+- Scrolling is smoother. Up to a quarter of the frames came late or were dropped, as two of them often reached the display
+  at once, or a finger's movement came just after the frame that should have shown it.
+- Pages glide evenly after a flick. The app sent each step of the movement to the process that draws the page, and some
+  came too late for their frame. That process now moves the page itself.
+- YouTube's Shorts go to the next video when you swipe up, and back when you swipe down. Pages now hear a finger that
+  scrolls until it lifts, and those that turn off pulling down to refresh aren't refreshed by it (#20).
+- Selected text in the app's own text fields, such as those of a bookmark, is blue as on pages, rather than a dark gray
+  that was hard to see (#19).
+- The address bar shows the address you open while its page still loads, instead of that of the page before it. A
+  bookmark that you add meanwhile is for the new page too.
+- A page that Android stopped to free memory, while you were in another app or tab, loads again when you come back to it.
+  The app said that the page had crashed, or closed the tab.
+- "Find in page" in the menu opens the keyboard too.
+- "Not secure" in the address bar can be read on every color that a page gives the bar.
+- The suggestions of the address bar no longer stay on top of a page that another app opens while you're typing.
+- Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
+  driver crashed (#21, by @jawsh207).
+
+### Security
+- Letting a site download several files, or stopping its dialogs, no longer counts for the next site in the same tab.
+- While the page you opened is on its way, dialogs and downloads of the page before it name that page's site, not the new
+  one, and its downloads no longer tell their server where you're going.
+
 ## 0.4.2 (2026-12-23)
 
 This release brings the changes of the prereleases 0.4.1.3 to 0.4.1.10.

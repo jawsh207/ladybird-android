@@ -24,7 +24,6 @@
     <string name="share">शेयर करें…</string>
     <string name="share_selection">शेयर करें</string>
     <string name="web_search">वेब पर खोजें</string>
-    <string name="copy_link">लिंक कॉपी करें</string>
     <string name="add_to_home_screen">होम स्क्रीन पर जोड़ें</string>
     <string name="open_in_browser">Vedalia में खोलें</string>
     <string name="install_app">ऐप इंस्टॉल करें</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">दूसरे ऐप के लिंक गुप्त मोड में खोलें</string>
     <string name="close_tabs_on_exit">बाहर निकलने पर टैब बंद करें</string>
     <string name="close_tabs_on_exit_summary">पिछली बार के टैब के बिना शुरू करें</string>
+    <string name="settings_appearance">दिखावट</string>
+    <string name="address_bar">पता बार</string>
+    <string name="address_bar_top">ऊपर</string>
+    <string name="address_bar_bottom">नीचे</string>
+    <string name="address_bar_first_button">पता बार: पहला बटन</string>
+    <string name="address_bar_second_button">पता बार: दूसरा बटन</string>
+    <string name="address_bar_no_button">कोई नहीं</string>
     <string name="settings_privacy">निजता और सुरक्षा</string>
     <string name="filter_lists">फ़िल्टर सूचियां</string>
     <string name="filter_lists_summary">%1$s चालू · हर दिन अपडेट</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">ब्राउज़िंग डेटा मिटाएं</string>
     <string name="clear_browsing_data_summary">इतिहास, कुकी और साइट डेटा, कैश की गई फ़ाइलें</string>
     <string name="settings_advanced">उन्नत</string>
-    <string name="show_advanced">उन्नत सेटिंग दिखाएं</string>
-    <string name="show_advanced_summary">सैंडबॉक्स, घरेलू नेटवर्क, सर्टिफ़िकेट, नया कोड, टैब, डाउनलोड</string>
     <string name="sandbox_summary_on">पेजों को इस फ़ोन पर आपके डेटा से दूर रखता है</string>
     <string name="sandbox_summary_off">बंद: इंजन को हैक करने वाला पेज आपका डेटा पढ़ सकता है</string>
     <string name="sandbox">सैंडबॉक्स</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">हर डाउनलोड के कनेक्शन</string>
     <string name="connections_per_download_summary">%1$s। अगर बड़े डाउनलोड अटककर रुक जाते हैं, जैसे कुछ VPN के साथ, तो 1 आज़माएं। नए डाउनलोड पर लागू होता है।</string>
     <string name="developer_tools">डेवलपर टूल</string>
+    <string name="show_developer_tools">डेवलपर टूल दिखाएं</string>
+    <string name="show_developer_tools_summary">टैब प्रोसेस, रेंडरिंग, WebGL, फ़्रेम रेट</string>
     <string name="same_subdomain">एक ही सबडोमेन</string>
     <string name="same_site">एक ही साइट</string>
     <string name="tab_processes">टैब को एक प्रोसेस शेयर करने दें</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">इसे कौन बनाता है, और लाइसेंस</string>
     <string name="version">वर्शन</string>
     <string name="version_alpha">%1$s (अल्फ़ा)</string>
-    <string name="developer_tools_on">डेवलपर टूल चालू हैं</string>
-    <string name="developer_tools_taps">डेवलपर टूल के लिए %1$s बार और टैप करें</string>
     <string name="theme_dark">गहरी</string>
     <string name="theme_light">हल्की</string>
     <string name="theme_system">सिस्टम डिफ़ॉल्ट</string>
@@ -303,6 +307,13 @@
     <string name="move_down">नीचे ले जाएं</string>
     <string name="bookmark_address_invalid">वेब पता लिखें, जैसे example.com</string>
     <string name="bookmark_address_taken">यह पता किसी दूसरे बुकमार्क में है</string>
+    <string name="import_bookmarks">फ़ाइल से इंपोर्ट करें</string>
+    <string name="export_bookmarks">फ़ाइल में एक्सपोर्ट करें</string>
+    <string name="bookmarks_added">जोड़े गए बुकमार्क: %1$s</string>
+    <string name="no_bookmarks_in_file">इस फ़ाइल में कोई बुकमार्क नहीं है</string>
+    <string name="no_new_bookmarks_in_file">इस फ़ाइल के सभी बुकमार्क आपके पास पहले से हैं</string>
+    <string name="bookmarks_exported">बुकमार्क एक्सपोर्ट किए गए</string>
+    <string name="bookmarks_export_failed">बुकमार्क एक्सपोर्ट नहीं किए जा सके</string>
     <string name="extensions">एक्सटेंशन</string>
     <string name="extensions_empty">कोई एक्सटेंशन नहीं। addons.mozilla.org पर कोई एक्सटेंशन खोलें, उसके सभी वर्शन देखें और फ़ाइल डाउनलोड करें, फिर यहां \"इंस्टॉल करें\" पर टैप करें।</string>
     <string name="manage_extensions">एक्सटेंशन प्रबंधित करें</string>

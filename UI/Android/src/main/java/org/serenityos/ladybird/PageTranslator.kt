@@ -26,7 +26,10 @@ import android.view.translation.TranslationSpec
 import android.view.translation.Translator
 import androidx.annotation.RequiresApi
 import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import java.util.function.Consumer
+import kotlin.concurrent.thread
 
 /**
  * Translates pages with the translator Android has on the device (Android 12 and later), which translates without
@@ -235,15 +238,22 @@ class PageTranslator(private val context: Context, private val replies: Replies)
         private const val MINIMUM_SAMPLE_LENGTH = 25
         private const val MAXIMUM_SAMPLE_LENGTH = 2000
         private const val MINIMUM_CONFIDENCE = 0.7f
+        private const val AVAILABILITY_TIMEOUT_MS = 2000L
         private val STATE_PREFERENCE = listOf(
             TranslationCapability.STATE_ON_DEVICE, TranslationCapability.STATE_DOWNLOADING, TranslationCapability.STATE_AVAILABLE_TO_DOWNLOAD)
 
-        /** Whether Android has a translator on the device that translates text. Call off the main thread. */
+        /**
+         * Whether Android has a translator on the device that translates text. Android waits a minute for its translation
+         * service, and some systems name one that never answers, while the app can't show anything before it knows. So
+         * this only waits a moment, and takes no answer for no translator.
+         */
         fun isAvailable(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
                 return false
             val manager = context.getSystemService(TranslationManager::class.java) ?: return false
-            val capabilities = runCatching { manager.getOnDeviceTranslationCapabilities(TranslationSpec.DATA_FORMAT_TEXT, TranslationSpec.DATA_FORMAT_TEXT) }.getOrNull()
+            val answer = FutureTask { manager.getOnDeviceTranslationCapabilities(TranslationSpec.DATA_FORMAT_TEXT, TranslationSpec.DATA_FORMAT_TEXT) }
+            thread(name = "TranslatorCheck", isDaemon = true) { answer.run() }
+            val capabilities = runCatching { answer.get(AVAILABILITY_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
             Log.w(TAG, "Translation capabilities: ${capabilities?.size} ${capabilities?.take(5)?.joinToString { "${it.sourceSpec.locale}->${it.targetSpec.locale}:${it.state}" }}")
             return !capabilities.isNullOrEmpty()
         }

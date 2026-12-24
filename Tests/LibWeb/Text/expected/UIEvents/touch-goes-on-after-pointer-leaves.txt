@@ -1,0 +1,8 @@
+mousedown: pointerdown, touchstart
+mousemove: pointermove, touchmove
+mouseleave: pointercancel, lostpointercapture
+mousemove: touchmove
+mouseup: touchend
+The next touch is a tap
+mousedown: pointerdown, touchstart
+mouseup: pointerup, lostpointercapture, touchend, mousedown, mouseup, click

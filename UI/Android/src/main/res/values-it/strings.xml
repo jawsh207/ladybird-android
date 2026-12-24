@@ -24,7 +24,6 @@
     <string name="share">Condividi…</string>
     <string name="share_selection">Condividi</string>
     <string name="web_search">Ricerca web</string>
-    <string name="copy_link">Copia link</string>
     <string name="add_to_home_screen">Aggiungi alla schermata Home</string>
     <string name="open_in_browser">Apri in Vedalia</string>
     <string name="install_app">Installa app</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">Apri in incognito i link da altre app</string>
     <string name="close_tabs_on_exit">Chiudi le schede all\'uscita</string>
     <string name="close_tabs_on_exit_summary">Inizia senza le schede dell\'ultima volta</string>
+    <string name="settings_appearance">Aspetto</string>
+    <string name="address_bar">Barra degli indirizzi</string>
+    <string name="address_bar_top">In alto</string>
+    <string name="address_bar_bottom">In basso</string>
+    <string name="address_bar_first_button">Barra degli indirizzi: primo pulsante</string>
+    <string name="address_bar_second_button">Barra degli indirizzi: secondo pulsante</string>
+    <string name="address_bar_no_button">Nessuno</string>
     <string name="settings_privacy">Privacy e sicurezza</string>
     <string name="filter_lists">Elenchi di filtri</string>
     <string name="filter_lists_summary">%1$s attivi · aggiornati ogni giorno</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">Cancella dati di navigazione</string>
     <string name="clear_browsing_data_summary">Cronologia, cookie e dati dei siti, file nella cache</string>
     <string name="settings_advanced">Avanzate</string>
-    <string name="show_advanced">Mostra impostazioni avanzate</string>
-    <string name="show_advanced_summary">Sandbox, rete domestica, certificati, nuovo codice, schede, download</string>
     <string name="sandbox_summary_on">Tiene le pagine lontane dai tuoi dati su questo telefono</string>
     <string name="sandbox_summary_off">Disattivata: una pagina che viola il motore può leggere i tuoi dati</string>
     <string name="sandbox">Sandbox</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">Connessioni per download</string>
     <string name="connections_per_download_summary">%1$s. Se i download grandi si bloccano e vanno in pausa, come con alcune VPN, prova 1. Vale per i nuovi download.</string>
     <string name="developer_tools">Strumenti per sviluppatori</string>
+    <string name="show_developer_tools">Mostra strumenti per sviluppatori</string>
+    <string name="show_developer_tools_summary">Processi delle schede, rendering, WebGL, frequenza fotogrammi</string>
     <string name="same_subdomain">Stesso sottodominio</string>
     <string name="same_site">Stesso sito</string>
     <string name="tab_processes">Consenti alle schede di condividere un processo</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">Chi lo realizza e licenze</string>
     <string name="version">Versione</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">Gli strumenti per sviluppatori sono attivi</string>
-    <string name="developer_tools_taps">Ancora %1$s tocchi per gli strumenti per sviluppatori</string>
     <string name="theme_dark">Scuro</string>
     <string name="theme_light">Chiaro</string>
     <string name="theme_system">Predefinito di sistema</string>
@@ -303,6 +307,13 @@
     <string name="move_down">Sposta giù</string>
     <string name="bookmark_address_invalid">Inserisci un indirizzo web, ad esempio example.com</string>
     <string name="bookmark_address_taken">Un altro preferito ha questo indirizzo</string>
+    <string name="import_bookmarks">Importa da un file</string>
+    <string name="export_bookmarks">Esporta in un file</string>
+    <string name="bookmarks_added">Preferiti aggiunti: %1$s</string>
+    <string name="no_bookmarks_in_file">Questo file non contiene preferiti</string>
+    <string name="no_new_bookmarks_in_file">Hai già tutti i preferiti di questo file</string>
+    <string name="bookmarks_exported">Preferiti esportati</string>
+    <string name="bookmarks_export_failed">Impossibile esportare i preferiti</string>
     <string name="extensions">Estensioni</string>
     <string name="extensions_empty">Nessuna estensione. Su addons.mozilla.org apri un\'estensione, mostra tutte le versioni e scarica il file, poi tocca «Installa» qui.</string>
     <string name="manage_extensions">Gestisci estensioni</string>

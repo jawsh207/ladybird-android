@@ -82,6 +82,8 @@ class WebViewImplementation(private val view: WebView) {
 
     /** The page's zoom level, which follows the site's own, the default one in the settings and the menu's buttons. */
     fun zoomLevel(): Float = nativeZoomLevel(nativeInstance)
+    /** The address of the page on screen, or nothing before the first. */
+    val documentUrl: String get() = nativeDocumentUrl(nativeInstance)
     fun pinch(focusX: Float, focusY: Float, scaleDelta: Float, continuesGesture: Boolean) =
         nativePinch(nativeInstance, focusX, focusY, scaleDelta, continuesGesture)
     fun findInPage(query: String) = nativeFindInPage(nativeInstance, query)
@@ -110,9 +112,12 @@ class WebViewImplementation(private val view: WebView) {
     fun drawIntoBitmap(bitmap: Bitmap) = nativeDrawIntoBitmap(nativeInstance, bitmap)
     fun setSurface(surface: android.view.Surface?) = nativeSetSurface(nativeInstance, surface)
     fun setPresentationPaused(paused: Boolean) = nativeSetPresentationPaused(nativeInstance, paused)
-    /** A step of a touch scroll gesture, in CSS pixels, with one of the SCROLL_* phases. */
-    fun scrollGesture(phase: Int, x: Float, y: Float, rawX: Float, rawY: Float, deltaX: Float, deltaY: Float) =
-        nativeScrollGesture(nativeInstance, phase, x, y, rawX, rawY, deltaX, deltaY)
+    /**
+     * A step of a touch scroll gesture, in CSS pixels, with one of the SCROLL_* phases. The end of a flick has the distance
+     * that the page still scrolls, and takes [flingDuration] milliseconds for.
+     */
+    fun scrollGesture(phase: Int, x: Float, y: Float, rawX: Float, rawY: Float, deltaX: Float, deltaY: Float, flingDuration: Int = 0) =
+        nativeScrollGesture(nativeInstance, phase, x, y, rawX, rawY, deltaX, deltaY, flingDuration)
         fun setViewportGeometry(w: Int, h: Int) = nativeSetViewportGeometry(nativeInstance, w, h)
     fun setDevicePixelRatio(ratio: Float) = nativeSetDevicePixelRatio(nativeInstance, ratio)
     fun setScreenSize(w: Int, h: Int) = nativeSetScreenSize(nativeInstance, w, h)
@@ -374,7 +379,8 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeTraverseHistory(instance: Long, delta: Int)
     private external fun nativeZoom(instance: Long, direction: Int): Float
     private external fun nativeZoomLevel(instance: Long): Float
-    private external fun nativeScrollGesture(instance: Long, phase: Int, x: Float, y: Float, rawX: Float, rawY: Float, deltaX: Float, deltaY: Float)
+    private external fun nativeDocumentUrl(instance: Long): String
+    private external fun nativeScrollGesture(instance: Long, phase: Int, x: Float, y: Float, rawX: Float, rawY: Float, deltaX: Float, deltaY: Float, flingDuration: Int)
     private external fun nativeMouseEvent(instance: Long, type: Int, x: Float, y: Float, rawX: Float, rawY: Float, button: Int, wheelX: Int, wheelY: Int)
     private external fun nativeTouchEvent(instance: Long, type: Int, x: Float, y: Float, rawX: Float, rawY: Float): Long
     private external fun nativeKeyEvent(instance: Long, down: Boolean, key: Int, modifiers: Int, codePoint: Int)
@@ -426,6 +432,8 @@ class WebViewImplementation(private val view: WebView) {
         const val TOUCH_UP = 2
         /** The finger is taken from the page, which hears its touch cancelled. */
         const val TOUCH_CANCEL = 3
+        /** The finger scrolls the page, which hears its pointer cancelled, but its touch until the finger lifts. */
+        const val TOUCH_SCROLL = 4
 
         // The page's answers to touches: Web::EventResult, mirrored in RemoteViewAndroid.cpp.
         /** The page had the event coalesced into a later one, or had no document for it: the later one answers. */
@@ -435,7 +443,6 @@ class WebViewImplementation(private val view: WebView) {
         // Scroll gesture phases, mirrored in WebViewImplementationNativeJNI.cpp.
         const val SCROLL_ONGOING = 0
         const val SCROLL_ENDED = 1
-        const val SCROLL_MOMENTUM = 2
 
         const val BUTTON_NONE = 0
         const val BUTTON_PRIMARY = 1

@@ -24,7 +24,6 @@
     <string name="share">Udostępnij…</string>
     <string name="share_selection">Udostępnij</string>
     <string name="web_search">Wyszukaj w sieci</string>
-    <string name="copy_link">Kopiuj link</string>
     <string name="add_to_home_screen">Dodaj do ekranu głównego</string>
     <string name="open_in_browser">Otwórz w Vedalia</string>
     <string name="install_app">Zainstaluj aplikację</string>
@@ -171,6 +170,13 @@
     <string name="external_links_incognito">Otwieraj linki z innych aplikacji w trybie incognito</string>
     <string name="close_tabs_on_exit">Zamykaj karty przy wyjściu</string>
     <string name="close_tabs_on_exit_summary">Zaczynaj bez kart z poprzedniego razu</string>
+    <string name="settings_appearance">Wygląd</string>
+    <string name="address_bar">Pasek adresu</string>
+    <string name="address_bar_top">Na górze</string>
+    <string name="address_bar_bottom">Na dole</string>
+    <string name="address_bar_first_button">Pasek adresu: pierwszy przycisk</string>
+    <string name="address_bar_second_button">Pasek adresu: drugi przycisk</string>
+    <string name="address_bar_no_button">Brak</string>
     <string name="settings_privacy">Prywatność i bezpieczeństwo</string>
     <string name="filter_lists">Listy filtrów</string>
     <string name="filter_lists_summary">Włączone: %1$s · aktualizowane codziennie</string>
@@ -185,8 +191,6 @@
     <string name="clear_browsing_data">Wyczyść dane przeglądania</string>
     <string name="clear_browsing_data_summary">Historia, pliki cookie i dane witryn, pliki w pamięci podręcznej</string>
     <string name="settings_advanced">Zaawansowane</string>
-    <string name="show_advanced">Pokaż ustawienia zaawansowane</string>
-    <string name="show_advanced_summary">Piaskownica, sieć domowa, certyfikaty, nowy kod, karty, pobieranie</string>
     <string name="sandbox_summary_on">Trzyma strony z dala od Twoich danych na tym telefonie</string>
     <string name="sandbox_summary_off">Wyłączona: strona, która włamie się do silnika, może odczytać Twoje dane</string>
     <string name="sandbox">Piaskownica</string>
@@ -210,6 +214,8 @@
     <string name="connections_per_download">Połączenia na pobieranie</string>
     <string name="connections_per_download_summary">%1$s. Jeśli duże pobieranie zatrzymuje się i wstrzymuje, np. przy niektórych VPN, spróbuj 1. Dotyczy nowych pobrań.</string>
     <string name="developer_tools">Narzędzia dla programistów</string>
+    <string name="show_developer_tools">Pokaż narzędzia dla programistów</string>
+    <string name="show_developer_tools_summary">Procesy kart, renderowanie, WebGL, liczba klatek</string>
     <string name="same_subdomain">Ta sama subdomena</string>
     <string name="same_site">Ta sama witryna</string>
     <string name="tab_processes">Pozwól kartom współdzielić proces</string>
@@ -223,8 +229,6 @@
     <string name="about_ladybird_summary">Kto go tworzy i licencje</string>
     <string name="version">Wersja</string>
     <string name="version_alpha">%1$s (alfa)</string>
-    <string name="developer_tools_on">Narzędzia dla programistów są włączone</string>
-    <string name="developer_tools_taps">Jeszcze %1$s dotknięć do narzędzi dla programistów</string>
     <string name="theme_dark">Ciemny</string>
     <string name="theme_light">Jasny</string>
     <string name="theme_system">Domyślny systemu</string>
@@ -303,6 +307,13 @@
     <string name="move_down">Przenieś w dół</string>
     <string name="bookmark_address_invalid">Wpisz adres strony, np. example.com</string>
     <string name="bookmark_address_taken">Inna zakładka ma ten adres</string>
+    <string name="import_bookmarks">Importuj z pliku</string>
+    <string name="export_bookmarks">Eksportuj do pliku</string>
+    <string name="bookmarks_added">Dodane zakładki: %1$s</string>
+    <string name="no_bookmarks_in_file">Ten plik nie zawiera zakładek</string>
+    <string name="no_new_bookmarks_in_file">Masz już wszystkie zakładki z tego pliku</string>
+    <string name="bookmarks_exported">Zakładki wyeksportowane</string>
+    <string name="bookmarks_export_failed">Nie udało się wyeksportować zakładek</string>
     <string name="extensions">Rozszerzenia</string>
     <string name="extensions_empty">Brak rozszerzeń. Na addons.mozilla.org otwórz rozszerzenie, wyświetl wszystkie wersje i pobierz plik, a potem dotknij tutaj „Zainstaluj”.</string>
     <string name="manage_extensions">Zarządzaj rozszerzeniami</string>

@@ -35,7 +35,8 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
-import android.widget.OverScroller
+import android.widget.Scroller
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -135,7 +136,6 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     }
 
     fun dispose() {
-        stopMomentum()
         if (impl.isInitialized)
             impl.setSurface(null)
         impl.dispose()
@@ -266,16 +266,37 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         client?.onPullToRefreshEnd(refresh)
     }
 
-    // A flick keeps scrolling with Android's own fling, as it does in Chrome, which the Compositor scrolls by as the
-    // momentum of the gesture.
-    private val scroller = OverScroller(context)
-    private var lastFlingX = 0
-    private var lastFlingY = 0
-    private var momentumRunning = false
-    private var momentumX = 0f
-    private var momentumY = 0f
-    private var momentumRawX = 0f
-    private var momentumRawY = 0f
+    // Flicks move pages as in Firefox: with the friction of standard Android, whatever the phone's own views do, and faster
+    // when they follow each other quickly. This works out where a flick ends and keeps track of its speed, while the
+    // Compositor scrolls the page there, until a finger touches it.
+    private val scroller = Scroller(context, null, false)
+    private var flingVelocityX = 0f
+    private var flingVelocityY = 0f
+    // The speed of the fling that the finger on the page stopped, in pixels per second.
+    private var stoppedFlingVelocityX = 0f
+    private var stoppedFlingVelocityY = 0f
+    private var dragStart: Press? = null
+    private var dragStartTime = 0L
+
+    /** Notes how fast the page still moved as a finger stopped it. */
+    private fun noteFingerDown() {
+        val moves = !scroller.isFinished && scroller.computeScrollOffset() && !scroller.isFinished
+        val share = if (moves) scroller.currVelocity / hypot(flingVelocityX, flingVelocityY).coerceAtLeast(1f) else 0f
+        stoppedFlingVelocityX = flingVelocityX * share
+        stoppedFlingVelocityY = flingVelocityY * share
+        scroller.forceFinished(true)
+        dragStart = null
+    }
+
+    /** Whether a flick adds to the one before it, by the rules of Firefox: both are fast, and the finger didn't rest. */
+    private fun flickSpeedsUpFling(velocityX: Float, velocityY: Float, event: MotionEvent): Boolean {
+        val start = dragStart ?: return false
+        val dragSeconds = (event.eventTime - dragStartTime).coerceAtLeast(1) / 1000f
+        return hypot(velocityX, velocityY) >= MIN_SPED_UP_FLING_SPEED &&
+            hypot(stoppedFlingVelocityX, stoppedFlingVelocityY) >= MIN_SPED_UP_FLING_SPEED &&
+            hypot(event.x - start.x, event.y - start.y) / dragSeconds >= MIN_SPED_UP_DRAG_SPEED &&
+            dragStartTime - event.downTime < MAX_REST_BEFORE_SPED_UP_DRAG_MS
+    }
 
     /** Touch scrolls go to the Compositor as the steps of a gesture, in CSS pixels at a zoom of 100%. */
     private fun sendScrollGestureStep(dx: Float, dy: Float, event: MotionEvent) {
@@ -291,45 +312,21 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         impl.scrollGesture(WebViewImplementation.SCROLL_ENDED, event.x, event.y, event.rawX, event.rawY, 0f, 0f)
     }
 
-    private fun startMomentum(velocityX: Float, velocityY: Float, event: MotionEvent) {
-        lastFlingX = 0
-        lastFlingY = 0
-        momentumX = event.x
-        momentumY = event.y
-        momentumRawX = event.rawX
-        momentumRawY = event.rawY
-        scroller.fling(0, 0, -velocityX.roundToInt(), -velocityY.roundToInt(), Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE)
-        momentumRunning = true
-        postOnAnimation(momentumRunnable)
-    }
-
-    private fun stopMomentum() {
-        if (!momentumRunning)
-            return
-        momentumRunning = false
-        scroller.forceFinished(true)
-        if (impl.isInitialized)
-            impl.scrollGesture(WebViewImplementation.SCROLL_ENDED, momentumX, momentumY, momentumRawX, momentumRawY, 0f, 0f)
-    }
-
-    private val momentumRunnable = object : Runnable {
-        override fun run() {
-            if (!momentumRunning || !impl.isInitialized)
-                return
-            if (!scroller.computeScrollOffset()) {
-                stopMomentum()
-                return
-            }
-            val dx = scroller.currX - lastFlingX
-            val dy = scroller.currY - lastFlingY
-            lastFlingX = scroller.currX
-            lastFlingY = scroller.currY
-            if (dx != 0 || dy != 0) {
-                val scale = pageDensity()
-                impl.scrollGesture(WebViewImplementation.SCROLL_MOMENTUM, momentumX, momentumY, momentumRawX, momentumRawY, dx / scale, dy / scale)
-            }
-            postOnAnimation(this)
+    private fun endScrollGestureWithFling(velocityX: Float, velocityY: Float, event: MotionEvent) {
+        scrollGestureActive = false
+        flingVelocityX = velocityX
+        flingVelocityY = velocityY
+        if (flickSpeedsUpFling(velocityX, velocityY, event)) {
+            if (velocityX * stoppedFlingVelocityX > 0)
+                flingVelocityX += stoppedFlingVelocityX
+            if (velocityY * stoppedFlingVelocityY > 0)
+                flingVelocityY += stoppedFlingVelocityY
         }
+        scroller.fling(0, 0, -flingVelocityX.roundToInt(), -flingVelocityY.roundToInt(), Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE)
+        val scale = pageDensity()
+        impl.scrollGesture(
+            WebViewImplementation.SCROLL_ENDED, event.x, event.y, event.rawX, event.rawY,
+            scroller.finalX / scale, scroller.finalY / scale, scroller.duration)
     }
 
     /** Wheel deltas are in CSS pixels at a zoom of 100%; finger movement is in device pixels. */
@@ -360,7 +357,9 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     // The finger goes to the page as a touch: touchstart as it lands, touchend as it lifts, and a tap is the page's
     // click. A drag scrolls, unless the page cancels the touchstart or the drag's first touchmove, as YouTube's progress
     // bar does to seek. The drag is then the page's, which hears every move of it. As in Chrome, the drag waits for the
-    // page's answer before it scrolls, and the page hears its touch cancelled once it does.
+    // page's answer before it scrolls. The page hears its pointer cancelled once it does, but goes on hearing the touch
+    // until the finger lifts: YouTube's Shorts move with the finger and go to the next one as it lifts, without
+    // cancelling anything, as they have nothing to scroll.
 
     private enum class Drag { UNDECIDED, PAGE, SCROLL }
     private var drag = Drag.SCROLL
@@ -430,8 +429,10 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     /** The page let the drag go: it scrolls, with what it moved while the page answered. */
     private fun scrollTheDrag() {
         drag = Drag.SCROLL
+        removeCallbacks(scrollUnansweredDrag)
         val event = heldScrollEvent ?: return
-        endTouch(WebViewImplementation.TOUCH_CANCEL, event)
+        if (touchInPage)
+            sendTouch(WebViewImplementation.TOUCH_SCROLL, event)
         if (heldScrollX != 0f || heldScrollY != 0f)
             scrollByFinger(heldScrollX, heldScrollY, event)
         clearHeldScroll()
@@ -460,8 +461,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean {
             isScrolling = false
-            // A finger on the page stops a fling.
-            stopMomentum()
+            noteFingerDown()
             return true
         }
 
@@ -479,6 +479,10 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
             isScrolling = true
+            if (dragStart == null) {
+                dragStart = Press(e2.x, e2.y, e2.rawX, e2.rawY)
+                dragStartTime = e2.eventTime
+            }
             when (drag) {
                 Drag.UNDECIDED -> holdScroll(distanceX, distanceY, e2)
                 Drag.SCROLL -> scrollByFinger(distanceX, distanceY, e2)
@@ -487,12 +491,11 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
             return true
         }
 
-        // The fingers lift with a fling: the gesture ends, and its momentum follows.
+        // The finger lifts with a flick, and the page scrolls on.
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
             if (!scrollGestureActive)
                 return false
-            endScrollGesture(e2)
-            startMomentum(velocityX, velocityY, e2)
+            endScrollGestureWithFling(velocityX, velocityY, e2)
             return true
         }
 
@@ -720,7 +723,6 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                 drag = Drag.SCROLL
                 clearHeldScroll()
                 endScrollGesture(event)
-                stopMomentum()
                 endPull(false)
                 // Stop the single-finger gesture in progress (pending long press, scroll).
                 val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
@@ -731,26 +733,30 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         if (touchIsMultiFinger)
             return true
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> startTouch(event)
+            MotionEvent.ACTION_DOWN -> {
+                // Android holds a finger's moves back until the display refreshes, which is when the Compositor starts
+                // to paint the frame that they scroll. They would miss it now and then, and scrolling would stutter.
+                requestUnbufferedDispatch(event)
+                startTouch(event)
+            }
             MotionEvent.ACTION_MOVE -> if (drag == Drag.PAGE) {
                 if (touchInPage)
                     sendTouch(WebViewImplementation.TOUCH_MOVE, event)
                 return true
             }
-            MotionEvent.ACTION_UP -> when (drag) {
-                Drag.PAGE -> {
-                    endTouch(WebViewImplementation.TOUCH_UP, event)
+            MotionEvent.ACTION_UP -> {
+                // A flick that lifts before the page answers scrolls, and scrolls on.
+                if (drag == Drag.UNDECIDED && heldScrollEvent != null)
+                    scrollTheDrag()
+                endTouch(WebViewImplementation.TOUCH_UP, event)
+                if (drag == Drag.PAGE)
                     return true
-                }
-                // A flick that lifts before the page answers scrolls, and goes on with its momentum.
-                Drag.UNDECIDED -> if (heldScrollEvent != null) scrollTheDrag() else endTouch(WebViewImplementation.TOUCH_UP, event)
-                Drag.SCROLL -> {}
             }
             MotionEvent.ACTION_CANCEL -> endTouch(WebViewImplementation.TOUCH_CANCEL, event)
         }
         val handled = gestureDetector.onTouchEvent(event)
-        // The drag's moves go to the page while it hasn't answered whether it takes them.
-        if (event.actionMasked == MotionEvent.ACTION_MOVE && drag == Drag.UNDECIDED && heldScrollEvent != null)
+        // The drag's moves go to the page while it hasn't answered whether it takes them, and while they scroll.
+        if (event.actionMasked == MotionEvent.ACTION_MOVE && touchInPage && (drag == Drag.SCROLL || (drag == Drag.UNDECIDED && heldScrollEvent != null)))
             sendTouch(WebViewImplementation.TOUCH_MOVE, event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             endScrollGesture(event)
@@ -958,6 +964,10 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         const val PULL_TO_REFRESH_DISTANCE_DP = 96f
         /** How long a drag waits for the page to say whether it takes it, before it scrolls anyway. */
         private const val PAGE_ANSWER_TIMEOUT_MS = 300L
+        // When a flick adds to the one before it, as in Firefox. Speeds are in pixels per second.
+        private const val MIN_SPED_UP_FLING_SPEED = 1500f
+        private const val MIN_SPED_UP_DRAG_SPEED = 800f
+        private const val MAX_REST_BEFORE_SPED_UP_DRAG_MS = 50
         /** How many CSS pixels wide [desktopLayout] lays pages out, as Chrome does for pages that are for computers. */
         private const val DESKTOP_LAYOUT_WIDTH = 980f
 

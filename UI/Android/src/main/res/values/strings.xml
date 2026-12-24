@@ -30,7 +30,6 @@
     <string name="share">Share…</string>
     <string name="share_selection">Share</string>
     <string name="web_search">Web search</string>
-    <string name="copy_link">Copy link</string>
     <string name="add_to_home_screen">Add to home screen</string>
     <string name="open_in_browser">Open in Vedalia</string>
     <string name="install_app">Install app</string>
@@ -177,6 +176,13 @@
     <string name="external_links_incognito">Open links from other apps in incognito</string>
     <string name="close_tabs_on_exit">Close tabs on exit</string>
     <string name="close_tabs_on_exit_summary">Start without the tabs of the last time</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="address_bar">Address bar</string>
+    <string name="address_bar_top">Top</string>
+    <string name="address_bar_bottom">Bottom</string>
+    <string name="address_bar_first_button">Address bar: first button</string>
+    <string name="address_bar_second_button">Address bar: second button</string>
+    <string name="address_bar_no_button">None</string>
     <string name="settings_privacy">Privacy and security</string>
     <string name="filter_lists">Filter lists</string>
     <string name="filter_lists_summary">%1$s on · updated daily</string>
@@ -192,8 +198,6 @@
     <string name="clear_browsing_data">Clear browsing data</string>
     <string name="clear_browsing_data_summary">History, cookies and site data, cached files</string>
     <string name="settings_advanced">Advanced</string>
-    <string name="show_advanced">Show advanced settings</string>
-    <string name="show_advanced_summary">Sandbox, home network, certificates, new code, tabs, downloads</string>
     <string name="sandbox_summary_on">Keep pages from your data on this phone</string>
     <string name="sandbox_summary_off">Off: a page that breaks the engine can read your data</string>
     <string name="sandbox">Sandbox</string>
@@ -217,6 +221,8 @@
     <string name="connections_per_download">Connections per download</string>
     <string name="connections_per_download_summary">%1$s. If large downloads stall and pause, as over some VPNs, try 1. Applies to new downloads.</string>
     <string name="developer_tools">Developer tools</string>
+    <string name="show_developer_tools">Show developer tools</string>
+    <string name="show_developer_tools_summary">Tab processes, rendering, WebGL, frame rate</string>
     <string name="same_subdomain">Same subdomain</string>
     <string name="same_site">Same site</string>
     <string name="tab_processes">Let tabs share a process</string>
@@ -233,8 +239,6 @@
     <string name="about_ladybird_summary">Who makes it, and the licenses</string>
     <string name="version">Version</string>
     <string name="version_alpha">%1$s (alpha)</string>
-    <string name="developer_tools_on">The developer tools are on</string>
-    <string name="developer_tools_taps">%1$s more taps for the developer tools</string>
     <string name="theme_dark">Dark</string>
     <string name="theme_light">Light</string>
     <string name="theme_system">System default</string>
@@ -313,6 +317,13 @@
     <string name="move_down">Move down</string>
     <string name="bookmark_address_invalid">Enter a web address, such as example.com</string>
     <string name="bookmark_address_taken">Another bookmark has this address</string>
+    <string name="import_bookmarks">Import from a file</string>
+    <string name="export_bookmarks">Export to a file</string>
+    <string name="bookmarks_added">Bookmarks added: %1$s</string>
+    <string name="no_bookmarks_in_file">This file has no bookmarks</string>
+    <string name="no_new_bookmarks_in_file">You already have all bookmarks of this file</string>
+    <string name="bookmarks_exported">Bookmarks exported</string>
+    <string name="bookmarks_export_failed">The bookmarks couldn\'t be exported</string>
     <string name="extensions">Extensions</string>
     <string name="extensions_empty">No extensions yet. On addons.mozilla.org, open an extension, choose \"See all versions\" and download its file, then tap Install here.</string>
     <string name="manage_extensions">Manage extensions</string>
