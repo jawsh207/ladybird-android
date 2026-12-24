@@ -99,6 +99,8 @@
     <string name="crash_report_text">هذا هو التقرير الكامل: طراز هاتفك وإصدار التطبيق وإصدار Android والموضع الذي توقّف فيه Vedalia. لا يتضمن عناوين الصفحات. لا يُرسَل أي شيء تلقائيًا: أنت من يشاركه أو يرسله كبلاغ علني على GitHub.</string>
     <string name="crash_report_github">الإبلاغ على GitHub</string>
     <string name="crash_report_open_app">فتح Vedalia</string>
+    <string name="safe_start">البدء بدون GPU</string>
+    <string name="safe_start_text">لم يبدأ Vedalia عدة مرات متتالية. قد يكون السبب برنامج تشغيل الرسومات في الهاتف، لذا يمكنك تجربة بدء يرسم الصفحات بدون GPU، وهو أبطأ. إذا نجح ذلك فسيبقى كذلك إلى أن تغيّره من %1$s.</string>
     <string name="search_with">البحث باستخدام %1$s</string>
     <string name="ctx_open_image_incognito">فتح الصورة في علامة تبويب متخفية</string>
     <string name="ctx_open_incognito">فتح في علامة تبويب متخفية</string>

@@ -99,6 +99,8 @@
     <string name="crash_report_text">To cały raport: model telefonu, wersje aplikacji i Androida oraz miejsce, w którym Vedalia przestał działać. Adresy stron są pominięte. Nic nie jest wysyłane automatycznie: raport udostępniasz samodzielnie lub wysyłasz jako publiczne zgłoszenie na GitHubie.</string>
     <string name="crash_report_github">Zgłoś na GitHubie</string>
     <string name="crash_report_open_app">Otwórz Vedalia</string>
+    <string name="safe_start">Uruchom bez GPU</string>
+    <string name="safe_start_text">Vedalia kilka razy z rzędu nie uruchomił się. Przyczyną może być sterownik graficzny telefonu, więc możesz spróbować uruchomienia, w którym strony są rysowane bez GPU, co jest wolniejsze. Jeśli to pomoże, tak zostanie, dopóki nie zmienisz tego w: %1$s.</string>
     <string name="search_with">Szukaj w %1$s</string>
     <string name="ctx_open_image_incognito">Otwórz obraz w karcie incognito</string>
     <string name="ctx_open_incognito">Otwórz w karcie incognito</string>

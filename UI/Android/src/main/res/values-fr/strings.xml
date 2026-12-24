@@ -99,6 +99,8 @@
     <string name="crash_report_text">Voici le rapport complet : le modèle de votre téléphone, les versions de l\'application et d\'Android, et l\'endroit où Vedalia s\'est arrêté. Les adresses des pages n\'y figurent pas. Rien n\'est envoyé automatiquement : c\'est vous qui le partagez ou l\'envoyez comme ticket public sur GitHub.</string>
     <string name="crash_report_github">Signaler sur GitHub</string>
     <string name="crash_report_open_app">Ouvrir Vedalia</string>
+    <string name="safe_start">Démarrer sans le GPU</string>
+    <string name="safe_start_text">Vedalia n\'a pas démarré plusieurs fois de suite. Le pilote graphique du téléphone en est peut-être la cause. Vous pouvez essayer un démarrage qui dessine les pages sans le GPU, ce qui est plus lent. Si cela aide, ce réglage reste en place jusqu\'à ce que vous le changiez dans %1$s.</string>
     <string name="search_with">Rechercher avec %1$s</string>
     <string name="ctx_open_image_incognito">Ouvrir l\'image dans un onglet privé</string>
     <string name="ctx_open_incognito">Ouvrir dans un onglet privé</string>

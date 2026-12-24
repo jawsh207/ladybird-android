@@ -99,6 +99,8 @@
     <string name="crash_report_text">Αυτή είναι ολόκληρη η αναφορά: το μοντέλο του τηλεφώνου σας, οι εκδόσεις της εφαρμογής και του Android και το σημείο όπου σταμάτησε το Vedalia. Οι διευθύνσεις των σελίδων δεν περιλαμβάνονται. Δεν αποστέλλεται τίποτα αυτόματα: την κοινοποιείτε εσείς ή τη στέλνετε ως δημόσιο issue στο GitHub.</string>
     <string name="crash_report_github">Αναφορά στο GitHub</string>
     <string name="crash_report_open_app">Άνοιγμα του Vedalia</string>
+    <string name="safe_start">Εκκίνηση χωρίς τη GPU</string>
+    <string name="safe_start_text">Το Vedalia δεν ξεκίνησε αρκετές φορές στη σειρά. Η αιτία μπορεί να είναι το πρόγραμμα οδήγησης γραφικών του τηλεφώνου, οπότε μπορείτε να δοκιμάσετε μια εκκίνηση που σχεδιάζει τις σελίδες χωρίς τη GPU, κάτι πιο αργό. Αν βοηθήσει, θα μείνει έτσι μέχρι να το αλλάξετε από: %1$s.</string>
     <string name="search_with">Αναζήτηση %1$s</string>
     <string name="ctx_open_image_incognito">Άνοιγμα εικόνας σε καρτέλα ανώνυμης περιήγησης</string>
     <string name="ctx_open_incognito">Άνοιγμα σε καρτέλα ανώνυμης περιήγησης</string>

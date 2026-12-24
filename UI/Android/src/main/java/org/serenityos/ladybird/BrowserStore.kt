@@ -151,6 +151,20 @@ class BrowserStore(context: Context) {
             prefs.edit().putLong("crashSeen", value).commit()
         }
 
+    /** How often in a row the app didn't get through its start (SafeStart.kt). */
+    var failedStarts: Int
+        get() = prefs.getInt("failedStarts", 0)
+        set(value) {
+            prefs.edit().putInt("failedStarts", value).commit()
+        }
+
+    /** What became of the safe start that the user chose, until the app starts well: one of [SafeStart]'s states. */
+    var safeStart: Int
+        get() = prefs.getInt("safeStart", SafeStart.NONE)
+        set(value) {
+            prefs.edit().putInt("safeStart", value).commit()
+        }
+
     /** Whether the shortcuts made before they carried [shortcutToken] have it now. */
     var shortcutsHaveToken: Boolean
         get() = prefs.getBoolean("shortcutsHaveToken", false)

@@ -99,6 +99,8 @@
     <string name="crash_report_text">Este é o relatório completo: o modelo do seu telefone, as versões do app e do Android e onde o Vedalia parou. Os endereços das páginas não são incluídos. Nada é enviado automaticamente: você o compartilha ou o envia como uma issue pública no GitHub.</string>
     <string name="crash_report_github">Relatar no GitHub</string>
     <string name="crash_report_open_app">Abrir o Vedalia</string>
+    <string name="safe_start">Iniciar sem a GPU</string>
+    <string name="safe_start_text">O Vedalia não iniciou várias vezes seguidas. A causa pode ser o driver gráfico do telefone, então você pode tentar uma inicialização que desenha as páginas sem a GPU, o que é mais lento. Se ajudar, continua assim até você mudar em %1$s.</string>
     <string name="search_with">Pesquisar com %1$s</string>
     <string name="ctx_open_image_incognito">Abrir imagem em guia anônima</string>
     <string name="ctx_open_incognito">Abrir em guia anônima</string>

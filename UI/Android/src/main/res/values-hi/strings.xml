@@ -99,6 +99,8 @@
     <string name="crash_report_text">यह पूरी रिपोर्ट है: आपके फ़ोन का मॉडल, ऐप और Android के वर्शन, और Vedalia कहाँ बंद हुआ। इसमें पेजों के पते नहीं हैं। अपने-आप कुछ भी नहीं भेजा जाता: आप इसे खुद शेयर करते हैं या GitHub पर सार्वजनिक issue के रूप में भेजते हैं।</string>
     <string name="crash_report_github">GitHub पर रिपोर्ट करें</string>
     <string name="crash_report_open_app">Vedalia खोलें</string>
+    <string name="safe_start">GPU के बिना शुरू करें</string>
+    <string name="safe_start_text">Vedalia लगातार कई बार शुरू नहीं हुआ। इसकी वजह फ़ोन का ग्राफ़िक्स ड्राइवर हो सकता है, इसलिए आप ऐसी शुरुआत आज़मा सकते हैं जो पेजों को GPU के बिना बनाती है, जो धीमी है। अगर इससे मदद मिलती है, तो यह तब तक ऐसा ही रहेगा जब तक आप इसे %1$s में नहीं बदलते।</string>
     <string name="search_with">%1$s से खोजें</string>
     <string name="ctx_open_image_incognito">इमेज को गुप्त टैब में खोलें</string>
     <string name="ctx_open_incognito">गुप्त टैब में खोलें</string>

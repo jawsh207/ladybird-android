@@ -42,7 +42,9 @@ import android.net.InetAddresses
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.LocaleList
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -192,6 +194,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             finish()
             return
         }
+        SafeStart.apply(this, store)
+        CrashReports.onStarting(this)
         resourceDir = File(filesDir, "Lagom").absolutePath
         extractAssetsIfNeeded()
         SystemCertificates.waitForRefresh()
@@ -210,6 +214,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 applicationInfo.nativeLibraryDir, resourceDir, filesDir.absolutePath, cacheDir.absolutePath,
                 hubDownloads.absolutePath, File(filesDir, "cacert.pem").absolutePath, "Ladybird", timerService, isNight)) {
             failedToStart = true
+            SafeStart.onFailedStart(store)
             CrashReports.open(this, CrashReports.Kind.Start, System.currentTimeMillis(), browserIsClosed = true)
             finish()
             return
@@ -254,7 +259,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (tabs.isEmpty())
             createTab(null, activate = true)
 
-        binding.root.postDelayed({ CrashReports.onStarted(applicationContext) }, START_MS)
+        Handler(Looper.getMainLooper()).postDelayed({ CrashReports.onStarted(applicationContext, store) }, START_MS)
 
         reportDefaultBrowserStatus()
         // At a start after a crash, its report takes the place of the question to be the default browser.

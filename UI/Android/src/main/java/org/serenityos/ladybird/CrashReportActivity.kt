@@ -43,7 +43,7 @@ class CrashReportActivity : AppCompatActivity() {
         val kind = CrashReports.Kind.entries.firstOrNull { it.name == intent.getStringExtra(EXTRA_KIND) } ?: CrashReports.Kind.App
         // The files that the report comes from can be gone by the time Android makes the activity again.
         val report = savedInstanceState?.getString(STATE_REPORT)
-            ?: CrashReports.write(this, kind, intent.getLongExtra(EXTRA_TIME, 0))
+            ?: CrashReports.write(this, kind, intent.getLongExtra(EXTRA_TIME, 0), intent.getStringExtra(EXTRA_SETTINGS).orEmpty())
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val binding = ActivityCrashReportBinding.inflate(layoutInflater)
@@ -64,6 +64,14 @@ class CrashReportActivity : AppCompatActivity() {
         }
         val browserIsClosed = intent.getBooleanExtra(EXTRA_BROWSER_IS_CLOSED, false)
         binding.reportGithub.setOnClickListener { openIssue(report, browserIsClosed) }
+        binding.reportSafeStart.isVisible = intent.getBooleanExtra(EXTRA_OFFERS_SAFE_START, false)
+        binding.reportSafeStartText.text = getString(R.string.safe_start_text,
+            listOf(R.string.settings, R.string.developer_tools, R.string.rendering).joinToString(" › ") { getString(it) })
+        binding.reportSafeStartButton.setOnClickListener {
+            SafeStart.choose(this)
+            startActivity(packageManager.getLaunchIntentForPackage(packageName))
+            finish()
+        }
         // From a crashed page or a start that went well, the browser is still behind this screen.
         binding.reportOpenApp.isVisible = browserIsClosed
         binding.reportOpenApp.setOnClickListener {
@@ -113,6 +121,8 @@ class CrashReportActivity : AppCompatActivity() {
         const val EXTRA_KIND = "kind"
         const val EXTRA_TIME = "time"
         const val EXTRA_BROWSER_IS_CLOSED = "browserIsClosed"
+        const val EXTRA_SETTINGS = "settings"
+        const val EXTRA_OFFERS_SAFE_START = "offersSafeStart"
         private const val STATE_REPORT = "report"
     }
 }

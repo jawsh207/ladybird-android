@@ -31,6 +31,8 @@ object CrashReports {
     /** An end of the app that the user saw and that wasn't theirs. */
     class Crash(val time: Long, val duringStart: Boolean)
 
+    /** A start that took longer than this, until something else ended it, hung. */
+    private const val HANG_MS = 15_000L
     private const val SAME_CRASH_MS = 10_000L
     /** Android ends the app only once the user closes its message about an exception. */
     private const val EXCEPTION_MESSAGE_MS = 3_600_000L
@@ -66,25 +68,51 @@ object CrashReports {
         }
         val marker = startMarker(app)
         val startedAt = marker.lastModified()
+        marker.delete()
+        val exit = lastExit(app)?.takeIf { it.timestamp > store.crashSeen } ?: return null
+        val duringStart = startedAt in 1..exit.timestamp
+        // Someone who sees only the start screen swipes the app away, often before Android says that it doesn't respond.
+        val hung = duringStart && exit.timestamp - startedAt > HANG_MS
+        if (!isCrash(exit) && !hung)
+            return null
+        if (duringStart)
+            SafeStart.onFailedStart(store)
+        return Crash(exit.timestamp, duringStart)
+    }
+
+    /** The app starts now, and what ends it before [onStarted] keeps it from starting. */
+    fun onStarting(context: Context) {
         runCatching {
-            marker.writeText("")
-            marker.setLastModified(System.currentTimeMillis())
+            startMarker(context).writeText("")
+            startMarker(context).setLastModified(System.currentTimeMillis())
         }
-        val exit = lastExit(app)?.takeIf { isCrash(it) && it.timestamp > store.crashSeen } ?: return null
-        return Crash(exit.timestamp, duringStart = startedAt in 1..exit.timestamp)
     }
 
     /** The app has run for a while, so a crash from now on doesn't keep it from starting. */
-    fun onStarted(context: Context) {
+    fun onStarted(context: Context, store: BrowserStore) {
         startMarker(context).delete()
+        SafeStart.onStarted(store)
     }
 
     /** Shows the report. With [browserIsClosed], its screen offers to open the browser. */
     fun open(context: Context, kind: Kind, time: Long, browserIsClosed: Boolean = false) {
+        val store = BrowserStore(context)
         context.startActivity(Intent(context, CrashReportActivity::class.java)
             .putExtra(CrashReportActivity.EXTRA_KIND, kind.name)
             .putExtra(CrashReportActivity.EXTRA_TIME, time)
-            .putExtra(CrashReportActivity.EXTRA_BROWSER_IS_CLOSED, browserIsClosed))
+            .putExtra(CrashReportActivity.EXTRA_BROWSER_IS_CLOSED, browserIsClosed)
+            .putExtra(CrashReportActivity.EXTRA_OFFERS_SAFE_START, browserIsClosed && SafeStart.isOffered(store))
+            .putExtra(CrashReportActivity.EXTRA_SETTINGS, describe(store)))
+    }
+
+    /** The settings that matter to a crash. The report's process can't read them, as it may know older ones. */
+    private fun describe(store: BrowserStore) = buildString {
+        append("Settings: sandbox ${onOff(store.sandbox)}, drawing without the GPU ${onOff(store.cpuPainting)}, ")
+        append("JIT ${onOff(!store.forbidNewCode)}\n")
+        if (store.failedStarts > 0) {
+            val safeStart = if (store.safeStart == SafeStart.DID_NOT_HELP) ", also without the GPU" else ""
+            append("Failed starts in a row: ${store.failedStarts}$safeStart\n")
+        }
     }
 
     /** How the process of the browser's own screens ended last. Its helpers are processes of the same app. */
@@ -110,7 +138,7 @@ object CrashReports {
     }
 
     /** The text of the report, for developers and so in English. [time] is when it happened. */
-    fun write(context: Context, kind: Kind, time: Long): String = buildString {
+    fun write(context: Context, kind: Kind, time: Long, settings: String): String = buildString {
         append("Vedalia crash report\n\n")
         append("What: ").append(when (kind) {
             Kind.Page -> "a page crashed"
@@ -126,9 +154,7 @@ object CrashReports {
         append("Processor: ${Build.SUPPORTED_ABIS.firstOrNull()}$chip\n")
         val memory = ActivityManager.MemoryInfo().also { context.getSystemService(ActivityManager::class.java).getMemoryInfo(it) }
         append("Memory: ${memory.totalMem / (1024 * 1024)} MiB\n")
-        val store = BrowserStore(context)
-        append("Settings: sandbox ${onOff(store.sandbox)}, drawing without the GPU ${onOff(store.cpuPainting)}, ")
-        append("JIT ${onOff(!store.forbidNewCode)}\n")
+        append(settings)
 
         val exit = if (kind == Kind.App) exitAt(context, time) else null
         // The app's own crash isn't one of the engine's processes, though it takes them along.
@@ -189,6 +215,7 @@ object CrashReports {
         ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization failure"
         ApplicationExitInfo.REASON_SIGNALED -> "ended by a signal"
         ApplicationExitInfo.REASON_EXIT_SELF -> "ended itself"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "closed by the user"
         else -> "reason $reason"
     }
 

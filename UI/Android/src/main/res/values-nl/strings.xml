@@ -100,6 +100,8 @@
     <string name="crash_report_text">Dit is het hele rapport: je telefoonmodel, de versies van de app en van Android, en waar Vedalia stopte. De adressen van pagina\'s staan er niet in. Er wordt niets vanzelf verstuurd: je deelt het zelf, of plaatst het als openbare issue op GitHub.</string>
     <string name="crash_report_github">Melden op GitHub</string>
     <string name="crash_report_open_app">Vedalia openen</string>
+    <string name="safe_start">Starten zonder GPU</string>
+    <string name="safe_start_text">Vedalia is een paar keer achter elkaar niet gestart. Misschien komt dat door het grafische stuurprogramma van de telefoon. Je kunt daarom een start proberen die pagina\'s zonder de GPU tekent. Dat is langzamer. Als het helpt, blijft het zo tot je het wijzigt in %1$s.</string>
     <string name="search_with">Zoeken met %1$s</string>
     <string name="ctx_open_image_incognito">Afbeelding openen in incognitotabblad</string>
     <string name="ctx_open_incognito">Openen in incognitotabblad</string>
