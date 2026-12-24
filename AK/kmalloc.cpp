@@ -22,6 +22,16 @@ void ladybird_allocator_collect(bool force);
 void ladybird_allocator_did_fork();
 }
 
+#    if defined(AK_OS_ANDROID)
+// Where LibAllocator keeps the calling thread's cache, as Rust has no native thread-locals on Android.
+extern "C" void** ladybird_allocator_thread_cache_slot();
+extern "C" void** ladybird_allocator_thread_cache_slot()
+{
+    static constinit thread_local void* slot = nullptr;
+    return &slot;
+}
+#    endif
+
 // Linux packages can run on a kernel with a different page size from
 // the build host. Choose once, before the first allocation. Never switch
 // heaps in response to an allocation failure.

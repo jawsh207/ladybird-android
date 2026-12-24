@@ -23,16 +23,39 @@ static HEAP: Allocator = Allocator::new();
 struct Owner(Local<'static>);
 
 std::thread_local! {
-    // The cache that LOCAL holds, or null before its first use and after its
-    // destruction. It needs neither lazy initialization nor a destructor, so
-    // every allocation can read it without checking the state of either.
-    static CACHE: Cell<*mut Cache> = const { Cell::new(null_mut()) };
     static LOCAL: Owner = Owner(HEAP.local());
+}
+
+// The cache that LOCAL holds, or null before its first use and after its
+// destruction. It needs neither lazy initialization nor a destructor, so
+// every allocation can read it without checking the state of either.
+#[cfg(not(all(target_os = "android", feature = "ffi")))]
+#[inline(always)]
+fn cache_slot<R>(f: impl FnOnce(&Cell<*mut Cache>) -> R) -> R {
+    std::thread_local! {
+        static CACHE: Cell<*mut Cache> = const { Cell::new(null_mut()) };
+    }
+    CACHE.with(f)
+}
+
+// Rust has no native thread-locals on Android. Its replacement looks up a
+// key and checks for initialization, which every allocation would pay for.
+// The C++ compiler has them there, so AK holds the slot.
+#[cfg(all(target_os = "android", feature = "ffi"))]
+#[inline(always)]
+fn cache_slot<R>(f: impl FnOnce(&Cell<*mut Cache>) -> R) -> R {
+    unsafe extern "C" {
+        fn ladybird_allocator_thread_cache_slot() -> *mut *mut core::ffi::c_void;
+    }
+    // SAFETY: The slot starts out null, only this thread uses it, and it has
+    // no destructor, so it lasts as long as the thread. Cell<T> has the
+    // layout of T.
+    f(unsafe { &*ladybird_allocator_thread_cache_slot().cast::<Cell<*mut Cache>>() })
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        CACHE.set(null_mut());
+        cache_slot(|slot| slot.set(null_mut()));
     }
 }
 
@@ -42,13 +65,13 @@ impl Drop for Owner {
 #[inline(never)]
 fn create_cache() -> *mut Cache {
     let cache = LOCAL.try_with(|owner| owner.0.cache()).unwrap_or(null_mut());
-    CACHE.set(cache);
+    cache_slot(|slot| slot.set(cache));
     cache
 }
 
 #[inline(always)]
 pub(crate) fn with<R>(f: impl FnOnce(&Local<'static>) -> R) -> R {
-    let mut cache = CACHE.get();
+    let mut cache = cache_slot(Cell::get);
     if cache.is_null() {
         cache = create_cache();
     }

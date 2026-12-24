@@ -45,7 +45,7 @@ pub(super) fn reserve(length: usize) -> *mut u8 {
     // Each domain touches only a few pages at a time in ranges far apart. If
     // the system backs all memory with huge pages where it can, each of those
     // would cost 2 MiB. This fails on kernels without huge pages.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if !base.is_null() {
         // SAFETY: The mapping is new and owned by the caller.
         unsafe { libc::madvise(base.cast(), length, libc::MADV_NOHUGEPAGE) };
@@ -76,7 +76,7 @@ pub(super) fn is_exiting() -> bool {
 }
 
 // Wait while the value is as expected, or until woken. May return early.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn wait(value: &core::sync::atomic::AtomicU32, expected: u32) {
     // SAFETY: The futex word is valid and private to this process.
     unsafe {
@@ -90,7 +90,7 @@ pub(super) fn wait(value: &core::sync::atomic::AtomicU32, expected: u32) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn wake_one(value: &core::sync::atomic::AtomicU32) {
     // SAFETY: The futex word is valid and private to this process.
     unsafe {
@@ -104,7 +104,7 @@ pub(super) fn wake_one(value: &core::sync::atomic::AtomicU32) {
 }
 
 // macOS has no public wait on an address before macOS 14.4. Yield instead.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(super) fn wait(_value: &core::sync::atomic::AtomicU32, _expected: u32) {
     // SAFETY: sched_yield has no arguments.
     unsafe {
@@ -112,7 +112,7 @@ pub(super) fn wait(_value: &core::sync::atomic::AtomicU32, _expected: u32) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub(super) fn wake_one(_value: &core::sync::atomic::AtomicU32) {}
 
 pub(super) fn map(length: usize) -> *mut u8 {
@@ -147,7 +147,7 @@ fn map_anonymous(address: *mut u8, length: usize, protection: libc::c_int) -> *m
     } else {
         flags | libc::MAP_FIXED
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let (flags, fd) = (flags | libc::MAP_NORESERVE, -1);
     // Tag anonymous mappings so vmmap distinguishes AK from OS graphics allocations.
     #[cfg(target_os = "macos")]
@@ -173,7 +173,7 @@ pub(super) const fn step(_so_far: usize, granule: usize) -> usize {
 // core dumps, and include each part once the heap hands it out.
 // SAFETY: The caller owns the page-aligned interval.
 pub(super) unsafe fn set_dumpable(base: *mut u8, length: usize, dumpable: bool) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         let advice = if dumpable {
             libc::MADV_DODUMP
@@ -182,7 +182,7 @@ pub(super) unsafe fn set_dumpable(base: *mut u8, length: usize, dumpable: bool) 
         };
         libc::madvise(base.cast(), length, advice);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = (base, length, dumpable);
 }
 
@@ -204,7 +204,7 @@ pub(super) unsafe fn discard(base: *mut u8, length: usize) -> usize {
     if length == 0 {
         return 0;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let advice = libc::MADV_DONTNEED;
     // MADV_FREE would leave the pages in the process footprint until the
     // kernel needs memory. The heap calls reuse() before handing out any
