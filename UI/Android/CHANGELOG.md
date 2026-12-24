@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Removed
+- The note that Ladybird for Android is called Vedalia now, which an update from a version before the rename showed once.
+
 ## 0.4.3 (2026-12-24)
 
 ### Added

@@ -415,6 +415,4 @@
     <string name="filter_lang_indonesian_malay">Indonesian and Malay</string>
     <string name="filter_lang_vietnamese">Vietnamese</string>
     <!-- Told once to people who update from a version before the rename. -->
-    <string name="rename_note_title">Ladybird for Android is now Vedalia</string>
-    <string name="rename_note_text">It\'s the same browser, with your tabs, bookmarks and settings, under a new name and icon.\n\nThe name comes from the vedalia, the ladybird brought to California in the 1880s to save the citrus crop from pests.</string>
 </resources>
