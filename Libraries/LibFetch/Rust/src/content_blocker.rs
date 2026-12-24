@@ -565,9 +565,22 @@ mod tests {
     use adblock::engine::Engine;
     use adblock::lists::FilterSet;
     use adblock::request::Request;
+    use adblock::url_parser::ResolvesDomain;
+
+    /// Stands in for `LibUrlDomainResolver`, whose public suffix list is in C++, which the crate's tests don't link.
+    struct WholeHostResolver;
+
+    impl ResolvesDomain for WholeHostResolver {
+        fn get_host_domain(&self, host: &str) -> (usize, usize) {
+            (0, host.len())
+        }
+    }
 
     #[test]
     fn redirect_resource_names_and_mime_types() {
+        // NB: This fails where a test in the same process has set one already.
+        let _ = adblock::url_parser::set_domain_resolver(Box::new(WholeHostResolver));
+
         for (name, mime) in [
             ("noopjs", "application/javascript"),
             ("noopframe", "text/html"),

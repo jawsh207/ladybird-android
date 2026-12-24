@@ -52,10 +52,11 @@ jobs:
             cp -a "$GITHUB_WORKSPACE/." "$src/"
           fi
           mkdir -p "$src/Build/release" "$src/Build/caches"
+          # No CCACHE_BASEDIR: it makes __FILE__ a relative path, by which TestBrowserUI doesn't find its extensions. The
+          # tree is in the same place in every run, so the cache does without it.
           {
             echo "SRC=$src"
             echo "CCACHE_DIR=$src/Build/caches/ccache"
-            echo "CCACHE_BASEDIR=$src"
             # test-wasm finds its tests through it.
             echo "LADYBIRD_SOURCE_DIR=$src"
           } >> "$GITHUB_ENV"
