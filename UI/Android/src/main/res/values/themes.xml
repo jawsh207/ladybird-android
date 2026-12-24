@@ -51,6 +51,18 @@
     <style name="Theme.Ladybird.FullScreenDialog" parent="Theme.Ladybird">
         <item name="android:windowIsFloating">false</item>
         <item name="android:windowBackground">@color/page_bg</item>
+        <item name="android:windowAnimationStyle">@style/Animation.Ladybird.Screen</item>
+    </style>
+
+    <!-- Short, so that nobody waits for them. -->
+    <style name="Animation.Ladybird.Screen" parent="">
+        <item name="android:windowEnterAnimation">@anim/screen_open</item>
+        <item name="android:windowExitAnimation">@anim/screen_close</item>
+    </style>
+
+    <style name="Animation.Ladybird.Menu" parent="">
+        <item name="android:windowEnterAnimation">@anim/menu_open</item>
+        <item name="android:windowExitAnimation">@anim/menu_close</item>
     </style>
 
     <!-- The app's icon, as on the launcher, where a screen of the app shows it: the new tab page, incognito and a crashed

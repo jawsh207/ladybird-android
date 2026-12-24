@@ -14,6 +14,8 @@ explains how releases are made.
 - The tab counter wears a red hat from 1 December to 6 January.
 
 ### Changed
+- The menu, the tab switcher and screens such as the history and the settings open and close with a short animation. New
+  tabs fade in, and a tab that you switch to slides in. Turning animations off on your phone turns off these too.
 - Flicks scroll as in Firefox: when you flick again while the page still moves fast, it goes faster, so that long pages take
   fewer flicks. How far a flick goes no longer depends on the phone's brand, so on Samsung phones a gentle one stops sooner.
 - The menu is shorter, and fits most screens without scrolling. Find in page is now an icon in its top row, and Reader

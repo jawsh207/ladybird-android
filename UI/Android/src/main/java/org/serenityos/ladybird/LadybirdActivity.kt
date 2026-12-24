@@ -6,6 +6,7 @@
 
 package org.serenityos.ladybird
 
+import android.animation.ValueAnimator
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityManager
@@ -66,6 +67,7 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.WindowManager
+import android.view.animation.AnimationUtils
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
@@ -410,8 +412,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** Opens a new tab for the user to type in, as the app's shortcuts do. */
     private fun openEmptyTab(incognito: Boolean) {
         closeEverythingOverTabs()
+        openStartPage(incognito)
+    }
+
+    /** Opens a new tab that stays empty until the user goes somewhere, and with [typing] lets them type an address. */
+    private fun openStartPage(incognito: Boolean, typing: Boolean = true) {
         createTab(null, activate = true, incognito = incognito)
-        binding.urlField.requestFocus()
+        if (typing)
+            binding.urlField.requestFocus()
+        // This includes the suggestions, which cover the start page while the user types.
+        if (binding.content.isLaidOut)
+            animate(binding.content, R.anim.screen_open)
     }
 
     private fun openInNewTab(url: String, incognito: Boolean = false) {
@@ -625,6 +636,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         if (switcherWasVisible) {
             showTabSwitcher(switcherShowsIncognito)
+            binding.tabSwitcher.root.clearAnimation()
             groupWasOpen?.takeIf { it in tabGroups }?.let { openGroupView(it) }
         } else if (editedUrl != null) {
             binding.urlField.requestFocus()
@@ -760,8 +772,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.closeButton.setOnClickListener { activeTab?.takeIf { it.customTab != null }?.let { closeCustomTab(it) } }
         // As in Chrome, a new tab of the kind the user is in: normal or incognito.
         binding.newTabButton.setOnClickListener {
-            createTab(null, activate = true, incognito = activeTab?.isIncognito == true)
-            binding.urlField.requestFocus()
+            openStartPage(incognito = activeTab?.isIncognito == true)
         }
         binding.tabSwitcherButton.setOnClickListener { showTabSwitcher() }
         binding.menuButton.setOnClickListener { showMenu() }
@@ -1164,14 +1175,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         keepGroupsTogether()
         if (url != null)
             tab.load(this, url)
-        if (activate)
+        if (activate) {
             activateTab(tab)
-        else
+        } else {
             updateTabCount()
+        }
         return tab
     }
 
-    private fun activateTab(tab: Tab) {
+    /** Shows a tab. It slides in from the left if [slidesInFrom] is negative, from the right if it's positive. */
+    private fun activateTab(tab: Tab, slidesInFrom: Int = 0) {
         val previous = activeTab
         if (fullscreenTab != null && fullscreenTab !== tab)
             exitFullscreen(byUser = true)
@@ -1192,6 +1205,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             tab.load(this, tab.pageUrl)
         tab.view?.impl?.takeIf { it.isInitialized }?.setVisible(true)
         showActiveTab()
+        if (slidesInFrom != 0 && !binding.tabSwitcher.root.isVisible)
+            slideContentIn(slidesInFrom)
         reportWindowsToHub()
     }
 
@@ -1226,8 +1241,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val sameKind = tabs.filter { it.isIncognito == tab.isIncognito }
             val neighbour = sameKind.lastOrNull { tabs.indexOf(it) < index } ?: sameKind.firstOrNull()
             val next = opener ?: groupNeighbour ?: neighbour ?: tabs.lastOrNull { !it.isIncognito } ?: tabs.lastOrNull()
+            // Closing a custom tab goes back to the app it was opened from instead.
             if (next != null)
-                activateTab(next)
+                activateTab(next, slidesInFrom = if (tab.customTab != null) 0 else if (tabs.indexOf(next) < index) -1 else 1)
             else if (!binding.tabSwitcher.root.isVisible)
                 createTab(null, activate = true)
         }
@@ -1840,16 +1856,22 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** Slides the page out to the side it was swiped to, and the tab from the other side in. */
     private fun slideToTab(target: Tab, direction: Int) {
         val content = binding.content
-        val width = content.width.toFloat()
         content.animate()
-            .translationX(-direction * width)
+            .translationX(-direction * content.width.toFloat())
             .setDuration(140)
             .withEndAction {
                 activateTab(target)
-                content.translationX = direction * width
-                content.animate().translationX(0f).setDuration(180).start()
+                slideContentIn(direction)
             }
             .start()
+    }
+
+    /** Slides what the active tab shows in, from the left if [direction] is negative or else from the right. */
+    private fun slideContentIn(direction: Int) {
+        val content = binding.content
+        content.animate().cancel()
+        content.translationX = direction * content.width.toFloat()
+        content.animate().translationX(0f).setDuration(180).start()
     }
 
     // --- Pull to refresh ---
@@ -1967,7 +1989,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         keepGroupsTogether()
         tab.ensureView(this, pageIndex)
         if (activate)
-            activateTab(tab)
+            activateTab(tab, slidesInFrom = 1)
         else
             updateTabCount()
         return tab
@@ -2128,7 +2150,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun openInBackground(opener: Tab, url: String) {
         val tab = createTab(url, activate = false, opener = opener)
         Snackbar.make(binding.content, if (tab.isIncognito) getString(R.string.opened_incognito_background) else getString(R.string.opened_background), Snackbar.LENGTH_LONG)
-            .setAction(getString(R.string.action_switch)) { activateTab(tab) }
+            .setAction(getString(R.string.action_switch)) { activateTab(tab, slidesInFrom = 1) }
             .show()
     }
 
@@ -3123,13 +3145,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         activeTab?.captureThumbnail()
         updateTabCount()
         binding.tabSwitcher.root.isVisible = true
+        animate(binding.tabSwitcher.root, R.anim.tabs_open)
         updateScreenshotPolicy()
         setSwitcherMode(incognito)
         applyChromeColors()
     }
 
+    /** Runs a short animation, which also shows a view that was just hidden until it ends, unless the user turned them off. */
+    private fun animate(view: View, animation: Int) {
+        if (ValueAnimator.areAnimatorsEnabled())
+            view.startAnimation(AnimationUtils.loadAnimation(this, animation))
+    }
+
     private fun hideTabSwitcher() {
         binding.tabSwitcher.root.isVisible = false
+        // Incognito tabs go at once, as a screenshot could show them once a normal tab is on screen.
+        if (switcherShowsIncognito)
+            binding.tabSwitcher.root.clearAnimation()
+        else
+            animate(binding.tabSwitcher.root, R.anim.tabs_close)
         openGroup = null
         updateScreenshotPolicy()
         if (activeTab == null || tabs.isEmpty())
@@ -3357,6 +3391,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val popup = PopupWindow(content, width, ViewGroup.LayoutParams.WRAP_CONTENT, true)
         popup.elevation = dp(10).toFloat()
         popup.setBackgroundDrawable(getDrawable(R.drawable.bg_menu))
+        popup.animationStyle = R.style.Animation_Ladybird_Menu
         menuPopup = popup
 
         fun iconButton(id: Int, enabled: Boolean, action: () -> Unit) {
@@ -3420,11 +3455,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             divider()
         } else {
-            add(R.drawable.ic_add, R.string.new_tab) {
-                createTab(null, activate = true)
-                binding.urlField.requestFocus()
-            }
-            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { createTab(null, activate = true, incognito = true) }
+            add(R.drawable.ic_add, R.string.new_tab) { openStartPage(incognito = false) }
+            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { openStartPage(incognito = true, typing = false) }
             divider()
             add(R.drawable.ic_history, R.string.history) { showHistory() }
             add(R.drawable.ic_star_border, R.string.bookmarks) { showBookmarks() }
