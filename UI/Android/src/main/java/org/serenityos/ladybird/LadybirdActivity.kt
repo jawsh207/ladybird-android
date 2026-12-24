@@ -80,6 +80,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -3004,34 +3005,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         switcher.switcherSegmentNormal.setOnClickListener { setSwitcherMode(false) }
         switcher.switcherSegmentIncognito.setOnClickListener { setSwitcherMode(true) }
         switcher.switcherMenu.setOnClickListener { anchor ->
-            val popup = androidx.appcompat.widget.PopupMenu(this, anchor)
             val group = openGroup
-            if (group != null) {
-                popup.menu.add(0, 4, 0, R.string.rename_group)
-                popup.menu.add(0, 5, 1, R.string.ungroup)
-                popup.menu.add(0, 6, 2, R.string.close_group)
+            showIconMenu(anchor, if (group != null) {
+                listOf(
+                    MenuItem(R.drawable.ic_edit, R.string.rename_group) { renameGroup(group) },
+                    MenuItem(R.drawable.ic_tab, R.string.ungroup) { ungroup(group) },
+                    MenuItem(R.drawable.ic_close, R.string.close_group) { closeGroup(group) },
+                )
             } else {
-                popup.menu.add(0, 1, 0, if (switcherShowsIncognito) R.string.close_incognito_tabs else R.string.close_all_tabs)
-                popup.menu.add(0, 3, 1, R.string.new_incognito_tab)
-                popup.menu.add(0, 7, 2, R.string.recently_closed_tabs)
-                popup.menu.add(0, 2, 3, R.string.settings)
-            }
-            popup.setOnMenuItemClickListener {
-                when (it.itemId) {
-                    1 -> closeAllTabs(switcherShowsIncognito)
-                    2 -> showSettings()
-                    3 -> {
+                listOf(
+                    MenuItem(R.drawable.ic_incognito, R.string.new_incognito_tab) {
                         hideTabSwitcher()
                         createTab(null, activate = true, incognito = true)
-                    }
-                    4 -> group?.let { renameGroup(it) }
-                    5 -> group?.let { ungroup(it) }
-                    6 -> group?.let { closeGroup(it) }
-                    7 -> showRecentlyClosedTabs()
-                }
-                true
-            }
-            popup.show()
+                    },
+                    MenuItem(R.drawable.ic_tab_reopen, R.string.recently_closed_tabs) { showRecentlyClosedTabs() },
+                    MenuItem(R.drawable.ic_history, R.string.history) { showHistory() },
+                    MenuItem(R.drawable.ic_close, if (switcherShowsIncognito) R.string.close_incognito_tabs else R.string.close_all_tabs) {
+                        closeAllTabs(switcherShowsIncognito)
+                    },
+                    MenuItem(R.drawable.ic_settings, R.string.settings) { showSettings() },
+                )
+            })
         }
         ItemTouchHelper(SwitcherTouchCallback()).attachToRecyclerView(switcher.switcherGrid)
     }
@@ -3684,6 +3678,29 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             animationStyle = if (opensUp) R.style.Animation_Ladybird_MenuUp else R.style.Animation_Ladybird_Menu
             menuPopup = this
         }
+
+    private class MenuItem(val icon: Int, val label: Int, val action: () -> Unit)
+
+    /** A menu at a button at the top of the screen, which looks like the main one. */
+    private fun showIconMenu(anchor: View, items: List<MenuItem>) {
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val popup = makeMenuPopup(ScrollView(this).apply { addView(list) }, 0, opensUp = false)
+        for (item in items) {
+            list.addView(menuRow(item.icon, getString(item.label)) {
+                popup.dismiss()
+                item.action()
+            })
+        }
+        list.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        popup.width = list.measuredWidth.coerceIn(dp(224), (binding.root.width - dp(16)).coerceAtLeast(dp(224)))
+        val offset = -anchor.height + dp(4)
+        // On a short screen, its items scroll.
+        popup.height = list.measuredHeight.coerceAtMost(popup.getMaxAvailableHeight(anchor, offset))
+        popup.showAsDropDown(anchor, 0, offset, Gravity.END)
+    }
 
     private fun menuRow(icon: Int, label: String, action: () -> Unit): View {
         val row = layoutInflater.inflate(R.layout.item_menu, null, false)
@@ -4760,11 +4777,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val recentlyClosed = lastClosed?.let {
                 ListEntry(getString(R.string.recently_closed_tabs), "", it.title.ifBlank { it.url }, icon = R.drawable.ic_tab_reopen, onOpen = { showRecentlyClosedTabs() }, onRemove = null)
             }
+            // From among the tabs, a page opens in a tab of its own rather than in the one last looked at.
+            val opensInNewTab = binding.tabSwitcher.root.isVisible
             listOfNotNull(recentlyClosed) + store.history.map { h ->
                 ListEntry(h.title.ifBlank { h.url }, h.url,
-                    "${BrowserStore.hostOf(h.url)} · ${DateUtils.getRelativeTimeSpanString(h.lastVisit)}") { store.removeHistory(h) }
+                    "${BrowserStore.hostOf(h.url)} · ${DateUtils.getRelativeTimeSpanString(h.lastVisit)}",
+                    onOpen = if (opensInNewTab) ({ openFromSwitcher(h.url) }) else null) { store.removeHistory(h) }
             }
         }, { refresh -> showClearBrowsingData(onCleared = refresh) })
+    }
+
+    /** Opens a page in a new tab of the kind that the tab switcher shows, normal or incognito. */
+    private fun openFromSwitcher(url: String) {
+        val incognito = switcherShowsIncognito
+        closeEverythingOverTabs()
+        createTab(url, activate = true, incognito = incognito)
     }
 
     /** The tabs closed lately, kept after the message offering to undo it goes; tapping one opens it in a new tab. */

@@ -27,6 +27,7 @@ explains how releases are made.
   - "Extensions" moved to Settings › General, and "Recently closed tabs" to the top of the history. The latter is also
     still in the tab switcher's menu.
   - "Copy link" is gone, as Android's share sheet has it: tap Share, then the copy button.
+- The tab switcher's menu has icons, as the main menu does, and the history. A page that you open from there gets a new tab.
 - Settings have an "Appearance" section, with the theme and the page zoom, which were under "General", and the address bar.
 - Settings show the advanced ones at once, and always have a "Developer tools" section, which is folded away until you
   open it. Tapping the version five times is no longer needed.
