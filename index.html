@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Animation step test</title>
+<style>
+html, body { margin: 0; height: 100%; background: #fff; color: #1c1c22; font: 16px/1.4 sans-serif; }
+#report { padding: 16px; }
+h1 { font-size: 22px; margin: 0 0 8px; }
+p { margin: 0 0 12px; }
+button { font: inherit; font-weight: bold; padding: 12px 20px; border: 0; border-radius: 8px; background: #2b1470; color: #fff; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; }
+th, td { text-align: right; padding: 6px 4px; border-bottom: 1px solid #ddd; }
+th:first-child, td:first-child { text-align: left; }
+#stage { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: #fff; overflow: hidden; display: none; }
+#label { position: absolute; left: 12px; top: 12px; }
+.box { position: absolute; left: 0; top: 60px; width: 48px; height: 48px; background: #e4572e; }
+#stage canvas, #stage svg { position: absolute; left: 0; top: 60px; }
+#stage .full { top: 0; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="report">
+<h1>Animation step test</h1>
+<p>Runs 11 small animations twice, about 90 seconds in all. Keep the page open and do not touch the screen.</p>
+<button id="start">Start</button>
+<div id="results"></div>
+</div>
+<div id="stage"></div>
+<script>
+"use strict";
+var WARM_UP = 1000, MEASURE = 3000;
+var stage = document.getElementById("stage");
+var report = document.getElementById("report");
+var results = document.getElementById("results");
+
+function add(name, className, parent) {
+    var element = document.createElement(name);
+    if (className) element.className = className;
+    (parent || stage).appendChild(element);
+    return element;
+}
+function position(frame) { return (frame * 3) % Math.max(1, window.innerWidth - 60); }
+function boxes(count) {
+    var list = [];
+    for (var i = 0; i < count; ++i) {
+        var box = add("div", "box");
+        box.style.top = 60 + (i * 37) % Math.max(1, window.innerHeight - 120) + "px";
+        list.push(box);
+    }
+    return function (frame) {
+        for (var i = 0; i < count; ++i)
+            list[i].style.transform = "translateX(" + position(frame + i * 11) + "px)";
+    };
+}
+function canvas(width, height, full) {
+    var element = add("canvas", full ? "full" : "");
+    element.width = width;
+    element.height = height;
+    var context = element.getContext("2d");
+    return function (frame) {
+        context.clearRect(0, 0, width, height);
+        context.fillStyle = "#e4572e";
+        context.fillRect((frame * 3) % Math.max(1, width - 48), 20, 48, 48);
+    };
+}
+
+var tests = [
+    ["Empty loop", function () { return function () { }; }],
+    ["Small text", function () {
+        var text = add("div", "box");
+        return function (frame) { text.textContent = frame % 1000; };
+    }],
+    ["1 box, transform", function () { return boxes(1); }],
+    ["1 box, left", function () {
+        var box = add("div", "box");
+        return function (frame) { box.style.left = position(frame) + "px"; };
+    }],
+    ["100 boxes", function () { return boxes(100); }],
+    ["1 SVG shape", function () {
+        var ns = "http://www.w3.org/2000/svg";
+        var svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("width", window.innerWidth);
+        svg.setAttribute("height", 100);
+        var circle = document.createElementNS(ns, "circle");
+        circle.setAttribute("cx", 24);
+        circle.setAttribute("cy", 24);
+        circle.setAttribute("r", 24);
+        circle.setAttribute("fill", "#e4572e");
+        svg.appendChild(circle);
+        stage.appendChild(svg);
+        return function (frame) { circle.setAttribute("transform", "translate(" + position(frame) + " 0)"); };
+    }],
+    ["Small canvas", function () { return canvas(100, 100, false); }],
+    ["Full canvas, low res", function () { return canvas(window.innerWidth, window.innerHeight, true); }],
+    ["Full canvas, sharp", function () {
+        var ratio = window.devicePixelRatio || 1;
+        return canvas(Math.round(window.innerWidth * ratio), Math.round(window.innerHeight * ratio), true);
+    }],
+    ["Full-screen color", function () {
+        var cover = add("div", "full");
+        cover.style.position = "absolute";
+        return function (frame) { cover.style.backgroundColor = "rgb(" + (180 + frame % 60) + ", 220, 220)"; };
+    }],
+    ["Canvas pixels", function () {
+        var element = add("canvas");
+        element.width = element.height = 100;
+        var context = element.getContext("2d");
+        context.fillStyle = "#e4572e";
+        context.fillRect(0, 0, 100, 100);
+        return function (frame) {
+            var image = context.getImageData(0, 0, 100, 100);
+            for (var i = 0; i < 400; i += 4) image.data[i] = frame % 256;
+            context.putImageData(image, 0, 0);
+        };
+    }]
+];
+
+function average(list) {
+    var sum = 0;
+    for (var i = 0; i < list.length; ++i) sum += list[i];
+    return list.length ? sum / list.length : 0;
+}
+
+function run(test, done) {
+    stage.textContent = "";
+    var draw = test[1]();
+    var label = add("div");
+    label.id = "label";
+    label.textContent = test[0];
+    var frame = 0, begin = 0, first = 0, last = 0, frames = 0, longest = 0;
+    var script = [], page = [];
+    // A message sent while a frame is prepared arrives after the page has done its part of that frame.
+    var channel = new MessageChannel(), sentAt = 0;
+    channel.port1.onmessage = function () { page.push(performance.now() - sentAt); };
+    function step() {
+        var now = performance.now();
+        if (!begin) begin = now;
+        if (now - begin >= WARM_UP) {
+            if (!first) first = now;
+            else { ++frames; longest = Math.max(longest, now - last); }
+            last = now;
+        }
+        draw(frame++);
+        if (first) {
+            script.push(performance.now() - now);
+            sentAt = now;
+            channel.port2.postMessage(0);
+        }
+        if (first && now - first >= MEASURE) {
+            setTimeout(function () {
+                channel.port1.close();
+                done({ fps: frames * 1000 / (last - first), script: average(script), page: average(page), longest: longest });
+            }, 50);
+            return;
+        }
+        requestAnimationFrame(step);
+    }
+    requestAnimationFrame(step);
+}
+
+function cell(row, text, name) { add(name || "td", "", row).textContent = text; }
+
+function show(runs, hidden) {
+    stage.style.display = "none";
+    stage.textContent = "";
+    report.style.display = "block";
+    results.textContent = "";
+    if (hidden) add("p", "", results).textContent = "The page was hidden during the test, so these numbers are not valid. Run it again.";
+    var table = add("table", "", results);
+    var head = add("tr", "", table);
+    ["Test", "fps 1", "fps 2", "Script ms", "Page ms", "Longest ms"].forEach(function (text) { cell(head, text, "th"); });
+    tests.forEach(function (test, index) {
+        var a = runs[0][index], b = runs[1][index];
+        var row = add("tr", "", table);
+        cell(row, test[0]);
+        cell(row, a.fps.toFixed(1));
+        cell(row, b.fps.toFixed(1));
+        cell(row, ((a.script + b.script) / 2).toFixed(1));
+        cell(row, ((a.page + b.page) / 2).toFixed(1));
+        cell(row, Math.max(a.longest, b.longest).toFixed(0));
+    });
+    add("p", "", results).textContent = "Window " + window.innerWidth + " x " + window.innerHeight + ", pixel ratio " + window.devicePixelRatio;
+    add("p", "", results).textContent = navigator.userAgent;
+}
+
+document.getElementById("start").onclick = function () {
+    // The second pass runs backwards, so that a phone that slows down as it warms up shows.
+    var order = [];
+    for (var i = 0; i < tests.length; ++i) order.push([0, i]);
+    for (var j = tests.length - 1; j >= 0; --j) order.push([1, j]);
+    var runs = [[], []], hidden = false;
+    function noteHidden() { if (document.hidden) hidden = true; }
+    document.addEventListener("visibilitychange", noteHidden);
+    report.style.display = "none";
+    stage.style.display = "block";
+    (function next() {
+        if (!order.length) {
+            document.removeEventListener("visibilitychange", noteHidden);
+            show(runs, hidden);
+            return;
+        }
+        var item = order.shift();
+        run(tests[item[1]], function (result) { runs[item[0]][item[1]] = result; next(); });
+    })();
+};
+</script>
+</body>
+</html>
