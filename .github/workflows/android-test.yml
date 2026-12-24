@@ -1,0 +1,241 @@
+name: Android tests
+
+# Builds the app and runs its tests (UI/Android/src/androidTest) on emulators, for each pull request into android and
+# each push to it. The tests run on x86_64, as the runners do. Phones get arm64-v8a, which is built too, but not run:
+# its debug APK is kept for a week, as the run's artifact, to try on a phone.
+#
+# The job android-tests sums up the others, and is the one to require before merging. When a test fails, the run's
+# artifact "test-failures-…" has a screenshot and the logs of the app and the engine.
+#
+# Pull requests can come from anyone, so this workflow has no secrets and can only read the repository.
+
+on:
+  pull_request:
+    branches: [android]
+  push:
+    branches: [android]
+  workflow_dispatch:
+
+# A new push to a pull request takes the place of the run before it. Each commit on android keeps its own run: only a
+# tested one can be released.
+concurrency:
+  group: android-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
+    name: Build for ${{ matrix.abi }}
+    runs-on: ubuntu-24.04
+    # A build with nothing cached takes hours on the runner's 4 cores.
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: x86_64
+            rust_target: x86_64-linux-android
+          - abi: arm64-v8a
+            rust_target: aarch64-linux-android
+    env:
+      ABI: ${{ matrix.abi }}
+      # GitHub keeps 10 GB of caches for the whole repository, which the engine tests' take their share of.
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      # Each run installs the compiler anew, and its date is what ccache would know it by.
+      CCACHE_COMPILERCHECK: '%compiler% -v'
+
+    steps:
+      # As in android-build.yml: a build with nothing cached needs about 40 GB, more than the runner has free.
+      - name: Make room
+        run: |
+          set -euo pipefail
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/powershell /usr/local/share/chromium \
+            "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake"
+          sudo docker image prune --all --force > /dev/null || true
+          df -h / /mnt || true
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Put the build on the second disk
+        run: |
+          set -euo pipefail
+          if [ -d /mnt ] && [ "$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)" -gt 40 ]; then
+            sudo mkdir -p /mnt/Build
+            sudo chown "$(id -u):$(id -g)" /mnt/Build
+            ln -s /mnt/Build Build
+          fi
+          mkdir -p Build/caches
+          # Outside the checkout. The cache action takes no path with ".." in it.
+          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"
+
+      - name: Install the tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y autoconf autoconf-archive automake ccache libtool nasm pkg-config
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # yes ends when the SDK manager stops reading, which pipefail would count as a failure.
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          # The NDK is a release candidate, which only the SDK manager's other channels offer.
+          ndk=$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' UI/Android/build.gradle.kts)
+          "$sdkmanager" --channel=3 "ndk;$ndk" "cmake;3.31.6" > /dev/null
+          # The toolchain that rust-toolchain.toml names, with the target. It is also made the default: cargo runs in
+          # the build directory, which can be on the second disk, outside the checkout and its rust-toolchain.toml.
+          rustup toolchain install
+          rustup target add ${{ matrix.rust_target }}
+          rustup default "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@v6.1.0
+        id: vcpkg-cache
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: vcpkg-${{ env.ABI }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**', 'UI/Android/build.gradle.kts') }}
+          restore-keys: vcpkg-${{ env.ABI }}-
+
+      - uses: actions/cache/restore@v6.1.0
+        id: ccache-cache
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ env.ABI }}-${{ github.sha }}
+          restore-keys: ccache-${{ env.ABI }}-
+
+      - name: Build the native code
+        id: native
+        run: |
+          ccache --zero-stats
+          UI/Android/build-native.sh "$ABI"
+          ccache --show-stats
+
+      # Every branch can use the caches of android, but not those of another pull request. So only android saves them, or
+      # else a pull request that found none, for its own next run. They're kept when the build fails too.
+      - uses: actions/cache/save@v6.1.0
+        if: always() && steps.native.outcome != 'skipped' && steps.vcpkg-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/android' || steps.vcpkg-cache.outputs.cache-matched-key == '')
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v6.1.0
+        if: always() && steps.native.outcome != 'skipped' && (github.ref == 'refs/heads/android' || steps.ccache-cache.outputs.cache-matched-key == '')
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ${{ steps.ccache-cache.outputs.cache-primary-key }}
+
+      - name: Build the APK
+        working-directory: UI/Android
+        run: ./gradlew --no-daemon assembleDebug "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI"
+
+      - name: Run the unit tests and build the emulator's
+        if: matrix.abi == 'x86_64'
+        working-directory: UI/Android
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebugAndroidTest "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.abi == 'x86_64'
+        with:
+          name: emulator-apks
+          path: |
+            UI/Android/build/outputs/apk/debug/Ladybird-debug.apk
+            UI/Android/build/outputs/apk/androidTest/debug/Ladybird-debug-androidTest.apk
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: matrix.abi != 'x86_64'
+        with:
+          name: Vedalia-debug-${{ env.ABI }}-${{ github.sha }}
+          path: UI/Android/build/outputs/apk/debug/Ladybird-debug.apk
+          retention-days: 7
+          if-no-files-found: error
+          # An APK is a zip already.
+          compression-level: 0
+
+  test:
+    name: Test on Android ${{ matrix.version }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest version the app supports, and a recent one.
+          - version: 11
+            api: 30
+          - version: 15
+            api: 35
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: UI/Android
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: emulator-apks
+          path: UI/Android/build/outputs/apk
+
+      - name: Start the emulator
+        run: |
+          set -euo pipefail
+          # The runner's user may use KVM, without which the emulator is far too slow.
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # Both tools look for the emulator's device here. Otherwise, they don't agree on where it is.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME" "$RUNNER_TEMP/failures"
+          image="system-images;android-${{ matrix.api }};google_apis;x86_64"
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" platform-tools emulator "$image" > /dev/null
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --name test --package "$image" --device pixel_5
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -memory 4096 -cores 4 -no-window -no-audio -no-snapshot -no-boot-anim \
+            -gpu swiftshader_indirect > "$RUNNER_TEMP/failures/emulator.log" 2>&1 &
+          emulator=$!
+          for _ in $(seq 300); do
+            if [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then
+              exit 0
+            fi
+            if ! kill -0 "$emulator" 2> /dev/null; then
+              echo "::error::The emulator ended."
+              break
+            fi
+            sleep 2
+          done
+          cat "$RUNNER_TEMP/failures/emulator.log"
+          exit 1
+
+      - name: Run the tests
+        run: UI/Android/run-emulator-tests.sh "$RUNNER_TEMP/failures"
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure()
+        with:
+          name: test-failures-android-${{ matrix.version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/failures
+          retention-days: 14
+
+  # The check to require before merging. GitHub takes a required job that was skipped as passed, and the tests are skipped
+  # when the build fails, so this one always runs, and only passes if every other job did.
+  android-tests:
+    name: android-tests
+    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
+    needs: [build, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Build and tests: $RESULTS"
+          [ "$RESULTS" = "success success" ]

@@ -41,20 +41,31 @@ Debug builds are optimized with line tables, so backtraces show functions and li
 
 ## Testing
 
-The smoke test starts the app on an emulator or phone and loads a page in it. The page comes from a server in the test,
-so it needs no internet. The test passes when the page's script has run and its color shows on the screen. On the x86_64
-emulator:
+The tests in [UI/Android/src/androidTest](../UI/Android/src/androidTest/java/org/serenityos/ladybird) use the app as a
+person does: they load pages, open and close tabs, go back and forward, type in a form, copy text, change the theme,
+play a video and restart the app with open tabs. The pages come from a server in the test, so they need no internet. On
+the x86_64 emulator:
 
 ```sh
 UI/Android/build-native.sh x86_64
-cd UI/Android
-./gradlew assembleDebug assembleDebugAndroidTest -PladybirdNativeBuildDir=../../Build/android-x86_64
-adb install -r build/outputs/apk/debug/Ladybird-debug.apk
-adb install -r build/outputs/apk/androidTest/debug/Ladybird-debug-androidTest.apk
-adb shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner
+(cd UI/Android && ./gradlew assembleDebug assembleDebugAndroidTest -PladybirdNativeBuildDir=../../Build/android-x86_64)
+UI/Android/run-emulator-tests.sh
 ```
 
-`./gradlew connectedDebugAndroidTest` runs it too, but uninstalls the app afterwards, along with its data.
+`run-emulator-tests.sh` installs the app and runs each test by itself, starting without data. It erases the app's data,
+so it refuses to run on a phone. What a failed test leaves is in `Build/android-test-failures`: a screenshot, logcat,
+the engine's log and the tombstones of crashes. `./gradlew testDebugUnitTest` runs the tests that need no device.
+
+A test also fails when a process of the engine crashed in it. One crash is known and only shown in the results: on the
+emulator with Android 11, the sandbox ends the GPU process when it starts, and the app goes on to draw with the CPU.
+
+The workflow [android-test.yml](../.github/workflows/android-test.yml) does the same on Android 11 and 15 for each pull
+request into `android` and each push to it, and builds arm64-v8a. Its job `android-tests` passes only if all of that
+did. A failed run has the same files as its artifact, and each run keeps the arm64-v8a debug APK for a week.
+
+The emulator can't show everything. Its OpenGL ES isn't enough for the engine's WebGL, so there the tests only check
+that a page goes on without it. The tests don't cover sound, the camera, the microphone, the location, downloads, a real
+keyboard, picture-in-picture, how fast the app is, phones' GPU drivers, or the arm64-v8a code that phones run.
 
 ## How the port works
 
