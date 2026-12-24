@@ -395,10 +395,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /**
-     * Closes the menu, the settings and other screens, and the tab switcher, for a tab that opens from elsewhere: a link
-     * in another app may come while any of them is open, and its page would load behind them.
+     * Closes the menu, the settings and other screens, the tab switcher and the address bar's suggestions, for a tab that
+     * opens from elsewhere: a link in another app may come while any of them is open, and its page would load behind them.
      */
     private fun closeEverythingOverTabs() {
+        if (isEditingUrl)
+            stopEditingUrl()
         menuPopup?.dismiss()
         closeScreens()
         hideTabSwitcherIfShown()
