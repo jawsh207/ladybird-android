@@ -58,6 +58,19 @@ class BrowserStore(context: Context) {
         get() = prefs.getInt("theme", 0)
         set(value) = prefs.edit().putInt("theme", value).apply()
 
+    /** Shows the address bar under the page instead of above it. */
+    var addressBarAtBottom: Boolean
+        get() = prefs.getBoolean("addressBarAtBottom", false)
+        set(value) = prefs.edit().putBoolean("addressBarAtBottom", value).apply()
+
+    /** The buttons between the address and the tab switcher's button, which are only the same if both are none. */
+    var firstToolbarButton: ToolbarButton
+        get() = ToolbarButton.of(prefs.getString("firstToolbarButton", null)) ?: ToolbarButton.NEW_TAB
+        set(value) = prefs.edit().putString("firstToolbarButton", value.key).apply()
+    var secondToolbarButton: ToolbarButton
+        get() = ToolbarButton.of(prefs.getString("secondToolbarButton", null)) ?: ToolbarButton.NONE
+        set(value) = prefs.edit().putString("secondToolbarButton", value.key).apply()
+
     var desktopSiteByDefault: Boolean
         get() = prefs.getBoolean("desktopSite", false)
         set(value) = prefs.edit().putBoolean("desktopSite", value).apply()

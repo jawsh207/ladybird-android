@@ -92,6 +92,8 @@ class Tab(
     var webApp: WebApp? = null
     /** What the app that opened this tab as a custom tab asked of it, until the user takes the tab into the browser. */
     var customTab: CustomTab? = null
+    /** Whether the tab's bar only tells whose page it shows, as that of an installed site and of a custom tab does. */
+    val hasOwnBar get() = webApp != null || customTab != null
     /**
      * The address of the page on screen, which is what asks for something. [url] can be ahead of it, at the page that the
      * user opened, while that is on its way.

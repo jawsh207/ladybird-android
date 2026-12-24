@@ -10,6 +10,10 @@ explains how releases are made.
 ### Added
 - Bookmarks can be imported from and exported to an HTML file, as other browsers do: ⋮ at the top of the bookmarks. The
   app has no folders, so it adds the bookmarks of all folders to one list, and skips those you already have.
+- The address bar can be at the bottom of the screen: Settings › Appearance › Address bar. It stays at the top in installed
+  sites and in pages that another app opens in its own window.
+- You choose the buttons between the address and the tab counter, up to two: Settings › Appearance. One opens a new tab
+  unless you change it. Others go back or forward, reload, share, find in the page or open your bookmarks, for example.
 - HaGeZi's Root server among the DNS servers, which also blocks ads, trackers and malicious sites: Settings › DNS server.
 - The tab counter wears a red hat from 1 December to 6 January.
 
@@ -23,6 +27,7 @@ explains how releases are made.
   - "Extensions" moved to Settings › General, and "Recently closed tabs" to the top of the history. The latter is also
     still in the tab switcher's menu.
   - "Copy link" is gone, as Android's share sheet has it: tap Share, then the copy button.
+- Settings have an "Appearance" section, with the theme and the page zoom, which were under "General", and the address bar.
 - Settings show the advanced ones at once, and always have a "Developer tools" section, which is folded away until you
   open it. Tapping the version five times is no longer needed.
 

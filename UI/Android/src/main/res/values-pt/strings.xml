@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Abrir links de outros apps no modo anônimo</string>
     <string name="close_tabs_on_exit">Fechar guias ao sair</string>
     <string name="close_tabs_on_exit_summary">Começar sem as guias da última vez</string>
+    <string name="settings_appearance">Aparência</string>
+    <string name="address_bar">Barra de endereço</string>
+    <string name="address_bar_top">Em cima</string>
+    <string name="address_bar_bottom">Em baixo</string>
+    <string name="address_bar_first_button">Barra de endereço: primeiro botão</string>
+    <string name="address_bar_second_button">Barra de endereço: segundo botão</string>
+    <string name="address_bar_no_button">Nenhum</string>
     <string name="settings_privacy">Privacidade e segurança</string>
     <string name="filter_lists">Listas de filtros</string>
     <string name="filter_lists_summary">%1$s ativas · atualizadas diariamente</string>

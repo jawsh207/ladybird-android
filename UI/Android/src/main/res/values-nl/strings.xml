@@ -171,6 +171,13 @@
     <string name="external_links_incognito">Links uit andere apps incognito openen</string>
     <string name="close_tabs_on_exit">Tabbladen sluiten bij afsluiten</string>
     <string name="close_tabs_on_exit_summary">Starten zonder de tabbladen van de vorige keer</string>
+    <string name="settings_appearance">Uiterlijk</string>
+    <string name="address_bar">Adresbalk</string>
+    <string name="address_bar_top">Boven</string>
+    <string name="address_bar_bottom">Onder</string>
+    <string name="address_bar_first_button">Adresbalk: eerste knop</string>
+    <string name="address_bar_second_button">Adresbalk: tweede knop</string>
+    <string name="address_bar_no_button">Geen</string>
     <string name="settings_privacy">Privacy en beveiliging</string>
     <string name="filter_lists">Filterlijsten</string>
     <string name="filter_lists_summary">%1$s aan · dagelijks bijgewerkt</string>

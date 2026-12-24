@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Apri in incognito i link da altre app</string>
     <string name="close_tabs_on_exit">Chiudi le schede all\'uscita</string>
     <string name="close_tabs_on_exit_summary">Inizia senza le schede dell\'ultima volta</string>
+    <string name="settings_appearance">Aspetto</string>
+    <string name="address_bar">Barra degli indirizzi</string>
+    <string name="address_bar_top">In alto</string>
+    <string name="address_bar_bottom">In basso</string>
+    <string name="address_bar_first_button">Barra degli indirizzi: primo pulsante</string>
+    <string name="address_bar_second_button">Barra degli indirizzi: secondo pulsante</string>
+    <string name="address_bar_no_button">Nessuno</string>
     <string name="settings_privacy">Privacy e sicurezza</string>
     <string name="filter_lists">Elenchi di filtri</string>
     <string name="filter_lists_summary">%1$s attivi · aggiornati ogni giorno</string>

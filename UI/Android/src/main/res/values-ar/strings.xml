@@ -170,6 +170,13 @@
     <string name="external_links_incognito">فتح الروابط من التطبيقات الأخرى في وضع التصفح المتخفي</string>
     <string name="close_tabs_on_exit">إغلاق علامات التبويب عند الخروج</string>
     <string name="close_tabs_on_exit_summary">البدء دون علامات التبويب من المرة السابقة</string>
+    <string name="settings_appearance">العرض</string>
+    <string name="address_bar">شريط العناوين</string>
+    <string name="address_bar_top">أعلى</string>
+    <string name="address_bar_bottom">أسفل</string>
+    <string name="address_bar_first_button">شريط العناوين: الزر الأول</string>
+    <string name="address_bar_second_button">شريط العناوين: الزر الثاني</string>
+    <string name="address_bar_no_button">لا شيء</string>
     <string name="settings_privacy">الخصوصية والأمان</string>
     <string name="filter_lists">قوائم الفلاتر</string>
     <string name="filter_lists_summary">مفعّلة: %1$s · تُحدَّث يوميًا</string>

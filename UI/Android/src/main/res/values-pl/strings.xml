@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Otwieraj linki z innych aplikacji w trybie incognito</string>
     <string name="close_tabs_on_exit">Zamykaj karty przy wyjściu</string>
     <string name="close_tabs_on_exit_summary">Zaczynaj bez kart z poprzedniego razu</string>
+    <string name="settings_appearance">Wygląd</string>
+    <string name="address_bar">Pasek adresu</string>
+    <string name="address_bar_top">Na górze</string>
+    <string name="address_bar_bottom">Na dole</string>
+    <string name="address_bar_first_button">Pasek adresu: pierwszy przycisk</string>
+    <string name="address_bar_second_button">Pasek adresu: drugi przycisk</string>
+    <string name="address_bar_no_button">Brak</string>
     <string name="settings_privacy">Prywatność i bezpieczeństwo</string>
     <string name="filter_lists">Listy filtrów</string>
     <string name="filter_lists_summary">Włączone: %1$s · aktualizowane codziennie</string>

@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Ouvrir les liens des autres applications en navigation privée</string>
     <string name="close_tabs_on_exit">Fermer les onglets en quittant</string>
     <string name="close_tabs_on_exit_summary">Démarrer sans les onglets de la dernière fois</string>
+    <string name="settings_appearance">Apparence</string>
+    <string name="address_bar">Barre d\'adresse</string>
+    <string name="address_bar_top">En haut</string>
+    <string name="address_bar_bottom">En bas</string>
+    <string name="address_bar_first_button">Barre d\'adresse : premier bouton</string>
+    <string name="address_bar_second_button">Barre d\'adresse : deuxième bouton</string>
+    <string name="address_bar_no_button">Aucun</string>
     <string name="settings_privacy">Confidentialité et sécurité</string>
     <string name="filter_lists">Listes de filtres</string>
     <string name="filter_lists_summary">%1$s activées · mises à jour chaque jour</string>

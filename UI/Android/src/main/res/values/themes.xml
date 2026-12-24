@@ -65,6 +65,12 @@
         <item name="android:windowExitAnimation">@anim/menu_close</item>
     </style>
 
+    <!-- Of a button at the bottom of the screen. -->
+    <style name="Animation.Ladybird.MenuUp" parent="">
+        <item name="android:windowEnterAnimation">@anim/menu_open_up</item>
+        <item name="android:windowExitAnimation">@anim/menu_close_up</item>
+    </style>
+
     <!-- The app's icon, as on the launcher, where a screen of the app shows it: the new tab page, incognito and a crashed
          tab. -->
     <style name="Widget.Ladybird.AppIcon" parent="">

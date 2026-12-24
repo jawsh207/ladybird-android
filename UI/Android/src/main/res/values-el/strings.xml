@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Άνοιγμα συνδέσμων από άλλες εφαρμογές σε ανώνυμη περιήγηση</string>
     <string name="close_tabs_on_exit">Κλείσιμο καρτελών κατά την έξοδο</string>
     <string name="close_tabs_on_exit_summary">Έναρξη χωρίς τις καρτέλες της προηγούμενης φοράς</string>
+    <string name="settings_appearance">Εμφάνιση</string>
+    <string name="address_bar">Γραμμή διευθύνσεων</string>
+    <string name="address_bar_top">Επάνω</string>
+    <string name="address_bar_bottom">Κάτω</string>
+    <string name="address_bar_first_button">Γραμμή διευθύνσεων: πρώτο κουμπί</string>
+    <string name="address_bar_second_button">Γραμμή διευθύνσεων: δεύτερο κουμπί</string>
+    <string name="address_bar_no_button">Κανένα</string>
     <string name="settings_privacy">Απόρρητο και ασφάλεια</string>
     <string name="filter_lists">Λίστες φίλτρων</string>
     <string name="filter_lists_summary">Ενεργές: %1$s · ενημερώνονται καθημερινά</string>

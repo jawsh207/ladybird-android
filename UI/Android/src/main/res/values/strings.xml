@@ -176,6 +176,13 @@
     <string name="external_links_incognito">Open links from other apps in incognito</string>
     <string name="close_tabs_on_exit">Close tabs on exit</string>
     <string name="close_tabs_on_exit_summary">Start without the tabs of the last time</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="address_bar">Address bar</string>
+    <string name="address_bar_top">Top</string>
+    <string name="address_bar_bottom">Bottom</string>
+    <string name="address_bar_first_button">Address bar: first button</string>
+    <string name="address_bar_second_button">Address bar: second button</string>
+    <string name="address_bar_no_button">None</string>
     <string name="settings_privacy">Privacy and security</string>
     <string name="filter_lists">Filter lists</string>
     <string name="filter_lists_summary">%1$s on · updated daily</string>

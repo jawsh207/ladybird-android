@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Abrir enlaces de otras aplicaciones en incógnito</string>
     <string name="close_tabs_on_exit">Cerrar pestañas al salir</string>
     <string name="close_tabs_on_exit_summary">Empezar sin las pestañas de la última vez</string>
+    <string name="settings_appearance">Apariencia</string>
+    <string name="address_bar">Barra de direcciones</string>
+    <string name="address_bar_top">Arriba</string>
+    <string name="address_bar_bottom">Abajo</string>
+    <string name="address_bar_first_button">Barra de direcciones: primer botón</string>
+    <string name="address_bar_second_button">Barra de direcciones: segundo botón</string>
+    <string name="address_bar_no_button">Ninguno</string>
     <string name="settings_privacy">Privacidad y seguridad</string>
     <string name="filter_lists">Listas de filtros</string>
     <string name="filter_lists_summary">%1$s activadas · se actualizan a diario</string>

@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Открывать ссылки из других приложений в режиме инкогнито</string>
     <string name="close_tabs_on_exit">Закрывать вкладки при выходе</string>
     <string name="close_tabs_on_exit_summary">Начинать без вкладок с прошлого раза</string>
+    <string name="settings_appearance">Внешний вид</string>
+    <string name="address_bar">Адресная строка</string>
+    <string name="address_bar_top">Сверху</string>
+    <string name="address_bar_bottom">Снизу</string>
+    <string name="address_bar_first_button">Адресная строка: первая кнопка</string>
+    <string name="address_bar_second_button">Адресная строка: вторая кнопка</string>
+    <string name="address_bar_no_button">Нет</string>
     <string name="settings_privacy">Конфиденциальность и безопасность</string>
     <string name="filter_lists">Списки фильтров</string>
     <string name="filter_lists_summary">Включено: %1$s · обновляются ежедневно</string>

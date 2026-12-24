@@ -170,6 +170,13 @@
     <string name="external_links_incognito">दूसरे ऐप के लिंक गुप्त मोड में खोलें</string>
     <string name="close_tabs_on_exit">बाहर निकलने पर टैब बंद करें</string>
     <string name="close_tabs_on_exit_summary">पिछली बार के टैब के बिना शुरू करें</string>
+    <string name="settings_appearance">दिखावट</string>
+    <string name="address_bar">पता बार</string>
+    <string name="address_bar_top">ऊपर</string>
+    <string name="address_bar_bottom">नीचे</string>
+    <string name="address_bar_first_button">पता बार: पहला बटन</string>
+    <string name="address_bar_second_button">पता बार: दूसरा बटन</string>
+    <string name="address_bar_no_button">कोई नहीं</string>
     <string name="settings_privacy">निजता और सुरक्षा</string>
     <string name="filter_lists">फ़िल्टर सूचियां</string>
     <string name="filter_lists_summary">%1$s चालू · हर दिन अपडेट</string>

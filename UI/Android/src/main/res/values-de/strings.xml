@@ -170,6 +170,13 @@
     <string name="external_links_incognito">Links aus anderen Apps inkognito öffnen</string>
     <string name="close_tabs_on_exit">Tabs beim Beenden schließen</string>
     <string name="close_tabs_on_exit_summary">Ohne die Tabs vom letzten Mal starten</string>
+    <string name="settings_appearance">Darstellung</string>
+    <string name="address_bar">Adressleiste</string>
+    <string name="address_bar_top">Oben</string>
+    <string name="address_bar_bottom">Unten</string>
+    <string name="address_bar_first_button">Adressleiste: erste Schaltfläche</string>
+    <string name="address_bar_second_button">Adressleiste: zweite Schaltfläche</string>
+    <string name="address_bar_no_button">Keine</string>
     <string name="settings_privacy">Datenschutz und Sicherheit</string>
     <string name="filter_lists">Filterlisten</string>
     <string name="filter_lists_summary">%1$s aktiv · täglich aktualisiert</string>

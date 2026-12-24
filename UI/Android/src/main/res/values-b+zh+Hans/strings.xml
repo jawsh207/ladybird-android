@@ -170,6 +170,13 @@
     <string name="external_links_incognito">在无痕模式下打开来自其他应用的链接</string>
     <string name="close_tabs_on_exit">退出时关闭标签页</string>
     <string name="close_tabs_on_exit_summary">启动时不恢复上次的标签页</string>
+    <string name="settings_appearance">外观</string>
+    <string name="address_bar">地址栏</string>
+    <string name="address_bar_top">顶部</string>
+    <string name="address_bar_bottom">底部</string>
+    <string name="address_bar_first_button">地址栏：第一个按钮</string>
+    <string name="address_bar_second_button">地址栏：第二个按钮</string>
+    <string name="address_bar_no_button">无</string>
     <string name="settings_privacy">隐私和安全</string>
     <string name="filter_lists">过滤列表</string>
     <string name="filter_lists_summary">已开启 %1$s 个 · 每天更新</string>
