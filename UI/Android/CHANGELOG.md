@@ -23,6 +23,8 @@ explains how releases are made.
 ### Fixed
 - The app starts on Android 11 and 12. It never did, as it made a system call that these versions end an app for: it
   closed at once, or opened and closed over and over.
+- The app no longer stays on its start screen for up to a minute on phones with Android 12 or later whose translation
+  service doesn't answer.
 - The faster JavaScript engine, which the app uses once you turn off "Block new code in pages", was missing from the
   phone version of every release so far, although an earlier release announced it. It's in this one.
 - Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
