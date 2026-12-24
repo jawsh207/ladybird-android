@@ -24,16 +24,17 @@ jobs:
     runs-on: ubuntu-24.04
     # The first build, with nothing cached, takes hours on the runner's 4 cores.
     timeout-minutes: 330
-    # Two apps that install side by side and only differ in the allocator, to compare them on a phone.
+    # Two apps that install side by side and only differ in how Rust is compiled, to compare them on a phone.
     strategy:
       fail-fast: false
       matrix:
         include:
-          # The system's allocator, with link-time optimization.
-          - allocator: lto
-            enabled: 'OFF'
+          - allocator: system
+            options: ''
+          - allocator: rustlto
+            options: -DLADYBIRD_RUST_LTO=thin
     env:
-      LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=${{ matrix.enabled }} -DLADYBIRD_ENABLE_LTO=ON -DJOB_POOLS=link_pool=1 -DCMAKE_JOB_POOL_LINK=link_pool
+      LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=OFF ${{ matrix.options }}
       ABI: arm64-v8a
       CCACHE_DIR: ${{ github.workspace }}/../ccache
       CCACHE_MAXSIZE: 4G
@@ -93,16 +94,20 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ env.ABI }}-${{ matrix.allocator }}-${{ github.sha }}
-          restore-keys: ccache-${{ env.ABI }}-${{ matrix.allocator }}-
+          restore-keys: |
+            ccache-${{ env.ABI }}-${{ matrix.allocator }}-
+            ccache-${{ env.ABI }}-system-
 
       - name: Build the native code
         id: native
         run: |
+          sudo fallocate -l 16G /mnt/more-swap && sudo chmod 600 /mnt/more-swap && sudo mkswap /mnt/more-swap > /dev/null && sudo swapon /mnt/more-swap || true
+          free -h
           ccache --zero-stats
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
-          grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_ENABLE_LTO' "Build/android-$ABI/CMakeCache.txt" || true
-          echo "Compile commands with LTO: $(grep -c -- '-flto' "Build/android-$ABI/build.ninja" || true)"
+          grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_RUST_LTO|ENABLE_JS_JIT' "Build/android-$ABI/CMakeCache.txt" || true
+          echo "Rust commands with LTO: $(grep -c 'CARGO_PROFILE_RELEASE_LTO=thin.*--crate-type staticlib' "Build/android-$ABI/build.ninja" || true)"
 
       # Kept when the build fails too, as what was built still makes the next try quicker.
       - uses: actions/cache/save@v6.1.0
