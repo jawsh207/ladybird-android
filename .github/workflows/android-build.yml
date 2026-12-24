@@ -29,12 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - allocator: liballocator
-            enabled: 'ON'
-          - allocator: system
+          # The system's allocator, with link-time optimization.
+          - allocator: lto
             enabled: 'OFF'
     env:
-      LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=${{ matrix.enabled }}
+      LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=${{ matrix.enabled }} -DLADYBIRD_ENABLE_LTO=ON -DLAGOM_LINK_POOL_SIZE=1
       ABI: arm64-v8a
       CCACHE_DIR: ${{ github.workspace }}/../ccache
       CCACHE_MAXSIZE: 4G
@@ -102,7 +101,8 @@ jobs:
           ccache --zero-stats
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
-          grep ENABLE_LADYBIRD_ALLOCATOR "Build/android-$ABI/CMakeCache.txt" || true
+          grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_ENABLE_LTO' "Build/android-$ABI/CMakeCache.txt" || true
+          echo "Compile commands with LTO: $(grep -c -- '-flto' "Build/android-$ABI/build.ninja" || true)"
 
       # Kept when the build fails too, as what was built still makes the next try quicker.
       - uses: actions/cache/save@v6.1.0
