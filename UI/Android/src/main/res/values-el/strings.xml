@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Πρόσφατα κλεισμένες καρτέλες</string>
     <string name="recently_closed_tabs_empty">Δεν έκλεισαν καρτέλες πρόσφατα</string>
     <string name="bookmarks_empty">Δεν υπάρχουν σελιδοδείκτες ακόμη. Πατήστε ☆ στο μενού για να προσθέσετε μια σελίδα.</string>
+    <string name="edit_bookmark">Επεξεργασία σελιδοδείκτη</string>
+    <string name="address">Διεύθυνση</string>
+    <string name="move_up">Μετακίνηση πάνω</string>
+    <string name="move_down">Μετακίνηση κάτω</string>
+    <string name="bookmark_address_invalid">Πληκτρολογήστε μια διεύθυνση ιστού, π.χ. example.com</string>
+    <string name="bookmark_address_taken">Άλλος σελιδοδείκτης έχει αυτή τη διεύθυνση</string>
     <string name="extensions">Επεκτάσεις</string>
     <string name="extensions_empty">Δεν υπάρχουν επεκτάσεις ακόμη. Στο addons.mozilla.org ανοίξτε μια επέκταση, δείτε όλες τις εκδόσεις και κατεβάστε το αρχείο. Έπειτα πατήστε «Εγκατάσταση» εδώ.</string>
     <string name="manage_extensions">Διαχείριση επεκτάσεων</string>

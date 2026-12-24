@@ -40,6 +40,12 @@
         <item name="materialAlertDialogTheme">@style/ThemeOverlay.Ladybird.Dialog</item>
         <item name="bottomSheetDialogTheme">@style/ThemeOverlay.Ladybird.BottomSheet</item>
         <item name="snackbarStyle">@style/Widget.Ladybird.Snackbar</item>
+        <item name="popupMenuStyle">@style/Widget.Ladybird.PopupMenu</item>
+    </style>
+
+    <!-- The menu of a button, which looks like the main one: without its border, it has no edges on a black page. -->
+    <style name="Widget.Ladybird.PopupMenu" parent="Widget.Material3.PopupMenu">
+        <item name="android:popupBackground">@drawable/bg_popup_menu</item>
     </style>
 
     <style name="Theme.Ladybird.FullScreenDialog" parent="Theme.Ladybird">

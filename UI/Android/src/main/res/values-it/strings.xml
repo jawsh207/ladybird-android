@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Schede chiuse di recente</string>
     <string name="recently_closed_tabs_empty">Nessuna scheda chiusa di recente</string>
     <string name="bookmarks_empty">Nessun preferito. Tocca ☆ nel menu per aggiungere una pagina ai preferiti.</string>
+    <string name="edit_bookmark">Modifica preferito</string>
+    <string name="address">Indirizzo</string>
+    <string name="move_up">Sposta su</string>
+    <string name="move_down">Sposta giù</string>
+    <string name="bookmark_address_invalid">Inserisci un indirizzo web, ad esempio example.com</string>
+    <string name="bookmark_address_taken">Un altro preferito ha questo indirizzo</string>
     <string name="extensions">Estensioni</string>
     <string name="extensions_empty">Nessuna estensione. Su addons.mozilla.org apri un\'estensione, mostra tutte le versioni e scarica il file, poi tocca «Installa» qui.</string>
     <string name="manage_extensions">Gestisci estensioni</string>

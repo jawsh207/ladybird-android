@@ -4529,9 +4529,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val removeConfirmation: String? = null,
         /** A picture instead of the site's first letter, shown as it is. */
         val bitmap: Bitmap? = null,
+        /** What a menu button offers instead of the remove button, given whether the entries can be moved now. */
+        val menu: ((canMove: Boolean) -> List<Pair<Int, () -> Unit>>)? = null,
         /** What the remove button does; without one, the entry has none. */
         val onRemove: (() -> Unit)?,
     )
+
+    /** Shows the list that was opened last again, for once what it lists has changed. */
+    private var refreshList: () -> Unit = {}
 
     private fun showHistory() {
         showListScreen(getString(R.string.history), getString(R.string.clear_data), getString(R.string.history_empty), {
@@ -4561,8 +4566,85 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun showBookmarks() {
         showListScreen(getString(R.string.bookmarks), null, getString(R.string.bookmarks_empty), {
-            store.bookmarks.map { b -> ListEntry(b.title.ifBlank { b.url }, b.url, BrowserStore.stripScheme(b.url)) { store.removeBookmark(b) } }
-        }, null)
+            store.bookmarks.mapIndexed { i, b ->
+                ListEntry(b.title.ifBlank { b.url }, b.url, BrowserStore.stripScheme(b.url), menu = { canMove ->
+                    listOfNotNull(
+                        R.string.edit_bookmark to { editBookmark(b) },
+                        (R.string.move_up to { store.moveBookmark(i, i - 1) }).takeIf { canMove && i > 0 },
+                        (R.string.move_down to { store.moveBookmark(i, i + 1) }).takeIf { canMove && i < store.bookmarks.size - 1 },
+                        R.string.remove to { store.removeBookmark(b) },
+                    )
+                }, onRemove = null)
+            }
+        }, null, onMove = { from, to -> store.moveBookmark(from, to) })
+    }
+
+    private fun editBookmark(bookmark: Bookmark, title: String = bookmark.title, url: String = bookmark.url) {
+        val name = EditText(this).apply {
+            setText(title)
+            setSelection(title.length)
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+        }
+        val address = EditText(this).apply {
+            setText(url)
+            isSingleLine = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_DONE
+        }
+        val problem = TextView(this).apply {
+            setTextAppearance(R.style.TextAppearance_Ladybird_Muted)
+            setTextColor(com.google.android.material.color.MaterialColors.getColor(this@LadybirdActivity, androidx.appcompat.R.attr.colorError, getColor(R.color.text_primary)))
+            setPadding(dp(4), 0, dp(4), 0)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            isVisible = false
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            for ((label, field) in listOf(R.string.name to name, R.string.address to address)) {
+                field.id = View.generateViewId()
+                addView(TextView(this@LadybirdActivity).apply {
+                    setText(label)
+                    setTextAppearance(R.style.TextAppearance_Ladybird_Muted)
+                    labelFor = field.id
+                    setPadding(dp(4), dp(8), dp(4), 0)
+                })
+                addView(field)
+            }
+            addView(problem)
+        }
+        val dialog = menuDialog()
+            .setTitle(R.string.edit_bookmark)
+            .setView(android.widget.ScrollView(this).apply { addView(content) })
+            .setPositiveButton(R.string.save, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
+        dialog.show()
+        // Set here, as a button that is given its action before the dialog shows always closes it.
+        dialog.getButton(Dialog.BUTTON_POSITIVE).setOnClickListener {
+            val text = address.text.toString().trim()
+            // Without a search engine, text that isn't an address gives nothing.
+            val newUrl = if (text == bookmark.url) text else WebViewImplementation.sanitizeURL(text, "")?.takeIf { BrowserStore.isRecordable(it) }
+            if (newUrl == null || newUrl != bookmark.url && store.isBookmarked(newUrl)) {
+                problem.setText(if (newUrl == null) R.string.bookmark_address_invalid else R.string.bookmark_address_taken)
+                problem.isVisible = true
+                address.requestFocus()
+                return@setOnClickListener
+            }
+            store.changeBookmark(bookmark, name.text.toString().trim(), newUrl)
+            dialog.dismiss()
+            refreshList()
+        }
+        address.setOnEditorActionListener { _, _, _ ->
+            dialog.getButton(Dialog.BUTTON_POSITIVE)?.performClick()
+            true
+        }
+        name.requestFocus()
+        showKeyboard(name)
+        keepScreenOpen(dialog, reopen = { editBookmark(bookmark, name.text.toString(), address.text.toString()) })
     }
 
     // --- Extensions: Firefox's, which the Hub runs. The app shows their buttons, popups and prompts, and tells the Hub
@@ -4757,8 +4839,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     @SuppressLint("NotifyDataSetChanged")
-    /** [action] is given what shows the list again, for once it has changed. */
-    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "") {
+    /**
+     * [action] is given what shows the list again, for once it has changed. With [onMove], touching and holding an entry
+     * picks it up, to drop it at another place in the list.
+     */
+    private fun showListScreen(title: String, actionLabel: String?, emptyText: String, load: () -> List<ListEntry>, action: ((refresh: () -> Unit) -> Unit)?, liveRefresh: Boolean = false, query: String = "", onMove: ((from: Int, to: Int) -> Unit)? = null) {
         val dialog = Dialog(this, R.style.Theme_Ladybird_FullScreenDialog)
         dialog.setContentView(R.layout.dialog_list_screen)
         dialog.window?.let {
@@ -4784,7 +4869,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         lateinit var refresh: () -> Unit
         val adapter = object : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
-            var entries = listOf<ListEntry>()
+            var entries = mutableListOf<ListEntry>()
             override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
                 object : RecyclerView.ViewHolder(LayoutInflater.from(parent.context).inflate(R.layout.item_list_entry, parent, false)) {}
 
@@ -4843,15 +4928,73 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                         refresh()
                     }
                 }
+                val menu = v.findViewById<View>(R.id.entry_menu)
+                menu.isVisible = e.menu != null
+                menu.setOnClickListener { anchor ->
+                    val items = e.menu?.invoke(search.text.isBlank()) ?: return@setOnClickListener
+                    val popup = androidx.appcompat.widget.PopupMenu(this@LadybirdActivity, anchor)
+                    items.forEachIndexed { i, (label, _) -> popup.menu.add(0, i, i, label) }
+                    popup.setOnMenuItemClickListener {
+                        items[it.itemId].second()
+                        refresh()
+                        true
+                    }
+                    popup.show()
+                }
             }
         }
         refresh = {
             val q = search.text.toString().trim().lowercase()
-            adapter.entries = load().filter { q.isEmpty() || it.title.lowercase().contains(q) || it.url.lowercase().contains(q) }
+            adapter.entries = load().filter { q.isEmpty() || it.title.lowercase().contains(q) || it.url.lowercase().contains(q) }.toMutableList()
             adapter.notifyDataSetChanged()
             empty.isVisible = adapter.entries.isEmpty()
         }
+        refreshList = refresh
         recycler.adapter = adapter
+        if (onMove != null) {
+            ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(ItemTouchHelper.UP or ItemTouchHelper.DOWN, 0) {
+                private var start = RecyclerView.NO_POSITION
+                private var background: android.graphics.drawable.Drawable? = null
+
+                // Among the entries found by a search, a place says nothing about the place in the whole list.
+                override fun isLongPressDragEnabled() = search.text.isBlank()
+
+                override fun onSwiped(vh: RecyclerView.ViewHolder, direction: Int) {}
+
+                override fun onMove(rv: RecyclerView, vh: RecyclerView.ViewHolder, target: RecyclerView.ViewHolder): Boolean {
+                    val from = vh.bindingAdapterPosition
+                    val to = target.bindingAdapterPosition
+                    if (from < 0 || to < 0)
+                        return false
+                    adapter.entries.add(to, adapter.entries.removeAt(from))
+                    adapter.notifyItemMoved(from, to)
+                    return true
+                }
+
+                override fun onSelectedChanged(vh: RecyclerView.ViewHolder?, actionState: Int) {
+                    super.onSelectedChanged(vh, actionState)
+                    if (actionState != ItemTouchHelper.ACTION_STATE_DRAG || vh == null)
+                        return
+                    start = vh.bindingAdapterPosition
+                    // The entries it's dragged over don't show through it.
+                    background = vh.itemView.background
+                    vh.itemView.setBackgroundResource(R.color.menu_bg)
+                    vh.itemView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+
+                override fun clearView(rv: RecyclerView, vh: RecyclerView.ViewHolder) {
+                    super.clearView(rv, vh)
+                    vh.itemView.background = background
+                    val from = start
+                    val to = vh.bindingAdapterPosition
+                    start = RecyclerView.NO_POSITION
+                    if (from < 0 || to < 0 || from == to)
+                        return
+                    onMove(from, to)
+                    rv.post { refresh() }
+                }
+            }).attachToRecyclerView(recycler)
+        }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -4881,7 +5024,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.setOnShowListener { root.postDelayed(ticker, 1000) }
         }
         dialog.show()
-        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString()) })
+        keepScreenOpen(dialog, reopen = { showListScreen(title, actionLabel, emptyText, load, action, liveRefresh, search.text.toString(), onMove) })
     }
 
     // --- Screens that are dialogs ---

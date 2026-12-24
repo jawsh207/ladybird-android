@@ -297,6 +297,12 @@
     <string name="recently_closed_tabs">Ostatnio zamknięte karty</string>
     <string name="recently_closed_tabs_empty">Brak ostatnio zamkniętych kart</string>
     <string name="bookmarks_empty">Brak zakładek. Dotknij ☆ w menu, aby dodać stronę do zakładek.</string>
+    <string name="edit_bookmark">Edytuj zakładkę</string>
+    <string name="address">Adres</string>
+    <string name="move_up">Przenieś w górę</string>
+    <string name="move_down">Przenieś w dół</string>
+    <string name="bookmark_address_invalid">Wpisz adres strony, np. example.com</string>
+    <string name="bookmark_address_taken">Inna zakładka ma ten adres</string>
     <string name="extensions">Rozszerzenia</string>
     <string name="extensions_empty">Brak rozszerzeń. Na addons.mozilla.org otwórz rozszerzenie, wyświetl wszystkie wersje i pobierz plik, a potem dotknij tutaj „Zainstaluj”.</string>
     <string name="manage_extensions">Zarządzaj rozszerzeniami</string>

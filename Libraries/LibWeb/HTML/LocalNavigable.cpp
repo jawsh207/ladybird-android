@@ -2275,6 +2275,7 @@ void LocalNavigable::navigation_ended(Utf16String const& navigation_id)
 
 void LocalNavigable::navigation_params_creation_started(Utf16String const& navigation_id)
 {
+    bool is_handed_off_to_external_software = take_navigation_handed_off_to_external_software(navigation_id);
     auto parked = take_navigation_parked_for_population(navigation_id);
     if (!parked.has_value())
         return;
@@ -2292,7 +2293,8 @@ void LocalNavigable::navigation_params_creation_started(Utf16String const& navig
     //       document and its descendants given navigable's active document.
     // NB: The UI process took the navigation on, and runs this step itself where it checked if unloading is canceled.
     //     Another navigation may have made a new document active since this process checked, which stays.
-    if (parked->document_checked_for_unloading.has_value() && active_document()->id() == *parked->document_checked_for_unloading) {
+    // INTEROP: Not for a URL that is handed off to external software. See HistoryExecutor::run_ui_beforeunload_check().
+    if (!is_handed_off_to_external_software && parked->document_checked_for_unloading.has_value() && active_document()->id() == *parked->document_checked_for_unloading) {
         queue_global_task(Task::Source::NavigationAndTraversal, relevant_settings_object(*active_window()), GC::create_function(heap(), GC::captures(*active_document()), [](auto& document) {
             document.abort_a_document_and_its_descendants();
         }));

@@ -7,12 +7,72 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.2 (2026-12-23)
+
+This release brings the changes of the prereleases 0.4.1.3 to 0.4.1.10.
+
+### Added
+- Extensions, in a first version, for those made for Firefox. "Extensions" in the menu installs one from its `.xpi` file,
+  lists the ones installed and opens their popups in a sheet over the page. Before one is installed, the app shows what it
+  may do and whether Mozilla signed it. "Manage extensions" turns them off, removes them and lets them run in incognito
+  tabs, which they otherwise stay out of.
+  - Tried: uBlock Origin 1.78.0 and Dark Reader 4.9.138. Other extensions may not work.
+  - The `.xpi` file has to be downloaded first: Mozilla's add-ons site has no button that installs it in this app.
+  - Sidebars don't open, and an extension that asks for the history, the bookmarks or the recently closed tabs gets none.
+  - Each extension with a background page keeps a process of its own running, which takes memory.
+- Bookmarks can be changed: ⋮ next to one edits its name and address, moves it up or down, or removes it. Touching and
+  holding a bookmark drags it to another place in the list (#19).
+- Recently closed tabs, in the menu and the tab switcher's menu: the last 25 tabs you closed. Incognito tabs aren't kept,
+  and clearing your history clears them too.
+- Page zoom, in Settings › General: how big text and images show on every site you haven't zoomed yourself, from 75%
+  to 200%.
+- AdGuard's Cookie Notices and Annoyances lists, in Settings › Filter lists, to hide more cookie banners, pop-ups and
+  widgets. They're off until you turn them on.
+- Videos in H.265 (HEVC) play, decoded by the phone.
+
+### Changed
+- The app is called "Vedalia (Ladybird)" under its icon and in Android's settings, rather than "Vedalia · Ladybird for
+  Android", which was too long to show whole.
+- VP9 videos, which YouTube and many other sites use, are decoded by the phone where it can, which takes less battery.
+- Sites are told that the phone has a touchscreen, rather than a mouse. They lay themselves out for fingers, and no
+  longer hide menus behind hovering.
+- The new tab page, the incognito page and the page shown when a tab crashes have a new look, with the app's icon.
+- The Ladybird engine as of the evening of 22 December 2026.
+
+### Fixed
+- Sound stuttered and videos played at half speed on phones that take sound in large blocks, such as the Poco F9 Ultra
+  (#15).
+- The buttons of a video, such as Full screen, work by touch, and a YouTube video in full screen goes on playing.
+- A page that follows a finger's drag gets it, rather than the drag scrolling the page. Dragging along a YouTube
+  video's progress bar moves through the video.
+- Sites behind Cloudflare's check, such as printables.com, open rather than checking for bots over and over. The app
+  tells sites it's Ladybird, as Ladybird does on computers, rather than only Chrome.
+- The app starts on phones whose Linux kernel is older than 5.9.
+- The app rarely closed itself right after it was opened.
+- A page could take over 10 seconds to open after Android had ended the app's spare processes.
+- A link opened from another app shows its page also when a list, the settings, the menu or the tab switcher was open.
+- A tap on a star rating, such as those of Microsoft Forms, chooses it.
+- Selected text shows in a translucent blue in either theme, and a tap elsewhere on the page clears the selection.
+- In dark mode, a page that opens in a new tab is dark while it loads. With the Light theme while the phone is in dark
+  mode, the app starts in light colors.
+- On a zoomed page, the page moves with your finger, and pulling down at its top refreshes it.
+- A download whose server stops sending on one of its connections goes on over fewer, rather than giving up.
+- Pages are told the screen's orientation as it is, rather than landscape on a phone held upright.
+
+## 0.4.1.10 (2026-12-23)
+
+### Added
+- Bookmarks can be changed: ⋮ next to one edits its name and address, moves it up or down, or removes it. Touching and
+  holding a bookmark drags it to another place in the list (#19).
+
 ### Changed
 - The Ladybird engine as of the evening of 22 December 2026, which frees the memory of hidden tabs sooner.
 
 ### Fixed
 - Every page crashed on phones with some Linux kernels older than 6.7, as the pages couldn't read the list of fonts.
 - The app rarely closed itself right after it was opened, most likely on the first start after an update.
+- Pages that try to open their app while they load, such as Instagram, stopped loading and their buttons did nothing. This
+  was fixed before, and came back with the engine of 0.4.1.7.
 - Sound stuttered and videos played at half speed on phones that take sound in large blocks, such as the Poco F9 Ultra
   (#15).
 - Opening a link from another app while the app was closed took over 10 seconds with an extension installed. The same wait

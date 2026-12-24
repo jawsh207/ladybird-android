@@ -1,0 +1,5 @@
+<!-- The main menu's surface, kept off the edge of the screen. -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/bg_menu"
+    android:insetLeft="8dp"
+    android:insetRight="8dp" />

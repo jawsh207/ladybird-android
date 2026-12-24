@@ -1,0 +1,7 @@
+- Extensions made for Firefox, in a first version: uBlock Origin and Dark Reader work.
+- Edit bookmarks and change their order.
+- Recently closed tabs, and a page zoom for all sites.
+- Smoother sound, and YouTube works by touch and in full screen.
+- Sites with Cloudflare's bot check open.
+- H.265 videos play, and VP9 videos take less battery.
+- Many smaller fixes, and a newer Ladybird engine.
