@@ -1544,12 +1544,19 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.post { showWaitingPageDialogs() }
     }
 
+    /** From the first of December until Epiphany, the tab counter wears a hat. */
+    private fun isChristmasTime(): Boolean {
+        val today = java.time.LocalDate.now()
+        return today.monthValue == 12 || (today.monthValue == 1 && today.dayOfMonth <= 6)
+    }
+
     private fun updateTabCount() {
         // Like the switcher, the toolbar counts the tabs of the kind you're in.
         updateScreenshotPolicy()
         val incognito = activeTab?.isIncognito == true
         val count = tabs.count { it.isIncognito == incognito }
         binding.tabCount.text = if (count > 99) ":D" else count.toString()
+        binding.christmasHat.isVisible = isChristmasTime()
         val normal = tabs.count { !it.isIncognito }
         binding.tabSwitcher.switcherSegmentNormal.text = resources.getQuantityString(R.plurals.open_tabs, normal, normal)
         binding.tabSwitcher.switcherIncognitoCount.text = tabs.count { it.isIncognito }.toString()
