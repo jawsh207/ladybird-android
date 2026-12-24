@@ -42,6 +42,8 @@ explains how releases are made.
   bookmark that you add meanwhile is for the new page too.
 - A page that Android stopped to free memory, while you were in another app or tab, loads again when you come back to it.
   The app said that the page had crashed, or closed the tab.
+- "Find in page" in the menu opens the keyboard too.
+- "Not secure" in the address bar can be read on every color that a page gives the bar.
 - The suggestions of the address bar no longer stay on top of a page that another app opens while you're typing.
 - Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
   driver crashed (#21, by @jawsh207).

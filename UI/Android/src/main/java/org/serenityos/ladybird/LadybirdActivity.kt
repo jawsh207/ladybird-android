@@ -64,6 +64,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -862,7 +863,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.omnibox.background = if ((webApp != null || customTab != null) && !isFinding) null else omnibox
         updateTaskDescription(webApp, background)
         binding.findBox.background = omnibox.constantState?.newDrawable()?.mutate() ?: omnibox
-        binding.urlField.setTextColor(textColor)
+        if (binding.urlField.currentTextColor != textColor) {
+            binding.urlField.setTextColor(textColor)
+            // The red of "Not secure" goes with it.
+            updateToolbar()
+        }
         binding.urlField.setHintTextColor(hintColor)
         binding.findField.setTextColor(textColor)
         binding.findField.setHintTextColor(hintColor)
@@ -5157,7 +5162,21 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun dpf(value: Float) = value * resources.displayMetrics.density
 
     private fun showKeyboard(view: View) {
-        view.post { getSystemService(InputMethodManager::class.java).showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
+        val show = Runnable { getSystemService(InputMethodManager::class.java).showSoftInput(view, InputMethodManager.SHOW_IMPLICIT) }
+        if (view.hasWindowFocus()) {
+            view.post(show)
+            return
+        }
+        // Android ignores this while the menu that asked for it still has the focus, until it's gone.
+        view.viewTreeObserver.addOnWindowFocusChangeListener(object : ViewTreeObserver.OnWindowFocusChangeListener {
+            override fun onWindowFocusChanged(hasFocus: Boolean) {
+                if (!hasFocus)
+                    return
+                view.viewTreeObserver.removeOnWindowFocusChangeListener(this)
+                if (view.hasFocus())
+                    view.post(show)
+            }
+        })
     }
 
     private fun hideKeyboard(view: View) {
