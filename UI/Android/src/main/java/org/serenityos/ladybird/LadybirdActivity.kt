@@ -2045,7 +2045,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
         item(R.drawable.ic_download, if (isImage) getString(R.string.ctx_download_image) else getString(R.string.ctx_download_link)) {
-            downloadFromTab(tab, url, "", "", byUser = true)
+            downloadFromTab(tab, url)
         }
         // The image's pixels, which the page reads when they're asked for: no download, and it works for images that
         // only the page could fetch.
@@ -2135,7 +2135,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * more dialogs gets the answer of [dismiss] at once.
      */
     private fun showPageDialog(tab: Tab, dismiss: () -> Unit, show: () -> Unit) {
-        if (tab.blocksPageDialogs) {
+        if (tab.siteRequests.blocksDialogs) {
             dismiss()
             return
         }
@@ -2143,7 +2143,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             waitingPageDialogs.getOrPut(tab) { mutableListOf() }.add(WaitingPageDialog({ showPageDialog(tab, dismiss, show) }, dismiss))
             return
         }
-        tab.pageDialogCount++
+        tab.siteRequests.dialogCount++
         show()
     }
 
@@ -2154,11 +2154,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** From a page's second dialog on, a box that stops it from showing more, as a page could show them without end. */
     private fun stopDialogsBox(tab: Tab): CheckBox? =
-        if (tab.pageDialogCount > 1) CheckBox(this).apply { text = getString(R.string.block_more_dialogs) } else null
+        if (tab.siteRequests.dialogCount > 1) CheckBox(this).apply { text = getString(R.string.block_more_dialogs) } else null
 
     private fun stopDialogsIfChecked(tab: Tab, box: CheckBox?) {
         if (box?.isChecked == true)
-            tab.blocksPageDialogs = true
+            tab.siteRequests.blocksDialogs = true
     }
 
     private fun pageDialogView(vararg views: View?): View = LinearLayout(this).apply {
@@ -2196,7 +2196,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.postDelayed({ buttons.forEach { it.isEnabled = true } }, DIALOG_BUTTON_DELAY_MS)
     }
 
-    private fun dialogTitle(tab: Tab) = getString(R.string.page_dialog_title, BrowserStore.hostOf(tab.url))
+    private fun dialogTitle(tab: Tab) = getString(R.string.page_dialog_title, BrowserStore.hostOf(tab.documentUrl))
 
     override fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {
         var chosen = -1
@@ -2648,18 +2648,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     // --- Downloads ---
 
-    override fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String) {
-        downloadFromTab(tab, url, contentDisposition, mimeType, byUser = false)
-        // A tab opened only to fetch the file (a target=_blank link to it) has nothing to show; close it.
-        if (tab.hasNoPage && tab.openerId != null && tabs.any { it.id == tab.openerId })
-            binding.root.post { closeTab(tab) }
-    }
-
-    /** Downloads a file of a page, [byUser] when the user chose to rather than the page. */
-    private fun downloadFromTab(tab: Tab, url: String, contentDisposition: String, mimeType: String, byUser: Boolean) {
-        val referrer = tab.url
-        askBeforeDownload(tab, Downloads.fileNameFor(url, contentDisposition, mimeType), mimeType, byUser) {
-            startDownload(tab, url, contentDisposition, mimeType, referrer)
+    /** Downloads what a link or an image of a page leads to, which the user chose to. */
+    private fun downloadFromTab(tab: Tab, url: String) {
+        val referrer = tab.documentUrl
+        askBeforeDownload(tab, Downloads.fileNameFor(url, "", ""), "", byUser = true) {
+            startDownload(tab, url, "", "", referrer)
         }
     }
 
@@ -2669,9 +2662,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * an app. Then [keep] or [refuse] it.
      */
     private fun askBeforeDownload(tab: Tab?, fileName: String, mimeType: String, byUser: Boolean, refuse: () -> Unit = {}, keep: () -> Unit) {
-        val site = tab?.let { BrowserStore.hostOf(it.url) }
-        if (tab != null && !byUser && !tab.allowsPageDownloads && tab.pageDownloadCount > 0) {
-            if (tab.blocksPageDownloads) {
+        val site = tab?.let { BrowserStore.hostOf(it.documentUrl) }
+        // The answer is for this site, even if the tab shows another once the user gives it.
+        val requests = tab?.siteRequests?.takeIf { !byUser }
+        if (requests != null && !requests.allowsDownloads && requests.downloadCount > 0) {
+            if (requests.blocksDownloads) {
                 Snackbar.make(binding.content, getString(R.string.download_blocked, site), Snackbar.LENGTH_LONG).show()
                 refuse()
                 return
@@ -2685,10 +2680,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 .create()
             dialog.setOnDismissListener {
                 if (allowed) {
-                    tab.allowsPageDownloads = true
-                    askBeforeDownload(tab, fileName, mimeType, byUser, refuse, keep)
+                    requests.allowsDownloads = true
+                    askBeforeInstallable(fileName, mimeType, refuse, keep)
                 } else {
-                    tab.blocksPageDownloads = true
+                    requests.blocksDownloads = true
                     refuse()
                 }
             }
@@ -2696,8 +2691,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             dialog.holdAllowingButtons()
             return
         }
-        if (tab != null && !byUser)
-            tab.pageDownloadCount++
+        if (requests != null)
+            requests.downloadCount++
+        askBeforeInstallable(fileName, mimeType, refuse, keep)
+    }
+
+    /** Asks before a file that can install an app goes into the Downloads folder, and then calls [keep] or [refuse]. */
+    private fun askBeforeInstallable(fileName: String, mimeType: String, refuse: () -> Unit, keep: () -> Unit) {
         if (Downloads.installsApp(fileName, mimeType)) {
             var accepted = false
             val dialog = menuDialog()
@@ -3333,7 +3333,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val bookmarkable = BrowserStore.isRecordable(tab.url)
         content.findViewById<ImageButton>(R.id.menu_bookmark).setImageResource(if (store.isBookmarked(tab.url)) R.drawable.ic_star else R.drawable.ic_star_border)
         iconButton(R.id.menu_bookmark, bookmarkable) {
-            val added = store.toggleBookmark(tab.url, tab.title)
+            val added = store.toggleBookmark(tab.url, tab.titleOfUrl)
             Snackbar.make(binding.content, if (added) getString(R.string.bookmarked) else getString(R.string.bookmark_removed), Snackbar.LENGTH_SHORT).show()
         }
         iconButton(R.id.menu_find, hasPage) { showFindBar() }
@@ -3512,7 +3512,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         val secure = tab.url.startsWith("https://")
         val host = BrowserStore.hostOf(tab.url)
-        val origin = originOf(tab.url)
+        val origin = BrowserStore.originOf(tab.url)
         val (rows, refresh) = SettingsPage.rows(this) {
             val settings = engineSettings
             if (origin != null && settings.contentBlockingEnabled) {
@@ -4005,15 +4005,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** A site's origin as the user knows it: without the scheme, unless that's all it has. */
     private fun siteName(origin: String) = origin.substringAfter("://").ifEmpty { origin }
 
-    /** The origin of a web page's address, written the way the engine writes origins. */
-    private fun originOf(url: String): String? {
-        val uri = Uri.parse(url)
-        val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return null
-        val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
-        val port = uri.port.takeIf { it != -1 && it != (if (scheme == "https") 443 else 80) }
-        return "$scheme://$host${port?.let { ":$it" } ?: ""}"
-    }
-
     private fun showSitePermissions() {
         openSettingsPage(getString(R.string.site_permissions), getString(R.string.site_permissions_empty), { showSitePermissions() }) {
             val bySite = sitePermissionDecisions().groupBy { it.origin }.toSortedMap(compareBy { siteName(it) })
@@ -4057,7 +4048,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             applyFullscreenChrome(true)
             // Without the toolbar, a page could draw one of its own with any address; say whose page fills the screen. A
             // toast, which Android draws over everything, as a snackbar doesn't show over the page in full screen.
-            Toast.makeText(this, getString(R.string.fullscreen_message, BrowserStore.hostOf(tab.url)), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, getString(R.string.fullscreen_message, BrowserStore.hostOf(tab.documentUrl)), Toast.LENGTH_LONG).show()
         }
         // The page lays itself out for the screen once the window has its new size.
         binding.root.post { tab.view?.impl?.takeIf { it.isInitialized && tab === fullscreenTab }?.setIsFullscreen(true) }

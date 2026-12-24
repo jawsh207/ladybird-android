@@ -37,8 +37,15 @@ explains how releases are made.
   scrolls until it lifts, and those that turn off pulling down to refresh aren't refreshed by it (#20).
 - Selected text in the app's own text fields, such as those of a bookmark, is blue as on pages, rather than a dark gray
   that was hard to see (#19).
+- The address bar shows the address you open while its page still loads, instead of that of the page before it. A
+  bookmark that you add meanwhile is for the new page too.
 - Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
   driver crashed (#21, by @jawsh207).
+
+### Security
+- Letting a site download several files, or stopping its dialogs, no longer counts for the next site in the same tab.
+- While the page you opened is on its way, dialogs and downloads of the page before it name that page's site, not the new
+  one, and its downloads no longer tell their server where you're going.
 
 ## 0.4.2 (2026-12-23)
 

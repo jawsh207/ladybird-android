@@ -37,7 +37,6 @@ interface TabHost {
     fun onTabDismissPasskeyPrompt(tab: Tab)
     fun onTabCrashed(tab: Tab)
     fun isTabActive(tab: Tab): Boolean
-    fun onTabDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String)
     fun onTabFindResult(tab: Tab, currentIndex: Int, totalMatches: Int)
     fun onTabFullscreenWindow(tab: Tab, enter: Boolean)
     fun onTabFullScreenshot(tab: Tab, requestId: Long, path: String?)
@@ -85,23 +84,41 @@ class Tab(
     var webApp: WebApp? = null
     /** What the app that opened this tab as a custom tab asked of it, until the user takes the tab into the browser. */
     var customTab: CustomTab? = null
-    /** The URL of the document on screen, as opposed to [url], which may be a navigation still in progress. */
-    private var committedUrl: String? = null
+    /**
+     * The address of the page on screen, which is what asks for something. [url] can be ahead of it, at the page that the
+     * user opened, while that is on its way.
+     */
+    val documentUrl get() = view?.impl?.takeIf { it.isInitialized }?.documentUrl?.ifEmpty { ABOUT_BLANK } ?: url
     /**
      * The address a load was asked for, until the page reaches it. A tab's view starts on about:blank before it goes
      * there, which the address bar shouldn't show in the meantime.
      */
     private var navigatingTo: String? = null
 
+    /** The title of the page at [url], or nothing while only that of the page before it is known. */
+    val titleOfUrl get() = if (documentUrl.substringBefore('#') == url.substringBefore('#')) title else ""
+
     /**
-     * What the page on screen asked for that the user can stop: dialogs (alert(), confirm(), prompt()) and downloads
-     * it started itself. A new document starts again, but not a change of the address within one (pushState).
+     * What a site asked for in this tab that the user can stop: dialogs (alert(), confirm(), prompt()) and downloads that
+     * its pages started themselves.
      */
-    var pageDialogCount = 0
-    var blocksPageDialogs = false
-    var pageDownloadCount = 0
-    var allowsPageDownloads = false
-    var blocksPageDownloads = false
+    class SiteRequests(val origin: String?) {
+        var dialogCount = 0
+        var blocksDialogs = false
+        var downloadCount = 0
+        var allowsDownloads = false
+        var blocksDownloads = false
+    }
+
+    /** Those of the site on screen. Another site starts again, so that it doesn't get what the user allowed this one. */
+    var siteRequests = SiteRequests(null)
+        get() {
+            val origin = BrowserStore.originOf(documentUrl)
+            if (field.origin != origin)
+                field = SiteRequests(origin)
+            return field
+        }
+        private set
 
     /** Whether this is the start of a new view on its way to the address it was asked for. */
     private fun isBlankOnTheWay(url: String) = url == ABOUT_BLANK && navigatingTo != null && navigatingTo != ABOUT_BLANK
@@ -251,14 +268,12 @@ class Tab(
     override fun onLoadStart(url: String, isRedirect: Boolean) {
         if (url == ABOUT_ERROR)
             return
-        if (!isBlankOnTheWay(url))
-            navigatingTo = null
         if (!isRedirect) {
             loadStartTime = SystemClock.elapsedRealtime()
             firstFrameLogged = false
         }
         if (BuildConfig.DEBUG) android.util.Log.i("LadybirdLoad", "start${if (isRedirect) " (redirect)" else ""} $url")
-        if (navigatingTo == null)
+        if (!isBlankOnTheWay(url))
             this.url = url
         isErrorPage = false
         isLoading = true
@@ -281,17 +296,8 @@ class Tab(
         loadProgress = 1f
         // Keep showing the address that failed rather than about:error, so it can be fixed or reloaded.
         this.isErrorPage = isErrorPage
-        if (url != ABOUT_ERROR) {
-            if (url != committedUrl) {
-                pageDialogCount = 0
-                blocksPageDialogs = false
-                pageDownloadCount = 0
-                allowsPageDownloads = false
-                blocksPageDownloads = false
-            }
+        if (url != ABOUT_ERROR)
             this.url = url
-            committedUrl = url
-        }
         host.onTabStateChanged(this)
         if (isErrorPage)
             host.onTabLoadFailed(this)
@@ -303,7 +309,6 @@ class Tab(
         if (url == ABOUT_ERROR || isBlankOnTheWay(url))
             return
         this.url = url
-        committedUrl = url
         host.onTabStateChanged(this)
     }
 
@@ -367,9 +372,6 @@ class Tab(
     override fun onFullscreenWindow(enter: Boolean) = host.onTabFullscreenWindow(this, enter)
     override fun onFullScreenshot(requestId: Long, path: String?) = host.onTabFullScreenshot(this, requestId, path)
     override fun onSearchText(text: String) = host.onTabSearchText(this, text)
-
-    /** True for a tab that was opened only to start a download (a link to a file with target=_blank). */
-    val hasNoPage get() = committedUrl == null || committedUrl == "about:blank"
 
     override fun onWebContentCrashed() {
         if (isCrashed)

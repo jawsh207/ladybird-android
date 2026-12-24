@@ -82,6 +82,8 @@ class WebViewImplementation(private val view: WebView) {
 
     /** The page's zoom level, which follows the site's own, the default one in the settings and the menu's buttons. */
     fun zoomLevel(): Float = nativeZoomLevel(nativeInstance)
+    /** The address of the page on screen, or nothing before the first. */
+    val documentUrl: String get() = nativeDocumentUrl(nativeInstance)
     fun pinch(focusX: Float, focusY: Float, scaleDelta: Float, continuesGesture: Boolean) =
         nativePinch(nativeInstance, focusX, focusY, scaleDelta, continuesGesture)
     fun findInPage(query: String) = nativeFindInPage(nativeInstance, query)
@@ -377,6 +379,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeTraverseHistory(instance: Long, delta: Int)
     private external fun nativeZoom(instance: Long, direction: Int): Float
     private external fun nativeZoomLevel(instance: Long): Float
+    private external fun nativeDocumentUrl(instance: Long): String
     private external fun nativeScrollGesture(instance: Long, phase: Int, x: Float, y: Float, rawX: Float, rawY: Float, deltaX: Float, deltaY: Float, flingDuration: Int)
     private external fun nativeMouseEvent(instance: Long, type: Int, x: Float, y: Float, rawX: Float, rawY: Float, button: Int, wheelX: Int, wheelY: Int)
     private external fun nativeTouchEvent(instance: Long, type: Int, x: Float, y: Float, rawX: Float, rawY: Float): Long

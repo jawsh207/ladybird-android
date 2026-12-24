@@ -362,6 +362,15 @@ class BrowserStore(context: Context) {
 
         fun stripScheme(url: String) = url.removePrefix("https://").removePrefix("http://").removePrefix("www.").removeSuffix("/")
 
+        /** The origin of a web page's address, written the way the engine writes origins. */
+        fun originOf(url: String): String? {
+            val uri = android.net.Uri.parse(url)
+            val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: return null
+            val host = uri.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            val port = uri.port.takeIf { it != -1 && it != (if (scheme == "https") 443 else 80) }
+            return "$scheme://$host${port?.let { ":$it" } ?: ""}"
+        }
+
         fun hostOf(url: String): String = try {
             android.net.Uri.parse(url).host?.removePrefix("www.") ?: url
         } catch (e: Exception) {

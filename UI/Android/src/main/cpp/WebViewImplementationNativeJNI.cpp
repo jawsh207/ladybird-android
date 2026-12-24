@@ -290,6 +290,13 @@ LADYBIRD_JNI(jfloat, nativeZoom, JNIEnv*, jobject, jlong instance, jint directio
     return static_cast<jfloat>(view.state().zoom_level);
 }
 
+// The address of the page on screen, which the address bar can be ahead of while the page the user opened is on its way.
+LADYBIRD_JNI(jstring, nativeDocumentUrl, JNIEnv*, jobject, jlong instance)
+{
+    JavaEnvironment jenv(global_vm);
+    return jenv.jstring_from_ak_string(view_from(instance).state().url.to_string());
+}
+
 // The zoom level the Hub last told the view of: the site's own, the default one, or what the user chose.
 LADYBIRD_JNI(jfloat, nativeZoomLevel, JNIEnv*, jobject, jlong instance)
 {

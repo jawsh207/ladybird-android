@@ -837,8 +837,10 @@ void RemoteViewAndroid::did_start_loading()
     // of the same type focused in the new document would look like no change and bring up no keyboard.
     m_input_method_enabled = false;
     m_input_method_type = {};
+    // NB: The displayed URL is the one the user opened, while m_state.url stays that of the page on screen until the new
+    //     one takes its place.
     JavaEnvironment env(global_vm);
-    auto url = env.jstring_from_ak_string(m_state.url.to_string());
+    auto url = env.jstring_from_ak_string(m_state.displayed_url.to_string());
     env.get()->CallVoidMethod(m_java_instance, s_methods.on_load_start, url, false);
     env.get()->DeleteLocalRef(url);
 }
