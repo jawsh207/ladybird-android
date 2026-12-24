@@ -28,7 +28,8 @@ jobs:
     container:
       # The image of upstream's ci.yml.
       image: ghcr.io/ladybirdbrowser/ladybird-ci:2026.12.01
-      options: --ulimit core=1
+      # The media server's Rust tests run in one process and open more than 1024 files.
+      options: --ulimit core=1 --ulimit nofile=65536:65536
       # The runner's second disk, which has room for the build.
       volumes:
         - /mnt:/mnt
