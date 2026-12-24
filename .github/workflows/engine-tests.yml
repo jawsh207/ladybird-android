@@ -28,7 +28,8 @@ jobs:
     container:
       # The image of upstream's ci.yml.
       image: ghcr.io/ladybirdbrowser/ladybird-ci:2026.12.01
-      # The media server's Rust tests run in one process and open more than 1024 files.
+      # The media server's Rust tests run in one process and open more than 1024 files. This allows it, but the steps
+      # may still start with a lower limit, so the tests raise theirs.
       options: --ulimit core=1 --ulimit nofile=65536:65536
       # The runner's second disk, which has room for the build.
       volumes:
@@ -123,7 +124,9 @@ jobs:
       - name: Test
         working-directory: ${{ env.SRC }}
         run: |
+          echo "Open files: $(ulimit -Sn), at most $(ulimit -Hn)"
           runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" \
+            sh -c 'ulimit -n 65536 && exec "$@"' sh \
             ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build/release --timeout 1800
 
       - name: Upload the LibWeb test results
