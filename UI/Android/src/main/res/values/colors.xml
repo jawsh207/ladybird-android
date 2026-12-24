@@ -24,6 +24,8 @@
     <color name="accent">#FF6A39DB</color>
     <color name="on_accent">#FFFFFFFF</color>
     <color name="accent_tint">#146A39DB</color>
+    <!-- The blue that text on pages is selected in, see RemoteViewAndroid.cpp -->
+    <color name="text_selection">#803DAEE9</color>
 
     <!-- Browser chrome: Ladybird's indigo around the page, with white icons and a violet loading bar and focus ring -->
     <color name="toolbar_bg">@color/brand_indigo</color>

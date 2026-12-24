@@ -29,6 +29,8 @@ explains how releases are made.
   phone version of every release so far, although an earlier release announced it. It's in this one.
 - YouTube's Shorts go to the next video when you swipe up, and back when you swipe down. Pages now hear a finger that
   scrolls until it lifts, and those that turn off pulling down to refresh aren't refreshed by it (#20).
+- Selected text in the app's own text fields, such as those of a bookmark, is blue as on pages, rather than a dark gray
+  that was hard to see (#19).
 - Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
   driver crashed (#21, by @jawsh207).
 
