@@ -8,7 +8,11 @@
 
 use crate::input_event::wheel_tick_120ths_from_pixel_delta;
 use ak::time::MonotonicTime;
-use libcompositing_rust::scrolling::scroll_fling::{ScrollFling, ScrollFlingBooster, ScrollVelocityTracker};
+#[cfg(not(target_os = "android"))]
+use libcompositing_rust::scrolling::scroll_fling::ScrollFling;
+use libcompositing_rust::scrolling::scroll_fling::{ScrollFlingBooster, ScrollVelocityTracker};
+#[cfg(target_os = "android")]
+use libcompositing_rust::scrolling::scroll_fling_android::AndroidFling as ScrollFling;
 use libcompositing_rust::scrolling::{
     DevicePixelPoint, KeyModifier, MouseButton, MouseEvent, MouseEventType, PointerInputData, ScrollGesturePhase,
     WheelDeltaPrecision, WheelGestureMark,
@@ -59,13 +63,7 @@ impl ScrollFlingController {
     // Starts a fling if the gesture that the event ends was a flick.
     pub fn start_if_flicked(&mut self, gesture_end_event: &MouseEvent, now: MonotonicTime) -> bool {
         assert!(gesture_end_event.scroll_gesture_phase == ScrollGesturePhase::Ended);
-        let velocity = self.velocity_tracker.velocity_at_lift(now);
-        self.velocity_tracker.reset();
-        let Some(velocity) = velocity else {
-            return false;
-        };
-
-        let Some(fling) = ScrollFling::start(self.booster.boosted_velocity(velocity, now), now) else {
+        let Some(fling) = self.fling_of_flick(gesture_end_event, now) else {
             return false;
         };
         self.active_fling = Some(ActiveFling {
@@ -77,6 +75,28 @@ impl ScrollFlingController {
             ends_on_next_step: false,
         });
         true
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn fling_of_flick(&mut self, _: &MouseEvent, now: MonotonicTime) -> Option<ScrollFling> {
+        let velocity = self.velocity_tracker.velocity_at_lift(now);
+        self.velocity_tracker.reset();
+        ScrollFling::start(self.booster.boosted_velocity(velocity?, now), now)
+    }
+
+    // The end of a flick brings the distance of the fling as its delta, and the duration in milliseconds as its click
+    // count, which wheel events don't have. See RemoteViewAndroid::scroll_gesture().
+    #[cfg(target_os = "android")]
+    fn fling_of_flick(&mut self, gesture_end_event: &MouseEvent, now: MonotonicTime) -> Option<ScrollFling> {
+        self.velocity_tracker.reset();
+        ScrollFling::start(
+            FloatPoint {
+                x: gesture_end_event.wheel_delta_x as f32,
+                y: gesture_end_event.wheel_delta_y as f32,
+            },
+            ak::time::Duration::from_milliseconds(gesture_end_event.click_count as i64),
+            now,
+        )
     }
 
     pub fn is_active(&self) -> bool {

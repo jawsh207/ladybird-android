@@ -1134,11 +1134,13 @@ impl CompositorCore {
                 scroll_capabilities.scrollbar_track_press_jumps = capabilities.scrollbar_track_press_jumps;
                 scroll_capabilities.scrollbars_always_shown |= capabilities.scrollbars_always_shown;
                 scroll_capabilities.user_scrolls_jump = capabilities.reduces_motion;
-                scroll_capabilities.touchpad_gesture_end = if capabilities.synthesizes_scroll_momentum {
-                    TouchpadGestureEnd::AfterIdleDelay
-                } else {
-                    TouchpadGestureEnd::WhenFingersLift
-                };
+                // Android synthesizes the momentum of a finger on the screen, which says when it lifts.
+                scroll_capabilities.touchpad_gesture_end =
+                    if capabilities.synthesizes_scroll_momentum && !cfg!(target_os = "android") {
+                        TouchpadGestureEnd::AfterIdleDelay
+                    } else {
+                        TouchpadGestureEnd::WhenFingersLift
+                    };
             }
             let visibility_changed = context.borrow_mut().set_scroll_capabilities(&scroll_capabilities, now);
             if visibility_changed {

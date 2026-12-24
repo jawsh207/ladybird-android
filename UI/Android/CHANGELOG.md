@@ -12,6 +12,8 @@ explains how releases are made.
   app has no folders, so it adds the bookmarks of all folders to one list, and skips those you already have.
 
 ### Changed
+- Flicks scroll as in Firefox: when you flick again while the page still moves fast, it goes faster, so that long pages take
+  fewer flicks. How far a flick goes no longer depends on the phone's brand, so on Samsung phones a gentle one stops sooner.
 - The menu is shorter, and fits most screens without scrolling. Find in page is now an icon in its top row, and Reader
   view, Add to home screen and Print are under "More options".
   - "Extensions" moved to Settings › General, and "Recently closed tabs" to the top of the history. The latter is also
@@ -29,6 +31,8 @@ explains how releases are made.
   phone version of every release so far, although an earlier release announced it. It's in this one.
 - Scrolling is smoother. Up to a quarter of the frames came late or were dropped, as two of them often reached the display
   at once, or a finger's movement came just after the frame that should have shown it.
+- Pages glide evenly after a flick. The app sent each step of the movement to the process that draws the page, and some
+  came too late for their frame. That process now moves the page itself.
 - YouTube's Shorts go to the next video when you swipe up, and back when you swipe down. Pages now hear a finger that
   scrolls until it lifts, and those that turn off pulling down to refresh aren't refreshed by it (#20).
 - Selected text in the app's own text fields, such as those of a bookmark, is blue as on pages, rather than a dark gray

@@ -302,16 +302,12 @@ LADYBIRD_JNI(void, nativePinch, JNIEnv*, jobject, jlong instance, jfloat focus_x
     view_from(instance).pinch(focus_x, focus_y, scale_delta, continues_gesture);
 }
 
-// A step of a touch scroll gesture: the finger moving, the finger lifting, or the momentum of a flick. Phases are mirrored
-// in WebViewImplementation.kt.
-LADYBIRD_JNI(void, nativeScrollGesture, JNIEnv*, jobject, jlong instance, jint phase, jfloat x, jfloat y, jfloat raw_x, jfloat raw_y, jfloat delta_x, jfloat delta_y)
+// A step of a touch scroll gesture: the finger moving, or the finger lifting, with the distance and the duration of its
+// fling if it was a flick. Phases are mirrored in WebViewImplementation.kt.
+LADYBIRD_JNI(void, nativeScrollGesture, JNIEnv*, jobject, jlong instance, jint phase, jfloat x, jfloat y, jfloat raw_x, jfloat raw_y, jfloat delta_x, jfloat delta_y, jint fling_duration)
 {
-    auto gesture_phase = Web::ScrollGesturePhase::Ongoing;
-    if (phase == 1)
-        gesture_phase = Web::ScrollGesturePhase::Ended;
-    else if (phase == 2)
-        gesture_phase = Web::ScrollGesturePhase::Momentum;
-    view_from(instance).scroll_gesture(gesture_phase, x, y, raw_x, raw_y, delta_x, delta_y);
+    auto gesture_phase = phase == 1 ? Web::ScrollGesturePhase::Ended : Web::ScrollGesturePhase::Ongoing;
+    view_from(instance).scroll_gesture(gesture_phase, x, y, raw_x, raw_y, delta_x, delta_y, fling_duration);
 }
 
 // The finger on the page: down, moving, lifted, taken from the page, or scrolling it. Types are mirrored in
