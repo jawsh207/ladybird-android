@@ -735,7 +735,12 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         if (touchIsMultiFinger)
             return true
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> startTouch(event)
+            MotionEvent.ACTION_DOWN -> {
+                // Android holds a finger's moves back until the display refreshes, which is when the Compositor starts
+                // to paint the frame that they scroll. They would miss it now and then, and scrolling would stutter.
+                requestUnbufferedDispatch(event)
+                startTouch(event)
+            }
             MotionEvent.ACTION_MOVE -> if (drag == Drag.PAGE) {
                 if (touchInPage)
                     sendTouch(WebViewImplementation.TOUCH_MOVE, event)

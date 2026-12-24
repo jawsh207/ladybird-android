@@ -39,11 +39,13 @@ public:
     bool callback_posted { false };
 };
 
-static void choreographer_frame_callback(int64_t, void* data)
+static void choreographer_frame_callback(int64_t frame_time_nanoseconds, void* data)
 {
     auto& state = *static_cast<ChoreographerState*>(data);
     state.callback_posted = false;
-    auto frame_time = MonotonicTime::now();
+    // The time of the frame itself, as what moves by the time that this thread woke up moves unevenly.
+    auto now = MonotonicTime::now();
+    auto frame_time = now - AK::Duration::from_nanoseconds(max<i64>(0, now.nanoseconds() - frame_time_nanoseconds));
     state.most_recent_tick_time_nanoseconds.store(frame_time.nanoseconds());
     if (!state.tick_requested.exchange(false))
         return;
