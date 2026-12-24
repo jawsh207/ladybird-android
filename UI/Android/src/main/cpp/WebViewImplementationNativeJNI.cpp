@@ -314,10 +314,11 @@ LADYBIRD_JNI(void, nativeScrollGesture, JNIEnv*, jobject, jlong instance, jint p
     view_from(instance).scroll_gesture(gesture_phase, x, y, raw_x, raw_y, delta_x, delta_y);
 }
 
-// The finger on the page: down, moving, lifted, or taken from the page. Types are mirrored in WebViewImplementation.kt.
+// The finger on the page: down, moving, lifted, taken from the page, or scrolling it. Types are mirrored in
+// WebViewImplementation.kt.
 LADYBIRD_JNI(jlong, nativeTouchEvent, JNIEnv*, jobject, jlong instance, jint event_type, jfloat x, jfloat y, jfloat raw_x, jfloat raw_y)
 {
-    static constexpr Web::MouseEvent::Type types[] { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseUp, Web::MouseEvent::Type::MouseCancel };
+    static constexpr Web::MouseEvent::Type types[] { Web::MouseEvent::Type::MouseDown, Web::MouseEvent::Type::MouseMove, Web::MouseEvent::Type::MouseUp, Web::MouseEvent::Type::MouseCancel, Web::MouseEvent::Type::MouseLeave };
     if (event_type < 0 || event_type >= static_cast<jint>(array_size(types)))
         return 0;
     return static_cast<jlong>(view_from(instance).touch_event(types[event_type], x, y, raw_x, raw_y));

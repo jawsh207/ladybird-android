@@ -360,7 +360,9 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     // The finger goes to the page as a touch: touchstart as it lands, touchend as it lifts, and a tap is the page's
     // click. A drag scrolls, unless the page cancels the touchstart or the drag's first touchmove, as YouTube's progress
     // bar does to seek. The drag is then the page's, which hears every move of it. As in Chrome, the drag waits for the
-    // page's answer before it scrolls, and the page hears its touch cancelled once it does.
+    // page's answer before it scrolls. The page hears its pointer cancelled once it does, but goes on hearing the touch
+    // until the finger lifts: YouTube's Shorts move with the finger and go to the next one as it lifts, without
+    // cancelling anything, as they have nothing to scroll.
 
     private enum class Drag { UNDECIDED, PAGE, SCROLL }
     private var drag = Drag.SCROLL
@@ -430,8 +432,10 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     /** The page let the drag go: it scrolls, with what it moved while the page answered. */
     private fun scrollTheDrag() {
         drag = Drag.SCROLL
+        removeCallbacks(scrollUnansweredDrag)
         val event = heldScrollEvent ?: return
-        endTouch(WebViewImplementation.TOUCH_CANCEL, event)
+        if (touchInPage)
+            sendTouch(WebViewImplementation.TOUCH_SCROLL, event)
         if (heldScrollX != 0f || heldScrollY != 0f)
             scrollByFinger(heldScrollX, heldScrollY, event)
         clearHeldScroll()
@@ -737,20 +741,19 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                     sendTouch(WebViewImplementation.TOUCH_MOVE, event)
                 return true
             }
-            MotionEvent.ACTION_UP -> when (drag) {
-                Drag.PAGE -> {
-                    endTouch(WebViewImplementation.TOUCH_UP, event)
+            MotionEvent.ACTION_UP -> {
+                // A flick that lifts before the page answers scrolls, and scrolls on.
+                if (drag == Drag.UNDECIDED && heldScrollEvent != null)
+                    scrollTheDrag()
+                endTouch(WebViewImplementation.TOUCH_UP, event)
+                if (drag == Drag.PAGE)
                     return true
-                }
-                // A flick that lifts before the page answers scrolls, and goes on with its momentum.
-                Drag.UNDECIDED -> if (heldScrollEvent != null) scrollTheDrag() else endTouch(WebViewImplementation.TOUCH_UP, event)
-                Drag.SCROLL -> {}
             }
             MotionEvent.ACTION_CANCEL -> endTouch(WebViewImplementation.TOUCH_CANCEL, event)
         }
         val handled = gestureDetector.onTouchEvent(event)
-        // The drag's moves go to the page while it hasn't answered whether it takes them.
-        if (event.actionMasked == MotionEvent.ACTION_MOVE && drag == Drag.UNDECIDED && heldScrollEvent != null)
+        // The drag's moves go to the page while it hasn't answered whether it takes them, and while they scroll.
+        if (event.actionMasked == MotionEvent.ACTION_MOVE && touchInPage && (drag == Drag.SCROLL || (drag == Drag.UNDECIDED && heldScrollEvent != null)))
             sendTouch(WebViewImplementation.TOUCH_MOVE, event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             endScrollGesture(event)

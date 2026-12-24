@@ -27,6 +27,8 @@ explains how releases are made.
   service doesn't answer.
 - The faster JavaScript engine, which the app uses once you turn off "Block new code in pages", was missing from the
   phone version of every release so far, although an earlier release announced it. It's in this one.
+- YouTube's Shorts go to the next video when you swipe up, and back when you swipe down. Pages now hear a finger that
+  scrolls until it lifts, and those that turn off pulling down to refresh aren't refreshed by it (#20).
 - Phones with a PowerVR GPU, such as the Pixel 10, no longer fall back to drawing pages with the CPU after the graphics
   driver crashed (#21, by @jawsh207).
 

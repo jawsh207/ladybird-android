@@ -426,6 +426,8 @@ class WebViewImplementation(private val view: WebView) {
         const val TOUCH_UP = 2
         /** The finger is taken from the page, which hears its touch cancelled. */
         const val TOUCH_CANCEL = 3
+        /** The finger scrolls the page, which hears its pointer cancelled, but its touch until the finger lifts. */
+        const val TOUCH_SCROLL = 4
 
         // The page's answers to touches: Web::EventResult, mirrored in RemoteViewAndroid.cpp.
         /** The page had the event coalesced into a later one, or had no document for it: the later one answers. */

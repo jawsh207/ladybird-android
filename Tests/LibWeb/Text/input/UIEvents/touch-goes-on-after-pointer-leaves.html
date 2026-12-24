@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+    body {
+        margin: 0;
+    }
+    #target {
+        width: 100px;
+        height: 200px;
+    }
+</style>
+<div id="target"></div>
+<script src="../include.js"></script>
+<script>
+    // A UI that begins to scroll by a touch's drag has the touch leave: the pointer is cancelled, and the touch goes on.
+    asyncTest(async done => {
+        const events = [];
+        for (const type of [
+            "pointerdown",
+            "pointermove",
+            "pointerup",
+            "pointercancel",
+            "lostpointercapture",
+            "touchstart",
+            "touchmove",
+            "touchend",
+            "touchcancel",
+            "mousedown",
+            "mouseup",
+            "click",
+        ]) {
+            // The layout changes at each event, which those that follow need.
+            const listener = () => {
+                events.push(type);
+                target.style.width = `${100 + events.length}px`;
+            };
+            target.addEventListener(type, listener, { passive: true });
+        }
+        const send = (type, y) =>
+            internals.mouseEventThroughUIProcess(type, 50, y, {
+                pointer: { pointerType: "touch", pointerId: 2, pressure: type === "mouseup" ? 0 : 0.5 },
+                buttons: type === "mousedown" || type === "mousemove" ? 1 : 0,
+            });
+        const step = async (type, y) => {
+            await send(type, y);
+            println(`${type}: ${events.join(", ") || "(none)"}`);
+            events.length = 0;
+        };
+        await step("mousedown", 150);
+        await step("mousemove", 120);
+        await step("mouseleave", 120);
+        await step("mousemove", 90);
+        await step("mouseup", 60);
+        println("The next touch is a tap");
+        await step("mousedown", 60);
+        await step("mouseup", 60);
+        done();
+    });
+</script>

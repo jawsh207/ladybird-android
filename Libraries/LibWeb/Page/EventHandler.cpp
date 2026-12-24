@@ -3495,6 +3495,8 @@ EventResult EventHandler::dispatch_pointer_input(Web::MouseEvent const& input, C
 
     Layout::ForcedReadScope read { *document };
     document->update_layout(DOM::UpdateLayoutReason::EventHandlerHandleMouseMove);
+    if (is_touch && input.type == Web::MouseEvent::Type::MouseDown)
+        m_navigable->note_whether_page_keeps_overscroll(*document);
     if (!has_committed_root_box() && !(is_touch && cancelled))
         return EventResult::Dropped;
     auto viewport_position = document->visual_viewport()->map_to_layout_viewport(visual_viewport_position);
@@ -3621,7 +3623,9 @@ EventResult EventHandler::dispatch_pointer_input(Web::MouseEvent const& input, C
         if (!target)
             target = pointer.removed_hovered_node_ancestor.ptr();
     }
-    if (input.type == Web::MouseEvent::Type::MouseLeave && !capture_target)
+    // NB: A UI that begins to scroll by a touch's drag has the touch leave: its PointerEvents end with a pointercancel,
+    //     captured or not, while its Touch Events go on until the finger lifts, see below.
+    if (input.type == Web::MouseEvent::Type::MouseLeave && (!capture_target || is_touch))
         target = nullptr;
     if (target && !cancelled) {
         if (auto* target_layout = target->layout_node(read))
@@ -3654,6 +3658,8 @@ EventResult EventHandler::dispatch_pointer_input(Web::MouseEvent const& input, C
         cancel_target->dispatch_event(event);
         if (m_navigable->active_document() != document || !document->is_fully_active())
             return EventResult::Handled;
+        // NB: The listeners may have changed the layout, which the exit events below need.
+        document->update_layout(DOM::UpdateLayoutReason::EventHandlerPointerCaptureEvents);
     }
     update_pointer_hover(read, pointer, target, coordinates, screen_position);
     if (m_navigable->active_document() != document)
