@@ -5752,6 +5752,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         /** Public DNS resolvers that answer over TLS, by the addresses their certificates name. */
         private val DNS_PRESETS = listOf(
+            // This one also blocks ads, trackers and malicious sites. Its certificate is for its name, not its address.
+            "HaGeZi Root" to EngineSettings.DnsServer("root.hagezi.org", 853, overTls = true, dnssec = false),
             "Cloudflare" to EngineSettings.DnsServer("1.1.1.1", 853, overTls = true, dnssec = false),
             "Quad9" to EngineSettings.DnsServer("9.9.9.9", 853, overTls = true, dnssec = false),
             "Google" to EngineSettings.DnsServer("8.8.8.8", 853, overTls = true, dnssec = false),

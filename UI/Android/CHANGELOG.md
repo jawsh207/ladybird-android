@@ -10,6 +10,7 @@ explains how releases are made.
 ### Added
 - Bookmarks can be imported from and exported to an HTML file, as other browsers do: ⋮ at the top of the bookmarks. The
   app has no folders, so it adds the bookmarks of all folders to one list, and skips those you already have.
+- HaGeZi's Root server among the DNS servers, which also blocks ads, trackers and malicious sites: Settings › DNS server.
 
 ### Changed
 - Flicks scroll as in Firefox: when you flick again while the page still moves fast, it goes faster, so that long pages take
