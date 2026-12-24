@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.3 (2026-12-24)
+
 ### Added
 - Bookmarks can be imported from and exported to an HTML file, as other browsers do: ⋮ at the top of the bookmarks. The
   app has no folders, so it adds the bookmarks of all folders to one list, and skips those you already have.
