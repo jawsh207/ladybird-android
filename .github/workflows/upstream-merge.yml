@@ -7,7 +7,8 @@ name: Merge upstream
 #
 # The workflow needs the secret UPSTREAM_MERGE_TOKEN: a fine-grained personal access token for this repository with
 # read and write access to contents, workflows, pull requests and issues. The token that Actions gives a workflow can't
-# push commits that change workflows, and upstream's often do.
+# push commits that change workflows, and upstream's often do. The secret is kept in the environment upstream-merge,
+# which only the android branch can use, so that workflows on other branches can't read it.
 
 on:
   schedule:
@@ -24,6 +25,7 @@ jobs:
   merge:
     if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
     runs-on: ubuntu-24.04
+    environment: upstream-merge
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ secrets.UPSTREAM_MERGE_TOKEN }}
@@ -38,7 +40,7 @@ jobs:
       - name: Check for the token
         run: |
           if [ -z "$GH_TOKEN" ]; then
-            echo "::error::The secret UPSTREAM_MERGE_TOKEN isn't set. See the comment at the top of this workflow."
+            echo "::error::The secret UPSTREAM_MERGE_TOKEN isn't set in the environment upstream-merge. See the comment at the top of this workflow."
             exit 1
           fi
 

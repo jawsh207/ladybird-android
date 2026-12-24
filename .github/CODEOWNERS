@@ -8,3 +8,6 @@
 /Services/RequestServer @alimpfard
 /Utilities/wasm.cpp @alimpfard
 /.github/workflows/actions.lock @gmta
+
+# The last match counts, so this makes the port's owner review every change to android.
+* @kleops9

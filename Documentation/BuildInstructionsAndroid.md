@@ -168,4 +168,5 @@ week, as the run's artifact. It only checks that the app builds, so the merge st
 
 The workflow needs the secret `UPSTREAM_MERGE_TOKEN`, a fine-grained personal access token for this repository with read
 and write access to contents, workflows, pull requests and issues. The token that Actions gives a workflow can't push
-commits that change workflows, which upstream's often do.
+commits that change workflows, which upstream's often do. The secret belongs in the environment `upstream-merge`, which
+only the `android` branch can use, rather than in the repository's secrets, which a workflow on any branch can read.
