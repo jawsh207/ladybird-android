@@ -8,9 +8,7 @@
 # starting from an app without data, so that a test that ends the app doesn't take the others with it. This erases the
 # app's data, so it only runs on an emulator. ANDROID_SERIAL names the emulator if there are more devices.
 #
-# A test also fails when a process of the engine crashed in it, even if the app went on. One crash is known: on the
-# emulator with Android 11, the sandbox ends the GPU process with SIGSYS when it starts. After three more tries, the app
-# draws with the CPU, which is what the tests there test. The results show these crashes, but they don't fail a test.
+# A test also fails when a process of the engine crashed in it, even if the app went on.
 #
 # A failed test leaves a directory (Build/android-test-failures/<test> by default) with the test's output, logcat, the
 # engine's log (cache/ladybird.log), the tombstones of crashes and, unless the app itself ended, a screenshot.
@@ -24,8 +22,6 @@ APP=org.unllock.ladybird.debug
 RUNNER=$APP.test/androidx.test.runner.AndroidJUnitRunner
 RESTART_TEST=org.serenityos.ladybird.RestartTest
 TEST_TIMEOUT=240
-KNOWN_CRASH_API=30
-KNOWN_CRASH="ladybird-gpu SIGSYS"
 ADB=$(command -v adb || echo "${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools/adb")
 
 # Android 11 has the older of these properties.
@@ -47,14 +43,13 @@ if [ -z "$TESTS" ]; then
     exit 1
 fi
 
-API=$("$ADB" shell getprop ro.build.version.sdk | tr -d '\r')
 mkdir -p "$FAILURES"
 SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
 printf '### Android %s\n\n| Test | Result | Time | Crashes |\n|-|-|-|-|\n' "$("$ADB" shell getprop ro.build.version.release | tr -d '\r')" >> "$SUMMARY"
 FAILED=0
 
 run_test() {
-    local test=$1 name=${1##*.} start=$SECONDS output result=passed crashes unknown
+    local test=$1 name=${1##*.} start=$SECONDS output result=passed crashes
     "$ADB" logcat -c
     "$ADB" shell 'rm -f /data/tombstones/* 2>/dev/null'
     output=$(timeout "$TEST_TIMEOUT" "$ADB" shell am instrument -w -e class "$test" "$RUNNER" 2>&1 | tr -d '\r')
@@ -63,11 +58,9 @@ run_test() {
     crashes=$("$ADB" logcat -d -s Serenity | tr -d '\r' | awk '
         / Process: / { process = $NF }
         / Termination signal: / { print process, $NF }' | sort | uniq -c | sed 's/^ *//; s/ / x /')
-    unknown=$crashes
-    [ "$API" = "$KNOWN_CRASH_API" ] && unknown=$(grep -v " x $KNOWN_CRASH\$" <<< "$crashes")
-    if [ -n "$unknown" ]; then
+    if [ -n "$crashes" ]; then
         result=FAILED
-        output+=$'\n'"Processes crashed: $unknown"
+        output+=$'\n'"Processes crashed: $crashes"
     fi
     if [ "$result" = FAILED ]; then
         FAILED=$((FAILED + 1))
