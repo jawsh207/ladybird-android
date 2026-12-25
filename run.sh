@@ -1,5 +1,5 @@
 #!/bin/bash
-sleep 15; adb root; sleep 4; adb wait-for-device; adb install -r b.apk || exit 1
+adb shell pidof surfaceflinger; sleep 25; adb shell pidof surfaceflinger; adb root; sleep 4; adb wait-for-device; adb install -r b.apk || exit 1
 adb logcat -c; adb shell am start -W -n t.b/.Main | tail -2; start=$(date +%s)
 at() { while [ $(( $(date +%s) - start )) -lt $1 ]; do sleep 0.3; done
     echo "=== $2 (${1}s)"
