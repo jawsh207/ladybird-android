@@ -1,33 +1,13 @@
 package org.serenityos.ladybird
 
-import android.content.Intent
 import android.graphics.Color
-import android.graphics.Rect
-import android.net.Uri
-import android.view.View
-import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
-import androidx.test.espresso.NoMatchingRootException
-import androidx.test.espresso.NoMatchingViewException
-import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.assertion.ViewAssertions.matches
-import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.withId
-import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
-import androidx.test.platform.app.InstrumentationRegistry
-import java.io.Closeable
-import java.net.InetAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
-import kotlin.math.abs
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -39,9 +19,7 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 @LargeTest
-class SmokeTest {
-    private val instrumentation = InstrumentationRegistry.getInstrumentation()
-
+internal class SmokeTest : BrowserTest() {
     @Test
     fun hasTheAppsOwnId() {
         assertEquals("org.unllock.ladybird", instrumentation.targetContext.packageName)
@@ -49,145 +27,25 @@ class SmokeTest {
 
     @Test
     fun showsThePageArea() {
-        ActivityScenario.launch(LadybirdActivity::class.java).use {
+        browse(url = null) {
             onView(withId(R.id.web_container)).check(matches(isDisplayed()))
         }
     }
 
     @Test
-    fun loadsRunsAndPaintsAPage() {
-        PageServer().use { server ->
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(server.url))
-                .setClass(instrumentation.targetContext, LadybirdActivity::class.java)
-            ActivityScenario.launch<LadybirdActivity>(intent).use { scenario ->
-                assertTrue(
-                    "The page didn't report that its script ran within $LOAD_TIMEOUT_SECONDS s",
-                    server.scriptRan.await(LOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS),
-                )
-                assertEquals(EXPECTED_SUM, server.reportedSum)
-                dismissDefaultBrowserPrompt()
-
-                val pageArea = Rect()
-                scenario.onActivity { it.findViewById<View>(R.id.web_container).getGlobalVisibleRect(pageArea) }
-                assertTrue("The page area is empty", !pageArea.isEmpty)
-                assertTrue(
-                    "The page's color didn't show on the screen within $PAINT_TIMEOUT_SECONDS s",
-                    waitUntil(PAINT_TIMEOUT_SECONDS) { pageColorCovers(pageArea) },
-                )
-            }
-        }
-    }
-
-    /**
-     * Every start of the app asks to be the default browser, until it is, in a dialog that covers the page. The first
-     * start after an update from a version before the rename tells of it instead. The buttons are found by their
-     * strings, which are in the app's language.
-     */
-    private fun dismissDefaultBrowserPrompt() {
-        for (button in listOf(R.string.not_now, android.R.string.ok)) {
-            try {
-                onView(withText(button)).inRoot(isDialog()).perform(click())
-                return
-            } catch (_: NoMatchingRootException) {
-            } catch (_: NoMatchingViewException) {
-            }
-        }
-    }
-
-    /** Whether nearly all of a grid of points in the page area have the page's background color. */
-    private fun pageColorCovers(area: Rect): Boolean {
-        val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: return false
-        try {
-            var matching = 0
-            var total = 0
-            for (i in 1..9) for (j in 1..9) {
-                val x = area.left + area.width() * i / 10
-                val y = area.top + area.height() * j / 10
-                if (x !in 0 until screenshot.width || y !in 0 until screenshot.height)
-                    continue
-                total++
-                val pixel = screenshot.getPixel(x, y)
-                if (abs(Color.red(pixel) - PAGE_RED) < 16 && abs(Color.green(pixel) - PAGE_GREEN) < 16 && abs(Color.blue(pixel) - PAGE_BLUE) < 16)
-                    matching++
-            }
-            return total > 0 && matching * 10 >= total * 9
-        } finally {
-            screenshot.recycle()
-        }
-    }
-
-    private fun waitUntil(timeoutSeconds: Long, condition: () -> Boolean): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
-        while (System.nanoTime() < deadline) {
-            if (condition())
-                return true
-            Thread.sleep(250)
-        }
-        return condition()
-    }
-
-    /**
-     * Serves a page that fills itself with one color and, once loaded, asks for /ran with the result of a sum that its
-     * script works out, which shows that the page's JavaScript ran.
-     */
-    private class PageServer : Closeable {
-        private val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
-        val url = "http://127.0.0.1:${socket.localPort}/"
-        val scriptRan = CountDownLatch(1)
-        @Volatile
-        var reportedSum: Int? = null
-
-        private val page = """
-            <!DOCTYPE html>
-            <html><head><title>Smoke test</title><meta name="viewport" content="width=device-width">
-            <style>html, body { margin: 0; height: 100%; background: rgb($PAGE_RED, $PAGE_GREEN, $PAGE_BLUE); }</style>
+    fun loadsRunsAndPaintsAPage() = PageServer().use { server ->
+        server.servePage("/", "Smoke test", color = "rgb(18, 168, 107)", head = """
             <script>
                 addEventListener("load", () => {
                     let sum = 0;
                     for (let i = 1; i <= 100; i++) sum += i;
-                    fetch("/ran?sum=" + sum);
+                    report("sum", sum);
                 });
-            </script></head><body></body></html>
-        """.trimIndent().toByteArray()
-
-        init {
-            thread(isDaemon = true, name = "SmokeTest page server") {
-                while (!socket.isClosed) {
-                    val client = try { socket.accept() } catch (_: Exception) { break }
-                    thread(isDaemon = true) { client.use(::answer) }
-                }
-            }
+            </script>
+        """)
+        browse(server.url("/")) { scenario ->
+            server.waitForReport("sum", "5050")
+            waitForPageColor(scenario, Color.rgb(18, 168, 107))
         }
-
-        private fun answer(client: Socket) {
-            val requestLine = client.getInputStream().bufferedReader().readLine() ?: return
-            val path = requestLine.split(' ').getOrNull(1) ?: return
-            val (status, type, body) = when {
-                path == "/" -> Triple("200 OK", "text/html; charset=utf-8", page)
-                path.startsWith("/ran?sum=") -> {
-                    reportedSum = path.substringAfter("=").toIntOrNull()
-                    scriptRan.countDown()
-                    Triple("204 No Content", "text/plain", ByteArray(0))
-                }
-                else -> Triple("404 Not Found", "text/plain", ByteArray(0))
-            }
-            val head = "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-            client.getOutputStream().run {
-                write(head.toByteArray())
-                write(body)
-                flush()
-            }
-        }
-
-        override fun close() = socket.close()
-    }
-
-    private companion object {
-        const val LOAD_TIMEOUT_SECONDS = 60L
-        const val PAINT_TIMEOUT_SECONDS = 20L
-        const val EXPECTED_SUM = 5050
-        const val PAGE_RED = 0x12
-        const val PAGE_GREEN = 0xA8
-        const val PAGE_BLUE = 0x6B
     }
 }
