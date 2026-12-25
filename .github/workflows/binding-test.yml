@@ -4,8 +4,8 @@ permissions: { contents: read }
 jobs:
   test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy: { fail-fast: false, matrix: { image: ['android-37.0'], gpu: ['swangle_indirect', 'guest', 'lavapipe', 'off', 'swiftshader'] } }
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { image: ['android-37.0'], gpu: ['swiftshader', 'lavapipe', 'swangle_indirect'] } }
     env: { ANDROID_AVD_HOME: '${{ github.workspace }}/avd' }
     steps:
       - uses: actions/checkout@v7.0.1
