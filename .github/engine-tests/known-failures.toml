@@ -24,4 +24,4 @@ sometimes = true
 reason = """Upstream's race, seen once in 22 runs. A service worker answers a message before it reports that the \
 message's event is still pending. If the page calls unregister() in between, the worker is ended, and the test waits for \
 its next answer until it times out."""
-link = "https://github.com/kleops9/ladybird-android/actions/runs/51796085673"
+link = "https://github.com/kleops9/ladybird-android/issues/32"

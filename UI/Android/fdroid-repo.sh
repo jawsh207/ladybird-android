@@ -13,6 +13,8 @@
 # With --publish, the repository is pushed to the GitHub Pages repository, LADYBIRD_FDROID_PAGES_REPO, as a single commit
 # that replaces what was there, which keeps that repository from growing with every release.
 #
+# weekly-release.yml runs this too, with the settings in fdroid-config.yml.
+#
 # fdroidserver needs jar and jarsigner from a JDK: on the PATH, or in JAVA_HOME.
 
 set -e
@@ -26,6 +28,7 @@ FDROID_DIR=${LADYBIRD_FDROID_DIR:-$HOME/.config/ladybird-android/fdroid}
 FDROID=${LADYBIRD_FDROID:-$(command -v fdroid || echo "$HOME/.local/share/fdroidserver-venv/bin/fdroid")}
 GITHUB_REPO=kleops9/ladybird-android
 PAGES_REPO=${LADYBIRD_FDROID_PAGES_REPO:-https://github.com/kleops9/ladybird-android-fdroid.git}
+PAGES_URL=https://kleops9.github.io/ladybird-android-fdroid
 APP_ID=org.unllock.ladybird
 # How many releases the repository offers. Each is about 100 MB, and GitHub Pages sites should stay under 1 GB.
 KEEP=3
@@ -112,9 +115,25 @@ rm -rf "${FDROID_DIR:?}/metadata/$APP_ID"
 mkdir -p "$FDROID_DIR/metadata/$APP_ID"
 cp -r "$SCRIPT_DIR"/fastlane/metadata/android/* "$FDROID_DIR/metadata/$APP_ID/"
 
+# fdroidserver takes the dates that the APKs were added on from its last index. The published one is the last, whichever
+# computer made it.
+curl -sSf "$PAGES_URL/repo/index-v2.json" -o "$FDROID_DIR/repo/index-v2.json"
+
 (cd "$FDROID_DIR" && "$FDROID" update)
 
 if [ "$PUBLISH" = yes ]; then
+    # F-Droid refuses an index that another key signed, for everyone who added the repository.
+    fingerprint() {
+        LC_ALL=C keytool -printcert -jarfile "$1" | sed -n 's/^.*SHA256: *//p' | sort -u
+    }
+    curl -sSf "$PAGES_URL/repo/entry.jar" -o "$FDROID_DIR/published-entry.jar"
+    PUBLISHED_FINGERPRINT=$(fingerprint "$FDROID_DIR/published-entry.jar")
+    NEW_FINGERPRINT=$(fingerprint "$FDROID_DIR/repo/entry.jar")
+    if [ -z "$NEW_FINGERPRINT" ] || [ "$NEW_FINGERPRINT" != "$PUBLISHED_FINGERPRINT" ]; then
+        echo "The index isn't signed with the key of the published one, so F-Droid would refuse it." >&2
+        exit 1
+    fi
+
     PAGES_DIR="$FDROID_DIR/pages"
     rm -rf "$PAGES_DIR"
     mkdir -p "$PAGES_DIR"

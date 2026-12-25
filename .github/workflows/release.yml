@@ -1,0 +1,299 @@
+name: Release
+
+# Makes a prerelease of the version in UI/Android/version.properties, once that changes on android: merge a pull request
+# with the commit that "UI/Android/release.sh prepare <version>" makes. Nothing happens for a version that has a tag.
+#
+# 1. "build" builds the APK, without a key or any secret. The run's summary says what the version changes.
+# 2. "sign" waits for an approval in the environment "release". It signs the APK and attaches it to a draft release,
+#    which isn't public: only people who can push to the repository see drafts.
+# 3. "publish" waits for an approval in the environment "publish", which is the time to try the draft's APK. It publishes
+#    that same APK as a prerelease. If it's rejected, or not approved within 30 days, "discard" deletes the draft.
+#
+# weekly-release.yml turns a prerelease into a release later.
+#
+# UI/Android/upload-signing-secrets.sh sets the secrets. The jobs that have one run nothing but this repository's scripts,
+# the Android SDK's signing tools, gh and git, and the actions are pinned to commits, as a tag could be moved.
+
+on:
+  push:
+    branches: [android]
+    paths: [UI/Android/version.properties]
+  workflow_dispatch:
+
+# One release at a time: a newer version waits until the one before it was published or rejected.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Check the version
+    if: (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia') && github.ref == 'refs/heads/android'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    outputs:
+      release: ${{ steps.summary.outputs.release }}
+      version: ${{ steps.summary.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The history without the files, which git gets when it needs one.
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: UI/Android
+
+      - name: Summarize the release
+        id: summary
+        run: |
+          set -euo pipefail
+          result=0
+          UI/Android/release-summary.py > "$RUNNER_TEMP/summary.md" || result=$?
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          case "$result" in
+            0) echo "release=true" >> "$GITHUB_OUTPUT" ;;
+            3) echo "release=false" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$result" ;;
+          esac
+          sed -n 's/^version=/version=/p' UI/Android/version.properties >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build the APK
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    # A build with nothing cached takes hours on the runner's 4 cores.
+    timeout-minutes: 330
+    outputs:
+      sha256: ${{ steps.apk.outputs.sha256 }}
+    env:
+      ABI: arm64-v8a
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      # Each run installs the compiler anew, and its date is what ccache would know it by.
+      CCACHE_COMPILERCHECK: '%compiler% -v'
+
+    steps:
+      # These steps are those of android-test.yml, whose caches this uses but doesn't save.
+      - name: Make room
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/share/powershell /usr/local/share/chromium \
+            "$ANDROID_HOME/ndk" "$ANDROID_HOME/cmake"
+          sudo docker image prune --all --force > /dev/null || true
+          df -h / /mnt || true
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Put the build on the second disk
+        run: |
+          set -euo pipefail
+          if [ -d /mnt ] && [ "$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)" -gt 40 ]; then
+            sudo mkdir -p /mnt/Build
+            sudo chown "$(id -u):$(id -g)" /mnt/Build
+            ln -s /mnt/Build Build
+          fi
+          mkdir -p Build/caches
+          # Outside the checkout. The cache action takes no path with ".." in it.
+          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"
+
+      - name: Install the tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y autoconf autoconf-archive automake ccache libtool nasm pkg-config
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # yes ends when the SDK manager stops reading, which pipefail would count as a failure.
+          (yes || true) | "$sdkmanager" --licenses > /dev/null
+          # The NDK is a release candidate, which only the SDK manager's other channels offer.
+          ndk=$(sed -n 's/.*ndkVersion = "\(.*\)".*/\1/p' UI/Android/build.gradle.kts)
+          "$sdkmanager" --channel=3 "ndk;$ndk" "cmake;3.31.6" > /dev/null
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          rustup default "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Build/caches/vcpkg-binary-cache
+          key: vcpkg-${{ env.ABI }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**', 'UI/Android/build.gradle.kts') }}
+          restore-keys: vcpkg-${{ env.ABI }}-
+
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ env.ABI }}-${{ github.sha }}
+          restore-keys: ccache-${{ env.ABI }}-
+
+      - name: Build the APK
+        id: apk
+        run: |
+          set -euo pipefail
+          UI/Android/release.sh build
+          ccache --show-stats
+          cd Build/release
+          sha256sum -- *-unsigned.apk
+          echo "sha256=$(sha256sum -- *-unsigned.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-apk
+          path: Build/release/*-unsigned.apk
+          # The signing can be approved for 30 days.
+          retention-days: 31
+          if-no-files-found: error
+          compression-level: 0
+
+  sign:
+    name: Sign the APK and make a draft
+    needs: [version, build]
+    environment: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.draft.outputs.sha256 }}
+      draft: ${{ steps.draft.outputs.draft }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: UI/Android
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-apk
+          path: unsigned
+
+      - name: Check that it's the APK that was built
+        env:
+          SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [ -n "$SHA256" ]
+          echo "$SHA256  $(ls unsigned/*.apk)" | sha256sum --check --strict
+
+      - name: Sign it
+        env:
+          KEYSTORE_BASE64: ${{ secrets.LADYBIRD_KEYSTORE_BASE64 }}
+          LADYBIRD_KEYSTORE_PASSWORD: ${{ secrets.LADYBIRD_KEYSTORE_PASSWORD }}
+          LADYBIRD_KEY_ALIAS: ${{ secrets.LADYBIRD_KEY_ALIAS }}
+          LADYBIRD_KEY_PASSWORD: ${{ secrets.LADYBIRD_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$LADYBIRD_KEYSTORE_PASSWORD" ] || [ -z "$LADYBIRD_KEY_ALIAS" ]; then
+            echo "::error::The environment release has no signing key. Run UI/Android/upload-signing-secrets.sh."
+            exit 1
+          fi
+          umask 077
+          export LADYBIRD_KEYSTORE="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$LADYBIRD_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$LADYBIRD_KEYSTORE"
+          unset KEYSTORE_BASE64
+          UI/Android/release.sh sign unsigned/*.apk
+
+      # This checks first that the key is the one of the version before it.
+      - name: Make the draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Before the draft is made, so that a failure in between doesn't leave one behind.
+          echo "draft=true" >> "$GITHUB_OUTPUT"
+          UI/Android/release.sh draft
+          sha256=$(sha256sum "Build/release/Vedalia-$VERSION-arm64-v8a.apk" | cut -d' ' -f1)
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"v$VERSION\")")
+          {
+            echo "# Try the draft of Vedalia $VERSION"
+            echo
+            echo "- [Download the APK]($(jq -r '.assets[0].browser_download_url' <<< "$draft")) in a browser that is signed in to GitHub. It installs over the Vedalia you have, and keeps its data."
+            echo "- [Open the draft]($(jq -r .html_url <<< "$draft")). It isn't public."
+            echo "- [The tests of this commit]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA/checks)"
+            echo
+            echo "Then approve \`publish\` to publish this APK as a prerelease, or reject it to delete the draft. After a rejection, the next version needs a higher number."
+            echo
+            echo "SHA-256 of the APK: \`$sha256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish the prerelease
+    needs: [version, sign]
+    environment: publish
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      approved: ${{ steps.approved.outputs.approved }}
+    steps:
+      # The job only gets here once it's approved. "discard" goes by this.
+      - id: approved
+        run: echo "approved=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: UI/Android
+
+      - name: Publish the draft's APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_DEPLOY_KEY: ${{ secrets.TAG_DEPLOY_KEY }}
+          SHA256: ${{ needs.sign.outputs.sha256 }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG_DEPLOY_KEY" ]; then
+            echo "::error::The environment publish has no deploy key. Run UI/Android/upload-signing-secrets.sh, and then this job again."
+            exit 1
+          fi
+          # The tag is pushed with a deploy key, as GitHub refuses a workflow's own token a tag on a commit whose
+          # workflows differ from those of android by now.
+          umask 077
+          key="$RUNNER_TEMP/deploy-key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$TAG_DEPLOY_KEY" > "$key"
+          unset TAG_DEPLOY_KEY
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          export RELEASE_TAG_REMOTE="git@github.com:$GITHUB_REPOSITORY.git"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          url=$(UI/Android/release.sh publish "$SHA256" | tail -1)
+          echo "Published [Vedalia $VERSION]($url) as a prerelease." >> "$GITHUB_STEP_SUMMARY"
+
+  discard:
+    name: Delete a draft that was rejected
+    needs: [version, sign, publish]
+    if: always() && needs.sign.outputs.draft == 'true' && needs.publish.outputs.approved != 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Publishing starts with the tag. If there is one, the draft was approved after all.
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "::error::v$VERSION has a tag already, so its draft stays."
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"v$VERSION\") | .id" |
+            while read -r id; do
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+              echo "Deleted the draft of Vedalia $VERSION. Nothing was published." | tee -a "$GITHUB_STEP_SUMMARY"
+            done

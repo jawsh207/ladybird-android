@@ -1,0 +1,14 @@
+# fdroidserver's config.yml for weekly-release.yml, which updates the F-Droid repository on GitHub. The passwords and the
+# key are secrets of the environment "fdroid". A computer that has the repository in ~/.config/ladybird-android/fdroid
+# uses the config.yml there.
+repo_url: https://kleops9.github.io/ladybird-android-fdroid/repo
+repo_name: Vedalia (Ladybird for Android)
+repo_icon: icon.png
+repo_description: >-
+  The F-Droid repository of Vedalia (Ladybird for Android), an unofficial Android port of the Ladybird web browser. It
+  has the releases from https://github.com/kleops9/ladybird-android, signed with the same key.
+archive_older: 0
+keystore: keystore.p12
+repo_keyalias: {env: FDROID_KEY_ALIAS}
+keystorepass: {env: FDROID_KEYSTORE_PASSWORD}
+keypass: {env: FDROID_KEY_PASSWORD}

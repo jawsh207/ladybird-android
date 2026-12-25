@@ -1,0 +1,150 @@
+name: Weekly release
+
+# Turns the newest prerelease into the release, and offers it in the F-Droid repository, once a week or by hand. It takes
+# a prerelease that is at least 24 hours old, newer than the latest release, and whose commit passed android-tests. The
+# APK is the prerelease's: nothing is built or signed.
+#
+# "release" waits for an approval in the environment "release". "fdroid" runs after it, in an environment of its own, as
+# it runs fdroidserver, which has no business near the key that signs the app.
+#
+# UI/Android/upload-signing-secrets.sh sets the secrets.
+
+on:
+  schedule:
+    # Sundays. GitHub can start scheduled runs hours late, so nothing here goes by the time it runs at.
+    - cron: '23 4 * * 0'
+  workflow_dispatch:
+
+# One at a time: a run that waits for its approval holds up the next one.
+concurrency:
+  group: weekly-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  choose:
+    name: Choose a prerelease
+    if: (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia') && github.ref == 'refs/heads/android'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      version: ${{ steps.choose.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: UI/Android
+
+      - name: Choose a prerelease
+        id: choose
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(UI/Android/choose-release.py 2> "$RUNNER_TEMP/skipped.md") || { cat "$RUNNER_TEMP/skipped.md"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          {
+            if [ -n "$version" ]; then
+              url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases"
+              latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+              echo "# Release Vedalia $version"
+              echo
+              echo "Approving \`release\` makes the prerelease [$version]($url/tag/v$version) the latest release, and offers it in the F-Droid repository. The APK stays the same."
+              echo
+              echo "- Published as a prerelease: $(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .published_at)"
+              echo "- Its commit passed \`android-tests\`."
+              echo "- The latest release is ${latest#v}. [What changed since then]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$latest...v$version)"
+              echo
+              echo "## Release notes"
+              echo
+              gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .body
+            else
+              echo "# Nothing to release"
+            fi
+            echo
+            cat "$RUNNER_TEMP/skipped.md"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Make it the release
+    needs: choose
+    if: needs.choose.outputs.version != ''
+    environment: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Turn the prerelease into the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.choose.outputs.version }}
+        run: |
+          set -euo pipefail
+          # It may have waited for days.
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [ "$latest" != "v$VERSION" ] && [ "$(printf '%s\n' "$latest" "v$VERSION" | sort -V | tail -1)" != "v$VERSION" ]; then
+            echo "::error::$latest was released meanwhile, which is newer than $VERSION."
+            exit 1
+          fi
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --prerelease=false --latest
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "v$VERSION" ]
+          echo "Vedalia $VERSION is the latest release." >> "$GITHUB_STEP_SUMMARY"
+
+  fdroid:
+    name: Update the F-Droid repository
+    needs: [choose, release]
+    environment: fdroid
+    # Its fdroidserver is the version that the repository was made with.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: UI/Android
+
+      - name: Install fdroidserver
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fdroidserver
+          fdroid --version
+
+      - name: Update the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+          FDROID_KEY_PASSWORD: ${{ secrets.FDROID_KEY_PASSWORD }}
+          FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
+          FDROID_DEPLOY_KEY: ${{ secrets.FDROID_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FDROID_KEYSTORE_BASE64" ] || [ -z "$FDROID_DEPLOY_KEY" ]; then
+            echo "::error::The environment fdroid has no keys. Run UI/Android/upload-signing-secrets.sh, and then this job again."
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/deploy-key"
+          export LADYBIRD_FDROID_DIR="$RUNNER_TEMP/fdroid"
+          trap 'rm -f "$key" "$LADYBIRD_FDROID_DIR/keystore.p12"' EXIT
+          mkdir -p "$LADYBIRD_FDROID_DIR"
+          cp UI/Android/fdroid-config.yml "$LADYBIRD_FDROID_DIR/config.yml"
+          cp UI/Android/fastlane/metadata/android/en-US/images/icon.png "$LADYBIRD_FDROID_DIR/"
+          printf '%s' "$FDROID_KEYSTORE_BASE64" | base64 --decode > "$LADYBIRD_FDROID_DIR/keystore.p12"
+          printf '%s\n' "$FDROID_DEPLOY_KEY" > "$key"
+          unset FDROID_KEYSTORE_BASE64 FDROID_DEPLOY_KEY
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          export LADYBIRD_FDROID_PAGES_REPO=git@github.com:kleops9/ladybird-android-fdroid.git
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          UI/Android/fdroid-repo.sh --publish
+          echo "The [F-Droid repository](https://kleops9.github.io/ladybird-android-fdroid/repo) has the release." >> "$GITHUB_STEP_SUMMARY"
