@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Recording</title>
+<style>body{font:17px/1.45 sans-serif}#box{height:0;overflow:hidden}</style></head><body><p id="status">Recording for 15 seconds…</p><p><a id="save" style="font-size:22px"></a></p><div id="box"></div>
+<script>
+"use strict";
+// The "Page elements" work of the speed check, split in its steps, for long enough to profile.
+const seconds = Number(new URLSearchParams(location.search).get("seconds") || 15), box = document.getElementById("box");
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const steps = { create: [], layout: [], clear: [], total: [] };
+function round() {
+    const a = performance.now();
+    for (let i = 0; i < 300; i++) {
+        const row = document.createElement("div"); row.className = "row";
+        const label = document.createElement("span"); label.textContent = "Item " + i; row.append(label); box.append(row);
+    }
+    const b = performance.now(); box.scrollHeight;
+    const c = performance.now(); box.textContent = "";
+    const d = performance.now();
+    steps.create.push(b - a); steps.layout.push(c - b); steps.clear.push(d - c); steps.total.push(d - a);
+}
+async function run() {
+    const status = document.getElementById("status");
+    await new Promise(r => setTimeout(r, 500));
+    void navigator.vendorSub; // Forgets what was recorded until now.
+    const end = performance.now() + seconds * 1000;
+    while (performance.now() < end) { for (let i = 0; i < 15; i++) round(); await new Promise(r => setTimeout(r)); }
+    const recording = navigator.vendorSub;
+    const result = { rounds: steps.total.length };
+    for (const name in steps) result[name] = median(steps[name]).toFixed(2) + " ms";
+    if (!recording) { status.textContent = "No recording: open this page in Vedalia record. " + JSON.stringify(result); return; }
+    status.textContent = "Done: " + recording.split("\n", 1)[0] + ". " + JSON.stringify(result);
+    const link = document.getElementById("save");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(result) + "\n" + recording], { type: "text/plain" }));
+    link.download = "vedalia-recording.txt"; link.textContent = "Save the recording";
+}
+run();
+</script></body></html>
