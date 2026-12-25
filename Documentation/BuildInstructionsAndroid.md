@@ -67,6 +67,11 @@ The emulator can't show everything. Its OpenGL ES isn't enough for the engine's 
 that a page goes on without it. The tests don't cover sound, the camera, the microphone, the location, downloads, a real
 keyboard, picture-in-picture, how fast the app is, phones' GPU drivers, or the arm64-v8a code that phones run.
 
+Upstream's own tests run on the desktop build, in [engine-tests.yml](../.github/workflows/engine-tests.yml), for each push
+to `android` and each pull request that changes more than the app. The run fails for any failure that isn't in
+[known-failures.toml](../.github/engine-tests/known-failures.toml), and its summary says how the known ones did. Add one
+there only for a failure that the port didn't cause, with the reason and a link, and take it out once it passes.
+
 ## How the port works
 
 - The app is a thin client of the **Hub**, upstream's process that owns the browser's views and starts the other helper
