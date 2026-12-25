@@ -109,7 +109,28 @@ The version is in [UI/Android/version.properties](../UI/Android/version.properti
 characters, as F-Droid shows 500: when the notes are longer, `release.sh` stops before it changes anything, and asks
 for a shorter one in `UI/Android/fastlane/metadata/android/en-US/changelogs/<version code>.txt`.
 
-To make a release:
+Releases are made on GitHub, and every step that signs or publishes something waits for an approval:
+
+1. `UI/Android/release.sh prepare 0.2.0` makes a commit for a pull request. It needs a clean tree, notes under
+   "Unreleased", and the network: it updates the list of Certificate Transparency's logs with
+   [update-ct-logs.py](../UI/Android/update-ct-logs.py), as the app stops to require Certificate Transparency 70 days
+   after its list was made. It turns the notes into the version's section, and sets the version.
+2. Merging that pull request starts [release.yml](../.github/workflows/release.yml), which builds the APK. The run's
+   summary has the notes, the commits since the last version, and apart from them what changed in the workflows, the
+   release scripts, the dependencies, the sandbox and the networking.
+3. Approving `release` signs the APK, checks that its key is the one of the version before it, and attaches it to a draft
+   release. A draft isn't public. The run's summary links to its APK, to try on a phone.
+4. Approving `publish` tags the commit and publishes that same APK as a prerelease. Rejecting it deletes the draft. The
+   next version then needs a higher number, as Android doesn't install a lower one over the draft's. Its notes include
+   those of the rejected one.
+5. [weekly-release.yml](../.github/workflows/weekly-release.yml) runs on Sundays, and can be run by hand. It takes the
+   newest prerelease that is at least 24 hours old, newer than the latest release, and whose commit passed
+   `android-tests`. Approving `release` turns it into the release, and the F-Droid repository gets it.
+
+The next version's run waits until the one before it is published or rejected. An approval can wait for 30 days, and
+counts as rejected after that.
+
+`release.sh` can also do all of it on a computer:
 
 ```sh
 UI/Android/release.sh 0.2.0                       # Builds Build/release/Vedalia-0.2.0-arm64-v8a.apk
@@ -117,13 +138,11 @@ UI/Android/release.sh 0.2.0 --publish             # Also pushes it, and makes a 
 UI/Android/release.sh 0.2.0 --publish-prerelease  # Makes a GitHub prerelease instead, which F-Droid doesn't offer
 ```
 
-The script needs a clean tree, notes under "Unreleased", and the network: it updates the list of Certificate
-Transparency's logs with [update-ct-logs.py](../UI/Android/update-ct-logs.py), as the app stops to require Certificate
-Transparency 70 days after its list was made. It turns the notes into the version's section, sets the version, commits
-and tags all of this as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes the commit and the
-tag and makes a GitHub release with the APK, its SHA-256 and the notes.
+This makes the same commit as `prepare`, tags it as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes
+the commit and the tag and makes a GitHub release with the APK, its SHA-256 and the notes. release.yml leaves a version
+alone that has a tag.
 
-To turn a prerelease into a release, run `gh release edit v0.2.0 --prerelease=false --latest` and then
+To turn a prerelease into a release by hand, run `gh release edit v0.2.0 --prerelease=false --latest` and then
 `UI/Android/fdroid-repo.sh --publish`.
 
 Releases are signed with the key in the keystore that `LADYBIRD_KEYSTORE` names, with `LADYBIRD_KEY_ALIAS`,
@@ -140,6 +159,17 @@ export LADYBIRD_KEY_PASSWORD="..."
 
 Without a key, the script signs with the Android SDK's development key. Android only installs a new release over an old
 one signed with the same key, so a project's releases should always be signed with the same one.
+
+The workflows take the keys from GitHub environments that only the branch `android` can use:
+
+| Environment | Has | Waits for an approval |
+|-|-|-|
+| `release` | The key that signs the app | Yes |
+| `publish` | A deploy key that pushes the versions' tags | Yes |
+| `fdroid` | The key that signs the F-Droid repository's index, and a deploy key for that repository | No, but it runs after `release` |
+
+[UI/Android/upload-signing-secrets.sh](../UI/Android/upload-signing-secrets.sh) copies them there from a computer that has
+them. GitHub doesn't give them back, so keep a copy that isn't online.
 
 ### The F-Droid repository
 
