@@ -5,7 +5,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    strategy: { fail-fast: false, matrix: { image: ['android-34', 'android-36', 'android-36.1', 'android-37.0'] } }
+    strategy: { fail-fast: false, matrix: { image: ['android-36.1', 'android-37.0', 'android-37.2'] } }
     env: { ANDROID_AVD_HOME: '${{ github.workspace }}/avd' }
     steps:
       - uses: actions/checkout@v7.0.1
@@ -22,6 +22,6 @@ jobs:
           image="system-images;${{ matrix.image }};google_apis;x86_64"
           (yes 2> /dev/null || true) | "$s/sdkmanager" emulator platform-tools "$image" > /dev/null
           echo no | "$s/avdmanager" create avd --force --name test --package "$image" --device pixel_6 > /dev/null
-          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 > e.log 2>&1 &
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 -partition-size 6000 > e.log 2>&1 &
           for i in $(seq 100); do [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && break; sleep 3; done
           PATH="$ANDROID_HOME/platform-tools:$PATH" bash run.sh
