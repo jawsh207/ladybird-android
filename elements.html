@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Page elements</title>
+<style>body{font:17px/1.45 sans-serif}#box{height:0;overflow:hidden}</style></head><body><p id="status">Running</p><div id="box"></div>
+<script>
+"use strict";
+// The "Page elements" work of the speed check, split in its steps, for long enough to profile.
+const seconds = Number(new URLSearchParams(location.search).get("seconds") || 10), box = document.getElementById("box");
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const steps = { create: [], layout: [], clear: [], total: [] };
+function round() {
+    const a = performance.now();
+    for (let i = 0; i < 300; i++) {
+        const row = document.createElement("div"); row.className = "row";
+        const label = document.createElement("span"); label.textContent = "Item " + i; row.append(label); box.append(row);
+    }
+    const b = performance.now(); box.scrollHeight;
+    const c = performance.now(); box.textContent = "";
+    const d = performance.now();
+    steps.create.push(b - a); steps.layout.push(c - b); steps.clear.push(d - c); steps.total.push(d - a);
+}
+async function run() {
+    const end = performance.now() + seconds * 1000;
+    while (performance.now() < end) { for (let i = 0; i < 15; i++) round(); await new Promise(r => setTimeout(r)); }
+    const result = { rounds: steps.total.length };
+    for (const name in steps) result[name] = median(steps[name]).toFixed(2) + " ms";
+    document.getElementById("status").textContent = JSON.stringify(result);
+    if (location.search.includes("auto")) await fetch("/results", { method: "POST", body: JSON.stringify(result) });
+}
+run();
+</script></body></html>
