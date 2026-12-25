@@ -93,32 +93,68 @@ jobs:
           key: arm-ccache-${{ github.run_id }}-${{ github.run_attempt }}
 
       # What the page measures here is what to expect from a phone's cores, give or take their speed.
-      - name: Run the speed check
+      # The allocator of GrapheneOS, where it is loaded into every app.
+      - name: Build hardened_malloc
+        run: |
+          set -eu
+          sysctl -w vm.max_map_count=1048576
+          git clone -q --depth 1 https://github.com/GrapheneOS/hardened_malloc /tmp/hm
+          git -C /tmp/hm log -1 --format='hardened_malloc %h %ad'
+          sed -i 's/-fvisibility=hidden/-fvisibility=hidden -fno-omit-frame-pointer/' /tmp/hm/Makefile
+          make -C /tmp/hm -j4 CONFIG_NATIVE=false CONFIG_WERROR=false > /tmp/hm.log 2>&1 || { tail -30 /tmp/hm.log; exit 1; }
+          cp "$(find /tmp/hm/out* -name 'libhardened_malloc*.so' | head -1)" /usr/local/lib/libhardened_malloc.so
+
+      - name: Profile building pages
         working-directory: ${{ env.SRC }}
         run: |
           set -eu
+          mkdir -p /tmp/out
           git clone -q --depth 1 -b animation-test https://github.com/jawsh207/ladybird-android /tmp/page
-          chown -R builder: /tmp/page
-          for i in 1 2 3; do
-            echo "== jit off, run $i"
-            runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" LIBJS_JIT=off LIBWASM_JIT=off \
-              python3 Meta/serve-speed-check.py /tmp/page "$SRC/Build/release/bin/ladybird" --headless=manual --disable-sandbox --profile-path "/tmp/profile-$i"
+          git clone -q https://github.com/LadybirdBrowser/web-benchmarks /tmp/web-benchmarks
+          git -C /tmp/web-benchmarks checkout -q "$BENCHMARKS_REF"
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q tabulate==0.9.0
+          chown -R builder: /tmp/page /tmp/web-benchmarks /tmp/out
+          n=0
+          as_user() {
+            runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" LIBJS_JIT=off LIBWASM_JIT=off "$@"
+          }
+          elements() {
+            n=$((n + 1))
+            as_user "$@" "PAGE=elements.html?auto&seconds=$seconds" python3 Meta/serve-speed-check.py /tmp/page "$SRC/Build/release/bin/ladybird" --headless=manual --disable-sandbox --profile-path "/tmp/profile-$n"
+          }
+          profile() {
+            name=$1; shift
+            "$PERF" record -a -e cpu-clock -F 1997 -g -o /tmp/perf.data -- sleep 100000 > /dev/null 2>&1 &
+            recorder=$!; sleep 2
+            "$@"
+            kill -INT "$recorder"; wait "$recorder" || true
+            "$PERF" script -i /tmp/perf.data --no-inline -F comm,pid,ip,sym,dso 2> /dev/null | python3 Meta/summarize-profile.py "/tmp/out/$name.txt.gz" > "/tmp/out/$name-summary.txt"
+          }
+          speedometer() {
+            as_user LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1 /tmp/venv/bin/python /tmp/web-benchmarks/run.py --executable "$SRC/Build/release/bin/ladybird" \
+              --browser-argument=--disable-sandbox --benchmarks Speedometer3 --timeout 300 --iterations 3 --output "/tmp/out/$1.json" > "/tmp/out/$1.txt"
+            grep '^Speedometer3 ' "/tmp/out/$1.txt" | tail -2
+          }
+          seconds=10
+          for allocator in system hardened; do
+            if [ $allocator = hardened ]; then echo /usr/local/lib/libhardened_malloc.so > /etc/ld.so.preload; fi
+            echo "== $allocator, layout threads"; elements A=1; elements A=1
+            echo "== $allocator, one thread"; elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1; elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
+            echo "== $allocator, Speedometer, one thread"; speedometer "speedometer-$allocator"
           done
+          seconds=20
+          profile elements-hardened elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
+          profile speedometer-hardened-profile speedometer profiled
+          rm /etc/ld.so.preload
+          profile elements-system elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
+          ls -la /tmp/out
 
-  # The same machine and pages, to see in which tests Ladybird is furthest behind.
-  chromium:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - run: |
+      - name: Keep the results on a branch
+        run: |
           set -eu
-          git clone -q https://github.com/LadybirdBrowser/web-benchmarks wb
-          git -C wb checkout -q 4916c5b4bd98c6a525eba61178bc6c221a0ab1b2
-          python3 -m venv venv && venv/bin/pip install -q tabulate==0.9.0 playwright
-          venv/bin/playwright install --with-deps chromium > /dev/null
-          chrome=$(find ~/.cache/ms-playwright -type f -name chrome | head -1)
-          "$chrome" --version
-          git clone -q --depth 1 -b animation-test https://github.com/jawsh207/ladybird-android page
-          python3 Meta/serve-speed-check.py page "$chrome" --headless=new --no-sandbox --user-data-dir=/tmp/p1
-          python3 Meta/serve-speed-check.py page "$chrome" --headless=new --no-sandbox --user-data-dir=/tmp/p2 --js-flags=--jitless
+          rm -f /etc/ld.so.preload
+          git config --global --add safe.directory '*'
+          rm -rf /tmp/results; git init -q -b page-building-profile /tmp/results; cp /tmp/out/* /tmp/results/; cd /tmp/results
+          git add -A
+          git -c user.name=github-actions -c user.email=actions@github.com commit -qm "Profile of ${{ github.sha }}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD
