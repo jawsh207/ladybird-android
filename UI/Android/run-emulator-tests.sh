@@ -20,7 +20,7 @@ set -u
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 FAILURES=${1:-$SCRIPT_DIR/../../Build/android-test-failures}
 APKS="$SCRIPT_DIR/build/outputs/apk"
-APP=org.unllock.ladybird
+APP=org.unllock.ladybird.debug
 RUNNER=$APP.test/androidx.test.runner.AndroidJUnitRunner
 RESTART_TEST=org.serenityos.ladybird.RestartTest
 TEST_TIMEOUT=240

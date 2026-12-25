@@ -71,6 +71,9 @@ android {
 
     buildTypes {
         debug {
+            // An app of its own, next to the released one: their keys differ, so Android wouldn't install one over the
+            // other. src/debug has its name and the color of its icon.
+            applicationIdSuffix = ".debug"
             versionNameSuffix = "-dev"
             if (prebuiltNativeBuildDir == null) externalNativeBuild {
                 cmake {

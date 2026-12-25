@@ -22,7 +22,7 @@ import org.junit.runner.RunWith
 internal class SmokeTest : BrowserTest() {
     @Test
     fun hasTheAppsOwnId() {
-        assertEquals("org.unllock.ladybird", instrumentation.targetContext.packageName)
+        assertEquals("org.unllock.ladybird.debug", instrumentation.targetContext.packageName)
     }
 
     @Test
