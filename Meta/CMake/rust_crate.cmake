@@ -132,7 +132,7 @@ function(import_rust_crate)
         endif()
     endforeach()
 
-    if ((LINUX OR ANDROID OR BSD) AND BUILD_SHARED_LIBS)
+    if ((LINUX OR BSD) AND BUILD_SHARED_LIBS)
         # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first.
         target_link_options(${ARG_CRATE_NAME} INTERFACE "LINKER:--version-script=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rust_crate_symbols.map")
     endif()
@@ -141,7 +141,7 @@ function(import_rust_crate)
         # Each staticlib carries its own copy of the Rust standard library and of the crates it shares with others.
         if (MSVC)
             target_link_options(${ARG_CRATE_NAME} INTERFACE LINKER:/FORCE:MULTIPLE)
-        elseif (LINUX OR ANDROID OR BSD)
+        elseif (LINUX OR BSD)
             target_link_options(${ARG_CRATE_NAME} INTERFACE LINKER:--allow-multiple-definition)
         endif()
     endif()
