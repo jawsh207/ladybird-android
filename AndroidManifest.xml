@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="t.b">
+  <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="36"/>
+  <application android:label="b">
+    <activity android:name=".Main" android:exported="true"/>
+    <service android:name=".Helper" android:isolatedProcess="true" android:exported="false"/>
+  </application>
+</manifest>

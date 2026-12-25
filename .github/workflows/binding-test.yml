@@ -1,0 +1,27 @@
+name: Binding test
+on: push
+permissions: { contents: read }
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy: { fail-fast: false, matrix: { image: ['android-34', 'android-36', 'android-36.1', 'android-37.0'] } }
+    env: { ANDROID_AVD_HOME: '${{ github.workspace }}/avd' }
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: |
+          set -e
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/3[56]* | sort -V | tail -1); jar=$(ls "$ANDROID_HOME"/platforms/android-3[56]*/android.jar | sort -V | tail -1)
+          "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -o u.apk
+          mkdir o; "$JAVA_HOME_17_X64/bin/javac" -cp "$jar" -d o src/t/b/*.java; "$bt/d8" --lib "$jar" --min-api 31 $(find o -name '*.class'); zip -q u.apk classes.dex
+          "$bt/zipalign" 4 u.apk b.apk; keytool -genkeypair -keystore k -storepass android -keypass android -alias a -keyalg RSA -dname CN=a -validity 999 2> /dev/null
+          "$bt/apksigner" sign --ks k --ks-pass pass:android b.apk
+      - run: |
+          sudo chmod 666 /dev/kvm; mkdir -p "$ANDROID_AVD_HOME"; s="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$s/sdkmanager" --list 2> /dev/null | grep -oE 'system-images;android-3[6-9][^ ]*;google_apis;x86_64' | sort -uV
+          image="system-images;${{ matrix.image }};google_apis;x86_64"
+          (yes 2> /dev/null || true) | "$s/sdkmanager" emulator platform-tools "$image" > /dev/null
+          echo no | "$s/avdmanager" create avd --force --name test --package "$image" --device pixel_6 > /dev/null
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 > e.log 2>&1 &
+          for i in $(seq 100); do [ "$("$ANDROID_HOME/platform-tools/adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && break; sleep 3; done
+          PATH="$ANDROID_HOME/platform-tools:$PATH" bash run.sh
