@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages are laid out on one thread, which is faster on phones than waking others for it.
+
 ## 0.4.3.1 (2026-12-24)
 
 ### Added
