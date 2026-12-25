@@ -4,6 +4,8 @@ name: Engine tests
 # own commits are. It builds the desktop browser as upstream's CI does for its Linux Release job, in upstream's CI image,
 # and runs ctest as that job does.
 #
+# The job fails for any failure that isn't in .github/engine-tests/known-failures.toml. The run's summary lists both.
+#
 # Upstream's ci.yml can't simply run here: it only runs in upstream's repository, on runners with 16 cores that this
 # repository doesn't have, and it saves its caches only for master. This workflow runs on GitHub's runners with 4 cores,
 # and keeps its own caches, for the android branch. The first build, with nothing cached, takes hours.
@@ -11,6 +13,18 @@ name: Engine tests
 on:
   push:
     branches: [android, upstream-merge]
+  # Only for what the desktop build has a part in, as this takes about 50 minutes. The app has tests of its own
+  # (android-test.yml).
+  pull_request:
+    branches: [android]
+    paths:
+      - '**'
+      - '!UI/Android/**'
+      - '!Documentation/**'
+      - '!**.md'
+      - '!.github/**'
+      - '.github/engine-tests/**'
+      - '.github/workflows/engine-tests.yml'
   workflow_dispatch:
 
 concurrency:
@@ -22,7 +36,11 @@ permissions:
 
 jobs:
   test:
-    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
+    # A push to upstream-merge already has a run, so its pull request needs none.
+    if: >-
+      (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
+      && (github.event_name != 'pull_request' || github.head_ref != 'upstream-merge'
+          || github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     container:
@@ -39,6 +57,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       # Upstream's build doesn't fit on the runner's first disk. The whole tree is copied to the second one, as a real
       # directory: with Build/ or Build/release symlinked there, vcpkg's VCPKG_ROOT check and the include paths that moc
@@ -101,15 +121,24 @@ jobs:
           as_builder python3 Meta/ladybird.py build --preset Release
           as_builder ccache --show-stats || true
 
-      # Kept when the build fails too, as what was built still makes the next try quicker.
+      # Kept when the build fails too, as what was built still makes the next try quicker. Only pushes
+      # save the caches, and pull requests use those of android: GitHub keeps 10 GB for the whole repository. For the same
+      # reason, what this build had no use for goes.
+      - name: Drop the compiler cache's old objects
+        if: always() && steps.build.outcome == 'success' && github.event_name == 'push'
+        run: |
+          ccache --evict-older-than=1d
+          ccache --show-stats
+          chown -R builder: "$CCACHE_DIR"
+
       - uses: actions/cache/save@v6.1.0
-        if: always() && steps.build.outcome != 'skipped'
+        if: always() && steps.build.outcome != 'skipped' && github.event_name == 'push'
         with:
           path: ${{ env.SRC }}/Build/caches/vcpkg-binary-cache
           key: linux-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**') }}
 
       - uses: actions/cache/save@v6.1.0
-        if: always() && steps.build.outcome != 'skipped'
+        if: always() && steps.build.outcome != 'skipped' && github.event_name == 'push'
         with:
           path: ${{ env.SRC }}/Build/caches/ccache
           key: linux-ccache-${{ github.sha }}
@@ -127,13 +156,25 @@ jobs:
           echo "Open files: $(ulimit -Sn), at most $(ulimit -Hn)"
           runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" \
             sh -c 'ulimit -n 65536 && exec "$@"' sh \
-            ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' --test-dir Build/release --timeout 1800
+            ctest --parallel --output-on-failure -E 'LibWebAccessibilityBridge|AccessibilityBridgeMac' \
+              --test-dir Build/release --timeout 1800 --no-tests=error --output-junit "$SRC/Build/engine-tests.xml" \
+              --test-output-size-failed 1000000000 || result=$?
+          # 8 means that tests failed. Which ones decides.
+          if [ "${result:-0}" != 0 ] && [ "$result" != 8 ]; then
+            echo "::error::ctest itself failed, with exit code $result."
+            exit "$result"
+          fi
+          python3 .github/engine-tests/check-results.py Build/engine-tests.xml > Build/engine-tests.md || result=new
+          cat Build/engine-tests.md | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "${result:-}" != new ]
 
-      - name: Upload the LibWeb test results
+      - name: Upload the test results
         if: failure()
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: libweb-test-dumps-${{ github.sha }}
-          path: ${{ env.SRC }}/Build/release/Tests/LibWeb/test-web/test-dumps/
+          name: engine-test-results-${{ github.sha }}
+          path: |
+            ${{ env.SRC }}/Build/engine-tests.xml
+            ${{ env.SRC }}/Build/release/Tests/LibWeb/test-web/test-dumps/
           retention-days: 7
           if-no-files-found: ignore

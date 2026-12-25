@@ -1,0 +1,18 @@
+# Engine tests that are known to fail. The workflow engine-tests.yml fails for any other failure, and its summary lists
+# what happened to these. Remove an entry once the summary says that it passes.
+#
+#   test       the name of the test in ctest
+#   case       the one case in it that fails. Without it, the entry stands for the whole test, so leave it out only for
+#              a test without cases: it would hide new failures. The names are as check-results.py finds them: a case
+#              of LibTest, the path of a test in a LibWeb test, or the path of a Rust test.
+#   sometimes  true if it also passes now and then, so that passing once doesn't mean it's fixed
+#   reason     why it fails, and whose bug it is
+#   link       where it's shown or followed up
+
+[[failure]]
+test = "TestUIQt"
+case = "private_launch_after_a_crash_opens_a_regular_recovery_window"
+sometimes = true
+reason = """Upstream's bug, seen once in 17 runs. The browser ends with "database is locked" if the one before it still \
+holds the lock on Ladybird.db: Database::create() already needs the lock, and the time to wait for it is only set after."""
+link = "https://github.com/kleops9/ladybird-android/actions/runs/50688336380"
