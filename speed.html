@@ -34,6 +34,21 @@ function elements() {
     }
     const height = box.scrollHeight; box.textContent = ""; return height;
 }
+// A long page, laid out in one go: here helper threads can pay off.
+function largePage() {
+    const box = $("box"); box.textContent = "";
+    const all = document.createDocumentFragment();
+    for (let i = 0; i < 400; i++) {
+        const section = document.createElement("section");
+        for (let j = 0; j < 10; j++) {
+            const line = document.createElement("p"); line.textContent = "Line " + j + " of a longer page with some text in it"; section.append(line);
+        }
+        all.append(section);
+    }
+    box.append(all);
+    const start = now(); const height = box.scrollHeight; const spent = now() - start;
+    box.textContent = ""; return height ? spent : 0;
+}
 function time(work, count) {
     const times = [];
     for (let i = 0; i < count; i++) { const start = now(); work(); times.push(now() - start); }
@@ -50,6 +65,9 @@ async function run() {
     show("Numbers", median(time(numbers, 15)).toFixed(1) + " ms"); await pause(50);
     show("Objects", median(time(objects, 15)).toFixed(1) + " ms"); await pause(50);
     show("Page elements", median(time(elements, 15)).toFixed(1) + " ms"); await pause(50);
+    const large = [];
+    for (let i = 0; i < 7; i++) { large.push(largePage()); await pause(50); }
+    show("Large page", median(large).toFixed(1) + " ms"); await pause(50);
     // A busy page for 6 seconds: does the machine speed up or slow down?
     const curve = [], begin = now();
     while (now() - begin < 6000) { curve.push(median(time(numbers, 5))); await pause(0); }
