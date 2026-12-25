@@ -17,6 +17,7 @@
 #include <LibCore/Platform/ThreadQoS.h>
 #include <LibCore/Process.h>
 #include <LibCore/Resource.h>
+#include <LibCore/SampleProfiler.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
 #include <LibCore/TimeZone.h>
@@ -367,6 +368,7 @@ NEVER_INLINE NO_STACK_PROTECTOR static ErrorOr<ProcessState> initialize_process(
     }
 #endif
     Core::CrashHandler::refresh_loaded_images();
+    ladybird_sample_profiler_start();
 
     if (!disable_sandbox)
         TRY(RendererSandbox::apply_sandbox(mach_server_name));
