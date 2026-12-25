@@ -141,7 +141,7 @@ jobs:
           mkdir -p "$ANDROID_AVD_HOME"
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           "$sdkmanager" --list 2> /dev/null | grep -oE 'system-images;android-3[5-9][^ ]*;google_apis;x86_64' | sort -uV | tee images.txt
-          image=$(tail -1 images.txt)
+          image='system-images;android-36;google_apis;x86_64'
           (yes 2> /dev/null || true) | "$sdkmanager" emulator platform-tools "$image" > /dev/null
           echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name test --package "$image" --device pixel_6
           nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot \
