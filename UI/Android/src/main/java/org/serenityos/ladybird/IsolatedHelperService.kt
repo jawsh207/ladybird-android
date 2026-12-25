@@ -112,6 +112,7 @@ class IsolatedHelperService : Service() {
                     Log.w(TAG, "Could not boost an isolated process: $e")
                     false
                 }
+                Log.i(TAG, "BOOST bind $instance: $bound")
                 // NB: A connection has to be unbound after a bind that failed, too.
                 if (!bound)
                     runCatching { context.unbindService(this) }
@@ -120,6 +121,7 @@ class IsolatedHelperService : Service() {
             fun release() {
                 if (!bound)
                     return
+                Log.i(TAG, "BOOST release $instance")
                 bound = false
                 runCatching { context.unbindService(this) }
             }
@@ -176,6 +178,7 @@ class IsolatedHelperService : Service() {
                     }
                     TRANSACTION_BACKGROUND_CHANGED -> {
                         val inBackground = data.readInt() != 0
+                        Log.i(TAG, "BOOST background=$inBackground")
                         handler.post { if (inBackground) boost.release() else boost.bind() }
                     }
                     else -> return super.onTransact(code, data, reply, flags)
