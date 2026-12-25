@@ -4,8 +4,8 @@ name: Weekly release
 # a prerelease that is at least 24 hours old, newer than the latest release, and whose commit passed android-tests. The
 # APK is the prerelease's: nothing is built or signed.
 #
-# "release" waits for an approval in the environment "release". "fdroid" runs after it, in an environment of its own, as
-# it runs fdroidserver, which has no business near the key that signs the app.
+# "release" waits for an approval in the environment "publish-release", which has no secrets. "fdroid" runs after it, in
+# an environment of its own, as it runs fdroidserver, which has no business near the key that signs the app.
 #
 # UI/Android/upload-signing-secrets.sh sets the secrets.
 
@@ -54,7 +54,7 @@ jobs:
               latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
               echo "# Release Vedalia $version"
               echo
-              echo "Approving \`release\` makes the prerelease [$version]($url/tag/v$version) the latest release, and offers it in the F-Droid repository. The APK stays the same."
+              echo "Approving \`publish-release\` makes the prerelease [$version]($url/tag/v$version) the latest release, and offers it in the F-Droid repository. The APK stays the same."
               echo
               echo "- Published as a prerelease: $(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .published_at)"
               echo "- Its commit passed \`android-tests\`."
@@ -74,7 +74,7 @@ jobs:
     name: Make it the release
     needs: choose
     if: needs.choose.outputs.version != ''
-    environment: release
+    environment: publish-release
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:

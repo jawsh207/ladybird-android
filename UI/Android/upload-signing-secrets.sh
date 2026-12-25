@@ -7,10 +7,10 @@
 # Run it yourself, in a terminal. It only prints the names of what it sets, passes the values on through pipes, and
 # changes nothing in ~/.config/ladybird-android. Running it again replaces the secrets.
 #
-# - The environment "release" gets the key that signs the app, from signing.env and the keystore it names.
+# - The environment "sign-draft" gets the key that signs the app, from signing.env and the keystore it names.
 # - The environment "fdroid" gets the key that signs the F-Droid repository's index, from fdroid/config.yml and the
 #   keystore it names, and a new deploy key that can push to that repository and no other.
-# - The environment "publish" gets a new deploy key for this repository, which pushes the versions' tags.
+# - The environment "publish-prerelease" gets a new deploy key for this repository, which pushes the versions' tags.
 
 # No "bash -x" may print a value.
 set +x
@@ -36,7 +36,7 @@ gh auth status --hostname github.com >/dev/null 2>&1 || fail "Sign in to GitHub 
 [ -f "$FDROID_DIR/config.yml" ] || fail "There's no $FDROID_DIR/config.yml."
 
 # Without these rules, anyone who can push a branch could read the secrets.
-for environment in release publish fdroid; do
+for environment in sign-draft publish-prerelease publish-release fdroid; do
     rules=$(gh api "repos/$GITHUB_REPO/environments/$environment" --jq '[.protection_rules[].type] | join(" ")' 2>/dev/null) ||
         fail "The environment $environment doesn't exist in $GITHUB_REPO."
     branches=$(gh api "repos/$GITHUB_REPO/environments/$environment/deployment-branch-policies" \
@@ -109,11 +109,11 @@ export FDROID_KEYSTORE_PASSWORD
 keytool -list -keystore "$FDROID_KEYSTORE" -storepass:env FDROID_KEYSTORE_PASSWORD -alias "$FDROID_KEY_ALIAS" \
     >/dev/null 2>&1 || fail "The password or the alias in $FDROID_DIR/config.yml doesn't fit the keystore."
 
-base64 -w0 "$LADYBIRD_KEYSTORE" | set_secret release LADYBIRD_KEYSTORE_BASE64
-printf '%s' "$LADYBIRD_KEYSTORE_PASSWORD" | set_secret release LADYBIRD_KEYSTORE_PASSWORD
-printf '%s' "$LADYBIRD_KEY_ALIAS" | set_secret release LADYBIRD_KEY_ALIAS
+base64 -w0 "$LADYBIRD_KEYSTORE" | set_secret sign-draft LADYBIRD_KEYSTORE_BASE64
+printf '%s' "$LADYBIRD_KEYSTORE_PASSWORD" | set_secret sign-draft LADYBIRD_KEYSTORE_PASSWORD
+printf '%s' "$LADYBIRD_KEY_ALIAS" | set_secret sign-draft LADYBIRD_KEY_ALIAS
 # As in build.gradle.kts, the key's password is the keystore's unless it has its own.
-printf '%s' "${LADYBIRD_KEY_PASSWORD:-$LADYBIRD_KEYSTORE_PASSWORD}" | set_secret release LADYBIRD_KEY_PASSWORD
+printf '%s' "${LADYBIRD_KEY_PASSWORD:-$LADYBIRD_KEYSTORE_PASSWORD}" | set_secret sign-draft LADYBIRD_KEY_PASSWORD
 
 base64 -w0 "$FDROID_KEYSTORE" | set_secret fdroid FDROID_KEYSTORE_BASE64
 printf '%s' "$FDROID_KEYSTORE_PASSWORD" | set_secret fdroid FDROID_KEYSTORE_PASSWORD
@@ -134,11 +134,11 @@ make_deploy_key() {
         gh api --method DELETE "repos/$repo/keys/$id"
     done
 }
-make_deploy_key "$GITHUB_REPO" "Release tags (release.yml)" publish TAG_DEPLOY_KEY
+make_deploy_key "$GITHUB_REPO" "Release tags (release.yml)" publish-prerelease TAG_DEPLOY_KEY
 make_deploy_key "$FDROID_REPO" "F-Droid updates (weekly-release.yml)" fdroid FDROID_DEPLOY_KEY
 
 echo
 echo "Done. Your local files are unchanged. GitHub has these secrets now:"
-for environment in release publish fdroid; do
+for environment in sign-draft publish-prerelease fdroid; do
     gh secret list --env "$environment" --repo "$GITHUB_REPO" --json name --jq ".[] | \"  $environment: \(.name)\""
 done

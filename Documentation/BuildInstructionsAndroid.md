@@ -122,14 +122,14 @@ Releases are made on GitHub, and every step that signs or publishes something wa
 2. Merging that pull request starts [release.yml](../.github/workflows/release.yml), which builds the APK. The run's
    summary has the notes, the commits since the last version, and apart from them what changed in the workflows, the
    release scripts, the dependencies, the sandbox and the networking.
-3. Approving `release` signs the APK, checks that its key is the one of the version before it, and attaches it to a draft
-   release. A draft isn't public. The run's summary links to its APK, to try on a phone.
-4. Approving `publish` tags the commit and publishes that same APK as a prerelease. Rejecting it deletes the draft. The
-   next version then needs a higher number, as Android doesn't install a lower one over the draft's. Its notes include
-   those of the rejected one.
+3. Approving `sign-draft` signs the APK, checks that its key is the one of the version before it, and attaches it to a
+   draft release. A draft isn't public. The run's summary links to its APK, to try on a phone.
+4. Approving `publish-prerelease` tags the commit and publishes that same APK as a prerelease. Rejecting it deletes the
+   draft. The next version then needs a higher number, as Android doesn't install a lower one over the draft's. Its
+   notes include those of the rejected one.
 5. [weekly-release.yml](../.github/workflows/weekly-release.yml) runs on Sundays, and can be run by hand. It takes the
    newest prerelease that is at least 24 hours old, newer than the latest release, and whose commit passed
-   `android-tests`. Approving `release` turns it into the release, and the F-Droid repository gets it.
+   `android-tests`. Approving `publish-release` turns it into the release, and the F-Droid repository gets it.
 
 The next version's run waits until the one before it is published or rejected. An approval can wait for 30 days, and
 counts as rejected after that.
@@ -168,9 +168,10 @@ The workflows take the keys from GitHub environments that only the branch `andro
 
 | Environment | Has | Waits for an approval |
 |-|-|-|
-| `release` | The key that signs the app | Yes |
-| `publish` | A deploy key that pushes the versions' tags | Yes |
-| `fdroid` | The key that signs the F-Droid repository's index, and a deploy key for that repository | No, but it runs after `release` |
+| `sign-draft` | The key that signs the app | Yes |
+| `publish-prerelease` | A deploy key that pushes the versions' tags | Yes |
+| `publish-release` | Nothing | Yes |
+| `fdroid` | The key that signs the F-Droid repository's index, and a deploy key for that repository | No, but it runs after `publish-release` |
 
 [UI/Android/upload-signing-secrets.sh](../UI/Android/upload-signing-secrets.sh) copies them there from a computer that has
 them. GitHub doesn't give them back, so keep a copy that isn't online.
