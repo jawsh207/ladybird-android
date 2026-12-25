@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speed check</title>
+<style>
+body{font:17px/1.45 sans-serif;margin:16px;background:#fff;color:#111}
+h1{font-size:22px;margin:0 0 6px}button{font-size:19px;padding:12px 22px}
+table{border-collapse:collapse;width:100%;margin-top:12px}td,th{border-bottom:1px solid #ccc;padding:6px 4px;text-align:right}
+td:first-child,th:first-child{text-align:left}#box{height:0;overflow:hidden}small{color:#555}
+</style></head><body>
+<h1>Speed check</h1>
+<p id="status">Takes about 20 seconds. Keep the screen on.</p>
+<button id="go">Start</button>
+<table id="out"></table><p><small id="ua"></small></p><div id="box"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const now = () => performance.now();
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const pause = ms => new Promise(r => setTimeout(r, ms));
+// The same work each time, so that only the speed of the machine and engine shows.
+function numbers() { let x = 1; for (let i = 0; i < 300000; i++) x = (x * 31 + i) & 0xffffff; return x; }
+function objects() {
+    const list = [];
+    for (let i = 0; i < 15000; i++) list.push({ id: i, name: "n" + (i % 100), next: null });
+    for (let i = 1; i < list.length; i++) list[i].next = list[i - 1];
+    let sum = 0; for (const o of list) sum += o.id + o.name.length + (o.next ? 1 : 0);
+    return sum;
+}
+function elements() {
+    const box = $("box"); box.textContent = "";
+    for (let i = 0; i < 300; i++) {
+        const row = document.createElement("div"); row.className = "row";
+        const label = document.createElement("span"); label.textContent = "Item " + i; row.append(label); box.append(row);
+    }
+    const height = box.scrollHeight; box.textContent = ""; return height;
+}
+function time(work, count) {
+    const times = [];
+    for (let i = 0; i < count; i++) { const start = now(); work(); times.push(now() - start); }
+    return times;
+}
+const results = {};
+function show(name, value) {
+    results[name] = value;
+    const row = $("out").insertRow(); row.insertCell().textContent = name; row.insertCell().textContent = value;
+}
+async function run() {
+    $("go").disabled = true; $("out").textContent = ""; $("ua").textContent = "";
+    $("status").textContent = "Running…"; await pause(300);
+    show("Numbers", median(time(numbers, 15)).toFixed(1) + " ms"); await pause(50);
+    show("Objects", median(time(objects, 15)).toFixed(1) + " ms"); await pause(50);
+    show("Page elements", median(time(elements, 15)).toFixed(1) + " ms"); await pause(50);
+    // A busy page for 6 seconds: does the machine speed up or slow down?
+    const curve = [], begin = now();
+    while (now() - begin < 6000) { curve.push(median(time(numbers, 5))); await pause(0); }
+    show("Busy: start", curve[0].toFixed(1) + " ms");
+    show("Busy: fastest", Math.min(...curve).toFixed(1) + " ms");
+    show("Busy: slowest", Math.max(...curve).toFixed(1) + " ms");
+    show("Busy: end", curve[curve.length - 1].toFixed(1) + " ms");
+    // Short work with rests between, as in ordinary use and in Speedometer.
+    const rested = [];
+    for (let i = 0; i < 25; i++) { await pause(60); rested.push(time(numbers, 1)[0]); }
+    show("After a rest", median(rested).toFixed(1) + " ms");
+    // Waiting, without work.
+    const timers = [];
+    for (let i = 0; i < 40; i++) { const start = now(); await pause(0); timers.push(now() - start); }
+    show("Timer delay", median(timers).toFixed(1) + " ms");
+    const frames = []; let last = await new Promise(requestAnimationFrame);
+    for (let i = 0; i < 60; i++) { const t = await new Promise(requestAnimationFrame); frames.push(t - last); last = t; }
+    show("Frame time", median(frames).toFixed(1) + " ms");
+    const steps = [];
+    for (let i = 0; i < 30; i++) {
+        const start = now(); await new Promise(requestAnimationFrame);
+        $("status").textContent = "Frame " + i; await pause(0); steps.push(now() - start);
+    }
+    show("Frame, then timer", median(steps).toFixed(1) + " ms");
+    $("status").textContent = "Done. Take a screenshot.";
+    $("ua").textContent = navigator.userAgent + " · " + navigator.hardwareConcurrency + " cores";
+    $("go").disabled = false;
+    if (location.search === "?auto") await fetch("/results", { method: "POST", body: JSON.stringify(results) });
+}
+$("go").onclick = run;
+if (location.search === "?auto") run();
+</script></body></html>
