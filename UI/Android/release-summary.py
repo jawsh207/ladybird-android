@@ -127,8 +127,9 @@ def main():
     print(f"# Vedalia {version}\n")
     print(f"Built from [`{head[:10]}`]({GITHUB}/commit/{head}). The last version on GitHub is {previous}. ", end="")
     print(f"[Everything that changed since then]({GITHUB}/compare/v{previous}...{head})\n")
-    print("**Nothing is public yet.** The first approval (`release`) signs the APK and makes a draft release, which only")
-    print("people with write access to the repository see. The second one (`publish`) makes it a prerelease, with the same APK.\n")
+    print("**Nothing is public yet.** The first approval (`sign-draft`) signs the APK and makes a draft release, which")
+    print("only people with write access to the repository see. The second one (`publish-prerelease`) makes it a prerelease,")
+    print("with the same APK.\n")
     print("## Release notes\n")
     print(notes or "**There are none.**")
 

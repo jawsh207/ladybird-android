@@ -1,13 +1,14 @@
-name: Release
+name: Prerelease
 
 # Makes a prerelease of the version in UI/Android/version.properties, once that changes on android: merge a pull request
 # with the commit that "UI/Android/release.sh prepare <version>" makes. Nothing happens for a version that has a tag.
 #
 # 1. "build" builds the APK, without a key or any secret. The run's summary says what the version changes.
-# 2. "sign" waits for an approval in the environment "release". It signs the APK and attaches it to a draft release,
+# 2. "sign" waits for an approval in the environment "sign-draft". It signs the APK and attaches it to a draft release,
 #    which isn't public: only people who can push to the repository see drafts.
-# 3. "publish" waits for an approval in the environment "publish", which is the time to try the draft's APK. It publishes
-#    that same APK as a prerelease. If it's rejected, or not approved within 30 days, "discard" deletes the draft.
+# 3. "publish" waits for an approval in the environment "publish-prerelease", which is the time to try the draft's APK.
+#    It publishes that same APK as a prerelease. If it's rejected, or not approved within 30 days, "discard" deletes the
+#    draft.
 #
 # weekly-release.yml turns a prerelease into a release later.
 #
@@ -153,7 +154,7 @@ jobs:
   sign:
     name: Sign the APK and make a draft
     needs: [version, build]
-    environment: release
+    environment: sign-draft
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     permissions:
@@ -189,7 +190,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$LADYBIRD_KEYSTORE_PASSWORD" ] || [ -z "$LADYBIRD_KEY_ALIAS" ]; then
-            echo "::error::The environment release has no signing key. Run UI/Android/upload-signing-secrets.sh."
+            echo "::error::The environment sign-draft has no signing key. Run UI/Android/upload-signing-secrets.sh."
             exit 1
           fi
           umask 077
@@ -220,7 +221,7 @@ jobs:
             echo "- [Open the draft]($(jq -r .html_url <<< "$draft")). It isn't public."
             echo "- [The tests of this commit]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA/checks)"
             echo
-            echo "Then approve \`publish\` to publish this APK as a prerelease, or reject it to delete the draft. After a rejection, the next version needs a higher number."
+            echo "Then approve \`publish-prerelease\` to publish this APK as a prerelease, or reject it to delete the draft. After a rejection, the next version needs a higher number."
             echo
             echo "SHA-256 of the APK: \`$sha256\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -228,7 +229,7 @@ jobs:
   publish:
     name: Publish the prerelease
     needs: [version, sign]
-    environment: publish
+    environment: publish-prerelease
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -254,7 +255,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$TAG_DEPLOY_KEY" ]; then
-            echo "::error::The environment publish has no deploy key. Run UI/Android/upload-signing-secrets.sh, and then this job again."
+            echo "::error::The environment publish-prerelease has no deploy key. Run UI/Android/upload-signing-secrets.sh, and then this job again."
             exit 1
           fi
           # The tag is pushed with a deploy key, as GitHub refuses a workflow's own token a tag on a commit whose
