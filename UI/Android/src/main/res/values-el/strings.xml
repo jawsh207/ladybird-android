@@ -92,6 +92,15 @@
     <string name="download_failed">Δεν ήταν δυνατή η λήψη: %1$s</string>
     <string name="action_open">Άνοιγμα</string>
     <string name="start_failed">Το Vedalia δεν μπόρεσε να ξεκινήσει τη διεργασία περιήγησης</string>
+    <string name="crash_report">Αναφορά σφάλματος</string>
+    <string name="view_crash_report">Προβολή αναφοράς σφάλματος</string>
+    <string name="crash_offer_title">Το Vedalia σταμάτησε την προηγούμενη φορά</string>
+    <string name="crash_offer_text">Μια αναφορά σφάλματος βοηθά να βρεθεί η αιτία. Μπορείτε πρώτα να τη διαβάσετε και να επιλέξετε αν θα την κοινοποιήσετε.</string>
+    <string name="crash_report_text">Αυτή είναι ολόκληρη η αναφορά: το μοντέλο του τηλεφώνου σας, οι εκδόσεις της εφαρμογής και του Android και το σημείο όπου σταμάτησε το Vedalia. Οι διευθύνσεις των σελίδων δεν περιλαμβάνονται. Δεν αποστέλλεται τίποτα αυτόματα: την κοινοποιείτε εσείς ή τη στέλνετε ως δημόσιο issue στο GitHub.</string>
+    <string name="crash_report_github">Αναφορά στο GitHub</string>
+    <string name="crash_report_open_app">Άνοιγμα του Vedalia</string>
+    <string name="safe_start">Εκκίνηση χωρίς τη GPU</string>
+    <string name="safe_start_text">Το Vedalia δεν ξεκίνησε αρκετές φορές στη σειρά. Η αιτία μπορεί να είναι το πρόγραμμα οδήγησης γραφικών του τηλεφώνου, οπότε μπορείτε να δοκιμάσετε μια εκκίνηση που σχεδιάζει τις σελίδες χωρίς τη GPU, κάτι πιο αργό. Αν βοηθήσει, θα μείνει έτσι μέχρι να το αλλάξετε από: %1$s.</string>
     <string name="search_with">Αναζήτηση %1$s</string>
     <string name="ctx_open_image_incognito">Άνοιγμα εικόνας σε καρτέλα ανώνυμης περιήγησης</string>
     <string name="ctx_open_incognito">Άνοιγμα σε καρτέλα ανώνυμης περιήγησης</string>
@@ -403,6 +412,4 @@
     <string name="filter_lang_indian">Γλώσσες Ινδίας και Σρι Λάνκα</string>
     <string name="filter_lang_indonesian_malay">Ινδονησιακά και Μαλαισιανά</string>
     <string name="filter_lang_vietnamese">Βιετναμέζικα</string>
-    <string name="rename_note_title">Το Ladybird for Android λέγεται πλέον Vedalia</string>
-    <string name="rename_note_text">Είναι το ίδιο πρόγραμμα περιήγησης, με τις καρτέλες, τους σελιδοδείκτες και τις ρυθμίσεις σας, με νέο όνομα και εικονίδιο.\n\nΤο όνομα προέρχεται από τη βενταλία (vedalia), την πασχαλίτσα που μεταφέρθηκε στην Καλιφόρνια τη δεκαετία του 1880 για να σώσει τις καλλιέργειες εσπεριδοειδών από τα παράσιτα.</string>
 </resources>

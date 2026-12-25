@@ -92,6 +92,15 @@
     <string name="download_failed">Не удалось загрузить %1$s</string>
     <string name="action_open">Открыть</string>
     <string name="start_failed">Vedalia не удалось запустить процесс браузера</string>
+    <string name="crash_report">Отчёт о сбое</string>
+    <string name="view_crash_report">Посмотреть отчёт о сбое</string>
+    <string name="crash_offer_title">В прошлый раз работа Vedalia прервалась</string>
+    <string name="crash_offer_text">Отчёт о сбое помогает найти причину. Вы можете сначала прочитать его, а затем решить, делиться ли им.</string>
+    <string name="crash_report_text">Это весь отчёт: модель телефона, версии приложения и Android и место, где прервалась работа Vedalia. Адресов страниц в нём нет. Ничего не отправляется автоматически: вы сами делитесь отчётом или отправляете его как публичное обращение на GitHub.</string>
+    <string name="crash_report_github">Сообщить на GitHub</string>
+    <string name="crash_report_open_app">Открыть Vedalia</string>
+    <string name="safe_start">Запустить без GPU</string>
+    <string name="safe_start_text">Vedalia не запустился несколько раз подряд. Причиной может быть графический драйвер телефона, поэтому можно попробовать запуск, при котором страницы рисуются без GPU, — это медленнее. Если это поможет, так и останется, пока вы не измените это в разделе %1$s.</string>
     <string name="search_with">Искать в %1$s</string>
     <string name="ctx_open_image_incognito">Открыть изображение во вкладке инкогнито</string>
     <string name="ctx_open_incognito">Открыть во вкладке инкогнито</string>
@@ -403,6 +412,4 @@
     <string name="filter_lang_indian">Сайты Индии и Шри-Ланки</string>
     <string name="filter_lang_indonesian_malay">Индонезийские и малайские сайты</string>
     <string name="filter_lang_vietnamese">Вьетнамские сайты</string>
-    <string name="rename_note_title">Ladybird for Android теперь называется Vedalia</string>
-    <string name="rename_note_text">Это тот же браузер, с вашими вкладками, закладками и настройками, но с новым названием и значком.\n\nНазвание дано в честь ведалии — божьей коровки, которую в 1880-х годах завезли в Калифорнию, чтобы спасти цитрусовые от вредителей.</string>
 </resources>

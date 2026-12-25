@@ -93,6 +93,15 @@
     <string name="download_failed">Kan %1$s niet downloaden</string>
     <string name="action_open">Openen</string>
     <string name="start_failed">Vedalia kan het browserproces niet starten</string>
+    <string name="crash_report">Crashrapport</string>
+    <string name="view_crash_report">Crashrapport bekijken</string>
+    <string name="crash_offer_title">Vedalia is de vorige keer gestopt</string>
+    <string name="crash_offer_text">Een crashrapport helpt om de oorzaak te vinden. Je kunt het eerst lezen en dan kiezen of je het deelt.</string>
+    <string name="crash_report_text">Dit is het hele rapport: je telefoonmodel, de versies van de app en van Android, en waar Vedalia stopte. De adressen van pagina\'s staan er niet in. Er wordt niets vanzelf verstuurd: je deelt het zelf, of plaatst het als openbare issue op GitHub.</string>
+    <string name="crash_report_github">Melden op GitHub</string>
+    <string name="crash_report_open_app">Vedalia openen</string>
+    <string name="safe_start">Starten zonder GPU</string>
+    <string name="safe_start_text">Vedalia is een paar keer achter elkaar niet gestart. Misschien komt dat door het grafische stuurprogramma van de telefoon. Je kunt daarom een start proberen die pagina\'s zonder de GPU tekent. Dat is langzamer. Als het helpt, blijft het zo tot je het wijzigt in %1$s.</string>
     <string name="search_with">Zoeken met %1$s</string>
     <string name="ctx_open_image_incognito">Afbeelding openen in incognitotabblad</string>
     <string name="ctx_open_incognito">Openen in incognitotabblad</string>
@@ -409,6 +418,4 @@
     <string name="filter_lang_indian">talen van India en Sri Lanka</string>
     <string name="filter_lang_indonesian_malay">het Indonesisch en Maleis</string>
     <string name="filter_lang_vietnamese">het Vietnamees</string>
-    <string name="rename_note_title">Ladybird for Android heet nu Vedalia</string>
-    <string name="rename_note_text">Het is dezelfde browser, met je tabbladen, bladwijzers en instellingen, onder een nieuwe naam en met een nieuw pictogram.\n\nDe naam komt van de vedalia, het lieveheersbeestje dat in de jaren 1880 naar Californië werd gebracht om de citrusoogst te redden van een plaag.</string>
 </resources>

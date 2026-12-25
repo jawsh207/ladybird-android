@@ -92,6 +92,15 @@
     <string name="download_failed">Impossible de télécharger %1$s</string>
     <string name="action_open">Ouvrir</string>
     <string name="start_failed">Vedalia n\'a pas pu démarrer son processus de navigation</string>
+    <string name="crash_report">Rapport de plantage</string>
+    <string name="view_crash_report">Voir le rapport de plantage</string>
+    <string name="crash_offer_title">Vedalia s\'est arrêté la dernière fois</string>
+    <string name="crash_offer_text">Un rapport de plantage aide à trouver la cause. Vous pouvez d\'abord le lire, puis choisir de le partager ou non.</string>
+    <string name="crash_report_text">Voici le rapport complet : le modèle de votre téléphone, les versions de l\'application et d\'Android, et l\'endroit où Vedalia s\'est arrêté. Les adresses des pages n\'y figurent pas. Rien n\'est envoyé automatiquement : c\'est vous qui le partagez ou l\'envoyez comme ticket public sur GitHub.</string>
+    <string name="crash_report_github">Signaler sur GitHub</string>
+    <string name="crash_report_open_app">Ouvrir Vedalia</string>
+    <string name="safe_start">Démarrer sans le GPU</string>
+    <string name="safe_start_text">Vedalia n\'a pas démarré plusieurs fois de suite. Le pilote graphique du téléphone en est peut-être la cause. Vous pouvez essayer un démarrage qui dessine les pages sans le GPU, ce qui est plus lent. Si cela aide, ce réglage reste en place jusqu\'à ce que vous le changiez dans %1$s.</string>
     <string name="search_with">Rechercher avec %1$s</string>
     <string name="ctx_open_image_incognito">Ouvrir l\'image dans un onglet privé</string>
     <string name="ctx_open_incognito">Ouvrir dans un onglet privé</string>
@@ -403,6 +412,4 @@
     <string name="filter_lang_indian">Sites en langues d\'Inde et du Sri Lanka</string>
     <string name="filter_lang_indonesian_malay">Sites en indonésien et en malais</string>
     <string name="filter_lang_vietnamese">Sites en vietnamien</string>
-    <string name="rename_note_title">Ladybird for Android s\'appelle désormais Vedalia</string>
-    <string name="rename_note_text">C\'est le même navigateur, avec vos onglets, favoris et paramètres, sous un nouveau nom et avec une nouvelle icône.\n\nLe nom vient de la vedalia, la coccinelle introduite en Californie dans les années 1880 pour sauver les agrumes des ravageurs.</string>
 </resources>

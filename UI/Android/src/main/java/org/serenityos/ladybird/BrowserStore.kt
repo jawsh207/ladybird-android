@@ -143,13 +143,27 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("askedToNotifyOfIncognitoTabs", false)
         set(value) = prefs.edit().putBoolean("askedToNotifyOfIncognitoTabs", value).apply()
 
-    /**
-     * Whether the app no longer needs to tell that it's called Vedalia now: it told once, to someone who updated from a
-     * version before, or it was installed afresh.
-     */
-    var toldOfRename: Boolean
-        get() = prefs.getBoolean("toldOfRename", false)
-        set(value) = prefs.edit().putBoolean("toldOfRename", value).apply()
+    /** When the app last ended by a crash whose report it offered (CrashReports.kt). */
+    var crashSeen: Long
+        get() = prefs.getLong("crashSeen", 0)
+        // Written at once, as the app may crash again right after.
+        set(value) {
+            prefs.edit().putLong("crashSeen", value).commit()
+        }
+
+    /** How often in a row the app didn't get through its start (SafeStart.kt). */
+    var failedStarts: Int
+        get() = prefs.getInt("failedStarts", 0)
+        set(value) {
+            prefs.edit().putInt("failedStarts", value).commit()
+        }
+
+    /** What became of the safe start that the user chose, until the app starts well: one of [SafeStart]'s states. */
+    var safeStart: Int
+        get() = prefs.getInt("safeStart", SafeStart.NONE)
+        set(value) {
+            prefs.edit().putInt("safeStart", value).commit()
+        }
 
     /** Whether the shortcuts made before they carried [shortcutToken] have it now. */
     var shortcutsHaveToken: Boolean

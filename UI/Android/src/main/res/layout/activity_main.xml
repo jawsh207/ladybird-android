@@ -313,6 +313,14 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="28dp"
                     android:text="@string/sad_tab_reload" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/sad_tab_report"
+                    style="@style/Widget.Ladybird.Button.Text"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/view_crash_report" />
             </LinearLayout>
 
             <!-- Settings › Show frame rate: frames per second arriving from the active tab's WebContent. -->

@@ -151,6 +151,7 @@ private:
 
     Hub::InitialState m_initial_state;
     ByteString m_settings_json;
+    pid_t m_hub_pid { -1 };
     bool m_did_initialize { false };
 };
 

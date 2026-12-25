@@ -92,6 +92,15 @@
     <string name="download_failed">%1$s konnte nicht heruntergeladen werden</string>
     <string name="action_open">Öffnen</string>
     <string name="start_failed">Vedalia konnte seinen Browserprozess nicht starten</string>
+    <string name="crash_report">Absturzbericht</string>
+    <string name="view_crash_report">Absturzbericht ansehen</string>
+    <string name="crash_offer_title">Vedalia wurde beim letzten Mal beendet</string>
+    <string name="crash_offer_text">Ein Absturzbericht hilft, die Ursache zu finden. Du kannst ihn zuerst lesen und dann entscheiden, ob du ihn teilst.</string>
+    <string name="crash_report_text">Das ist der ganze Bericht: dein Telefonmodell, die Versionen der App und von Android und die Stelle, an der Vedalia beendet wurde. Die Adressen von Seiten sind nicht enthalten. Es wird nichts von selbst gesendet: Du teilst ihn oder sendest ihn als öffentliches Issue auf GitHub.</string>
+    <string name="crash_report_github">Auf GitHub melden</string>
+    <string name="crash_report_open_app">Vedalia öffnen</string>
+    <string name="safe_start">Ohne GPU starten</string>
+    <string name="safe_start_text">Vedalia ist mehrmals hintereinander nicht gestartet. Die Ursache kann der Grafiktreiber des Telefons sein. Du kannst deshalb einen Start versuchen, der Seiten ohne die GPU zeichnet, was langsamer ist. Wenn es hilft, bleibt es so, bis du es unter %1$s änderst.</string>
     <string name="search_with">Mit %1$s suchen</string>
     <string name="ctx_open_image_incognito">Bild in Inkognito-Tab öffnen</string>
     <string name="ctx_open_incognito">In Inkognito-Tab öffnen</string>
@@ -403,6 +412,4 @@
     <string name="filter_lang_indian">Websites aus Indien und Sri Lanka</string>
     <string name="filter_lang_indonesian_malay">Indonesische und malaiische Websites</string>
     <string name="filter_lang_vietnamese">Vietnamesische Websites</string>
-    <string name="rename_note_title">Ladybird for Android heißt jetzt Vedalia</string>
-    <string name="rename_note_text">Es ist derselbe Browser, mit deinen Tabs, Lesezeichen und Einstellungen, nur mit neuem Namen und Symbol.\n\nDer Name kommt vom Vedalia-Marienkäfer, der in den 1880er-Jahren nach Kalifornien gebracht wurde, um die Zitrusernte vor Schädlingen zu retten.</string>
 </resources>

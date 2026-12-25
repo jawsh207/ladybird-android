@@ -29,10 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - allocator: system
-            options: ''
           - allocator: rustlto
-            options: -DLADYBIRD_RUST_LTO=thin
+            options: ''
     env:
       LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=OFF ${{ matrix.options }}
       ABI: arm64-v8a
@@ -106,7 +104,7 @@ jobs:
           ccache --zero-stats
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
-          grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_RUST_LTO|ENABLE_JS_JIT' "Build/android-$ABI/CMakeCache.txt" || true
+          grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_ENABLE_RUST_LTO|ENABLE_JS_JIT' "Build/android-$ABI/CMakeCache.txt" || true
           echo "Rust commands with LTO: $(grep -c 'CARGO_PROFILE_RELEASE_LTO=thin.*--crate-type staticlib' "Build/android-$ABI/build.ninja" || true)"
 
       # Kept when the build fails too, as what was built still makes the next try quicker.

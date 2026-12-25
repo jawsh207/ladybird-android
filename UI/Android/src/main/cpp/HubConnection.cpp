@@ -11,11 +11,16 @@
 #include <AK/Hex.h>
 #include <AK/StringBuilder.h>
 #include <LibCore/Environment.h>
+#include <LibCore/File.h>
 #include <LibCore/Process.h>
 #include <LibCore/System.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <signal.h>
+#include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace Ladybird {
 
@@ -87,6 +92,40 @@ bool HubConnection::give_isolated_process_launcher(int fd)
     return sent == 1;
 }
 
+// Writes down how the Hub ended, for the crash report that the app offers (CrashReports.kt). Android keeps a record of the
+// app's own end, but none of its children's.
+static void write_down_end_of_hub(ByteString const& description)
+{
+    auto const* cache_directory = getenv("XDG_CACHE_HOME");
+    if (!cache_directory)
+        return;
+    auto file = Core::File::open(ByteString::formatted("{}/hub-exit.txt", cache_directory), Core::File::OpenMode::Write | Core::File::OpenMode::Truncate);
+    if (!file.is_error())
+        (void)file.value()->write_until_depleted(description.bytes());
+}
+
+static void record_end_of_hub(pid_t pid)
+{
+    // The Hub's end of the connection closes a moment before it's gone.
+    int status = 0;
+    pid_t ended = 0;
+    for (int attempt = 0; attempt < 50 && ended == 0; ++attempt) {
+        ended = waitpid(pid, &status, WNOHANG);
+        if (ended == 0)
+            usleep(10'000);
+    }
+    ByteString description;
+    if (ended == 0)
+        description = "closed its connection but still runs";
+    else if (ended < 0)
+        description = "ended, and nothing tells how";
+    else if (WIFSIGNALED(status))
+        description = ByteString::formatted("ended by signal {} ({})", WTERMSIG(status), strsignal(WTERMSIG(status)));
+    else
+        description = ByteString::formatted("ended with exit code {}", WEXITSTATUS(status));
+    write_down_end_of_hub(description);
+}
+
 ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& native_library_directory, Hub::UIInfo const& ui_info, Vector<ByteString> extra_arguments)
 {
     auto hub_path = ByteString::formatted("{}/libladybird-hub.so", native_library_directory);
@@ -135,8 +174,10 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
 
     auto process = Core::Process::spawn(spawn_options);
     (void)Core::Environment::unset("LADYBIRD_ISOLATED_LAUNCHERS"sv);
-    if (process.is_error())
+    if (process.is_error()) {
+        write_down_end_of_hub(ByteString::formatted("couldn't be started: {}", process.error()));
         return process.release_error();
+    }
     sockets[1].close();
     // NB: The app keeps no copy of the Hub's end, so that it notices when the Hub is gone.
     if (uses_isolated_processes)
@@ -145,9 +186,12 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
     auto transport = TRY(IPC::Transport::adopt_socket(move(sockets[0])));
     auto connection = adopt_ref(*new HubConnection(move(transport)));
 
+    connection->m_hub_pid = process.value().pid();
     auto state = connection->try_initialize();
-    if (state.is_error())
+    if (state.is_error()) {
+        record_end_of_hub(connection->m_hub_pid);
         return Error::from_string_literal("The Hub ended before it answered");
+    }
     connection->m_initial_state = state.release_value();
     connection->m_settings_json = connection->m_initial_state.settings_json;
     connection->m_did_initialize = true;
@@ -160,8 +204,10 @@ void HubConnection::die()
 {
     // Every tab lives in the Hub, so there's nothing to show without it. Android restarts the app when it's opened again.
     warnln("Lost the connection to the Hub");
-    if (m_did_initialize)
+    if (m_did_initialize) {
+        record_end_of_hub(m_hub_pid);
         Core::Process::terminate_immediately(1);
+    }
 }
 
 void HubConnection::settings_changed(ByteString settings_json, u64)

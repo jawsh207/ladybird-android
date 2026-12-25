@@ -76,6 +76,9 @@ class Tab(
     var isLoading = false
     var loadProgress = 0f
     var isCrashed = false
+    /** When the page crashed, in [System.currentTimeMillis]. */
+    var crashedAt = 0L
+        private set
     /** When the view was made, in [SystemClock.elapsedRealtime]. */
     var viewCreatedAt = 0L
         private set
@@ -391,6 +394,7 @@ class Tab(
         // user of. Such a tab loads its page again once it's shown, as a discarded one does. A page that really crashes
         // does so again then, on screen.
         isCrashed = host.isTabOnScreen(this)
+        crashedAt = System.currentTimeMillis()
         isLoading = false
         canGoForward = false
         failPageContentRequests()

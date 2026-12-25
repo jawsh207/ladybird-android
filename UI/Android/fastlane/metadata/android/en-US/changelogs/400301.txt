@@ -1,0 +1,3 @@
+• After a crash, or when the app can't start, you can read a crash report and share it, or open a GitHub issue with it filled in. It leaves out page addresses, and nothing is sent by itself.
+• When the app doesn't start two times in a row, it offers to start without the GPU.
+• The one-time note about the new name Vedalia is gone.

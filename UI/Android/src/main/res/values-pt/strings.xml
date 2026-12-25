@@ -92,6 +92,15 @@
     <string name="download_failed">Não foi possível baixar %1$s</string>
     <string name="action_open">Abrir</string>
     <string name="start_failed">O Vedalia não conseguiu iniciar o processo de navegação</string>
+    <string name="crash_report">Relatório de falha</string>
+    <string name="view_crash_report">Ver relatório de falha</string>
+    <string name="crash_offer_title">O Vedalia parou da última vez</string>
+    <string name="crash_offer_text">Um relatório de falha ajuda a encontrar a causa. Você pode lê-lo primeiro e decidir se quer compartilhá-lo.</string>
+    <string name="crash_report_text">Este é o relatório completo: o modelo do seu telefone, as versões do app e do Android e onde o Vedalia parou. Os endereços das páginas não são incluídos. Nada é enviado automaticamente: você o compartilha ou o envia como uma issue pública no GitHub.</string>
+    <string name="crash_report_github">Relatar no GitHub</string>
+    <string name="crash_report_open_app">Abrir o Vedalia</string>
+    <string name="safe_start">Iniciar sem a GPU</string>
+    <string name="safe_start_text">O Vedalia não iniciou várias vezes seguidas. A causa pode ser o driver gráfico do telefone, então você pode tentar uma inicialização que desenha as páginas sem a GPU, o que é mais lento. Se ajudar, continua assim até você mudar em %1$s.</string>
     <string name="search_with">Pesquisar com %1$s</string>
     <string name="ctx_open_image_incognito">Abrir imagem em guia anônima</string>
     <string name="ctx_open_incognito">Abrir em guia anônima</string>
@@ -403,6 +412,4 @@
     <string name="filter_lang_indian">Sites em línguas da Índia e do Sri Lanka</string>
     <string name="filter_lang_indonesian_malay">Sites em indonésio e malaio</string>
     <string name="filter_lang_vietnamese">Sites em vietnamita</string>
-    <string name="rename_note_title">O Ladybird for Android agora se chama Vedalia</string>
-    <string name="rename_note_text">É o mesmo navegador, com suas guias, favoritos e configurações, com um novo nome e um novo ícone.\n\nO nome vem da vedália, a joaninha levada para a Califórnia na década de 1880 para salvar as laranjeiras das pragas.</string>
 </resources>

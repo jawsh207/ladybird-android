@@ -139,6 +139,12 @@
                 android:value="minimal" />
         </activity>
 
+        <!-- Shows the report of a crash, in a process of its own as the browser's may not start (CrashReports.kt). -->
+        <activity
+            android:name=".CrashReportActivity"
+            android:exported="false"
+            android:process=":report" />
+
         <service
             android:name=".MediaPlaybackService"
             android:exported="false"

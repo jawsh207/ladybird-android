@@ -42,7 +42,9 @@ import android.net.InetAddresses
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.LocaleList
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.OpenableColumns
@@ -153,6 +155,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     // Whether onCreate() got as far as starting the native code, after which there is something to tear down.
     private var nativeStarted = false
+    private var failedToStart = false
 
     private val downloadReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -182,10 +185,20 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        store = BrowserStore(this)
+        val lastCrash = CrashReports.onStart(this, store)
+        // The user has to get to the report of what keeps the app from starting before it does so again.
+        if (lastCrash?.duringStart == true) {
+            store.crashSeen = lastCrash.time
+            CrashReports.open(this, CrashReports.Kind.App, lastCrash.time, browserIsClosed = true)
+            finish()
+            return
+        }
+        SafeStart.apply(this, store)
+        CrashReports.onStarting(this)
         resourceDir = File(filesDir, "Lagom").absolutePath
         extractAssetsIfNeeded()
         SystemCertificates.waitForRefresh()
-        store = BrowserStore(this)
         webApps = WebApps(this)
         setUpEngineEnvironment()
         val hubDownloads = File(cacheDir, "downloads").apply { mkdirs() }
@@ -200,7 +213,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (!initNativeCode(
                 applicationInfo.nativeLibraryDir, resourceDir, filesDir.absolutePath, cacheDir.absolutePath,
                 hubDownloads.absolutePath, File(filesDir, "cacert.pem").absolutePath, "Ladybird", timerService, isNight)) {
-            Toast.makeText(this, getString(R.string.start_failed), Toast.LENGTH_LONG).show()
+            failedToStart = true
+            SafeStart.onFailedStart(store)
+            CrashReports.open(this, CrashReports.Kind.Start, System.currentTimeMillis(), browserIsClosed = true)
             finish()
             return
         }
@@ -244,19 +259,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (tabs.isEmpty())
             createTab(null, activate = true)
 
+        Handler(Looper.getMainLooper()).postDelayed({ CrashReports.onStarted(applicationContext, store) }, START_MS)
+
         reportDefaultBrowserStatus()
-        // Someone who updates from a version before the rename is told once that the app is called Vedalia now, in place
-        // of the question to be the default browser at that start. A new install isn't. Neither covers an installed site
-        // that the user opened, nor a page that another app opened in a custom tab.
-        if (!store.toldOfRename) {
-            val installed = packageManager.getPackageInfo(packageName, 0)
-            if (installed.firstInstallTime == installed.lastUpdateTime) {
-                store.toldOfRename = true
-            } else if (!askedToBeDefaultBrowser && activeTab?.hasOwnBar != true) {
-                store.toldOfRename = true
-                askedToBeDefaultBrowser = true
-                tellOfRename()
-            }
+        // At a start after a crash, its report takes the place of the question to be the default browser.
+        if (lastCrash != null && activeTab?.hasOwnBar != true) {
+            store.crashSeen = lastCrash.time
+            askedToBeDefaultBrowser = true
+            offerCrashReport(lastCrash)
         }
         // Every start of the app asks to be the default browser, until it is, but not each time Android rebuilds the
         // activity, nor over an installed site that the user opened, nor over a page that another app opened in a custom tab.
@@ -517,6 +527,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onDestroy() {
         if (!nativeStarted) {
             super.onDestroy()
+            // This process has given its end of the channel for isolated processes away, so only a new one can try again.
+            if (failedToStart)
+                android.os.Process.killProcess(android.os.Process.myPid())
             return
         }
         unregisterReceiver(downloadReceiver)
@@ -783,6 +796,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.securityIcon.setOnClickListener { if (!isEditingUrl) showPageInfo() }
         binding.clearButton.setOnClickListener { binding.urlField.setText("") }
         binding.sadTabReload.setOnClickListener { activeTab?.let { reloadCrashedTab(it) } }
+        binding.sadTabReport.setOnClickListener { activeTab?.let { CrashReports.open(this, CrashReports.Kind.Page, it.crashedAt) } }
 
         setupOmnibox()
         setupFindBar()
@@ -2729,13 +2743,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             nativeDefaultBrowserStatusChanged(defaultBrowserStatus())
     }
 
-    /** Tells that Ladybird for Android is called Vedalia now, with its new icon. */
-    private fun tellOfRename() {
+    private fun offerCrashReport(crash: CrashReports.Crash) {
         menuDialog()
-            .setIcon(R.mipmap.ic_launcher)
-            .setTitle(getString(R.string.rename_note_title))
-            .setMessage(getString(R.string.rename_note_text))
-            .setPositiveButton(android.R.string.ok, null)
+            .setTitle(R.string.crash_offer_title)
+            .setMessage(R.string.crash_offer_text)
+            .setPositiveButton(R.string.view_crash_report) { _, _ -> CrashReports.open(this, CrashReports.Kind.App, crash.time) }
+            .setNegativeButton(R.string.not_now, null)
             .show()
     }
 
@@ -5895,6 +5908,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private const val DIALOG_BUTTON_DELAY_MS = 500L
         /** How long after the app is back on screen it can still hear of what happened before (isTabOnScreen()). */
         private const val LATE_NEWS_MS = 5_000L
+        /** A crash sooner than this after the app opened may keep the user from doing anything in it. */
+        private const val START_MS = 5_000L
         private const val MAX_ENGINE_LOG_BYTES = 8L * 1024 * 1024
         /** What shortcuts carried before [EXTRA_SHORTCUT_TOKEN], which any app could send. */
         private const val EXTRA_FROM_SHORTCUT = "org.serenityos.ladybird.FROM_SHORTCUT"

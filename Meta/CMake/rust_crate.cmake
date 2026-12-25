@@ -133,8 +133,7 @@ function(import_rust_crate)
     endforeach()
 
     if ((LINUX OR ANDROID OR BSD) AND BUILD_SHARED_LIBS)
-        # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first. The copy
-        # in AK allocates with the system's allocator and the others with AK's, so memory would go back to the wrong one.
+        # Otherwise ELF interposition binds the Rust symbols of every binary to the copy that was loaded first.
         target_link_options(${ARG_CRATE_NAME} INTERFACE "LINKER:--version-script=${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rust_crate_symbols.map")
     endif()
 
@@ -142,7 +141,7 @@ function(import_rust_crate)
         # Each staticlib carries its own copy of the Rust standard library and of the crates it shares with others.
         if (MSVC)
             target_link_options(${ARG_CRATE_NAME} INTERFACE LINKER:/FORCE:MULTIPLE)
-        elseif (LINUX OR BSD)
+        elseif (LINUX OR ANDROID OR BSD)
             target_link_options(${ARG_CRATE_NAME} INTERFACE LINKER:--allow-multiple-definition)
         endif()
     endif()
@@ -170,9 +169,10 @@ endfunction()
 function(_rust_crate_build_command)
     cmake_parse_arguments(PARSE_ARGV 0 ARG "" "OUTPUT;DEPFILE" "GENERATED_SOURCES")
 
-    # Cargo leaves link-time optimization out for a crate that it also builds as an rlib.
-    set(crate_type_flags "")
-    if (LADYBIRD_RUST_LTO AND ARG_OUTPUT MATCHES "\\.a$")
+    # Cargo silently leaves out link-time optimization for a crate that it builds as an rlib as well, as the manifests
+    # of most crates ask for. What links the crate only needs the static library.
+    set(crate_type_flags)
+    if (LADYBIRD_ENABLE_RUST_LTO AND NOT RUSTC_TARGET_LTO_FLAGS AND NOT ARG_OUTPUT MATCHES "\\.rlib$")
         set(crate_type_flags --crate-type staticlib)
     endif()
 
@@ -507,8 +507,8 @@ function(_rust_crate_common_setup)
         list(APPEND cargo_env "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true")
     endif()
 
-    if (LADYBIRD_RUST_LTO)
-        list(APPEND cargo_env "CARGO_PROFILE_RELEASE_LTO=${LADYBIRD_RUST_LTO}" "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1")
+    if (LADYBIRD_ENABLE_RUST_LTO AND NOT RUSTC_TARGET_LTO_FLAGS)
+        list(APPEND cargo_env "CARGO_PROFILE_RELEASE_LTO=thin" "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1")
     endif()
 
     if (LADYBIRD_GENERATE_SYMBOL_FILES)
