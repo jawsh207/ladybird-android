@@ -169,6 +169,13 @@ endfunction()
 function(_rust_crate_build_command)
     cmake_parse_arguments(PARSE_ARGV 0 ARG "" "OUTPUT;DEPFILE" "GENERATED_SOURCES")
 
+    # Cargo silently leaves out link-time optimization for a crate that it builds as an rlib as well, as the manifests
+    # of most crates ask for. What links the crate only needs the static library.
+    set(crate_type_flags)
+    if (LADYBIRD_ENABLE_RUST_LTO AND NOT RUSTC_TARGET_LTO_FLAGS AND NOT ARG_OUTPUT MATCHES "\\.rlib$")
+        set(crate_type_flags --crate-type staticlib)
+    endif()
+
     add_custom_command(
         OUTPUT "${ARG_OUTPUT}"
         COMMAND ${CMAKE_COMMAND}
@@ -179,6 +186,7 @@ function(_rust_crate_build_command)
             "${RUST_CARGO}"
                 rustc
                 --lib
+                ${crate_type_flags}
                 ${cargo_feature_flags}
                 ${cargo_common_flags}
         DEPENDS "${manifest_path}"
@@ -497,6 +505,10 @@ function(_rust_crate_common_setup)
     # build is one that is run to find bugs, so it checks them too.
     if (ENABLE_ADDRESS_SANITIZER OR ENABLE_UNDEFINED_SANITIZER)
         list(APPEND cargo_env "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true")
+    endif()
+
+    if (LADYBIRD_ENABLE_RUST_LTO AND NOT RUSTC_TARGET_LTO_FLAGS)
+        list(APPEND cargo_env "CARGO_PROFILE_RELEASE_LTO=thin" "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1")
     endif()
 
     if (LADYBIRD_GENERATE_SYMBOL_FILES)
