@@ -185,7 +185,8 @@ class IsolatedHelperService : Service() {
             val bound = try {
                 context.bindIsolatedService(
                     Intent(context, IsolatedHelperService::class.java),
-                    Context.BIND_AUTO_CREATE,
+                    // As important as the app on screen, so that Android lets the helper use the fast cores.
+                    Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
                     "helper${nextInstance++}",
                     executor,
                     connection,
