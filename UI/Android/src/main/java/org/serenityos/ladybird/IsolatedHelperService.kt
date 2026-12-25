@@ -99,15 +99,21 @@ class IsolatedHelperService : Service() {
          */
         private inner class Boost(private val instance: String) : ServiceConnection {
             private var bound = false
-
             private var ended = false
 
             fun bind() {
                 if (bound || ended)
                     return
+                // NB: The process runs already, but since Android 16, a binding without BIND_AUTO_CREATE doesn't have
+                //     Android look at how important a running process is, and a tab that is shown again would stay slow.
                 bound = try {
                     context.bindIsolatedService(
-                        Intent(context, IsolatedHelperService::class.java), Context.BIND_IMPORTANT, instance, executor, this)
+                        Intent(context, IsolatedHelperService::class.java),
+                        Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+                        instance,
+                        executor,
+                        this,
+                    )
                 } catch (e: Exception) {
                     Log.w(TAG, "Could not boost an isolated process: $e")
                     false
