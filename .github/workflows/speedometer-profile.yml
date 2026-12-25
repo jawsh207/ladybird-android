@@ -1,0 +1,155 @@
+name: Speedometer profile
+
+# Records where the engine spends its time in Speedometer 3, on an ARM machine and without the JIT, as on a phone.
+
+on:
+  push:
+    branches: [speedometer-profile]
+
+permissions:
+  contents: write
+
+jobs:
+  ladybird:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    container:
+      image: ghcr.io/ladybirdbrowser/ladybird-ci:2026.12.01
+      options: --privileged
+      volumes:
+        - /mnt:/mnt
+    env:
+      CCACHE_MAXSIZE: 3G
+      BENCHMARKS_REF: 4916c5b4bd98c6a525eba61178bc6c221a0ab1b2
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # Before the build, which takes hours.
+      - name: Check that perf works
+        run: |
+          set -eu
+          df -h / /mnt || true; free -h; nproc
+          apt-get update -qq
+          apt-get install -y -qq linux-perf || apt-get install -y -qq linux-tools-generic
+          PERF=$(ls /usr/bin/perf_* /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools-*/perf /usr/bin/perf 2> /dev/null | while read -r p; do "$p" --version > /dev/null 2>&1 && echo "$p" && break; done)
+          echo "PERF=$PERF" >> "$GITHUB_ENV"
+          "$PERF" --version
+          sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=20000 || true
+          "$PERF" record -a -e cpu-clock -F 499 -g -o /tmp/try.data -- sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done'
+          "$PERF" script -i /tmp/try.data --no-inline -F comm,pid,ip,sym,dso | python3 Meta/summarize-profile.py /tmp/try.gz | head -20
+
+      - name: Put the tree on the disk with room
+        run: |
+          set -eu
+          src=$GITHUB_WORKSPACE
+          if [ "$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)" -gt "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" ]; then
+            src=/mnt/ladybird; mkdir -p "$src"; cp -a "$GITHUB_WORKSPACE/." "$src/"
+          fi
+          mkdir -p "$src/Build/release" "$src/Build/caches"
+          { echo "SRC=$src"; echo "CCACHE_DIR=$src/Build/caches/ccache"; echo "LADYBIRD_SOURCE_DIR=$src"; } >> "$GITHUB_ENV"
+
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.SRC }}/Build/caches/vcpkg-binary-cache
+          key: arm-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**') }}
+          restore-keys: arm-vcpkg-
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: ${{ env.SRC }}/Build/caches/ccache
+          key: arm-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: arm-ccache-
+
+      - name: Add a user to build as
+        run: |
+          set -eu
+          useradd --create-home builder
+          chown -R builder: "$SRC" "$RUSTUP_HOME" "$CARGO_HOME"
+          install -d -m 700 -o builder -g builder "/run/user/$(id -u builder)"
+          echo "BUILDER_RUNTIME_DIR=/run/user/$(id -u builder)" >> "$GITHUB_ENV"
+
+      - name: Build
+        id: build
+        working-directory: ${{ env.SRC }}
+        timeout-minutes: 310
+        run: |
+          set -eu
+          as_builder() { runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" "$@"; }
+          as_builder python3 Meta/ladybird.py build --preset Release rebuild_cache
+          # The system's allocator, as in the app.
+          as_builder cmake -B Build/release -DLADYBIRD_BASELINE_CPU_TARGET=ON -DENABLE_LADYBIRD_ALLOCATOR=OFF -DPKG_CONFIG_EXECUTABLE="$(which pkg-config)"
+          as_builder cmake --build Build/release --target ladybird
+          as_builder ccache --show-stats || true
+          df -h "$SRC"
+
+      - uses: actions/cache/save@v6.1.0
+        if: always() && steps.build.outcome != 'skipped'
+        with:
+          path: ${{ env.SRC }}/Build/caches/vcpkg-binary-cache
+          key: arm-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'Meta/CMake/vcpkg/**') }}
+      - uses: actions/cache/save@v6.1.0
+        if: always() && steps.build.outcome != 'skipped'
+        with:
+          path: ${{ env.SRC }}/Build/caches/ccache
+          key: arm-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Run Speedometer
+        working-directory: ${{ env.SRC }}
+        run: |
+          set -eu
+          mkdir -p /tmp/out
+          git clone -q https://github.com/LadybirdBrowser/web-benchmarks /tmp/web-benchmarks
+          git -C /tmp/web-benchmarks checkout -q "$BENCHMARKS_REF"
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q tabulate==0.9.0
+          chown -R builder: /tmp/web-benchmarks /tmp/out
+          run() {
+            runuser -u builder -- env HOME=/home/builder XDG_RUNTIME_DIR="$BUILDER_RUNTIME_DIR" PATH="$PATH" LIBJS_JIT=off LIBWASM_JIT=off \
+              /tmp/venv/bin/python /tmp/web-benchmarks/run.py --executable "$SRC/Build/release/bin/ladybird" \
+              --browser-argument=--disable-sandbox --benchmarks Speedometer3 --timeout 180 "$@"
+          }
+          run --iterations 5 --output /tmp/out/ladybird.json > /tmp/out/ladybird.txt
+          grep -v "^Started\|^Completed" /tmp/out/ladybird.txt
+          # -a includes the helper processes, however they were started.
+          "$PERF" record -a -e cpu-clock -F 997 -g -o /tmp/perf.data -- sleep 100000 > /dev/null 2>&1 &
+          recorder=$!
+          sleep 2
+          run --iterations 5 --output /tmp/out/profiled.json > /dev/null
+          kill -INT "$recorder"; wait "$recorder" || true
+          ls -la /tmp/perf.data
+          "$PERF" script -i /tmp/perf.data --no-inline -F comm,pid,ip,sym,dso 2> /dev/null | python3 Meta/summarize-profile.py /tmp/out/folded.txt.gz | tee /tmp/out/summary.txt
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: ladybird-profile
+          path: /tmp/out
+          if-no-files-found: ignore
+
+      - name: Keep the results on a branch
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          rm -rf /tmp/results; git init -q -b speedometer-profile-ladybird /tmp/results; cp /tmp/out/* /tmp/results/; cd /tmp/results
+          git add -A
+          git -c user.name=github-actions -c user.email=actions@github.com commit -qm "Profile of ${{ github.sha }}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD
+
+  # The same machine and pages, to see in which tests Ladybird is furthest behind.
+  chromium:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - run: |
+          set -eu
+          git clone -q https://github.com/LadybirdBrowser/web-benchmarks wb
+          git -C wb checkout -q 4916c5b4bd98c6a525eba61178bc6c221a0ab1b2
+          python3 -m venv venv && venv/bin/pip install -q tabulate==0.9.0 playwright
+          venv/bin/playwright install --with-deps chromium > /dev/null
+          chrome=$(find ~/.cache/ms-playwright -type f -name chrome | head -1)
+          "$chrome" --version
+          for mode in jit jitless; do
+            flag=; [ $mode = jitless ] && flag=--jitless
+            # shellcheck disable=SC2086
+            venv/bin/python wb/run.py --executable "$chrome" --browser chromium $flag --browser-argument=--no-sandbox \
+              --benchmarks Speedometer3 --iterations 5 --timeout 180 --output "$PWD/$mode.json" > "$mode.txt"
+            echo "== $mode"; grep -v "^Started\|^Completed" "$mode.txt"
+          done
