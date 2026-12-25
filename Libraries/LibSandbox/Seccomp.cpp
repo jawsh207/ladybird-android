@@ -2145,8 +2145,25 @@ static ErrorOr<void> install_sigsys_handler()
     return {};
 }
 
-// The ID of a thread of this process that has SIGSYS blocked, if any has.
-static Optional<StringView> thread_blocking_sigsys(DIR* tasks, char (&thread_id)[16])
+#if defined(AK_OS_ANDROID)
+// Bionic keeps the signals after SIGRTMIN for itself, so its sigfillset() and pthread_sigmask() never block them. This is
+// the one that Android's libbacktrace asks a thread for its stack with, which nothing here uses.
+static constexpr int unblock_sigsys_signal = __SIGRTMIN + 1;
+
+static void unblock_sigsys_of_interrupted_thread(int, siginfo_t*, void* context)
+{
+    // The thread gets this mask as the handler returns.
+    sigdelset(&static_cast<ucontext_t*>(context)->uc_sigmask, SIGSYS);
+}
+#endif
+
+struct ThreadBlockingSigsys {
+    StringView id;
+    u64 mask { 0 };
+};
+
+// A thread of this process that has SIGSYS blocked, if any has.
+static Optional<ThreadBlockingSigsys> thread_blocking_sigsys(DIR* tasks, char (&thread_id)[16])
 {
     rewinddir(tasks);
     while (auto const* entry = readdir(tasks)) {
@@ -2174,7 +2191,7 @@ static Optional<StringView> thread_blocking_sigsys(DIR* tasks, char (&thread_id)
         auto id_length = min(strlen(entry->d_name), sizeof(thread_id) - 1);
         memcpy(thread_id, entry->d_name, id_length);
         thread_id[id_length] = '\0';
-        return StringView { thread_id, id_length };
+        return ThreadBlockingSigsys { { thread_id, id_length }, *mask };
     }
     return {};
 }
@@ -2215,18 +2232,40 @@ static ErrorOr<void> let_every_thread_unblock_sigsys()
         return Error::from_syscall("opendir(/proc/self/task)"sv, errno);
     ScopeGuard close_tasks = [&] { closedir(tasks); };
 
-    // NB: A thread that keeps every signal blocked on purpose would be waited for in vain, and dies at its first trap
-    //     as it would have before.
+    // NB: A thread that keeps every signal blocked on purpose would be waited for in vain. The Vulkan driver of Android
+    //     11's emulator has such threads, for one, and opens files on them. On Android, they're made to unblock SIGSYS.
+    //     Elsewhere, the process dies at the first trap of such a thread, as it would have before.
     static constexpr int attempts = 500;
+#if defined(AK_OS_ANDROID)
+    static constexpr int attempts_before_interrupting = 20;
+    bool handles_signal = false;
+#endif
     char thread_id[16];
     for (int attempt = 0;; ++attempt) {
         auto thread = thread_blocking_sigsys(tasks, thread_id);
         if (!thread.has_value())
             return {};
         if (attempt == attempts) {
-            warnln("Thread {} keeps SIGSYS blocked, so the sandbox ends this process at its first trapped system call", *thread);
+            warnln("Thread {} keeps SIGSYS blocked, so the sandbox ends this process at its first trapped system call", thread->id);
             return {};
         }
+#if defined(AK_OS_ANDROID)
+        if (attempt >= attempts_before_interrupting && (thread->mask & (1ull << (unblock_sigsys_signal - 1))) == 0) {
+            // NB: The handler stays, as a thread that was sent the signal twice may still get the second one afterwards,
+            //     and the default action ends the process.
+            if (!handles_signal) {
+                struct sigaction action {};
+                action.sa_sigaction = unblock_sigsys_of_interrupted_thread;
+                action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+                (void)sigfillset(&action.sa_mask);
+                if (sigaction(unblock_sigsys_signal, &action, nullptr) < 0)
+                    return Error::from_syscall("sigaction(unblock_sigsys_signal)"sv, errno);
+                handles_signal = true;
+            }
+            if (auto id = thread->id.to_number<pid_t>(); id.has_value())
+                (void)syscall(__NR_tgkill, getpid(), *id, unblock_sigsys_signal);
+        }
+#endif
         timespec const pause { 0, 1'000'000 };
         nanosleep(&pause, nullptr);
     }

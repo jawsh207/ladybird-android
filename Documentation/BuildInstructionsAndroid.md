@@ -56,8 +56,7 @@ UI/Android/run-emulator-tests.sh
 so it refuses to run on a phone. What a failed test leaves is in `Build/android-test-failures`: a screenshot, logcat,
 the engine's log and the tombstones of crashes. `./gradlew testDebugUnitTest` runs the tests that need no device.
 
-A test also fails when a process of the engine crashed in it. One crash is known and only shown in the results: on the
-emulator with Android 11, the sandbox ends the GPU process when it starts, and the app goes on to draw with the CPU.
+A test also fails when a process of the engine crashed in it, even if the app went on.
 
 The workflow [android-test.yml](../.github/workflows/android-test.yml) does the same on Android 11 and 15 for each pull
 request into `android` and each push to it, and builds arm64-v8a. Its job `android-tests` passes only if all of that

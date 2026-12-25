@@ -114,7 +114,7 @@ internal class BrowsingTest : BrowserTest() {
         browse(server.url("/text")) { scenario ->
             waitForPageColor(scenario, Color.rgb(250, 240, 200))
             val copy = instrumentation.targetContext.getString(android.R.string.copy)
-            // The selection is lost when the GPU process restarts, as it does on Android 11 (see run-emulator-tests.sh).
+            // The selection is lost if the GPU process restarts.
             assertTrue("There's no button '$copy' to press", waitUntil(timeoutSeconds = 40) {
                 touchPage(scenario, milliseconds = 1500)
                 pressButton(copy, timeoutSeconds = 5)
