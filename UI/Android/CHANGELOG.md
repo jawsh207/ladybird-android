@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- The list of Certificate Transparency's logs, which the app checks sites' certificates with, is up to date. Otherwise the
+  app works as in 0.4.3.1.
+
 ## 0.4.3.2 (2026-12-25)
 
 ### Changed
