@@ -694,6 +694,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         nativeSetEnvironment("LADYBIRD_CT_LOGS", if (store.certificateTransparency) logs.absolutePath else null)
         nativeSetEnvironment("LADYBIRD_GUARD_LOCAL_NETWORK", if (store.guardLocalNetwork) "1" else null)
         nativeSetEnvironment("LADYBIRD_FORBID_NEW_EXECUTABLE_MEMORY", if (store.forbidNewCode) "1" else null)
+        // Pages are styled and laid out on their main thread alone, without waking others for it.
+        nativeSetEnvironment("LIBWEB_STYLE_THREADS", "1")
+        nativeSetEnvironment("LIBWEB_LAYOUT_THREADS", "1")
         // Neither JIT may make code where pages can't: it would fail to map its first code.
         nativeSetEnvironment("LIBWASM_JIT", if (store.forbidNewCode) "off" else null)
         // Each compile thread reserves 64 GiB of address space for its work, and by default there is one per core but
