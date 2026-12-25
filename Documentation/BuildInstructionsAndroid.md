@@ -63,6 +63,10 @@ The workflow [android-test.yml](../.github/workflows/android-test.yml) does the 
 request into `android` and each push to it, and builds arm64-v8a. Its job `android-tests` passes only if all of that
 did. A failed run has the same files as its artifact, and each run keeps the arm64-v8a debug APK for a week.
 
+To try a change on a phone, download `Vedalia-debug-arm64-v8a-…` from its pull request, under Checks, Android tests,
+Artifacts. A debug build is an app of its own, "Vedalia debug" with an orange icon, so it doesn't touch the released
+Vedalia or its data. Each run on GitHub signs it with a new key, so uninstall the one before it first.
+
 The emulator can't show everything. Its OpenGL ES isn't enough for the engine's WebGL, so there the tests only check
 that a page goes on without it. The tests don't cover sound, the camera, the microphone, the location, downloads, a real
 keyboard, picture-in-picture, how fast the app is, phones' GPU drivers, or the arm64-v8a code that phones run.
@@ -94,7 +98,7 @@ the `android` branch.
 
 - `adb logcat -s Ladybird Serenity` shows what the native code logs.
 - The helper processes write their output to the app's cache directory:
-  `adb shell run-as org.unllock.ladybird cat cache/ladybird.log` (debug builds only).
+  `adb shell run-as org.unllock.ladybird.debug cat cache/ladybird.log` (debug builds only).
 - `adb logcat -s LadybirdLoad` shows how long pages take to load (debug builds only).
 - Crashes leave tombstones, which `llvm-symbolizer` from the NDK symbolizes against the libraries in
   `Build/android-arm64-v8a/lib` and `UI/Android/build/helpers/arm64-v8a`.
