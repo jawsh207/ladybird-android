@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.3.2 (2026-12-25)
+
 ### Changed
 - GitHub builds and signs this version, after an approval, instead of the maintainer's computer. The app itself works as in
   0.4.3.1.
