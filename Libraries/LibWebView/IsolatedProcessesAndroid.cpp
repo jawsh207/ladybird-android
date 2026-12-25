@@ -34,8 +34,8 @@ enum MessageType : u32 {
     Spawned = 3,
     // Launcher to Hub: the helper's i32 wait status.
     Exited = 4,
-    // Hub to launcher: an i32 nice value for the helper.
-    Priority = 5,
+    // Hub to launcher: an i32 that is 1 when the helper can give way to those of the page on screen, and 0 when not.
+    Background = 5,
 };
 
 struct [[gnu::packed]] MessageHeader {
@@ -90,9 +90,6 @@ static Optional<ErrorOr<void>> terminate(pid_t pid, Core::Process::TerminationMo
     return ErrorOr<void> {};
 }
 
-// As android.os.Process.THREAD_PRIORITY_BACKGROUND.
-static constexpr i32 background_nice_value = 10;
-
 void set_runs_in_background(pid_t pid, bool runs_in_background)
 {
     auto helper = running_helpers().find(pid);
@@ -100,8 +97,8 @@ void set_runs_in_background(pid_t pid, bool runs_in_background)
         return;
     struct [[gnu::packed]] {
         MessageHeader header;
-        i32 nice_value;
-    } message { { Priority, sizeof(i32) }, runs_in_background ? background_nice_value : 0 };
+        i32 runs_in_background;
+    } message { { Background, sizeof(i32) }, runs_in_background ? 1 : 0 };
     if (::send(helper->value.fd, &message, sizeof(message), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(message)))
         helper->value.runs_in_background = runs_in_background;
 }

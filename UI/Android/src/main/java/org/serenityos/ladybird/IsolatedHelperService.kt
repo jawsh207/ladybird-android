@@ -35,7 +35,7 @@ class IsolatedHelperService : Service() {
             val connection = data.readFileDescriptor() ?: return false
             val pool = data.readStrongBinder() ?: return false
             val fd = connection.detachFd()
-            Thread({ nativeRunLauncher(fd) { tellTaken(pool) } }, "Launcher").start()
+            Thread({ nativeRunLauncher(fd, LauncherListener(pool)) }, "Launcher").start()
             return true
         }
     }
@@ -46,20 +46,31 @@ class IsolatedHelperService : Service() {
         private const val TAG = "LadybirdIsolated"
         private const val TRANSACTION_START = IBinder.FIRST_CALL_TRANSACTION
         private const val TRANSACTION_TAKEN = IBinder.FIRST_CALL_TRANSACTION + 1
+        private const val TRANSACTION_BACKGROUND_CHANGED = IBinder.FIRST_CALL_TRANSACTION + 2
 
         init {
             System.loadLibrary("ladybird_launcher")
         }
 
-        /** Runs [onTaken] once the Hub asks for a helper, before the helper starts. */
-        @JvmStatic private external fun nativeRunLauncher(fd: Int, onTaken: Runnable)
+        @JvmStatic private external fun nativeRunLauncher(fd: Int, listener: LauncherListener)
+    }
 
-        private fun tellTaken(pool: IBinder) {
+    /** Passes on what the launcher hears from the Hub to the app's [Pool]. The native code calls it by these names. */
+    private class LauncherListener(private val pool: IBinder) {
+        /** The Hub asks for a helper, which hasn't started yet. */
+        fun onTaken() = tell(TRANSACTION_TAKEN) {}
+
+        /** The helper's pages went to the background, or came back from it. */
+        fun onBackgroundChanged(inBackground: Boolean) =
+            tell(TRANSACTION_BACKGROUND_CHANGED) { it.writeInt(if (inBackground) 1 else 0) }
+
+        private fun tell(code: Int, write: (Parcel) -> Unit) {
             val data = Parcel.obtain()
             try {
-                pool.transact(TRANSACTION_TAKEN, data, null, IBinder.FLAG_ONEWAY)
+                write(data)
+                pool.transact(code, data, null, IBinder.FLAG_ONEWAY)
             } catch (e: Exception) {
-                Log.w(TAG, "Could not tell the app that an isolated process is in use: $e")
+                Log.w(TAG, "Could not tell the app about an isolated process: $e")
             } finally {
                 data.recycle()
             }
@@ -82,15 +93,18 @@ class IsolatedHelperService : Service() {
 
         /**
          * Has Android schedule an isolated process with the app on screen, on the phone's fast cores, where a plain
-         * binding leaves it among the other processes in the foreground. The helper is forked from the process, and
-         * keeps the scheduling group that the process is in then: Android only moves the threads of the process itself.
-         * So the boost has to be there before the helper starts, and can go once it has. Held for longer, it would have
-         * Android value every tab as much as the app itself when memory runs out.
+         * binding leaves it among the other processes in the foreground. The helper, a child of the process, only keeps
+         * the speed for as long as the boost lasts. A helper whose pages are in the background does without: Android
+         * would value every tab as much as the app itself when memory runs out.
          */
         private inner class Boost(private val instance: String) : ServiceConnection {
             private var bound = false
 
+            private var ended = false
+
             fun bind() {
+                if (bound || ended)
+                    return
                 bound = try {
                     context.bindIsolatedService(
                         Intent(context, IsolatedHelperService::class.java), Context.BIND_IMPORTANT, instance, executor, this)
@@ -110,9 +124,15 @@ class IsolatedHelperService : Service() {
                 runCatching { context.unbindService(this) }
             }
 
+            /** Releases it for good, as the process has ended. */
+            fun end() {
+                ended = true
+                release()
+            }
+
             override fun onServiceConnected(name: ComponentName, service: IBinder) {}
-            override fun onServiceDisconnected(name: ComponentName) = release()
-            override fun onBindingDied(name: ComponentName) = release()
+            override fun onServiceDisconnected(name: ComponentName) = end()
+            override fun onBindingDied(name: ComponentName) = end()
         }
 
         /**
@@ -144,17 +164,21 @@ class IsolatedHelperService : Service() {
         }
 
         /**
-         * What a process tells when the Hub takes it. The Hub tells of it too, but through the UI thread, which may be
-         * waiting for the Hub while the Hub waits for another process.
+         * What a process tells: that the Hub takes it, and whether its pages are in the background. The Hub tells of the
+         * first too, but through the UI thread, which may be waiting for the Hub while the Hub waits for another process.
          */
-        private inner class TakenListener(private val connection: ServiceConnection, private val boost: Boost) : Binder() {
+        private inner class ProcessListener(private val connection: ServiceConnection, private val boost: Boost) : Binder() {
             override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-                if (code != TRANSACTION_TAKEN)
-                    return super.onTransact(code, data, reply, flags)
-                handler.post {
-                    handler.postDelayed({ boost.release() }, HELPER_START_MS)
-                    if (ready.remove(connection))
-                        fillNow()
+                when (code) {
+                    TRANSACTION_TAKEN -> handler.post {
+                        if (ready.remove(connection))
+                            fillNow()
+                    }
+                    TRANSACTION_BACKGROUND_CHANGED -> {
+                        val inBackground = data.readInt() != 0
+                        handler.post { if (inBackground) boost.release() else boost.bind() }
+                    }
+                    else -> return super.onTransact(code, data, reply, flags)
                 }
                 return true
             }
@@ -188,7 +212,7 @@ class IsolatedHelperService : Service() {
                     val data = Parcel.obtain()
                     try {
                         data.writeFileDescriptor(launcherEnd.fileDescriptor)
-                        data.writeStrongBinder(TakenListener(this, boost))
+                        data.writeStrongBinder(ProcessListener(this, boost))
                         service.transact(TRANSACTION_START, data, null, 0)
                         giveToHub(hubEnd.detachFd())
                         ready.add(this)
@@ -214,7 +238,7 @@ class IsolatedHelperService : Service() {
                         hubEnd.close()
                         launcherEnd.close()
                     }
-                    boost.release()
+                    boost.end()
                     if (connections.remove(connection))
                         runCatching { context.unbindService(connection) }
                     if (ready.remove(connection) && onScreen)
@@ -247,8 +271,6 @@ class IsolatedHelperService : Service() {
         companion object {
             /** Enough for a new tab's page and its image decoder. */
             const val SPARE = 2
-            /** How long the Hub waits for a launcher to start its helper (IsolatedProcessesAndroid.cpp). */
-            private const val HELPER_START_MS = 10_000L
         }
     }
 }
