@@ -15,4 +15,13 @@ case = "private_launch_after_a_crash_opens_a_regular_recovery_window"
 sometimes = true
 reason = """Upstream's bug, seen once in 17 runs. The browser ends with "database is locked" if the one before it still \
 holds the lock on Ladybird.db: Database::create() already needs the lock, and the time to wait for it is only set after."""
-link = "https://github.com/kleops9/ladybird-android/actions/runs/50688336380"
+link = "https://github.com/kleops9/ladybird-android/issues/30"
+
+[[failure]]
+test = "LibWeb"
+case = "Text/input/ServiceWorker/service-worker-unregister-waits-for-pending-events.html"
+sometimes = true
+reason = """Upstream's race, seen once in 22 runs. A service worker answers a message before it reports that the \
+message's event is still pending. If the page calls unregister() in between, the worker is ended, and the test waits for \
+its next answer until it times out."""
+link = "https://github.com/kleops9/ladybird-android/actions/runs/51796085673"
