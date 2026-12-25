@@ -2,7 +2,7 @@ package t.b;
 import android.app.Activity; import android.content.*; import android.os.*; import android.util.Log; import java.util.concurrent.Executor;
 public class Main extends Activity {
     static final int AUTO = Context.BIND_AUTO_CREATE, IMP = Context.BIND_IMPORTANT;
-    static final String[] NAMES = {"a_important", "b_auto_important", "c_then_dummy", "d_then_group", "e_with_activity", "f_new_main", "g_quick", "h_foreground_service", "i_twice", "j_never_released"};
+    static final String[] NAMES = {"a_important", "b_auto_important", "c_then_dummy", "d_then_group", "e_with_activity", "f_new_main", "g_quick", "h_fgs_capabilities", "i_twice", "j_never_released"};
     Handler h; Executor ex;
     final ServiceConnection[] main = new ServiceConnection[NAMES.length], boost = new ServiceConnection[NAMES.length];
     static ServiceConnection conn() { return new ServiceConnection() {
@@ -22,7 +22,7 @@ public class Main extends Activity {
         case 4: { bindIsolatedService(new Intent(this, Helper.class), IMP | Context.BIND_ADJUST_WITH_ACTIVITY, NAMES[i], ex, conn()); break; }
         case 5: { ServiceConnection old = main[i]; main[i] = bind(i, AUTO | IMP); unbind(old); break; }
         case 6: break;
-        case 7: bind(i, IMP | Context.BIND_FOREGROUND_SERVICE | Context.BIND_INCLUDE_CAPABILITIES); break;
+        case 7: bind(i, IMP | 0x04000000 | Context.BIND_INCLUDE_CAPABILITIES); break;
         case 8: { ServiceConnection c = bind(i, IMP); h.postDelayed(() -> { unbind(c); bind(i, IMP); }, 500); break; }
         }
     }
