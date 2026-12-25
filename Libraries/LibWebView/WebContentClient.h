@@ -154,6 +154,8 @@ public:
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
     // A tab that a page of this process belongs to was shown or hidden.
     void did_change_visibility_of_a_tab();
+    // On Android, a process that only has hidden tabs gives way to the others.
+    void update_scheduling_priority();
     enum class HTTPCookieAccess : u8 {
         Allowed,
         // A WebDriver cookie command runs, but for another document, which the renderer may not have heard of yet.
@@ -287,7 +289,11 @@ public:
 
     pid_t pid() const { return m_child_identity.pid; }
     u64 child_id() const { return m_child_identity.child_id; }
-    void set_child_identity(ChildIdentity identity) { m_child_identity = identity; }
+    void set_child_identity(ChildIdentity identity)
+    {
+        m_child_identity = identity;
+        update_scheduling_priority();
+    }
 
 private:
     bool forget_compositor_context(Web::CompositorContextId);
