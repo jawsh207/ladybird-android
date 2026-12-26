@@ -1,8 +1,9 @@
 name: Merge upstream
 
-# Once a day, moves master to upstream Ladybird's master, and merges it into android on the upstream-merge branch, for
-# a pull request into android. A merge that git can't make on its own is reported in an issue instead. Nothing is
-# pushed to android: a merge that git makes can still break the build, as upstream changes the APIs that the port uses.
+# Three times a week, moves master to upstream Ladybird's master, and merges it into android on the upstream-merge
+# branch, for a pull request into android. A merge that git can't make on its own is reported in an issue instead.
+# Nothing is pushed to android: a merge that git makes can still break the build, as upstream changes the APIs that the
+# port uses.
 # Documentation/BuildInstructionsAndroid.md, "Following upstream", explains how to finish a merge.
 #
 # The workflow needs the secret UPSTREAM_MERGE_TOKEN: a fine-grained personal access token for this repository with
@@ -12,7 +13,9 @@ name: Merge upstream
 
 on:
   schedule:
-    - cron: '17 4 * * *'
+    # Sunday, Tuesday and Thursday: the days before Claude's upstream task (.claude/automation/upstream.md), so that
+    # this doesn't move the branch while that tests it.
+    - cron: '17 4 * * 0,2,4'
   workflow_dispatch:
 
 concurrency:
@@ -92,7 +95,7 @@ jobs:
           Upstream's changes: $compare
 
           Upstream may have changed APIs that the port uses, even where git merged its changes without conflicts. Fixes
-          can be pushed to \`$BRANCH\`, and the daily run merges newer upstream changes on top of them.
+          can be pushed to \`$BRANCH\`, and the next run merges newer upstream changes on top of them.
 
           To finish:
 
@@ -168,7 +171,7 @@ jobs:
           git push origin $BRANCH
           \`\`\`
 
-          The daily run then opens a pull request for the branch, and closes this issue.
+          The next run then opens a pull request for the branch, and closes this issue.
           EOF
             if [ -n "$issue" ]; then
               gh issue edit "$issue" --body-file "$RUNNER_TEMP/body.md"
