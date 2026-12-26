@@ -6,9 +6,10 @@
 
 //! A password manager filling an input element, which counts as the user changing its value.
 
+use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::entry_node::EntryNode;
 use crate::editing::history::forget_steps_for;
-use crate::html::focus::meets_focusable_area_rendering_requirements;
+use crate::html::focus::is_visible_for_focus;
 use crate::html::html_input_element::is_mutable;
 use crate::html::input_interaction::UserInputValue;
 use crate::html::input_interaction::commit_pending_changes;
@@ -23,7 +24,9 @@ use crate::html::text_control::text_control_core;
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_input_may_autofill(input: EntryNode<'_>) -> bool {
     let (mut main_thread, input) = input.enter();
-    is_mutable(&main_thread, input) && meets_focusable_area_rendering_requirements(&mut main_thread, input)
+    is_mutable(&main_thread, input)
+        && is_being_rendered(&mut main_thread, input)
+        && is_visible_for_focus(&mut main_thread, input)
 }
 
 /// Sets the value of `input`, an input element, as a password manager does, and fires the events of that.
