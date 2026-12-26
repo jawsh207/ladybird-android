@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- A page that opens with a playing video could stay blank until something else on it changed.
+
 ## 0.4.4 (2026-12-26)
 
 ### Changed
