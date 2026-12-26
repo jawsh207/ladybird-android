@@ -135,18 +135,15 @@ jobs:
               --browser-argument=--disable-sandbox --benchmarks Speedometer3 --timeout 300 --iterations 3 --output "/tmp/out/$1.json" > "/tmp/out/$1.txt"
             grep '^Speedometer3 ' "/tmp/out/$1.txt" | tail -2
           }
+          export LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
           seconds=10
-          for allocator in system hardened; do
-            if [ $allocator = hardened ]; then echo /usr/local/lib/libhardened_malloc.so > /etc/ld.so.preload; fi
-            echo "== $allocator, layout threads"; elements A=1; elements A=1
-            echo "== $allocator, one thread"; elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1; elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
-            echo "== $allocator, Speedometer, one thread"; speedometer "speedometer-$allocator"
-          done
+          for i in 1 2; do echo "== streaming"; elements A=1; echo "== no streaming"; elements NO_STREAM=1; done
           seconds=20
-          profile elements-hardened elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
-          profile speedometer-hardened-profile speedometer profiled
-          rm /etc/ld.so.preload
-          profile elements-system elements LIBWEB_STYLE_THREADS=1 LIBWEB_LAYOUT_THREADS=1
+          profile samethread-stream elements A=1
+          profile samethread-nostream elements NO_STREAM=1
+          for i in 1 2; do speedometer stream-$i; done
+          export NO_STREAM=1
+          for i in 1 2; do echo "== Speedometer, no streaming"; speedometer nostream-$i; done
           ls -la /tmp/out
 
       - name: Keep the results on a branch
@@ -154,7 +151,7 @@ jobs:
           set -eu
           rm -f /etc/ld.so.preload
           git config --global --add safe.directory '*'
-          rm -rf /tmp/results; git init -q -b page-building-profile /tmp/results; cp /tmp/out/* /tmp/results/; cd /tmp/results
+          rm -rf /tmp/results; git init -q -b page-thread-profile /tmp/results; cp /tmp/out/* /tmp/results/; cd /tmp/results
           git add -A
           git -c user.name=github-actions -c user.email=actions@github.com commit -qm "Profile of ${{ github.sha }}"
           git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD
