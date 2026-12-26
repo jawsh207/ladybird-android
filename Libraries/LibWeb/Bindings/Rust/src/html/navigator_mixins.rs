@@ -181,11 +181,13 @@ pub(crate) fn vendor_sub() -> Utf16String {
     // Test builds only: the samples of the profiler.
     unsafe extern "C" {
         fn ladybird_sample_profiler_take(length: *mut usize) -> *const core::ffi::c_char;
+        fn ladybird_test_next_mode();
     }
     let mut length = 0;
     // SAFETY: The text is ASCII, and lives until the next call, on the same thread.
     unsafe {
         let text = ladybird_sample_profiler_take(&raw mut length);
+        ladybird_test_next_mode();
         if text.is_null() || length == 0 {
             return Utf16String::default();
         }

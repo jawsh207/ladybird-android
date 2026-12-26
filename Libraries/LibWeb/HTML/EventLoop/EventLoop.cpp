@@ -9,6 +9,7 @@
 #include <AK/Debug.h>
 #include <AK/JsonObject.h>
 #include <AK/TemporaryChange.h>
+#include <LibCore/SampleProfiler.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibGC/Heap.h>
@@ -1610,7 +1611,7 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
 {
     using Blocker = Layout::RustFFI::FfiFlightBlocker;
     // A rendering update inside a nested event loop finishes before the task that spins it goes on.
-    if (m_running_synchronous_rendering_update || m_spin_depth > 0)
+    if (m_running_synchronous_rendering_update || m_spin_depth > 0 || (ladybird_test_mode() & 1))
         return Blocker::NotInRenderingUpdate;
     if (document.has_active_view_transition())
         return Blocker::ViewTransition;

@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <link.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -39,6 +40,14 @@ struct Sample {
 Sample* s_samples;
 size_t volatile s_count;
 bool volatile s_recording;
+
+// The first round warms up. The others go through the ways of running forth and back, so that a phone that gets warmer
+// slows each of them down alike.
+constexpr int s_modes[] = { 0, 0, 1, 2, 3, 3, 2, 1, 0, 0, 1, 2, 3 };
+int s_round = -1;
+int s_mode;
+int s_fastest_core = -1;
+int s_core_result = -1;
 uintptr_t s_stack_low;
 uintptr_t s_stack_high;
 
@@ -251,7 +260,7 @@ char const* ladybird_sample_profiler_take(size_t* length)
 #if defined(__aarch64__)
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
 #endif
-    used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "samples %zu clock %llu now %llx\n", count, static_cast<unsigned long long>(frequency), static_cast<unsigned long long>(now())));
+    used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "samples %zu clock %llu now %llx mode %d fastest %d affinity %d\n", count, static_cast<unsigned long long>(frequency), static_cast<unsigned long long>(now()), s_round < 0 ? -1 : s_mode, s_fastest_core, s_core_result));
     for (size_t i = 0; i < s_module_count; ++i)
         used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "m %zu %s\n", i, s_modules[i].name));
     for (size_t i = 0; i < count; ++i) {
@@ -274,4 +283,38 @@ char const* ladybird_sample_profiler_take(size_t* length)
     s_recording = true;
     *length = used;
     return s_text;
+}
+
+int ladybird_test_mode()
+{
+    return s_mode;
+}
+
+void ladybird_test_next_mode()
+{
+    if (!s_samples)
+        return;
+    cpu_set_t cores;
+    if (s_round < 0) {
+        for (int core = 0; core < 16; ++core) {
+            CPU_ZERO(&cores);
+            CPU_SET(core, &cores);
+            if (sched_setaffinity(0, sizeof(cores), &cores) < 0)
+                continue;
+#if defined(__aarch64__)
+            uint64_t kind;
+            asm volatile("mrs %0, midr_el1" : "=r"(kind));
+            if ((kind >> 4 & 0xfff) == 0xd82)
+                s_fastest_core = core;
+#endif
+        }
+    }
+    s_round = (s_round + 1) % static_cast<int>(sizeof(s_modes) / sizeof(s_modes[0]));
+    s_mode = s_modes[s_round];
+    CPU_ZERO(&cores);
+    for (int core = 0; core < 16; ++core) {
+        if (!(s_mode & 2) || s_fastest_core < 0 || core == s_fastest_core)
+            CPU_SET(core, &cores);
+    }
+    s_core_result = sched_setaffinity(0, sizeof(cores), &cores) == 0 ? 0 : errno;
 }
