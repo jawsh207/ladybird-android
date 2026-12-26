@@ -3108,6 +3108,44 @@ mod tests {
     }
 
     #[test]
+    fn a_publication_tells_how_deep_the_elements_it_wrote_stand() {
+        let relations = |parent: Option<u32>, previous: Option<u32>| {
+            Some(TreeRelations {
+                parent: parent.map(element),
+                previous_element_sibling: previous.map(element),
+                ..TreeRelations::detached(TreeScopeID::DOCUMENT)
+            })
+        };
+        // A root with 300 rows beside each other, each with one element in it.
+        let mut writer = ProjectionWriter::default();
+        writer.writes().mint((1..=601).map(element));
+        writer
+            .writes()
+            .record_tree_delta(element(1), None, relations(None, None));
+        for row in 0..300 {
+            let previous = (row > 0).then(|| row * 2);
+            writer
+                .writes()
+                .record_tree_delta(element(row * 2 + 2), None, relations(Some(1), previous));
+            writer
+                .writes()
+                .record_tree_delta(element(row * 2 + 3), None, relations(Some(row * 2 + 2), None));
+        }
+        let publication = writer.publish();
+        assert_eq!(publication.link_rows_written(), 601);
+        assert_eq!(publication.deepest_link_row_written(512), Some(3));
+        assert_eq!(publication.deepest_link_row_written(2), None);
+
+        // One more element below the last one, which is all the next publication writes.
+        writer.writes().mint([element(602)]);
+        writer
+            .writes()
+            .record_tree_delta(element(602), None, relations(Some(601), None));
+        let publication = writer.publish();
+        assert_eq!(publication.deepest_link_row_written(512), Some(4));
+    }
+
+    #[test]
     fn a_catalog_copies_only_what_was_added_since_its_base_was_folded() {
         let mut catalog: Catalog<u32> = Catalog::default();
         let mut published = Vec::new();

@@ -160,6 +160,12 @@ impl HostPublication {
     pub(crate) fn link_rows_written(&self) -> usize {
         self.projection.link_rows_written()
     }
+
+    /// How many levels deep the deepest element whose links the publication wrote stands, or nothing where that is more
+    /// than `most`.
+    pub(crate) fn deepest_link_row_written(&self, most: usize) -> Option<usize> {
+        self.projection.deepest_link_row_written(most)
+    }
 }
 
 /// What the host writes beside its projection rows until its next barrier publishes them.

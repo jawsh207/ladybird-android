@@ -1345,23 +1345,41 @@ impl DocumentHost {
     }
 
     /// How deep the document's style tree may be once a job applies `changes`: as deep as its deepest element ever was,
-    /// and a level deeper for each element whose links the engine wrote since it last released a transaction, and for
-    /// each tree delta of `changes`.
+    /// a level deeper for each element whose links the engine wrote since it last released a transaction, and deeper by
+    /// what each publication of `changes` may add. That is a level for each element whose links it wrote, or, where the
+    /// calling thread's stack has no room for as many, no more than the depth the deepest of these elements stands at.
     pub(super) fn tree_depth_bound(&self, changes: &[ArenaChange]) -> u32 {
-        let queued_tree_deltas = changes
-            .iter()
-            .map(|change| match change {
-                ArenaChange::Engine(crate::css::style::engine_calls::EngineWrite::Publish(publication)) => {
-                    publication.link_rows_written()
-                }
-                _ => 0,
-            })
-            .sum::<usize>();
-        self.shared
-            .deepest_element
-            .load(Ordering::Relaxed)
-            .saturating_add(self.shared.link_rows_written.load(Ordering::Relaxed))
-            .saturating_add(u32::try_from(queued_tree_deltas).unwrap_or(u32::MAX))
+        /// Trees deeper than this need more stack than the main thread has, so nothing is gained from telling how deep
+        /// they are, and following each element's ancestors to the top would take long.
+        const DEEPEST_ROW_COUNTED: usize = 512;
+        let depth_with = |levels_added: &dyn Fn(&crate::css::style::engine_calls::HostPublication) -> usize| {
+            let added = changes
+                .iter()
+                .map(|change| match change {
+                    ArenaChange::Engine(crate::css::style::engine_calls::EngineWrite::Publish(publication)) => {
+                        levels_added(publication)
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>();
+            self.shared
+                .deepest_element
+                .load(Ordering::Relaxed)
+                .saturating_add(self.shared.link_rows_written.load(Ordering::Relaxed))
+                .saturating_add(u32::try_from(added).unwrap_or(u32::MAX))
+        };
+        let depth = depth_with(&|publication| publication.link_rows_written());
+        if super::stack_has_room_for_render_job(depth) {
+            return depth;
+        }
+        // OPTIMIZATION: A page that adds hundreds of elements at once mostly adds them beside each other, not below, and
+        //               the job would otherwise go to the Render thread while the host waits for it.
+        depth_with(&|publication| {
+            let written = publication.link_rows_written();
+            publication
+                .deepest_link_row_written(DEEPEST_ROW_COUNTED)
+                .map_or(written, |deepest| deepest.min(written))
+        })
     }
 
     /// Answers `read` of the document's render state, spending `wait`, as of every write the host queued. A read leaves

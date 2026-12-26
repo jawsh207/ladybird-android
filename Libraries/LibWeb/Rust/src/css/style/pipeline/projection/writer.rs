@@ -204,6 +204,32 @@ impl ProjectionPublication {
         self.links_written.len()
     }
 
+    /// How many levels deep the deepest element whose links the publication wrote stands in the tree it leaves, a shadow
+    /// tree counting below its host, or nothing where that is more than `most`. An element whose links it did not write
+    /// is at most as much deeper than one of these as the tree was deep before.
+    #[must_use]
+    pub(in crate::css::style) fn deepest_link_row_written(&self, most: usize) -> Option<usize> {
+        let above = |node: StyleNodeID| {
+            let slot = node.element_slot();
+            let parent = self.rows.get(slot).and_then(|row| row.links.parent);
+            parent.or_else(|| self.shadows.get(slot)?.as_deref()?.host)
+        };
+        let mut deepest = 0;
+        for &node in &self.links_written {
+            let mut levels = 1;
+            let mut ancestor = above(node);
+            while let Some(node) = ancestor {
+                levels += 1;
+                if levels > most {
+                    return None;
+                }
+                ancestor = above(node);
+            }
+            deepest = deepest.max(levels);
+        }
+        Some(deepest)
+    }
+
     /// Whether the publication moves elements in the tree, or their shadow relations.
     #[must_use]
     pub(in crate::css::style) fn moves_links(&self) -> bool {
