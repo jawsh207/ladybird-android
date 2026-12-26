@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Comparison</title>
+<style>body{font:17px/1.45 sans-serif}#box{height:0;overflow:hidden}td,th{padding:3px 8px;text-align:right}td:first-child,th:first-child{text-align:left}</style></head><body><p id="status">Starting…</p><table id="table"></table><p><a id="save" style="font-size:22px"></a></p><div id="box"></div>
+<script>
+"use strict";
+// Page building in each of the ways of running that "Vedalia compare" offers, twice, one after the other.
+const names = { 0: "As now", 1: "One thread", 2: "Full speed", 4: "Fastest core", 3: "One thread + full speed", 5: "One thread + fastest core" };
+const seconds = Number(new URLSearchParams(location.search).get("seconds") || 5), box = document.getElementById("box"), status_ = document.getElementById("status");
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+function round(times) {
+    const a = performance.now();
+    for (let i = 0; i < 300; i++) {
+        const row = document.createElement("div"); row.className = "row";
+        const label = document.createElement("span"); label.textContent = "Item " + i; row.append(label); box.append(row);
+    }
+    box.scrollHeight; box.textContent = "";
+    times.push(performance.now() - a);
+}
+async function run() {
+    await new Promise(r => setTimeout(r, 500));
+    void navigator.vendorSub; // Goes to the first way.
+    const parts = [], results = {};
+    for (let part = 0; part < 12; part++) {
+        status_.textContent = `Running, ${part + 1} of 12. Keep this page open.`;
+        await new Promise(r => setTimeout(r, 100));
+        const times = [], end = performance.now() + seconds * 1000;
+        while (performance.now() < end) { for (let i = 0; i < 15; i++) round(times); await new Promise(r => setTimeout(r)); }
+        const text = navigator.vendorSub, mode = /^mode (-?\d+)/m.exec(text);
+        if (!mode) { status_.textContent = "Open this page in Vedalia compare. Page building: " + median(times).toFixed(2) + " ms"; return; }
+        (results[mode[1]] ??= []).push(median(times).toFixed(2));
+        parts.push(`part ${part} rounds ${times.length} median ${median(times)}\n${text}`);
+    }
+    status_.textContent = "Done. Smaller is faster.";
+    document.getElementById("table").innerHTML = "<tr><th>Way<th>1st<th>2nd</tr>" + Object.keys(names).sort((a, b) => a - b).map(m => `<tr><td>${names[m]}<td>${(results[m] || ["-"]).join(" ms<td>")} ms</tr>`).join("");
+    const link = document.getElementById("save");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(results) + "\n" + parts.join("")], { type: "text/plain" }));
+    link.download = "vedalia-comparison.txt"; link.textContent = "Save the comparison";
+}
+run();
+</script></body></html>
