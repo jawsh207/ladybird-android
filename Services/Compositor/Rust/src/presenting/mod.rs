@@ -1013,11 +1013,11 @@ impl ContextPresenting {
         }
     }
 
+    /// The viewport rect of a frame that shows changed content without the page asking for one. It takes the place of
+    /// any frame queued, so it keeps the rect of that one, which can be of another size than the frame presented last.
     pub fn self_present_rect(&self) -> Option<IntRect> {
-        if self.presented_frame.is_some() {
-            return self.presented_frame;
-        }
-        (!self.viewport_size.is_empty()).then(|| rect_of_size(self.viewport_size))
+        self.frame_rect_to_repaint()
+            .or_else(|| (!self.viewport_size.is_empty()).then(|| rect_of_size(self.viewport_size)))
     }
 
     pub fn draws_canvas(&self, canvas_id: u64) -> bool {
@@ -1689,6 +1689,21 @@ mod tests {
         width: 1.0,
         height: 1.0,
     };
+
+    #[test]
+    fn a_frame_of_changed_content_keeps_the_rect_of_the_queued_frame_it_replaces() {
+        let page_rect = IntRect::new(0, 0, 1080, 1898);
+        let mut presenting = ContextPresenting::new(true);
+        // The page has no size yet when its first frame is presented.
+        presenting.did_submit_prepared_frame(IntRect::default());
+        assert_eq!(presenting.self_present_rect(), Some(IntRect::default()));
+
+        presenting.queue_present_frame(PendingFrame::within(page_rect));
+        // A frame of a video arrives before the next display tick takes the frame of the page.
+        let rect = presenting.self_present_rect().unwrap();
+        presenting.queue_present_frame(PendingFrame::within(rect));
+        assert_eq!(presenting.self_present_rect(), Some(page_rect));
+    }
 
     #[test]
     fn a_wide_viewport_rasters_a_full_height_band_around_the_visible_part() {
