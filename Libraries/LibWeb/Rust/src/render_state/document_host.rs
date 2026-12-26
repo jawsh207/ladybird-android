@@ -1349,41 +1349,23 @@ impl DocumentHost {
     }
 
     /// How deep the document's style tree may be once a job applies `changes`: as deep as its deepest element ever was,
-    /// a level deeper for each element whose links the engine wrote since it last released a transaction, and deeper by
-    /// what each publication of `changes` may add. That is a level for each element whose links it wrote, or, where the
-    /// calling thread's stack has no room for as many, no more than the depth the deepest of these elements stands at.
+    /// and deeper by the levels that the links the engine wrote since it last released a transaction may add, and those
+    /// of `changes`.
     pub(super) fn tree_depth_bound(&self, changes: &[ArenaChange]) -> u32 {
-        /// Trees deeper than this need more stack than the main thread has, so nothing is gained from telling how deep
-        /// they are, and following each element's ancestors to the top would take long.
-        const DEEPEST_ROW_COUNTED: usize = 512;
-        let depth_with = |levels_added: &dyn Fn(&crate::css::style::engine_calls::HostPublication) -> usize| {
-            let added = changes
-                .iter()
-                .map(|change| match change {
-                    ArenaChange::Engine(crate::css::style::engine_calls::EngineWrite::Publish(publication)) => {
-                        levels_added(publication)
-                    }
-                    _ => 0,
-                })
-                .sum::<usize>();
-            self.shared
-                .deepest_element
-                .load(Ordering::Relaxed)
-                .saturating_add(self.shared.link_rows_written.load(Ordering::Relaxed))
-                .saturating_add(u32::try_from(added).unwrap_or(u32::MAX))
-        };
-        let depth = depth_with(&|publication| publication.link_rows_written());
-        if super::stack_has_room_for_render_job(depth) {
-            return depth;
-        }
-        // OPTIMIZATION: A page that adds hundreds of elements at once mostly adds them beside each other, not below, and
-        //               the job would otherwise go to the Render thread while the host waits for it.
-        depth_with(&|publication| {
-            let written = publication.link_rows_written();
-            publication
-                .deepest_link_row_written(DEEPEST_ROW_COUNTED)
-                .map_or(written, |deepest| deepest.min(written))
-        })
+        let queued_levels = changes
+            .iter()
+            .map(|change| match change {
+                ArenaChange::Engine(crate::css::style::engine_calls::EngineWrite::Publish(publication)) => {
+                    publication.levels_added()
+                }
+                _ => 0,
+            })
+            .sum::<usize>();
+        self.shared
+            .deepest_element
+            .load(Ordering::Relaxed)
+            .saturating_add(self.shared.levels_added.load(Ordering::Relaxed))
+            .saturating_add(u32::try_from(queued_levels).unwrap_or(u32::MAX))
     }
 
     /// Answers `read` of the document's render state, spending `wait`, as of every write the host queued. A read leaves
@@ -1939,6 +1921,29 @@ mod tests {
             reaction: STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED,
             inherited_style_groups: INHERITED_STYLE_GROUPS,
         }));
+    }
+
+    #[test]
+    fn hundreds_of_elements_beside_each_other_do_not_count_as_as_many_levels() {
+        use crate::css::style::input_types::TreeRelations;
+        use crate::css::style::tree::TreeScopeID;
+
+        let host = DocumentHost::for_test();
+        let nodes: [StyleNodeID; 301] = style_nodes(&host);
+        host.engine_memo().projection.borrow_mut().writes().mint(nodes);
+        for (index, &node) in nodes.iter().enumerate() {
+            let relations = TreeRelations {
+                parent: (index > 0).then_some(nodes[0]),
+                previous_element_sibling: (index > 1).then(|| nodes[index - 1]),
+                ..TreeRelations::detached(TreeScopeID::DOCUMENT)
+            };
+            let mut projection = host.engine_memo().projection.borrow_mut();
+            projection.writes().record_tree_delta(node, None, Some(relations));
+        }
+        // A job that takes no style transaction leaves the links to settle for the next one.
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        assert_eq!(host.shared.levels_added.load(Ordering::Relaxed), 2);
+        assert!(host.tree_depth_bound(&[]) < 10);
     }
 
     fn begin_drain(host: &DocumentHost) {

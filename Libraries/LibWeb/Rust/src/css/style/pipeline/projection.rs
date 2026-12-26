@@ -920,9 +920,9 @@ pub(in crate::css::style) struct Projection {
     /// child: an element whose children arrive before it does stands in no tree yet, and has not left
     /// one either.
     relations_written: WrittenRows,
-    /// How many elements' links were written since the last transaction was released, which the
-    /// document's host reads: each may deepen the tree by a level once the tree settles it.
-    link_rows_written: Arc<AtomicU32>,
+    /// How many levels deeper the links written since the last transaction was released may make the
+    /// tree once it settles them, which the document's host reads.
+    levels_added: Arc<AtomicU32>,
     /// What the selectors matched against each element read of its structure, which matching on any thread sets.
     /// A fork shares it, where what one side sets only costs the other the work a flag lets it skip.
     structural_flags: Arc<StructuralFlagsColumn>,
@@ -1367,22 +1367,22 @@ impl Projection {
         self.links_written.reuse(links_written);
         let relations_written = self.relations_written.take();
         self.relations_written.reuse(relations_written);
-        self.link_rows_written.store(0, Ordering::Relaxed);
+        self.levels_added.store(0, Ordering::Relaxed);
     }
 
-    /// Keep `link_rows_written`, which the document's host reads, at how many elements' links
-    /// were written and not released yet, rather than a count of the projection's own. Nothing is
-    /// written yet.
-    pub(in crate::css::style) fn share_link_rows_written(&mut self, link_rows_written: Arc<AtomicU32>) {
+    /// Keep `levels_added`, which the document's host reads, at how many levels deeper the links
+    /// written and not released yet may make the tree, rather than a count of the projection's own.
+    /// Nothing is written yet.
+    pub(in crate::css::style) fn share_levels_added(&mut self, levels_added: Arc<AtomicU32>) {
         debug_assert!(!self.has_written_links());
-        self.link_rows_written = link_rows_written;
+        self.levels_added = levels_added;
     }
 
-    /// Give a fork a count of written link rows of its own in place of the one it shares with the
+    /// Give a fork a count of the levels added of its own in place of the one it shares with the
     /// host, holding what it holds now.
-    pub(in crate::css::style) fn detach_link_rows_written_for_fork(&mut self) {
-        let written = self.link_rows_written.load(Ordering::Relaxed);
-        self.link_rows_written = Arc::new(AtomicU32::new(written));
+    pub(in crate::css::style) fn detach_levels_added_for_fork(&mut self) {
+        let written = self.levels_added.load(Ordering::Relaxed);
+        self.levels_added = Arc::new(AtomicU32::new(written));
     }
 
     /// Whether any element's links were written since the last transaction was released.
@@ -1497,6 +1497,7 @@ impl Projection {
             written,
             links_written,
             relations_written,
+            levels_added,
             counts,
         } = publication;
         self.rows = rows;
@@ -1515,19 +1516,14 @@ impl Projection {
             }
         }
         self.written.extend_from_publication(written);
-        if self.links_written.nodes.is_empty() && !links_written.is_empty() {
-            // Every incoming link is new. Publish the entire contribution to the host's
-            // tree depth bound before indexing the rows.
-            self.link_rows_written.store(
-                u32::try_from(links_written.len()).unwrap_or(u32::MAX),
-                Ordering::Relaxed,
-            );
-            self.links_written.extend_from_publication(links_written);
-        } else {
-            for node in links_written {
-                self.note_links_written(node);
-            }
-        }
+        // Publish the entire contribution to the host's tree depth bound before indexing the rows.
+        let levels_added = u32::try_from(levels_added).unwrap_or(u32::MAX);
+        let levels_added = self.levels_added.load(Ordering::Relaxed).saturating_add(levels_added);
+        self.levels_added.store(levels_added, Ordering::Relaxed);
+        self.links_written.extend_from_publication(links_written);
+        let links_written = u32::try_from(self.links_written.nodes.len()).unwrap_or(u32::MAX);
+        self.levels_added
+            .store(levels_added.min(links_written), Ordering::Relaxed);
         self.relations_written.extend_from_publication(relations_written);
         counts
     }
@@ -1542,16 +1538,6 @@ impl Projection {
         let answer = write(&mut self.test_writer);
         let publication = self.test_writer.publish();
         (answer, self.adopt(publication))
-    }
-
-    /// Note that the links of `node` are written in the transaction to come.
-    fn note_links_written(&mut self, node: StyleNodeID) {
-        if self.links_written.insert(node, node.element_slot()) {
-            self.link_rows_written.store(
-                u32::try_from(self.links_written.nodes.len()).unwrap_or(u32::MAX),
-                Ordering::Relaxed,
-            );
-        }
     }
 
     // -- Reads ---------------------------------------------------------------------------------
@@ -3108,7 +3094,7 @@ mod tests {
     }
 
     #[test]
-    fn a_publication_tells_how_deep_the_elements_it_wrote_stand() {
+    fn a_publication_adds_levels_for_elements_below_each_other_only() {
         let relations = |parent: Option<u32>, previous: Option<u32>| {
             Some(TreeRelations {
                 parent: parent.map(element),
@@ -3131,18 +3117,22 @@ mod tests {
                 .writes()
                 .record_tree_delta(element(row * 2 + 3), None, relations(Some(row * 2 + 2), None));
         }
-        let publication = writer.publish();
-        assert_eq!(publication.link_rows_written(), 601);
-        assert_eq!(publication.deepest_link_row_written(512), Some(3));
-        assert_eq!(publication.deepest_link_row_written(2), None);
+        assert_eq!(writer.publish().levels_added(), 3);
 
-        // One more element below the last one, which is all the next publication writes.
-        writer.writes().mint([element(602)]);
-        writer
-            .writes()
-            .record_tree_delta(element(602), None, relations(Some(601), None));
+        // As many elements each below the one before, which are as many levels.
+        writer.writes().mint((602..=701).map(element));
+        for node in 602..=701 {
+            writer
+                .writes()
+                .record_tree_delta(element(node), None, relations(Some(node - 1), None));
+        }
+        let mut projection = Projection::default();
         let publication = writer.publish();
-        assert_eq!(publication.deepest_link_row_written(512), Some(4));
+        assert_eq!(publication.levels_added(), 101);
+        projection.adopt(publication);
+        assert_eq!(projection.levels_added.load(Ordering::Relaxed), 101);
+        projection.release();
+        assert_eq!(projection.levels_added.load(Ordering::Relaxed), 0);
     }
 
     #[test]
