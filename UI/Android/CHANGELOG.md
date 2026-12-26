@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.4.1 (2026-12-26)
+
 ### Changed
 - The Ladybird engine as of 26 December 2026, with faster scripts and many fixes to how pages are laid out.
 
