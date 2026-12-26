@@ -473,7 +473,8 @@ impl DocumentHost {
     /// Whether the render state may apply the writes the host queued now: no job runs, as a host callback of one does,
     /// no frame flies or waits to be taken in, and the host reads the state as of its writes.
     fn may_stream_writes(&self) -> bool {
-        if self.in_job.get()
+        if super::APPLIES_WRITES_HERE.load(std::sync::atomic::Ordering::Relaxed)
+            || self.in_job.get()
             || self.away.borrow().is_some()
             || self.waits_for_frame.get()
             || self.flown_style.borrow().is_some()

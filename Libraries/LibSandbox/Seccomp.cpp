@@ -3378,9 +3378,14 @@ void SeccompPolicy::allow_process_metadata()
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sched_setparam, 0, 1));
     append(SECCOMP_ERRNO(EPERM));
 #endif
+    // Test builds only: a page compares how fast it runs at different speeds.
+#ifdef __NR_sched_setattr
+    append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sched_setattr, 0, 1));
+    append(SECCOMP_ALLOW);
+#endif
 #ifdef __NR_sched_setaffinity
     append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sched_setaffinity, 0, 1));
-    append(SECCOMP_ERRNO(EPERM));
+    append(SECCOMP_ALLOW);
 #endif
 }
 

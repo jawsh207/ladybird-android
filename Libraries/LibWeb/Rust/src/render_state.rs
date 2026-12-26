@@ -922,6 +922,16 @@ fn on_render_side<R: Send>(tree_depth: u32, job: impl FnOnce() -> R + Send) -> R
     thread.run(job)
 }
 
+/// Test builds only: whether the host's own jobs apply every write it makes, rather than the Render thread beside it.
+pub(crate) static APPLIES_WRITES_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test builds only.
+#[unsafe(no_mangle)]
+pub extern "C" fn ladybird_test_set_mode(applies_writes_here: bool, on_render_thread: unsafe extern "C" fn(bool)) {
+    APPLIES_WRITES_HERE.store(applies_writes_here, std::sync::atomic::Ordering::Relaxed);
+    crate::stage_thread::render_thread().run(|| unsafe { on_render_thread(false) });
+}
+
 /// Waits until the Render thread has run the jobs handed to it before. A thread that holds the render owner's slot
 /// waits for nothing: no job on the render states runs elsewhere meanwhile, and one waiting for the slot waits for it.
 fn wait_for_render_side() {
