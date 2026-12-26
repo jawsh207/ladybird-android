@@ -178,22 +178,7 @@ pub(crate) fn vendor() -> Utf16String {
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-vendorsub
 pub(crate) fn vendor_sub() -> Utf16String {
-    // Test builds only: the samples of the profiler.
-    unsafe extern "C" {
-        fn ladybird_sample_profiler_take(length: *mut usize) -> *const core::ffi::c_char;
-        fn ladybird_test_next_mode() -> i32;
-        fn ladybird_test_set_mode(mode: i32);
-    }
-    let mut length = 0;
-    // SAFETY: The text is ASCII, and lives until the next call, on the same thread.
-    unsafe {
-        let text = ladybird_sample_profiler_take(&raw mut length);
-        if text.is_null() || length == 0 {
-            return Utf16String::default();
-        }
-        ladybird_test_set_mode(ladybird_test_next_mode());
-        Utf16String::from_ascii(core::slice::from_raw_parts(text.cast::<u8>(), length))
-    }
+    Utf16String::default()
 }
 
 // https://html.spec.whatwg.org/multipage/system-state.html#dom-navigator-tainted

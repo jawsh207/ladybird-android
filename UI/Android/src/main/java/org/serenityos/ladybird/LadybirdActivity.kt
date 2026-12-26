@@ -704,7 +704,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         nativeSetEnvironment("LADYBIRD_FORCE_CPU_PAINTING", if (store.cpuPainting) "1" else null)
         nativeSetEnvironment("LADYBIRD_DISABLE_WEBGL", if (store.webgl) null else "1")
         nativeSetEnvironment("MEMTAG_OPTIONS", if (store.memoryTagging && nativeSupportsMemoryTagging()) "async" else null)
-        nativeSetEnvironment("LADYBIRD_SAMPLE_PROFILER", "1")
     }
 
     /** Extracts the resources that came with this version of the APK, unless they're already there. */

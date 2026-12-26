@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - allocator: handoff
+          - allocator: return
             options: ''
     env:
       LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=OFF ${{ matrix.options }}
@@ -94,7 +94,7 @@ jobs:
           key: ccache-${{ env.ABI }}-${{ matrix.allocator }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ env.ABI }}-${{ matrix.allocator }}-
-            ccache-${{ env.ABI }}-compare-
+            ccache-${{ env.ABI }}-boost-
 
       - name: Build the native code
         id: native
@@ -119,23 +119,6 @@ jobs:
         with:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ env.ABI }}-${{ matrix.allocator }}-${{ github.sha }}
-
-      # Which function each address in a recording from the phone is in.
-      - name: Keep the names of the functions
-        run: |
-          set -euo pipefail
-          nm=$(ls "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm | tail -1)
-          mkdir /tmp/symbols
-          find "Build/android-$ABI/" -name '*.so*' -type f -size +20k -not -path '*/cargo/*' -not -path '*vcpkg*' | while read -r f; do
-            "$nm" -C -n --defined-only "$f" 2> /dev/null | grep -i ' t ' | cut -c9-260 | gzip -9 > "/tmp/symbols/$(basename "$f").txt.gz"
-          done
-          find "Build/android-$ABI/bin" -maxdepth 1 -type f -size +20k | while read -r f; do
-            "$nm" -C -n --defined-only "$f" 2> /dev/null | grep -i ' t ' | cut -c9-260 | gzip -9 > "/tmp/symbols/$(basename "$f").txt.gz" || true
-          done
-          ls -laS /tmp/symbols | head -20
-          cd /tmp/symbols; git init -q -b profile-symbols; git add -A
-          git -c user.name=github-actions -c user.email=actions@github.com commit -qm "Symbols of $GITHUB_SHA"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY" HEAD
 
       - name: Build the APK
         working-directory: UI/Android
