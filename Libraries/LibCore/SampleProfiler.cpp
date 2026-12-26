@@ -10,7 +10,6 @@
 #include <errno.h>
 #include <link.h>
 #include <pthread.h>
-#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,7 +17,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -31,6 +29,8 @@ constexpr size_t max_frames = 14;
 struct Sample {
     uint64_t time;
     uint32_t core;
+    uint32_t megahertz;
+    uint64_t size;
     uint32_t frame_count;
     uintptr_t frames[max_frames];
 };
@@ -63,18 +63,12 @@ uintptr_t strip(uintptr_t address)
 
 // The ways of running that the test page compares, one after the other.
 enum : int {
-    ApplyHere = 1,
-    AskForSpeed = 2,
-    FastestCore = 4,
+    KeepWrites = 1,
+    RunJobsHere = 2,
+    WaitAwake = 4,
 };
-constexpr int s_modes[] = { 0, ApplyHere, AskForSpeed, FastestCore, ApplyHere | AskForSpeed, ApplyHere | FastestCore };
+constexpr int s_modes[] = { 0, RunJobsHere, KeepWrites | RunJobsHere, WaitAwake };
 int s_mode_index = -1;
-int s_fastest_core = -1;
-int s_probe = -1;
-int s_speed_result[2] = { -1, -1 };
-int s_core_result = -1;
-cpu_set_t s_all_cores;
-uint32_t s_core_kinds[16];
 uint64_t s_wall_start;
 uint64_t s_cpu_start;
 uint64_t s_process_start;
@@ -98,11 +92,11 @@ uint64_t nanoseconds(clockid_t clock)
 }
 
 // The clock speed of the core the thread is on right now, from instructions that take a cycle each.
-unsigned clock_megahertz()
+unsigned clock_megahertz(uint64_t rounds = 6000)
 {
 #if defined(__aarch64__)
     uint64_t value = 0x123456789;
-    uint64_t rounds = 6000;
+    uint64_t left = rounds;
     uint64_t const start = nanoseconds(CLOCK_MONOTONIC);
     asm volatile("1:\n"
                  ".rept 64\n"
@@ -110,9 +104,9 @@ unsigned clock_megahertz()
                  ".endr\n"
                  "subs %1, %1, #1\n"
                  "b.ne 1b\n"
-        : "+r"(value), "+r"(rounds)::"cc");
+        : "+r"(value), "+r"(left)::"cc");
     uint64_t const taken = nanoseconds(CLOCK_MONOTONIC) - start;
-    return static_cast<unsigned>(6000ull * 64 * 1000 / (taken ? taken : 1));
+    return static_cast<unsigned>(rounds * 64 * 1000 / (taken ? taken : 1));
 #else
     return 0;
 #endif
@@ -129,31 +123,6 @@ uint32_t core_kind()
 #endif
 }
 
-int ask_for_speed(bool fast)
-{
-#if defined(__NR_sched_setattr)
-    struct {
-        uint32_t size;
-        uint32_t policy;
-        uint64_t flags;
-        int32_t nice;
-        uint32_t priority;
-        uint64_t runtime;
-        uint64_t deadline;
-        uint64_t period;
-        uint32_t util_min;
-        uint32_t util_max;
-    } attributes {};
-    attributes.size = sizeof(attributes);
-    attributes.flags = 0x08 | 0x10 | 0x20; // Keep the policy and its parameters, and set the least speed.
-    attributes.util_min = fast ? 1024 : 0;
-    return syscall(__NR_sched_setattr, 0, &attributes, 0) == 0 ? 0 : errno;
-#else
-    (void)fast;
-    return ENOSYS;
-#endif
-}
-
 int find_libc(dl_phdr_info* info, size_t, void* base)
 {
     char const* name = info->dlpi_name ? info->dlpi_name : "";
@@ -164,39 +133,9 @@ int find_libc(dl_phdr_info* info, size_t, void* base)
     return 1;
 }
 
-void find_fastest_core()
-{
-    CPU_ZERO(&s_all_cores);
-    for (int core = 0; core < 16; ++core)
-        CPU_SET(core, &s_all_cores);
-    for (int core = 0; core < 16; ++core) {
-        cpu_set_t one;
-        CPU_ZERO(&one);
-        CPU_SET(core, &one);
-        if (sched_setaffinity(0, sizeof(one), &one) < 0)
-            continue;
-        s_core_kinds[core] = core_kind();
-        if ((s_core_kinds[core] >> 4 & 0xfff) == 0xd82)
-            s_fastest_core = core;
-    }
-    sched_setaffinity(0, sizeof(s_all_cores), &s_all_cores);
-}
-
 // Before the sandbox.
 void prepare_comparison()
 {
-    // The filter of the system ends a program that makes a system call it doesn't know, so another process tries.
-    pid_t const child = fork();
-    if (child == 0) {
-        signal(SIGSYS, SIG_DFL);
-        _exit(ask_for_speed(true));
-    }
-    if (child > 0) {
-        int status = 0;
-        while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
-        s_probe = WIFEXITED(status) ? WEXITSTATUS(status) : 1000 + WTERMSIG(status);
-    }
-
     uintptr_t base = 0;
     dl_iterate_phdr(find_libc, &base);
     int ends[2];
@@ -243,12 +182,17 @@ void take_sample(int, siginfo_t*, void* context)
     uint64_t core;
     asm volatile("mrs %0, midr_el1" : "=r"(core));
     sample.core = static_cast<uint32_t>(core);
+    sample.megahertz = clock_megahertz(400);
+    // Where the system's allocator keeps the size it's asked for.
+    sample.size = machine.regs[20];
     sample.frames[count++] = machine.pc;
     // The caller, when the function is a leaf without a frame.
     sample.frames[count++] = strip(machine.regs[30]);
     uintptr_t frame = machine.regs[29];
 #else
     sample.core = 0;
+    sample.megahertz = 0;
+    sample.size = 0;
     sample.frames[count++] = static_cast<uintptr_t>(machine.gregs[REG_RIP]);
     sample.frames[count++] = 0;
     uintptr_t frame = static_cast<uintptr_t>(machine.gregs[REG_RBP]);
@@ -362,7 +306,7 @@ char const* ladybird_sample_profiler_take(size_t* length)
 
     s_module_count = 0;
     dl_iterate_phdr(add_module, nullptr);
-    size_t const capacity = 256 * 128 + 4096 + 2 * s_code_size + count * (32 + max_frames * 16);
+    size_t const capacity = 256 * 128 + 4096 + 2 * s_code_size + count * (64 + max_frames * 16);
     s_text = static_cast<char*>(malloc(capacity));
     if (!s_text)
         return nullptr;
@@ -373,11 +317,9 @@ char const* ladybird_sample_profiler_take(size_t* length)
 #endif
     used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "samples %zu clock %llu\n", count, static_cast<unsigned long long>(frequency)));
     int const mode = s_mode_index < 0 ? -1 : s_modes[s_mode_index];
-    used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "mode %d wall %.1f page %.1f process %.1f core %x MHz %u fastest %d probe %d speed %d %d affinity %d kinds",
+    used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "mode %d wall %.1f page %.1f process %.1f core %x MHz %u",
         mode, static_cast<double>(nanoseconds(CLOCK_MONOTONIC) - s_wall_start) / 1e6, static_cast<double>(nanoseconds(CLOCK_THREAD_CPUTIME_ID) - s_cpu_start) / 1e6,
-        static_cast<double>(nanoseconds(CLOCK_PROCESS_CPUTIME_ID) - s_process_start) / 1e6, core_kind(), clock_megahertz(), s_fastest_core, s_probe, s_speed_result[0], s_speed_result[1], s_core_result));
-    for (auto kind : s_core_kinds)
-        used += static_cast<size_t>(snprintf(s_text + used, capacity - used, " %x", kind));
+        static_cast<double>(nanoseconds(CLOCK_PROCESS_CPUTIME_ID) - s_process_start) / 1e6, core_kind(), clock_megahertz()));
     used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "\n"));
     if (s_has_code && !s_printed_code && mode >= 0) {
         s_printed_code = true;
@@ -393,7 +335,7 @@ char const* ladybird_sample_profiler_take(size_t* length)
         used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "m %zu %s\n", i, s_modules[i].name));
     for (size_t i = 0; i < count; ++i) {
         auto const& sample = s_samples[i];
-        used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "%llx %x", static_cast<unsigned long long>(sample.time), sample.core));
+        used += static_cast<size_t>(snprintf(s_text + used, capacity - used, "%llx %x %u %llx", static_cast<unsigned long long>(sample.time), sample.core, sample.megahertz, static_cast<unsigned long long>(sample.size)));
         for (size_t j = 0; j < sample.frame_count; ++j) {
             uintptr_t const address = sample.frames[j];
             size_t module = 0;
@@ -415,29 +357,9 @@ int ladybird_test_next_mode()
 {
     if (!s_samples)
         return 0;
-    if (s_mode_index < 0)
-        find_fastest_core();
     s_mode_index = (s_mode_index + 1) % static_cast<int>(sizeof(s_modes) / sizeof(s_modes[0]));
     s_wall_start = nanoseconds(CLOCK_MONOTONIC);
     s_cpu_start = nanoseconds(CLOCK_THREAD_CPUTIME_ID);
     s_process_start = nanoseconds(CLOCK_PROCESS_CPUTIME_ID);
     return s_modes[s_mode_index];
-}
-
-void ladybird_test_apply_speed(bool page_thread)
-{
-    if (!s_samples || s_mode_index < 0)
-        return;
-    int const mode = s_modes[s_mode_index];
-    // The filter of the system would end the page.
-    if (s_probe < 1000)
-        s_speed_result[page_thread ? 0 : 1] = ask_for_speed(mode & AskForSpeed);
-    if (!page_thread || s_fastest_core < 0)
-        return;
-    cpu_set_t cores = s_all_cores;
-    if (mode & FastestCore) {
-        CPU_ZERO(&cores);
-        CPU_SET(s_fastest_core, &cores);
-    }
-    s_core_result = sched_setaffinity(0, sizeof(cores), &cores) == 0 ? 0 : errno;
 }

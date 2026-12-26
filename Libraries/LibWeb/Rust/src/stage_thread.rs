@@ -917,6 +917,10 @@ fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = ready() {
             return value;
         }
+        if crate::render_state::test_mode_has(4) {
+            std::hint::spin_loop();
+            continue;
+        }
         std::thread::park();
     }
 }

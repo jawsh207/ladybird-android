@@ -182,8 +182,7 @@ pub(crate) fn vendor_sub() -> Utf16String {
     unsafe extern "C" {
         fn ladybird_sample_profiler_take(length: *mut usize) -> *const core::ffi::c_char;
         fn ladybird_test_next_mode() -> i32;
-        fn ladybird_test_apply_speed(page_thread: bool);
-        fn ladybird_test_set_mode(applies_writes_here: bool, on_render_thread: unsafe extern "C" fn(bool));
+        fn ladybird_test_set_mode(mode: i32);
     }
     let mut length = 0;
     // SAFETY: The text is ASCII, and lives until the next call, on the same thread.
@@ -192,9 +191,7 @@ pub(crate) fn vendor_sub() -> Utf16String {
         if text.is_null() || length == 0 {
             return Utf16String::default();
         }
-        let mode = ladybird_test_next_mode();
-        ladybird_test_apply_speed(true);
-        ladybird_test_set_mode(mode & 1 != 0, ladybird_test_apply_speed);
+        ladybird_test_set_mode(ladybird_test_next_mode());
         Utf16String::from_ascii(core::slice::from_raw_parts(text.cast::<u8>(), length))
     }
 }

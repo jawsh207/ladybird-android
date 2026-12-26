@@ -915,21 +915,26 @@ fn on_render_side<R: Send>(tree_depth: u32, job: impl FnOnce() -> R + Send) -> R
     //               threads a hand-off, which costs more than a small job such as a forced layout read takes.
     // A job claimed by the Render thread holds the slot as it runs, so the slot orders this one after it.
     if (thread.ran_every_job_handed_from_here() || thread.only_claimed_jobs_unfinished_from_here())
-        && stack_has_room_for_render_job(tree_depth)
+        && (test_mode_has(2) || stack_has_room_for_render_job(tree_depth))
     {
         return owner::hold(job);
     }
     thread.run(job)
 }
 
-/// Test builds only: whether the host's own jobs apply every write it makes, rather than the Render thread beside it.
-pub(crate) static APPLIES_WRITES_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Test builds only: how the page runs, to compare: 1 keeps the writes for the host's next job rather than stream them
+/// to the Render thread, 2 has the host run its jobs itself where the tree is shallow, however many elements arrived,
+/// and 4 has a thread that waits for a job stay awake.
+pub(crate) static TEST_MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub(crate) fn test_mode_has(way: i32) -> bool {
+    TEST_MODE.load(std::sync::atomic::Ordering::Relaxed) & way != 0
+}
 
 /// Test builds only.
 #[unsafe(no_mangle)]
-pub extern "C" fn ladybird_test_set_mode(applies_writes_here: bool, on_render_thread: unsafe extern "C" fn(bool)) {
-    APPLIES_WRITES_HERE.store(applies_writes_here, std::sync::atomic::Ordering::Relaxed);
-    crate::stage_thread::render_thread().run(|| unsafe { on_render_thread(false) });
+pub extern "C" fn ladybird_test_set_mode(mode: i32) {
+    TEST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Waits until the Render thread has run the jobs handed to it before. A thread that holds the render owner's slot
