@@ -1923,29 +1923,6 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn hundreds_of_elements_beside_each_other_do_not_count_as_as_many_levels() {
-        use crate::css::style::input_types::TreeRelations;
-        use crate::css::style::tree::TreeScopeID;
-
-        let host = DocumentHost::for_test();
-        let nodes: [StyleNodeID; 301] = style_nodes(&host);
-        host.engine_memo().projection.borrow_mut().writes().mint(nodes);
-        for (index, &node) in nodes.iter().enumerate() {
-            let relations = TreeRelations {
-                parent: (index > 0).then_some(nodes[0]),
-                previous_element_sibling: (index > 1).then(|| nodes[index - 1]),
-                ..TreeRelations::detached(TreeScopeID::DOCUMENT)
-            };
-            let mut projection = host.engine_memo().projection.borrow_mut();
-            projection.writes().record_tree_delta(node, None, Some(relations));
-        }
-        // A job that takes no style transaction leaves the links to settle for the next one.
-        host.ask(ScriptForcedRead::for_test(), |_| ());
-        assert_eq!(host.shared.levels_added.load(Ordering::Relaxed), 2);
-        assert!(host.tree_depth_bound(&[]) < 10);
-    }
-
     fn begin_drain(host: &DocumentHost) {
         *host.flown_style.borrow_mut() = Some(FlownStyle::Draining);
         host.changes.stop_holding_style();

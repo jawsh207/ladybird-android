@@ -3117,7 +3117,12 @@ mod tests {
                 .writes()
                 .record_tree_delta(element(row * 2 + 3), None, relations(Some(row * 2 + 2), None));
         }
-        assert_eq!(writer.publish().levels_added(), 3);
+        let publication = writer.publish();
+        assert_eq!(publication.levels_added(), 3);
+        // The levels stay added until a transaction that settles the links is released.
+        let mut projection = Projection::default();
+        projection.adopt(publication);
+        assert_eq!(projection.levels_added.load(Ordering::Relaxed), 3);
 
         // As many elements each below the one before, which are as many levels.
         writer.writes().mint((602..=701).map(element));
@@ -3126,11 +3131,10 @@ mod tests {
                 .writes()
                 .record_tree_delta(element(node), None, relations(Some(node - 1), None));
         }
-        let mut projection = Projection::default();
         let publication = writer.publish();
         assert_eq!(publication.levels_added(), 101);
         projection.adopt(publication);
-        assert_eq!(projection.levels_added.load(Ordering::Relaxed), 101);
+        assert_eq!(projection.levels_added.load(Ordering::Relaxed), 104);
         projection.release();
         assert_eq!(projection.levels_added.load(Ordering::Relaxed), 0);
     }
