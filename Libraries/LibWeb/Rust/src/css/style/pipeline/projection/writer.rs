@@ -193,15 +193,56 @@ pub(in crate::css::style) struct ProjectionPublication {
     pub(super) written: Vec<StyleNodeID>,
     pub(super) links_written: Vec<StyleNodeID>,
     pub(super) relations_written: Vec<StyleNodeID>,
+    /// How many levels deeper the tree may be once it settles the links written.
+    levels_added: usize,
     /// What the writes counted.
     pub(in crate::css::style) counts: SmallVec<[(Counter, u64); 4]>,
 }
 
+/// How many levels deeper a tree of `rows` and `shadows` may be than it was before the links of `links_written` were:
+/// as many as the deepest of these elements stands at, a shadow tree counting below its host, but never more than there
+/// are of them.
+fn levels_added_by(
+    links_written: &[StyleNodeID],
+    rows: &ColumnSnapshot<Row, ROWS_PER_CHUNK>,
+    shadows: &ShadowSnapshot,
+) -> usize {
+    /// So few levels fit any stack, and need no closer look.
+    const FEW_LEVELS: usize = 64;
+    /// Trees deeper than this need more stack than a main thread has, so nothing is gained from telling how deep they
+    /// are, and following each element's ancestors to the top would take long.
+    const MANY_LEVELS: usize = 512;
+    if links_written.len() <= FEW_LEVELS {
+        return links_written.len();
+    }
+    let above = |node: StyleNodeID| {
+        let slot = node.element_slot();
+        let parent = rows.get(slot).and_then(|row| row.links.parent);
+        parent.or_else(|| shadows.get(slot)?.as_deref()?.host)
+    };
+    let mut deepest = 0;
+    for &node in links_written {
+        let mut levels = 1;
+        let mut ancestor = above(node);
+        while let Some(node) = ancestor {
+            levels += 1;
+            if levels > MANY_LEVELS {
+                return links_written.len();
+            }
+            ancestor = above(node);
+        }
+        deepest = deepest.max(levels);
+    }
+    deepest.min(links_written.len())
+}
+
 impl ProjectionPublication {
-    /// How many elements' links the publication wrote, each of which may deepen the tree by a level.
+    /// How many levels deeper the tree may be once it settles the publication. An element whose links the publication
+    /// did not write is at most as much deeper than one whose links it wrote as the tree was deep before, so the tree
+    /// deepens by no more than the levels the deepest of the latter stands at.
     #[must_use]
-    pub(in crate::css::style) fn link_rows_written(&self) -> usize {
-        self.links_written.len()
+    pub(in crate::css::style) fn levels_added(&self) -> usize {
+        self.levels_added
     }
 
     /// Whether the publication moves elements in the tree, or their shadow relations.
@@ -330,16 +371,19 @@ impl ProjectionWriter {
             })
             .collect();
         self.written.clear_bits();
+        let shadows = self.shadows.publish();
+        let links_written = std::mem::take(&mut self.written.links);
         let publication = ProjectionPublication {
+            levels_added: levels_added_by(&links_written, &rows, &shadows),
             rows: rows.clone(),
-            shadows: self.shadows.publish(),
+            shadows,
             inline_declarations: self.inline_declarations.publish(),
             slot_count: self.slot_count,
             catalogs: self.catalogs.clone(),
             host_fact_sets: Arc::clone(&self.host_fact_sets),
             text_assigned_slots: self.text_assigned_slots.clone(),
             written: std::mem::take(&mut self.written.nodes),
-            links_written: std::mem::take(&mut self.written.links),
+            links_written,
             relations_written: std::mem::take(&mut self.written.relations),
             counts,
         };

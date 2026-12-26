@@ -1345,14 +1345,14 @@ impl DocumentHost {
     }
 
     /// How deep the document's style tree may be once a job applies `changes`: as deep as its deepest element ever was,
-    /// and a level deeper for each element whose links the engine wrote since it last released a transaction, and for
-    /// each tree delta of `changes`.
+    /// and deeper by the levels that the links the engine wrote since it last released a transaction may add, and those
+    /// of `changes`.
     pub(super) fn tree_depth_bound(&self, changes: &[ArenaChange]) -> u32 {
-        let queued_tree_deltas = changes
+        let queued_levels = changes
             .iter()
             .map(|change| match change {
                 ArenaChange::Engine(crate::css::style::engine_calls::EngineWrite::Publish(publication)) => {
-                    publication.link_rows_written()
+                    publication.levels_added()
                 }
                 _ => 0,
             })
@@ -1360,8 +1360,8 @@ impl DocumentHost {
         self.shared
             .deepest_element
             .load(Ordering::Relaxed)
-            .saturating_add(self.shared.link_rows_written.load(Ordering::Relaxed))
-            .saturating_add(u32::try_from(queued_tree_deltas).unwrap_or(u32::MAX))
+            .saturating_add(self.shared.levels_added.load(Ordering::Relaxed))
+            .saturating_add(u32::try_from(queued_levels).unwrap_or(u32::MAX))
     }
 
     /// Answers `read` of the document's render state, spending `wait`, as of every write the host queued. A read leaves
@@ -1917,6 +1917,29 @@ mod tests {
             reaction: STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED,
             inherited_style_groups: INHERITED_STYLE_GROUPS,
         }));
+    }
+
+    #[test]
+    fn hundreds_of_elements_beside_each_other_do_not_count_as_as_many_levels() {
+        use crate::css::style::input_types::TreeRelations;
+        use crate::css::style::tree::TreeScopeID;
+
+        let host = DocumentHost::for_test();
+        let nodes: [StyleNodeID; 301] = style_nodes(&host);
+        host.engine_memo().projection.borrow_mut().writes().mint(nodes);
+        for (index, &node) in nodes.iter().enumerate() {
+            let relations = TreeRelations {
+                parent: (index > 0).then_some(nodes[0]),
+                previous_element_sibling: (index > 1).then(|| nodes[index - 1]),
+                ..TreeRelations::detached(TreeScopeID::DOCUMENT)
+            };
+            let mut projection = host.engine_memo().projection.borrow_mut();
+            projection.writes().record_tree_delta(node, None, Some(relations));
+        }
+        // A job that takes no style transaction leaves the links to settle for the next one.
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        assert_eq!(host.shared.levels_added.load(Ordering::Relaxed), 2);
+        assert!(host.tree_depth_bound(&[]) < 10);
     }
 
     fn begin_drain(host: &DocumentHost) {

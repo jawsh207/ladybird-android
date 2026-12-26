@@ -74,7 +74,7 @@ impl RenderState {
         engine.share_element_random_base_values_exist(shared.element_random_base_values_exist);
         engine.share_declaration_block_versions(shared.declaration_block_versions);
         engine.share_container_effects_held(shared.container_effects_held);
-        engine.share_tree_depth(shared.deepest_element, shared.link_rows_written);
+        engine.share_tree_depth(shared.deepest_element, shared.levels_added);
         let engine = StyleEngineHandle::create(engine);
         arena
             .arena_mut()
