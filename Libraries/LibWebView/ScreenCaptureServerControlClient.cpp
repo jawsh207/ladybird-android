@@ -17,7 +17,7 @@ ScreenCaptureServerControlClient::ScreenCaptureServerControlClient(NonnullOwnPtr
 
 ScreenCaptureServerControlClient::~ScreenCaptureServerControlClient() = default;
 
-ErrorOr<IPC::TransportHandle> ScreenCaptureServerControlClient::connect_renderer()
+ErrorOr<void> ScreenCaptureServerControlClient::connect_renderer(IPC::ChannelEnd<ScreenCaptureServerEndpoint> client)
 {
     if (m_has_connected_renderer)
         return Error::from_string_literal("The ScreenCaptureServer connected its renderer already");
@@ -25,10 +25,8 @@ ErrorOr<IPC::TransportHandle> ScreenCaptureServerControlClient::connect_renderer
         return Error::from_string_literal("The ScreenCaptureServer is gone");
 
     m_has_connected_renderer = true;
-    auto response = send_sync_to_helper<Messages::ScreenCaptureServerControl::ConnectNewClient>(*this);
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("Failed to connect to the ScreenCaptureServer");
-    return response->take_handle().release_value();
+    async_connect_new_client(client, expect_helper_to_reply(*this));
+    return {};
 }
 
 void ScreenCaptureServerControlClient::die()
@@ -38,18 +36,6 @@ void ScreenCaptureServerControlClient::die()
 }
 
 // What a server says after its connection closed comes from one that is gone, which its holder has forgotten.
-
-void ScreenCaptureServerControlClient::source_selected(u64 session_id, ScreenCapture::SourceDescription source)
-{
-    if (is_open() && on_source_selected)
-        on_source_selected(session_id, source);
-}
-
-void ScreenCaptureServerControlClient::selection_failed(u64 session_id, ScreenCapture::SelectionFailure failure)
-{
-    if (is_open() && on_selection_failed)
-        on_selection_failed(session_id, failure);
-}
 
 void ScreenCaptureServerControlClient::session_ended(u64 session_id, ScreenCapture::SessionEndReason reason)
 {

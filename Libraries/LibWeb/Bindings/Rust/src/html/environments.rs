@@ -32,6 +32,7 @@ use crate::bindings::intrinsics::css_style_sheet_is_exposed;
 use crate::bindings::realm_data::realm_data;
 use crate::bindings::world_realms::register_realm_of_world;
 use crate::bindings::wrapper::{create_wrapper, remember_global_object_wrapper};
+use crate::dom::mutation_observer::MutationObserversOfAgent;
 use crate::html::microtask_queue::{EventLoopOfAgent, Microtask, perform_a_microtask_checkpoint};
 use crate::html::window_proxy::ensure_window_proxy_object;
 
@@ -103,6 +104,8 @@ pub(crate) struct AgentData {
     /// https://html.spec.whatwg.org/multipage/webappapis.html#backup-incumbent-settings-object-stack
     // NB: The spec gives every event loop one. An agent has one event loop, so its stack is kept here.
     backup_incumbent_settings_object_stack: GcRefCell<Vec<BackupIncumbent>>,
+    /// What the agent keeps for the mutation observers and the slots of its nodes, see mutation_observer.rs.
+    pub(crate) mutation_observers: MutationObserversOfAgent,
     /// The global object wrappers of the realms being set up, which nothing else keeps alive until the bindings
     /// remember them for their realm, see wrapper.rs. The agent keeps them, so that a realm whose set up never
     /// finishes leaves nothing behind that outlives the heap of its VM.
@@ -605,17 +608,16 @@ pub unsafe extern "C" fn web_html_global_of_realm_execution_context(
 
 /// Sets up the web interfaces of a window in the realm of the realm execution context, a RealmExecutionContext cell
 /// from create_a_new_javascript_realm(), whose global object is a wrapper of the window, and gives the global object
-/// the internals property if C++ created an Internals object for the window, and the chrome property in the Chrome
+/// the internals property if the window exposes the Internals object, and the chrome property in the Chrome
 /// navigator compatibility mode, in the main world of a process that hosts no pages of an extension.
 ///
 /// # Safety
 ///
-/// `realm_execution_context` must be a live RealmExecutionContext cell whose realm has its host defined data, and
-/// `internals` null or the cell of a live Internals object.
+/// `realm_execution_context` must be a live RealmExecutionContext cell whose realm has its host defined data.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
     realm_execution_context: NonNull<c_void>,
-    internals: Option<NonNull<c_void>>,
+    is_internals_object_exposed: bool,
     process_hosts_extension_pages: bool,
 ) {
     // SAFETY: Guaranteed by the caller.
@@ -628,11 +630,12 @@ pub unsafe extern "C" fn web_html_initialize_window_web_interfaces(
             crate::bindings::interface::NavigatorCompatibilityMode::Chrome,
         )
     {
+        // Pages can see the order, and can take a chrome property at the end as a sign of a spoofed browser.
         crate::html::chrome_object::define_chrome_property(realm);
     }
-    if let Some(internals) = internals {
-        // SAFETY: Guaranteed by the caller.
-        unsafe { crate::internals::internals::define_internals_property(realm, internals) };
+    crate::bindings::intrinsics::define_interfaces_exposed_on_window(Vm::of_this_thread(), realm);
+    if is_internals_object_exposed {
+        crate::internals::internals::define_internals_property(realm);
     }
 }
 

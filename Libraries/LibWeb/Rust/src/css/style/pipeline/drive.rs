@@ -271,6 +271,7 @@ impl RetainedState {
                             cap_height: root.cap_height * root_zoom,
                             zero_advance: root.zero_advance * root_zoom,
                             line_height: root.line_height * root_zoom,
+                            ideographic_advance: root.ideographic_advance * root_zoom,
                         },
                         root_font_metrics_depend_on_viewport_metrics,
                     ),
@@ -427,7 +428,7 @@ impl RetainedState {
         use crate::css::css_pixels::CssPixels;
         use crate::css::property_metadata::property_id as prop;
         use crate::css::style_compute::{
-            FfiEffectiveColorSchemeInput, FfiFontMetrics, FfiInputLineHeightMetrics, FfiLengthResolutionContext,
+            FfiEffectiveColorSchemeInput, FfiInputLineHeightMetrics, FfiLengthResolutionContext,
             FfiStyleComputationEnvironment, LONGHAND_DRIVE_PHASE_COLOR_SCHEME, LONGHAND_DRIVE_PHASE_FONT,
             LONGHAND_DRIVE_PHASE_LINE_HEIGHT, LONGHAND_DRIVE_PHASE_REMAINING, drive_property_computation,
             empty_longhand_driver_results, font_family_is_monospace, writing_mode_from_specified_keyword,
@@ -512,7 +513,7 @@ impl RetainedState {
                             .deref()
                     };
                     (
-                        FfiFontMetrics::of(parent_font),
+                        crate::css::style_compute::font_metrics_of(parent_font),
                         parent_view.dependency_flags & FONT_METRICS_DEPEND_ON_VIEWPORT_METRICS != 0,
                         parent_font.line_height_used().to_double(),
                     )

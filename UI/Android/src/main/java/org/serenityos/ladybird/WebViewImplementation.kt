@@ -309,8 +309,12 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onRequestPermission(answerId, permission, origin, systemDenied) ?: answerPermissionRequest(answerId, PROMPT_CANCELLED)
     }
 
-    fun onCancelPermissionPrompt() {
-        view.client?.onCancelPermissionPrompt()
+    fun onCancelPermissionPrompt(answerId: Long) {
+        view.client?.onCancelPermissionPrompt(answerId)
+    }
+
+    fun onWithdrawQuestion(question: Int) {
+        view.client?.onWithdrawQuestion(question)
     }
 
     fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) {
@@ -463,6 +467,12 @@ class WebViewImplementation(private val view: WebView) {
         const val PROMPT_BLOCK = 2
         const val PROMPT_DISMISSED = 3
         const val PROMPT_CANCELLED = 5
+
+        // What a page asks the user for, as RemoteViewAndroid::Question has it. The first is an alert, confirm or prompt.
+        const val QUESTION_DIALOG = 0
+        const val QUESTION_SELECT_DROPDOWN = 1
+        const val QUESTION_FILE_PICKER = 2
+        const val QUESTION_DATE_PICKER = 3
 
         const val COLOR_SCHEME_AUTO = 0
         const val COLOR_SCHEME_DARK = 1

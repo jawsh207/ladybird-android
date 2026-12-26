@@ -16,21 +16,29 @@ use libgc_api::Trace;
 use libgc_api::capi::GCHeap;
 use libgc_api::member::store_member;
 
+use super::anchor_name_map::AnchorNameMapField;
 use super::direct_getters::Field;
+use super::document_highlights::DocumentHighlightsField;
+use super::document_shadow_roots::ShadowRootLists;
 use super::element_tree_positions::ElementTreePositionsField;
 use super::event_target::EventTargetMember;
 use super::id_map::IdMapField;
 use super::node_ref::NodeRef;
+use super::selector_query::SelectorQueryCacheField;
 use super::slots::NodeListField;
 use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
+use super::subtree_insertion_scope::SubtreeInsertionScopeField;
 use super::trace::WrappableMember;
+use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
 use crate::editing::document_editing::DocumentEditingField;
 use crate::html::custom_element_registry::CustomElementRegistryMember;
+use crate::html::document_accessibility::DocumentAccessibilityField;
+use crate::html::hover_link::HoverLinksField;
 use crate::html::parser::HtmlParser;
 use crate::html::parser::HtmlParserMember;
 use crate::html::the_end::EndStateField;
@@ -94,6 +102,12 @@ impl NodeMember {
     }
 }
 
+impl Default for NodeMember {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
 /// A field that holds a document, laid out as C++'s GC::Member<DOM::Document>, which is what C++ sees it as. A document is
 /// a node, whose compressed pointer is the document's, so it reads as a node.
 #[repr(transparent)]
@@ -113,8 +127,7 @@ impl DocumentMember {
     }
 }
 
-/// The state of a CharacterData node beyond that of every node, which C++ embeds in DOM::CharacterData as its only
-/// storage of it.
+/// The state of a CharacterData node beyond that of every node.
 /// https://dom.spec.whatwg.org/#characterdata
 #[derive(Trace)]
 #[repr(C)]
@@ -266,6 +279,12 @@ impl ElementMember {
     }
 }
 
+impl Default for ElementMember {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
 /// A field that holds a Window or null, laid out as C++'s GC::Member<HTML::Window>, which is what C++ sees it as. A
 /// Window starts with its event target, so it reads as one.
 #[derive(Trace)]
@@ -297,16 +316,14 @@ impl StyleEngineHostField {
     }
 }
 
-/// The state of a Text node beyond that of every CharacterData node, which C++ embeds in DOM::Text::RareData as its only
-/// storage of it, at TEXT_RARE_DATA_CORE_OFFSET. A Text node without rare data has no assigned slot and no maximum
-/// length.
+/// The state of a Text node beyond that of every CharacterData node. A Text node without extras has no assigned slot and
+/// no maximum length.
 /// https://dom.spec.whatwg.org/#text
 ///
 /// OPTIMIZATION: Only a Text node assigned to a slot, or the text node of a text control, has any of this state, so it
-///               lives in the rare data, and every Text node is a smaller cell.
+///               lives in the extras of the node, see rare_extras.rs, and every Text node is a smaller cell.
 #[derive(Trace)]
-#[repr(C)]
-pub struct TextCore {
+pub(super) struct TextCore {
     assigned_slot: ElementMember,
     /// The maximum length of the text of the form control whose value the node holds, or TEXT_NO_MAX_LENGTH for none.
     max_length: Cell<u32>,
@@ -314,16 +331,26 @@ pub struct TextCore {
 }
 
 /// What a Text node's max_length holds where it has no maximum length.
-pub const TEXT_NO_MAX_LENGTH: u32 = u32::MAX;
+const TEXT_NO_MAX_LENGTH: u32 = u32::MAX;
 
-/// Where DOM::Text::RareData keeps its TextCore, in bytes from its start, which Text.cpp asserts.
-pub const TEXT_RARE_DATA_CORE_OFFSET: usize = 80;
+impl Default for TextCore {
+    fn default() -> Self {
+        Self {
+            assigned_slot: ElementMember::new(None),
+            max_length: Cell::new(TEXT_NO_MAX_LENGTH),
+        }
+    }
+}
 
 impl TextCore {
     /// https://dom.spec.whatwg.org/#slotable-assigned-slot
     #[inline(always)]
-    pub fn assigned_slot(&self) -> Option<NodePointer> {
+    pub(super) fn assigned_slot(&self) -> Option<NodePointer> {
         self.assigned_slot.get()
+    }
+
+    pub(super) fn set_assigned_slot(&self, slot: Option<NodePointer>) {
+        self.assigned_slot.set(slot);
     }
 
     /// The maximum length of the text of the form control whose value the node holds, if it has one.
@@ -550,8 +577,8 @@ pub const DOCUMENT_STYLE_HAS_ELEMENT_WITH_AUTO_DIRECTIONALITY: u8 = 1 << 3;
 /// display:none subtree, which C++ keeps as the style engine's state of either changes. Under it, a node that waits to
 /// arrive with its parent element needs no arrival of its own recorded.
 pub const DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN: u8 = 1 << 4;
-/// Whether the boundary events of a pointer have targeted a node of the document, which C++ sets. The removal of a node
-/// of the document then runs the C++ steps that move such a target to its nearest connected ancestor.
+/// Whether the boundary events of a pointer have targeted a node of the document. It is never cleared. The removal of a
+/// node of the document then runs the C++ steps that move such a target to its nearest connected ancestor.
 pub const DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET: u8 = 1 << 5;
 /// Whether a text node of the document holds spelling markers, whose ::spelling-error highlights its style then
 /// computes, which Rust keeps, see editing/spelling.rs.
@@ -559,6 +586,44 @@ pub const DOCUMENT_STYLE_HAS_SPELLING_MARKERS: u8 = 1 << 6;
 /// Whether the spellchecker or the writing suggestions of the document follow the caret, so that C++ tells them of a
 /// selection change, which Rust keeps, see editing/document_editing.rs.
 pub const DOCUMENT_STYLE_EDITING_FOLLOWS_CARET: u8 = 1 << 7;
+
+// The flags of a document's core that say what of its highlights is stale, a bit each, see document_highlights.rs.
+
+/// The elements whose ::selection style the selection affects are to be found again, which C++ sets as well.
+pub const DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE: u16 = 1 << 0;
+/// The elements whose ::search-text style the find-in-page matches affect are to be found again.
+pub const DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE: u16 = 1 << 1;
+/// The elements whose ::spelling-error style the spelling markers affect are to be found again.
+pub const DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE: u16 = 1 << 2;
+/// The elements whose ::highlight() style the custom highlights affect are to be found again, which C++ sets as well.
+pub const DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE: u16 = 1 << 3;
+pub(super) const DOCUMENT_HIGHLIGHT_ALL_STYLES_NEED_UPDATE: u16 = DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE
+    | DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE
+    | DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE
+    | DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE;
+/// The style engine keeps the ::selection styles of some elements.
+pub(super) const DOCUMENT_HIGHLIGHT_SELECTION_STYLE_IS_OBSERVED: u16 = 1 << 4;
+/// The style engine keeps the ::search-text styles of some elements.
+pub(super) const DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_IS_OBSERVED: u16 = 1 << 5;
+/// The style engine keeps the ::spelling-error styles of some elements.
+pub(super) const DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_IS_OBSERVED: u16 = 1 << 6;
+/// The style engine keeps the ::highlight() styles of some elements.
+pub(super) const DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_IS_OBSERVED: u16 = 1 << 7;
+/// The elements whose ::highlight() style the custom highlights affect were found from a StaticRange, which a change to
+/// the character data of the document can make valid or invalid.
+pub const DOCUMENT_HIGHLIGHT_CUSTOM_OBSERVERS_READ_STATIC_RANGES: u16 = 1 << 8;
+/// The boxes that the selection paints through are to be found again, which C++ sets.
+pub const DOCUMENT_HIGHLIGHT_SELECTION_STATES_ARE_STALE: u16 = 1 << 9;
+/// The boxes that the find-in-page matches paint through are to be found again.
+pub(super) const DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STATES_ARE_STALE: u16 = 1 << 10;
+/// The boxes that the spelling errors paint through are to be found again.
+pub(super) const DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STATES_ARE_STALE: u16 = 1 << 11;
+/// The boxes that the custom highlights paint through are to be found again.
+pub(super) const DOCUMENT_HIGHLIGHT_CUSTOM_STATES_ARE_STALE: u16 = 1 << 12;
+/// The highlight registry of the document has a custom highlight.
+pub const DOCUMENT_HIGHLIGHT_HAS_CUSTOM_HIGHLIGHTS: u16 = 1 << 13;
+/// The highlight registry of the document has a custom highlight with a range.
+pub(super) const DOCUMENT_HIGHLIGHT_HAS_CUSTOM_RANGES: u16 = 1 << 14;
 
 /// The flags of a document's core that concern its loading, a bit each in its loading flags byte.
 #[repr(u8)]
@@ -588,6 +653,9 @@ pub enum DocumentLifecycleFlag {
     IsCompletelyLoaded = 1 << 0,
     /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
     HasBeenDestroyed = 1 << 1,
+    /// Whether the salvageable state of the document is false.
+    /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-salvageable
+    IsUnsalvageable = 1 << 2,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
@@ -698,6 +766,10 @@ pub struct DocumentCore {
     visibility_state: Cell<u8>,
     /// The DocumentLifecycleFlag bits.
     lifecycle_flags: Cell<u8>,
+    /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
+    pub(super) has_scheduled_selectionchange_event: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
+    target_element: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
     pragma_set_default_language: OptionalStringField,
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
@@ -716,6 +788,44 @@ pub struct DocumentCore {
     number_of_things_delaying_the_load_event: Cell<u32>,
     /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
     potentially_named_elements: NodeListField,
+    /// The selector queries made of the document, and their results, see selector_query.rs.
+    #[gc(untraced = "the cached results hold their nodes weakly")]
+    selector_queries: SelectorQueryCacheField,
+    /// The find-in-page matches and the custom highlights of the document, see document_highlights.rs.
+    highlights: DocumentHighlightsField,
+    /// What the document remembers for its accessibility tree, see html/document_accessibility.rs.
+    #[gc(untraced = "it holds no cells")]
+    accessibility: DocumentAccessibilityField,
+    /// The links of the document that a hover of the render clock reports, see html/hover_link.rs.
+    #[gc(untraced = "it holds no cells")]
+    hover_links: HoverLinksField,
+    /// The DOM tree version of the document when the DOCUMENT_HIGHLIGHT_*_STYLE_NEEDS_UPDATE flags last took a change to
+    /// the tree into account.
+    highlight_styles_dom_tree_version: Cell<u64>,
+    /// The DOCUMENT_HIGHLIGHT_* flags.
+    highlight_flags: Cell<u16>,
+    /// Whether the next rendering update is to evaluate the media query lists of the document, which C++ sets and clears
+    /// as well.
+    needs_media_query_list_evaluation: Cell<bool>,
+    /// Whether an assistive technology consumes the accessibility tree of the document's page, which C++ keeps, in what
+    /// was padding.
+    accessibility_interested: Cell<bool>,
+    /// The cell of the MediaQueryLists of the document, or none where script made none, see
+    /// Bindings/Rust/src/css/document_media_query_lists.rs.
+    media_query_lists: WrappableMember,
+    /// The observable array of the adopted style sheets of the document, or none where script did not ask for it, see
+    /// Bindings/Rust/src/dom/adopted_style_sheets.rs.
+    adopted_style_sheets: WrappableMember,
+    /// The shadow roots of the document, see document_shadow_roots.rs.
+    #[gc(untraced = "the document holds its shadow roots weakly")]
+    shadow_roots: ShadowRootLists,
+    /// The anchor names of the document tree, see anchor_name_map.rs.
+    anchor_names: AnchorNameMapField,
+    /// The scope that serves the insertion steps running in the document, see subtree_insertion_scope.rs.
+    #[gc(untraced = "the scope lives on the stack")]
+    subtree_insertion_scope: SubtreeInsertionScopeField,
+    /// The visual viewport of the document, see visual_viewport.rs.
+    visual_viewport: VisualViewportState,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -729,7 +839,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 280);
+const _: () = assert!(size_of::<DocumentCore>() == 448);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -785,6 +895,8 @@ impl DocumentCore {
             open_flags: Cell::new(0),
             visibility_state: Cell::new(DOCUMENT_VISIBILITY_STATE_HIDDEN),
             lifecycle_flags: Cell::new(0),
+            has_scheduled_selectionchange_event: Cell::new(false),
+            target_element: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
             style_sheet_set_generation: Cell::new(0),
@@ -793,6 +905,20 @@ impl DocumentCore {
             picture_in_picture_element: ElementMember::new(None),
             number_of_things_delaying_the_load_event: Cell::new(0),
             potentially_named_elements: NodeListField::new(),
+            selector_queries: SelectorQueryCacheField::empty(),
+            highlights: DocumentHighlightsField::null(),
+            accessibility: DocumentAccessibilityField::null(),
+            hover_links: HoverLinksField::null(),
+            highlight_styles_dom_tree_version: Cell::new(0),
+            highlight_flags: Cell::new(DOCUMENT_HIGHLIGHT_ALL_STYLES_NEED_UPDATE),
+            needs_media_query_list_evaluation: Cell::new(false),
+            accessibility_interested: Cell::new(false),
+            media_query_lists: WrappableMember::null(),
+            adopted_style_sheets: WrappableMember::null(),
+            shadow_roots: ShadowRootLists::default(),
+            anchor_names: AnchorNameMapField::empty(),
+            subtree_insertion_scope: SubtreeInsertionScopeField::null(),
+            visual_viewport: VisualViewportState::new(),
         }
     }
 
@@ -832,6 +958,74 @@ impl DocumentCore {
         unsafe { self.editing.release() };
         self.parser_end_state.set(None);
         self.potentially_named_elements.free();
+        self.selector_queries.release();
+        // SAFETY: Nothing reads the highlights of a document that is being destroyed.
+        unsafe { self.highlights.release() };
+        // SAFETY: As above.
+        unsafe { self.accessibility.release() };
+        // SAFETY: As above.
+        unsafe { self.hover_links.release() };
+    }
+
+    #[inline(always)]
+    pub(crate) fn accessibility_interested(&self) -> bool {
+        self.accessibility_interested.get()
+    }
+
+    pub(crate) fn accessibility(&self) -> &DocumentAccessibilityField {
+        &self.accessibility
+    }
+
+    /// The field that owns the document's find-in-page matches and custom highlights.
+    #[inline(always)]
+    pub(super) fn highlights(&self) -> &DocumentHighlightsField {
+        &self.highlights
+    }
+
+    pub(crate) fn adopted_style_sheets(&self) -> &WrappableMember {
+        &self.adopted_style_sheets
+    }
+
+    /// The field of the cell of the document's MediaQueryLists.
+    #[inline(always)]
+    pub(super) fn media_query_lists(&self) -> &WrappableMember {
+        &self.media_query_lists
+    }
+
+    /// Has the next rendering update evaluate the media query lists of the document.
+    #[inline(always)]
+    pub(super) fn set_needs_media_query_list_evaluation(&self) {
+        self.needs_media_query_list_evaluation.set(true);
+    }
+
+    /// The visual viewport of the document.
+    #[inline(always)]
+    pub(super) fn visual_viewport(&self) -> &VisualViewportState {
+        &self.visual_viewport
+    }
+
+    /// The DOM tree version of the document when the highlight styles last took a change to the tree into account.
+    #[inline(always)]
+    pub(super) fn highlight_styles_dom_tree_version(&self) -> &Cell<u64> {
+        &self.highlight_styles_dom_tree_version
+    }
+
+    /// The DOCUMENT_HIGHLIGHT_* flags.
+    #[inline(always)]
+    pub(crate) fn highlight_flags(&self) -> &Cell<u16> {
+        &self.highlight_flags
+    }
+
+    /// Sets the DOCUMENT_HIGHLIGHT_* flags `flags`.
+    #[inline(always)]
+    pub(crate) fn add_highlight_flags(&self, flags: u16) {
+        self.highlight_flags.set(self.highlight_flags.get() | flags);
+    }
+
+    /// The selector queries made of the document, see selector_query.rs.
+    #[inline(always)]
+    pub(super) fn selector_queries(&self) -> &SelectorQueryCacheField {
+        &self.selector_queries
     }
 
     /// The potentially named elements of the document, see html/named_properties.rs.
@@ -844,6 +1038,17 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn selection_cell(&self) -> Option<NonNull<core::ffi::c_void>> {
         self.selection.0.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn subtree_insertion_scope(&self) -> &SubtreeInsertionScopeField {
+        &self.subtree_insertion_scope
+    }
+
+    /// The links of the document that a hover of the render clock reports.
+    #[inline(always)]
+    pub(crate) fn hover_links(&self) -> &HoverLinksField {
+        &self.hover_links
     }
 
     /// The field that owns the document's editing history, spellchecker and writing suggestions.
@@ -981,10 +1186,28 @@ impl DocumentCore {
         self.unload_counter.get()
     }
 
+    pub(crate) fn increment_unload_counter(&self) {
+        self.unload_counter.set(self.unload_counter.get() + 1);
+    }
+
+    pub(crate) fn decrement_unload_counter(&self) {
+        self.unload_counter.set(self.unload_counter.get() - 1);
+    }
+
     /// How deeply calls of document.write() on the document nest.
     #[inline(always)]
     pub(crate) fn document_write_depth(&self) -> &Cell<u8> {
         &self.document_write_depth
+    }
+
+    /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
+    pub(crate) fn visibility_state(&self) -> u8 {
+        self.visibility_state.get()
+    }
+
+    /// Sets only the value, see update_the_visibility_state().
+    pub(crate) fn set_visibility_state(&self, visibility_state: u8) {
+        self.visibility_state.set(visibility_state);
     }
 
     /// https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -996,6 +1219,10 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn has_lifecycle_flag(&self, flag: DocumentLifecycleFlag) -> bool {
         self.lifecycle_flags.get() & flag as u8 != 0
+    }
+
+    pub(crate) fn set_lifecycle_flag(&self, flag: DocumentLifecycleFlag) {
+        self.lifecycle_flags.set(self.lifecycle_flags.get() | flag as u8);
     }
 
     #[inline(always)]
@@ -1037,6 +1264,10 @@ impl DocumentCore {
             .set(self.registered_observer_appends.get().wrapping_add(1));
     }
 
+    pub(crate) fn style_sheet_set_generation(&self) -> u64 {
+        self.style_sheet_set_generation.get()
+    }
+
     pub(crate) fn note_style_sheet_set_change(&self) {
         self.style_sheet_set_generation
             .set(self.style_sheet_set_generation.get() + 1);
@@ -1060,6 +1291,13 @@ impl DocumentCore {
     #[inline(always)]
     pub(super) fn has_had_pointer_boundary_target(&self) -> bool {
         self.style_flags.get() & DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET != 0
+    }
+
+    /// Notes that the boundary events of a pointer target a node of the document, see
+    /// DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET.
+    pub(crate) fn note_pointer_boundary_target(&self) {
+        self.style_flags
+            .set(self.style_flags.get() | DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET);
     }
 
     /// Whether the document's top layer contains an element.
@@ -1181,12 +1419,23 @@ impl DocumentCore {
         });
     }
 
-    pub(crate) fn set_counter_style_scopes_need_update(&self) {
-        self.extra_flags
-            .set(self.extra_flags.get() | DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE);
+    pub(crate) fn set_counter_style_scopes_need_update(&self, value: bool) {
+        let flags = self.extra_flags.get() & !DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE;
+        self.extra_flags.set(match value {
+            true => flags | DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE,
+            false => flags,
+        });
     }
 
-    pub(super) fn has_form_or_fieldset_element(&self) -> bool {
+    pub(super) fn anchor_names(&self) -> &AnchorNameMapField {
+        &self.anchor_names
+    }
+
+    pub(super) fn shadow_roots(&self) -> &ShadowRootLists {
+        &self.shadow_roots
+    }
+
+    pub(crate) fn has_form_or_fieldset_element(&self) -> bool {
         self.extra_flags.get() & DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT != 0
     }
 
@@ -1262,6 +1511,19 @@ impl DocumentCore {
 
     pub(crate) fn set_active_editing_host(&self, host: Option<NodeRef>) {
         self.active_editing_host.set(host.map(NodeRef::pointer));
+    }
+
+    /// The target element of the document, if it has one.
+    #[inline(always)]
+    pub(crate) fn target_element(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its target element alive.
+        unsafe { NodeRef::from_member(&self.target_element) }
+    }
+
+    /// Sets the target element of the document, without the steps of html::fragment_scrolling::set_target_element().
+    #[inline(always)]
+    pub(crate) fn set_target_element(&self, element: Option<NodeRef>) {
+        self.target_element.set(element.map(NodeRef::pointer));
     }
 
     pub(crate) fn reset_cursor_blink_cycle(&self) {
@@ -1400,7 +1662,7 @@ impl CppNodeFlags {
 
     /// Whether the node is rendered, as DOM::Node::is_rendered() reads it: the second bit of the flags.
     #[inline(always)]
-    fn is_rendered(&self) -> bool {
+    pub(crate) fn is_rendered(&self) -> bool {
         self.0.get() & (1 << 1) != 0
     }
 
@@ -1418,8 +1680,10 @@ impl CppNodeFlags {
     }
 }
 
-/// Whether an element or Text node holds an assigned slot, see DOM::SlottableMixin::set_assigned_slot().
+/// Whether an element or Text node holds an assigned slot, see NodeRef::set_assigned_slot().
 pub(crate) const CPP_NODE_HAS_ASSIGNED_SLOT: u8 = 1 << 2;
+/// Whether the node is inside a blocking wheel event handler, see blocking_wheel_handlers.rs.
+pub(crate) const CPP_NODE_INSIDE_BLOCKING_WHEEL_EVENT_HANDLER: u8 = 1 << 3;
 /// Whether the node and its subtree wait to arrive in the style engine, see DOM::Node::style_arrival_pending().
 pub(crate) const CPP_NODE_STYLE_ARRIVAL_PENDING: u8 = 1 << 4;
 /// Whether a shadow-including descendant waits to arrive, see DOM::Node::descendant_style_arrival_pending().
@@ -1433,7 +1697,7 @@ pub(crate) const CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT: u8 = 1 << 6;
 /// Whether the node is connected.
 /// https://dom.spec.whatwg.org/#connected
 pub const NODE_IS_CONNECTED: u8 = 1 << 0;
-/// Whether the node is in an editable subtree, as Node::recompute_editable_subtree_flag() works it out.
+/// Whether the node is in an editable subtree, see editability.rs.
 pub const NODE_IN_EDITABLE_SUBTREE: u8 = 1 << 1;
 /// Whether the node's registered observer list, see mutation_observers.rs, holds any registered observer,
 /// transient or not.
@@ -1446,7 +1710,7 @@ pub const NODE_IS_CLOSED_SHADOW_ROOT: u8 = 1 << 3;
 /// Whether the node has joined a connected tree in an insertion that has yet to run the insertion steps or the
 /// post-connection steps with it, see insert.rs. A node that leaves a connected tree loses the flag.
 pub const NODE_AWAITS_CONNECTION_STEPS: u8 = 1 << 4;
-/// Whether the node is a Text node that holds the value of a password input, which only C++ reads and writes.
+/// Whether the node is a Text node that holds the value of a password input.
 pub const NODE_IS_PASSWORD_INPUT_TEXT: u8 = 1 << 5;
 /// Whether the node is a source element that was inserted into its picture parent and hasn't been removed from it
 /// since, see source.rs.
@@ -1850,7 +2114,7 @@ impl NodeCore {
     /// Sets the node document of the node, an Attr node, for which that is all setting it does.
     #[inline(always)]
     pub(super) fn set_document_of_attr(&self, document: NodePointer) {
-        self.document.0.set(document.compressed());
+        self.document.set(document);
     }
 }
 
@@ -1901,6 +2165,17 @@ impl NodeCore {
         }
     }
 
+    /// Initialize the links of a node being constructed as the last child of `parent`.
+    #[inline(always)]
+    pub(super) fn initialize_as_last_child(&mut self, parent: NodeRef) {
+        self.parent = NodeMember::new(parent.pointer());
+        self.root = NodeMember::new(parent.core().root());
+        self.previous_sibling = parent
+            .core()
+            .last_child()
+            .map_or_else(NodeMember::null, NodeMember::new);
+    }
+
     /// Sets the NODE_* flags `flags` of a new node, as the constructors of the classes of nodes that start out with them
     /// set them: a closed shadow root says so, and a document is connected.
     #[inline(always)]
@@ -1922,19 +2197,10 @@ impl ElementMember {
 
 #[cfg(test)]
 impl TextCore {
-    pub(crate) fn null_for_test() -> Self {
-        Self {
-            assigned_slot: ElementMember::null_for_test(),
-            max_length: Cell::new(TEXT_NO_MAX_LENGTH),
-        }
-    }
-
     pub(crate) fn set_assigned_slot_for_test(&self, slot: Option<NodePointer>) {
         self.assigned_slot.set_for_test(slot);
     }
 }
-
-const _: () = assert!(size_of::<TextCore>() == 8 && align_of::<TextCore>() == 4);
 
 #[cfg(test)]
 impl TreeVersions {

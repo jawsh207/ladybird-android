@@ -23,14 +23,17 @@ mod owner;
 pub(crate) use owner::{process_style, release_unused_memory_of_style_layout_threads};
 mod wait;
 
-pub use clock::hover::FfiHoverPlanInputs;
-pub(crate) use clock::hover::{HoverPlan, StandardCursor, standard_cursor_for_css_cursor};
-pub(crate) use clock::hover::{inject_pointer_left_for_testing, inject_pointer_rest_for_testing};
+pub use clock::hover::{FfiHoverPlanInputs, FfiPageCursor, StandardCursor};
+pub(crate) use clock::hover::{HoverPlan, resolve_predefined_cursor, standard_cursor_for_css_cursor};
+pub(crate) use clock::hover::{
+    inject_pointer_for_testing, inject_pointer_left_for_testing, inject_pointer_rest_for_testing,
+    move_pointer_for_testing,
+};
 pub(crate) use clock::{ClockPlan, CommittedContent, CommittedFrame, LaneDelivery, SampledFrame};
 pub(crate) use clock::{
     FfiClockLaneState, FfiScrollOffset, clock_lane_is_coming_for_testing, clock_lane_state_for_testing,
-    inject_clock_tick_for_testing, presented_border_box_for_testing, presented_color_for_testing,
-    presented_compositor_animation_properties_for_testing, presented_opacity_for_testing,
+    inject_clock_tick_for_testing, mouse_event_is_outdated, presented_border_box_for_testing,
+    presented_color_for_testing, presented_compositor_animation_properties_for_testing, presented_opacity_for_testing,
     presented_scroll_offset_for_testing, selection_for_testing,
 };
 pub use document_host::DocumentHost;
@@ -190,6 +193,7 @@ impl RenderState {
                 has_size_containers_needing_evaluation_after_layout: engine
                     .has_size_containers_needing_evaluation_after_layout(),
                 may_have_styles_decided_by_size_containers: engine.may_have_styles_decided_by_size_containers(),
+                may_have_elements_remembering_size: engine.may_have_elements_remembering_size(),
             },
             arena: ArenaFacts {
                 layout_is_up_to_date_unless_built: arena.layout_is_up_to_date(false),
@@ -350,6 +354,7 @@ pub(crate) struct EngineFacts {
     pub(crate) has_deferred_element_style_inputs: bool,
     pub(crate) has_size_containers_needing_evaluation_after_layout: bool,
     pub(crate) may_have_styles_decided_by_size_containers: bool,
+    pub(crate) may_have_elements_remembering_size: bool,
 }
 
 /// What the arena answers of itself as a job or a frame leaves it, which a write to the engine or the arena may move (see
@@ -472,9 +477,10 @@ impl ArenaChange {
     }
 
     fn is_mint(&self) -> bool {
+        use crate::css::style::engine_calls::EngineWrite;
         matches!(
             self,
-            Self::Engine(crate::css::style::engine_calls::EngineWrite::MintStyleNodes(_))
+            Self::Engine(EngineWrite::MintStyleNodes(_) | EngineWrite::TextArrivals(_))
         )
     }
 
@@ -577,6 +583,9 @@ struct ChangeQueue {
     /// Whether a style write queued now is held: a style update flew, whose reactions the host has not begun to
     /// drain.
     holds_style: Cell<bool>,
+    /// Whether a publication queued now, and an engine write that goes with one, is held: the host published as it
+    /// drained the reactions of a style update, with a publication made beside the update still held.
+    holds_publications: Cell<bool>,
     /// The rows whose style record the writes queued set by name, where they write no other row's but anonymous rows'.
     styled_rows: RefCell<crate::css::style::fast_hash::FastSet<crate::layout::node_data::NodeSlotId>>,
     /// Whether the writes queued give anonymous rows their parent's style again.
@@ -624,6 +633,16 @@ impl ChangeQueue {
     /// Whether no write waits, queued or set aside, not counting the held style writes.
     fn is_empty(&self) -> bool {
         self.queued.borrow().is_empty() && self.set_aside.borrow().is_empty()
+    }
+
+    /// Whether a write that may move the facts of the engine waits, queued or held.
+    fn has_style_writes(&self) -> bool {
+        self.moves().engine_facts
+            || self
+                .held_style
+                .borrow()
+                .iter()
+                .any(|change| change.moves().engine_facts)
     }
 
     /// How many writes are queued, not counting those held or set aside.
@@ -676,22 +695,29 @@ impl ChangeQueue {
 
     /// Whether `change`, queued now, is held behind the drain of the reactions of the style update that flew.
     fn holds(&self, change: &ArenaChange) -> bool {
-        self.holds_style.get() && change.writes_style()
+        (self.holds_style.get() && change.writes_style())
+            || (self.holds_publications.get()
+                && matches!(change, ArenaChange::Engine(write) if write.goes_with_publications()))
     }
 
-    fn push(&self, change: ArenaChange, mut follow: impl FnMut(QueuedStyleChange<'_>)) {
+    /// Whether the host published as it drained the reactions of a style update, and the publication is held.
+    fn holds_publication_of_drain(&self) -> bool {
+        self.holds_publications.get()
+    }
+
+    fn push(&self, change: ArenaChange, follow: impl FnOnce(QueuedStyleChange<'_>)) {
         use crate::css::style::boundary::StyleChange;
         use crate::css::style::engine_calls::EngineWrite;
         use crate::layout::layout_changes::LayoutChange;
         use crate::painting::paint_changes::PaintChange;
-        let held = self.holds(&change);
+        let mut held = self.holds(&change);
         // NB: A publication holds the rows the host has written so far, and says which it wrote since the one before:
         //     the publications held or set aside before it, whose rows it holds, go ahead of it, with the style writes
-        //     they come with, or the engine reads their rows and hears of them only later.
+        //     they come with, or the engine reads their rows and hears of them only later. So one made while a style
+        //     update is drained waits behind those held beside the update, whose rows are the next update's input.
         if !held && change.is_publication() {
-            if self.held_style.borrow().iter().any(ArenaChange::is_publication) {
-                self.queue_held_style(&mut follow);
-            }
+            held = self.held_style.borrow().iter().any(ArenaChange::is_publication);
+            self.holds_publications.set(held);
             self.queue_style_set_aside_with_a_publication();
         }
         let mut queued = if held {
@@ -822,6 +848,7 @@ impl ChangeQueue {
 
     /// Queues the style writes held beside the transaction that flew behind the writes queued meanwhile.
     fn queue_held_style(&self, mut follow: impl FnMut(QueuedStyleChange<'_>)) {
+        self.holds_publications.set(false);
         let mut held = self.held_style.borrow_mut();
         held.iter().for_each(|change| self.enqueue(change, &mut follow));
         self.queued.borrow_mut().append(&mut held);

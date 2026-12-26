@@ -437,7 +437,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::LoadDateValue => plain,
         Op::TypedArrayDataAddress => LoweringInfo {
             reuses_first_input: true,
-            ..plain
+            ..plain.with_immediate(0)
         },
         Op::CheckTypedArrayStorage => plain,
         Op::CheckBounds => plain.with_immediate(0).with_immediate(1),
@@ -503,7 +503,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         // The object's property storage, then the accessor.
         Op::CheckAccessorFunction { .. } => plain.with_object_address(1).with_temps(1),
         Op::LoadDirectGetter { .. } => plain.with_temps(1),
-        Op::ProbeDirectIndexedGetter => plain.with_temps(2),
+        Op::ProbeDirectIndexedGetter { .. } => plain.with_temps(2),
         Op::LoadAccessorFunction { .. } | Op::LoadNamed { .. } => plain.with_object_address(1),
         // The object's property storage.
         Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_object_address(2).with_temps(1),
@@ -660,6 +660,9 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties => plain.with_temps(1),
         // The function object.
         BranchCondition::Builtin(_) => plain.with_temps(1),
+        BranchCondition::Accessor { getter: None } => plain,
+        // The accessor.
+        BranchCondition::Accessor { getter: Some(_) } => plain.with_temps(1),
         // The object, the property iterator cache, and a temp.
         BranchCondition::PropertyIteratorCacheValid => plain.with_temps(2),
     }

@@ -10,6 +10,7 @@
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
 #include <AK/BuiltinWrappers.h>
+#include <AK/ByteString.h>
 #include <AK/InsertionSort.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/ScopeGuard.h>
@@ -29,23 +30,18 @@
 #include <LibWeb/CSS/PropertyID.h>
 #include <LibWeb/CSS/PseudoElement.h>
 #include <LibWeb/CSS/SerializationMode.h>
-#include <LibWeb/CSS/VisualViewport.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
-#include <LibWeb/ContentSecurityPolicy/Violation.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ElementFactory.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/Position.h>
-#include <LibWeb/DOM/Range.h>
-#include <LibWeb/DOM/StaticRange.h>
+#include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/Editing/EditingHistory.h>
-#include <LibWeb/Editing/TextReplacement.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/Fetch/Infrastructure/FetchAlgorithms.h>
@@ -54,8 +50,8 @@
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
-#include <LibWeb/HTML/DragDataStore.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLHtmlElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -87,6 +83,7 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/EventHandler.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/PageState.h>
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -95,10 +92,7 @@
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/Selection/Selection.h>
-#include <LibWeb/UIEvents/CompositionEvent.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/InputEvent.h>
-#include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/WebDriver/BiDi/BiDi.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebIDL/CallbackType.h>
@@ -231,7 +225,7 @@ void LocalNavigable::set_has_been_destroyed()
     m_event_handler.stop_middle_button_scroll();
     if (m_scrolling)
         web_navigable_scrolling_tear_down(*m_scrolling, ScrollingTeardown::HoverUpdate);
-    m_event_handler.drop_drag_image({});
+    m_event_handler.release_mouse(MouseRelease::NavigableDestroyed);
     destroy_compositor_context();
     Base::set_has_been_destroyed();
     if (m_scrolling)
@@ -247,7 +241,7 @@ Vector<GC::Root<LocalNavigable>> LocalNavigable::hosted_inclusive_descendant_nav
         return navigables;
     document->for_each_shadow_including_descendant([&](DOM::Node& node) {
         if (auto* container = as_if<NavigableContainer>(node)) {
-            if (auto content_navigable = container->content_navigable()) {
+            if (auto content_navigable = HTML::content_navigable(*container)) {
                 // AD-HOC: If the descendant navigable doesn't have an active document, just skip over it.
                 if (auto* local_content_navigable = as_if<LocalNavigable>(*content_navigable); local_content_navigable && local_content_navigable->active_document())
                     navigables.extend(local_content_navigable->hosted_inclusive_descendant_navigables());
@@ -305,7 +299,6 @@ void LocalNavigable::visit_edges(Cell::Visitor& visitor)
     visitor.visit(m_active_document);
     visitor.visit(m_window_proxy_after_unload);
     visitor.visit(m_provisional_for);
-    visitor.visit(m_input_method_composition_node);
     m_event_handler.visit_edges(visitor);
 
     visitor.visit(m_scrolling);
@@ -578,7 +571,9 @@ void LocalNavigable::initialize_navigable(NonnullRefPtr<DocumentState> document_
     m_active_session_history_entry = entry;
     m_active_document = document;
     if (m_scrolling)
-        web_navigable_scrolling_set_active_document(*m_scrolling, document.ptr(), document->visual_viewport().ptr());
+        web_navigable_scrolling_set_active_document(*m_scrolling, document.ptr());
+    if (auto pointers = m_event_handler.pointers_if_created())
+        web_page_pointers_set_active_document(*pointers, document.ptr());
     DOM::Document::invalidate_full_activity();
     document->set_navigable(this);
 
@@ -873,7 +868,7 @@ bool LocalNavigable::store_scroll_offset(Web::AsyncScrollNodeStableID stable_nod
 GC::ForeignCell& LocalNavigable::scrolling()
 {
     if (!m_scrolling)
-        m_scrolling = web_navigable_scrolling_create(*this, m_active_document.ptr(), m_active_document ? m_active_document->visual_viewport().ptr() : nullptr, &m_scrolling_work);
+        m_scrolling = web_navigable_scrolling_create(*this, m_active_document.ptr(), &m_scrolling_work);
     return *m_scrolling;
 }
 
@@ -1001,7 +996,6 @@ ReplicatedNavigableState LocalNavigable::replicated_state() const
         .active_document_url = m_active_document->url(),
         .active_document_origin = m_active_document->origin(),
         .active_document_sandboxing_flag_set = m_active_document->active_sandboxing_flag_set(),
-        .active_document_iframe_referrer_policy = m_active_document->internal_ancestor_origin_objects_list_iframe_referrer_policy(),
         .active_document_is_fully_active = m_active_document->is_fully_active(),
         .active_window_has_sticky_activation = active_window_has_sticky_activation(),
         .top_level_creation_url = settings.top_level_creation_url.value(),
@@ -1046,13 +1040,13 @@ ReplicatedContainerState LocalNavigable::container_state() const
     auto container = this->container();
     if (!container)
         return m_root_container_state;
-    return container->replicated_container_state();
+    return replicated_container_state(*container);
 }
 
 bool LocalNavigable::container_suppresses_viewport_scrolling() const
 {
     if (auto container = this->container())
-        return container->suppresses_viewport_scrolling();
+        return DOM::RustFFI::rust_html_navigable_container_suppresses_viewport_scrolling(container.ptr());
     return m_root_container_state.element.suppresses_viewport_scrolling;
 }
 
@@ -1138,16 +1132,17 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
             web_navigable_scrolling_tear_down(*m_scrolling, ScrollingTeardown::DocumentReplaced);
         m_event_handler.stop_middle_button_scroll();
         m_event_handler.reset_hover_for_document_replacement({});
-        m_event_handler.drop_drag_image({});
         // NB: A composition belongs to the outgoing document, not the navigable that survives it.
-        forget_input_method_composition_session();
+        DOM::RustFFI::rust_editing_forget_composition(m_active_document.ptr());
         m_active_document->set_navigable(nullptr);
     }
     if (m_active_document != document)
         m_natural_size_of_active_document = {};
     m_active_document = document;
     if (m_scrolling)
-        web_navigable_scrolling_set_active_document(*m_scrolling, document.ptr(), document ? document->visual_viewport().ptr() : nullptr);
+        web_navigable_scrolling_set_active_document(*m_scrolling, document.ptr());
+    if (auto pointers = m_event_handler.pointers_if_created())
+        web_page_pointers_set_active_document(*pointers, document.ptr());
     DOM::Document::invalidate_full_activity();
     if (document)
         document->set_navigable(this);
@@ -1325,7 +1320,7 @@ Optional<LocalNavigable::NavigationParkedForPopulation> LocalNavigable::take_nav
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
-LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab activate_tab, Optional<TokenizedFeature::Map const&> window_features)
+LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View name, TokenizedFeature::NoOpener no_opener, ActivateTab activate_tab, WebViewHints const& hints)
 {
     // 1. Let chosen be null.
     GC::Ptr<Navigable> chosen;
@@ -1369,8 +1364,6 @@ LocalNavigable::ChosenNavigable LocalNavigable::choose_a_navigable(Utf16View nam
         // NB: The UI process runs the "create a new top-level traversable" branch below for the traversable it creates,
         //     and returns windowType. The renderer runs it too, for its page of the traversable.
         auto request_new_web_view = [&] {
-            TokenizedFeature::Map empty_window_features;
-            auto hints = web_view_hints_from_tokenised_features(window_features.has_value() ? *window_features : empty_window_features);
             return page().client().page_did_request_new_web_view(activate_tab, hints, id(), Utf16String::from_utf16(name), no_opener, active_document()->base_url());
         };
 
@@ -1721,7 +1714,8 @@ static RejectedCertificateKind rejected_certificate_kind(LocalNavigable& navigab
 // and the error page's opaque origin disables the Navigation API.
 static void add_go_back_listener(DOM::Document& document)
 {
-    auto button = document.get_element_by_id("go-back"_utf16);
+    auto button_id = "go-back"_utf16;
+    auto* button = const_cast<DOM::Node*>(DOM::RustFFI::rust_dom_get_element_by_id(&document, button_id.raw_identity()));
     if (!button)
         return;
     auto callback = WebIDL::create_native_callback(document.relevant_settings_object(), GC::create_function(GC::Heap::the(), GC::captures(document), [](DOM::Document& document, DOM::Event*) {
@@ -1759,7 +1753,10 @@ static void populate_navigation_error_document(GC::Ref<DOM::Document> document, 
         if (!offer_to_trust_certificate)
             mention_certificate_setting = page.offers_to_trust_self_signed_certificates() ? MentionCertificateSetting::Invalid : MentionCertificateSetting::Both;
     }
-    auto error_html = load_error_page(url, error_message.to_utf8(), mention_certificate_setting, certificate_kind != RejectedCertificateKind::None).release_value_but_fixme_should_propagate_errors();
+    auto error_page = load_error_page(url, error_message.to_utf8(), mention_certificate_setting, certificate_kind != RejectedCertificateKind::None);
+    auto error_html = error_page.is_error()
+        ? MUST(String::formatted("<!DOCTYPE html><title>Error</title><p>{}</p>", escape_html_entities(error_message.to_utf8())))
+        : error_page.release_value();
     document->set_deferred_parser_start(GC::create_function(document->heap(), GC::captures(document, move(error_html), offer_to_trust_certificate), [](auto& document_ref, auto& error_html, auto& offer_to_trust_certificate) {
         auto& document = *document_ref;
         auto scripting_mode = document.is_scripting_enabled() ? HTML::ParserScriptingMode::Normal : HTML::ParserScriptingMode::Disabled;
@@ -1789,7 +1786,7 @@ static void populate_navigation_error_document(GC::Ref<DOM::Document> document, 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#attempt-to-populate-the-history-entry's-document
     // 2. Make document unsalvageable given entry's document state's document and "navigation-failure".
     // AD-HOC: Run once the document is created, for this step and for the HTTP error page alike.
-    document->make_unsalvageable("navigation-failure"_utf16);
+    document->make_unsalvageable("navigation-failure"sv);
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#process-a-navigate-response
@@ -1815,6 +1812,11 @@ ErrorOr<GC::Ptr<PendingDocument>> LocalNavigable::prepare_navigation_population(
 
     auto& document = *population.document;
     auto params = TRY(create_navigation_params_from_document(settings_object, *this, population.navigation_timing_type, document));
+    auto create_error_page = [&](URL::URL const& failed_url, Utf16String const& error_message) {
+        return PendingDocument::create(*params, DocumentLoadingAlgorithm::HTML, "text/html"_utf16_fly_string, GC::create_function(heap(), GC::captures(failed_url, error_message), [](auto& url, auto& message, GC::Ref<DOM::Document> document, NavigationParams const& params) {
+            populate_navigation_error_document(document, params, url, message);
+        }));
+    };
     return document.content.visit(
         [&](NavigationResponseLoadsADocument& document_type) -> ErrorOr<GC::Ptr<PendingDocument>> {
             auto type = MimeSniff::MimeType::parse(document_type.type);
@@ -1822,13 +1824,18 @@ ErrorOr<GC::Ptr<PendingDocument>> LocalNavigable::prepare_navigation_population(
             return load_document(*params, document_type.algorithm, *type);
         },
         [&](NavigationErrorPage& error) -> ErrorOr<GC::Ptr<PendingDocument>> {
-            return PendingDocument::create(*params, DocumentLoadingAlgorithm::HTML, "text/html"_utf16_fly_string, GC::create_function(heap(), GC::captures(error.failed_url, error.message), [](auto& url, auto& message, GC::Ref<DOM::Document> document, NavigationParams const& params) {
-                populate_navigation_error_document(document, params, url, message);
-            }));
+            return create_error_page(error.failed_url, error.message);
         },
         [&](NavigationPDFViewer& viewer) -> ErrorOr<GC::Ptr<PendingDocument>> {
+            auto pdf_url = viewer.response.url().copy();
             auto pdf_response = TRY(create_pdf_navigation_response_from_descriptor(settings_object, *this, move(viewer.response), move(viewer.fetch_timing_info)));
-            return load_pdf_viewer(*params, *pdf_response);
+            auto pdf_viewer = load_pdf_viewer(*params, *pdf_response);
+            if (pdf_viewer.is_error()) {
+                warnln("Unable to load the PDF viewer: {}", pdf_viewer.error());
+                stop_response_body_delivery(pdf_response);
+                return create_error_page(pdf_url.value_or(URL::about_blank()), "The PDF viewer couldn\u2019t be loaded"_utf16);
+            }
+            return pdf_viewer.release_value();
         });
 }
 
@@ -2260,9 +2267,7 @@ bool LocalNavigable::take_text_directive_user_activation()
     auto document = active_document();
     if (!document)
         return false;
-    auto text_directive_user_activation = document->text_directive_user_activation();
-    document->set_text_directive_user_activation(false);
-    return text_directive_user_activation;
+    return DOM::RustFFI::rust_html_take_text_directive_user_activation(document.ptr());
 }
 
 void LocalNavigable::navigation_ended(Utf16String const& navigation_id)
@@ -2334,7 +2339,7 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
     if (!has_fragment_directive && source_element) {
         // AD-HOC: A trusted in-page link dismisses the current indication without changing the
         //         directive state's identity in session history.
-        active_document()->dismiss_text_fragment_indication();
+        DOM::RustFFI::rust_html_dismiss_text_fragment_indication(active_document().ptr());
     }
 
     save_persisted_state_to_active_session_history_entry();
@@ -2416,19 +2421,19 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
         // AD-HOC: A same-document navigation can run from a parser-inserted script before the
         //         directive's target has been parsed. In that case, use the parser-aware retry lifecycle
         //         also used for a newly-created Document.
-        active_document()->try_to_scroll_to_the_fragment(allow_text_directive_scroll);
+        DOM::RustFFI::rust_html_try_to_scroll_to_the_fragment(active_document().ptr(), allow_text_directive_scroll);
     } else {
-        active_document()->scroll_to_the_fragment(allow_text_directive_scroll);
+        DOM::RustFFI::rust_html_scroll_to_the_fragment(active_document().ptr(), allow_text_directive_scroll);
         // https://wicg.github.io/scroll-to-text-fragment/#invoking-text-directives
         // 20. Set navigable's active document's pending text directives to null.
-        auto const text_fragment_was_found = !active_document()->text_fragment_ranges().is_empty();
-        active_document()->clear_pending_text_directives();
+        auto const text_fragment_was_found = DOM::RustFFI::rust_html_has_text_fragment_ranges(active_document().ptr());
+        DOM::RustFFI::rust_html_clear_pending_text_directives(active_document().ptr());
 
         // https://wicg.github.io/scroll-to-text-fragment/#scroll-on-navigation
         // If a UA chooses not to scroll automatically, it must scroll a fallback element-id into
         // view, if provided, regardless of whether a text fragment was matched.
         if (!text_fragment_was_found || !allow_text_directive_scroll)
-            active_document()->scroll_to_the_fragment();
+            DOM::RustFFI::rust_html_scroll_to_the_fragment(active_document().ptr(), false);
     }
 
     // Append the following session history synchronous navigation steps involving navigable to its traversable:
@@ -2549,6 +2554,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     }
     auto new_document_id = page().client().allocate_cross_process_id();
     auto environment_id = reuse_window ? window_settings.id : page().client().derive_environment_id(new_document_id).value_or_lazy_evaluated([] { return EnvironmentId::generate(); });
+    // NB: The new document has the same container document as the one it replaces.
+    auto const& container_document_origins = displayed_document->container_document_origins();
     DocumentInitialization initialization {
         .document_id = new_document_id,
         .creation_url = displayed_document->url(),
@@ -2556,6 +2563,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         .sandboxing_flags = final_sandbox_flags,
         .opener_policy = coop,
         .permissions_policy = create_a_permissions_policy_from_a_response(new_document_origin, *response->header_list()),
+        .internal_ancestor_origin_objects_list = DOM::internal_ancestor_origin_objects_list_creation_steps(new_document_origin, container_document_origins, target_snapshot_params.iframe_element_referrer_policy),
+        .container_document_origins = container_document_origins,
         .window = window_initialization.release_value(),
         .environment_id = move(environment_id),
         // NB: The navigation params have no reserved environment, so only a reused window has an active service worker.
@@ -2572,7 +2581,6 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
         move(initialization),
         Fetch::Infrastructure::ResponseView::create(active_window()->relevant_settings_object(), response),
         policy_container,
-        target_snapshot_params.iframe_element_referrer_policy,
         Bindings::NavigationTimingType::Navigate,
         displayed_document->about_base_url());
     if (reuse_window)
@@ -2619,7 +2627,7 @@ void LocalNavigable::navigate_to_a_javascript_url(NonnullRefPtr<Fetch::Infrastru
     // 5. If the result of should navigation request of type be blocked by Content Security Policy? given request and cspNavigationType is "Blocked", then return.
     // NB: This can change request's URL, as the require-trusted-types-for pre-navigation check passes the script source
     //     through the default policy.
-    if (ContentSecurityPolicy::should_navigation_request_of_type_be_blocked_by_content_security_policy(request, csp_navigation_type, page()) == ContentSecurityPolicy::Directives::Directive::Result::Blocked) {
+    if (ContentSecurityPolicy::navigation_request_is_blocked(request, csp_navigation_type, page())) {
         finish_loading_without_navigation();
         return;
     }
@@ -2944,7 +2952,7 @@ GC::Ref<LocalNavigable> LocalNavigable::local_root()
 //         when the parent is local, and in another process otherwise, in which case the browsing context is created
 //         without a creator or embedder.
 // FIXME: A remote parent's document is the creator document. The UI process holds the canonical browsing context.
-GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page> badge, RemoteNavigable& remote_navigable, SessionHistoryEntryDescriptor const& current_history_entry)
+GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page>, RemoteNavigable& remote_navigable, SessionHistoryEntryDescriptor const& current_history_entry)
 {
     auto parent_navigable = remote_navigable.parent();
     VERIFY(parent_navigable);
@@ -2976,7 +2984,7 @@ GC::Ref<LocalNavigable> LocalNavigable::create_stand_in(Badge<Page> badge, Remot
         navigable->inherit_page_state_from(*local_parent);
         // The navigable's container is this element although it is not the content navigable yet: its document is
         // fully active from its activation, and its navigations read the container's facts here.
-        navigable->set_container(badge, container);
+        navigable->set_container(container);
     } else {
         navigable->m_root_container_state = remote_navigable.replicated_state().container;
         navigable->set_parent_compositor_context(as<RemoteNavigable>(*parent_navigable).compositor_context_id());
@@ -3031,7 +3039,7 @@ CSSPixelRect LocalNavigable::to_page_rect(CSSPixelRect const& a_rect)
     if (!rect.has_value())
         return { {}, a_rect.size() };
     if (auto document = local_root()->active_document())
-        return document->visual_viewport()->map_from_layout_viewport(*rect);
+        DOM::RustFFI::rust_dom_map_rect_from_layout_viewport(document.ptr(), &*rect);
     return *rect;
 }
 
@@ -3041,7 +3049,7 @@ CSSPixelPoint LocalNavigable::to_page_position(CSSPixelPoint a_position)
     if (!rect.has_value())
         return {};
     if (auto document = local_root()->active_document())
-        return document->visual_viewport()->map_from_layout_viewport(rect->location());
+        DOM::RustFFI::rust_dom_map_rect_from_layout_viewport(document.ptr(), &*rect);
     return rect->location();
 }
 
@@ -3102,6 +3110,9 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
     if (m_viewport_size == size && invalidate_display_list == InvalidateDisplayList::No)
         return;
 
+    if (auto document = active_document())
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
+
     auto previous_viewport_size = m_viewport_size;
     m_viewport_size = size;
 
@@ -3122,7 +3133,7 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
     if (auto document = active_document()) {
         document->set_needs_repaint(Badge<HTML::LocalNavigable> {}, invalidate_display_list);
 
-        document->inform_all_viewport_clients_about_the_current_viewport_rect();
+        DOM::RustFFI::rust_html_images_did_set_viewport_rect(document.ptr());
 
         // Schedule the HTML event loop to ensure that a `resize` event gets fired.
         HTML::main_thread_event_loop().schedule();
@@ -3194,7 +3205,7 @@ bool LocalNavigable::store_viewport_scroll_offset(DOM::Document& document, CSSPi
     DOM::RustFFI::rust_dom_append_pending_scroll_event(&document, &document, DOM::RustFFI::PendingScrollEventType::Scroll);
 
     document.set_needs_repaint(Badge<HTML::LocalNavigable> {}, InvalidateDisplayList::No);
-    document.inform_all_viewport_clients_about_the_current_viewport_rect();
+    DOM::RustFFI::rust_html_images_did_set_viewport_rect(&document);
     // Schedule the HTML event loop to ensure that a `resize` event gets fired.
     HTML::main_thread_event_loop().schedule();
     return true;
@@ -3361,7 +3372,6 @@ extern "C" {
 // Defined in Bindings/Rust/src/html/navigable_scrolling/exports.rs.
 void web_navigable_scrolling_adopt_async_scroll_updates(GC::ForeignCell&, FfiNavigableFacts const&, FfiAsyncScrollUpdates const&);
 void web_navigable_scrolling_run_scrolls_for_rendering_update(GC::ForeignCell&, FfiNavigableFacts const&, FfiAsyncScrollUpdates const*);
-void web_navigable_scrolling_note_wheel_event(GC::ForeignCell&, FfiNavigableFacts const&, FfiAsyncScrollUpdates const*, bool notes_phase, Web::ScrollGesturePhase, Compositing::SnapSelectionStrategy::Type intent);
 
 // Called by Bindings/Rust/src/html/navigable_scrolling.
 void web_navigable_scrolling_facts(LocalNavigable&, FfiNavigableFacts*);
@@ -3369,12 +3379,13 @@ void web_navigable_scrolling_request_frame(LocalNavigable&, DOM::Document* docum
 GC::ForeignCell* web_navigable_scrolling_of_document(DOM::Document&);
 bool web_navigable_scrolling_store_viewport_scroll_offset(LocalNavigable&, DOM::Document&, CSSPixelPoint);
 void web_navigable_scrolling_update_hover(LocalNavigable&);
-void web_navigable_scrolling_decode_images_of_shown_documents_at_sizes_drawn(LocalNavigable&);
 bool web_navigable_scrolling_pseudo_element_scroll_offset(DOM::Document&, Web::AsyncScrollNodeStableID, CSSPixelPoint* offset, bool store);
 }
 
 void LocalNavigable::adopt_pending_async_scroll_offsets(Compositing::AsyncScrollUpdateFreshness freshness)
 {
+    if (auto document = active_document())
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
     take_async_scroll_updates(*this, freshness, [&](FfiAsyncScrollUpdates const* updates) {
         if (updates)
             web_navigable_scrolling_adopt_async_scroll_updates(scrolling(), scroll_facts(*this), *updates);
@@ -3388,13 +3399,6 @@ void LocalNavigable::run_scrolls_for_rendering_update()
     take_async_scroll_updates(*this, Compositing::AsyncScrollUpdateFreshness::Pushed, [&](FfiAsyncScrollUpdates const* updates) {
         if (updates || has_scrolling_work(ScrollingWork::RunsScrollsForRenderingUpdate))
             web_navigable_scrolling_run_scrolls_for_rendering_update(scrolling(), scroll_facts(*this), updates);
-    });
-}
-
-void LocalNavigable::note_wheel_event(bool notes_phase, Web::ScrollGesturePhase phase, Compositing::SnapSelectionStrategy::Type intent)
-{
-    take_async_scroll_updates(*this, Compositing::AsyncScrollUpdateFreshness::FromCompositor, [&](FfiAsyncScrollUpdates const* updates) {
-        web_navigable_scrolling_note_wheel_event(scrolling(), scroll_facts(*this), updates, notes_phase, phase, intent);
     });
 }
 
@@ -3427,11 +3431,6 @@ bool web_navigable_scrolling_store_viewport_scroll_offset(LocalNavigable& naviga
 void web_navigable_scrolling_update_hover(LocalNavigable& navigable)
 {
     navigable.event_handler().update_hover_at_last_known_mouse_position();
-}
-
-void web_navigable_scrolling_decode_images_of_shown_documents_at_sizes_drawn(LocalNavigable& navigable)
-{
-    navigable.decode_images_of_shown_documents_at_sizes_drawn();
 }
 
 bool web_navigable_scrolling_pseudo_element_scroll_offset(DOM::Document& document, Web::AsyncScrollNodeStableID stable_node_id, CSSPixelPoint* offset, bool store)
@@ -3486,33 +3485,12 @@ void LocalNavigable::re_snap_scroll_containers_after_layout_change(Layout::Begun
         auto const* snap_container = document->layout_node_arena().node_if_live(read, snap_container_slot);
         if (!snap_container)
             continue;
-        any_snap_container_deferred |= web_navigable_scrolling_re_snap(scrolling(), *document, snap_container_slot.index, document->focused_area().ptr(), document->target_element());
+        any_snap_container_deferred |= web_navigable_scrolling_re_snap(scrolling(), *document, snap_container_slot.index, document->focused_area().ptr(), document->target_element().ptr());
     }
 
     // A deferred snap container re-snaps once the scroll that owns it completes and settlement runs this again.
     if (any_snap_container_deferred)
         document->schedule_scroll_container_resnap();
-}
-
-void LocalNavigable::adopt_compositor_raster_scale_of_embedding(double raster_scale)
-{
-    if (m_raster_scale_of_embedding == raster_scale)
-        return;
-    m_raster_scale_of_embedding = raster_scale;
-    decode_images_of_shown_documents_at_sizes_drawn();
-}
-
-// NB: Recordings leave out the pinch zoom and the scale another navigable draws this one at, so the documents shown in
-//     this one decode their images again when either changes.
-void LocalNavigable::decode_images_of_shown_documents_at_sizes_drawn()
-{
-    auto document = active_document();
-    if (!document)
-        return;
-    for (auto& navigable : document->inclusive_descendant_navigables()) {
-        if (auto* local_navigable = as_if<LocalNavigable>(*navigable); local_navigable && local_navigable->active_document())
-            local_navigable->active_document()->decode_images_at_sizes_drawn();
-    }
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
@@ -3602,9 +3580,9 @@ GC::Ptr<DOM::Node> LocalNavigable::focused_area_regardless_of_system_focus()
     //    set candidate to the active document of that navigable container's content navigable.
     while (candidate->focused_area()
         && is<NavigableContainer>(candidate->focused_area().ptr())
-        && as<NavigableContainer>(*candidate->focused_area()).content_navigable()) {
+        && content_navigable(as<NavigableContainer>(*candidate->focused_area()))) {
         auto& container = as<NavigableContainer>(*candidate->focused_area());
-        auto content_navigable = container.content_navigable();
+        auto content_navigable = HTML::content_navigable(container);
         // NB: The active document of a navigable another process hosts is there. The walk goes on from it as the tab's
         //     focused navigable shows, and the container is as far as focus is seen here otherwise.
         if (!is<LocalNavigable>(*content_navigable)) {
@@ -3646,67 +3624,25 @@ Utf16String LocalNavigable::selected_text() const
     if (!document)
         return Utf16String {};
 
-    document->update_layout(DOM::UpdateLayoutReason::NavigableSelectedText);
-
-    auto const* input_element = as_if<HTML::HTMLInputElement>(document->active_element());
-    if (input_element && input_element->type_state() == HTML::HTMLInputElement::TypeAttributeState::Password) {
-        // Apparently nobody wants bullet characters. We leave the clipboard alone here like other browsers.
-        return Utf16String {};
-    }
-    auto selection = document->get_selection();
-    if (auto form_text = selection->try_form_control_selected_text_for_stringifier(); form_text.has_value())
-        return form_text.release_value();
-
-    auto range = selection->range();
-    if (!range)
-        return Utf16String {};
-    // NB: libweb_rust serializes the range, see Rust/src/editing/clipboard.rs.
-    return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_plain_text_for_clipboard(range.ptr()));
-}
-
-Utf16String LocalNavigable::selected_html_for_clipboard() const
-{
-    auto document = active_document();
-    if (!document)
-        return {};
-
-    auto selection = document->get_selection();
-    if (selection->try_form_control_selected_text_for_stringifier().has_value())
-        return {};
-
-    auto range = selection->range();
-    if (!range || range->collapsed())
-        return {};
-    document->update_layout_if_needed_for_node(range->common_ancestor_container(), DOM::UpdateLayoutReason::NavigableSelectedText);
-    // NB: libweb_rust serializes the range, see Rust/src/editing/clipboard.rs.
-    return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_serialize_range_as_html_for_clipboard(range.ptr()));
+    return Utf16String::adopt_raw(DOM::RustFFI::rust_editing_selected_text(document.ptr()));
 }
 
 void LocalNavigable::copy_selection()
 {
-    (void)m_event_handler.perform_copy_action(EventHandler::ClipboardActionTrigger::User);
+    if (auto document = active_document())
+        DOM::RustFFI::rust_html_copy_or_cut_selection(document.ptr(), DOM::RustFFI::ClipboardAction::Copy);
 }
 
 void LocalNavigable::cut_selection()
 {
-    (void)m_event_handler.perform_cut_action(EventHandler::ClipboardActionTrigger::User);
+    if (auto document = active_document())
+        DOM::RustFFI::rust_html_copy_or_cut_selection(document.ptr(), DOM::RustFFI::ClipboardAction::Cut);
 }
 
 void LocalNavigable::select_all()
 {
-    auto document = active_document();
-    if (!document)
-        return;
-
-    auto selection = document->get_selection();
-    if (!selection)
-        return;
-
-    if (auto* target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr)) {
-        DOM::RustFFI::rust_html_input_events_target_edit(target, DOM::RustFFI::InputEventsTargetCommand::SelectAll, nullptr, 0, nullptr, nullptr, 0);
-    } else if (auto* body = document->body()) {
-        (void)selection->select_all_children(*body);
-    }
+    if (auto document = active_document())
+        DOM::RustFFI::rust_html_select_all(document.ptr());
 }
 
 void LocalNavigable::paste(Utf16View text)
@@ -3720,16 +3656,14 @@ void LocalNavigable::paste(Utf16View text)
     // clipboard event fires, and canceling suppresses the insertion (as for a paste initiated with keyboard shortcut).
     // INTEROP: For middle-click paste, Gecko and Blink also fire the paste event — with the event's clipboard data
     //          reading from the primary selection.
-    auto data_store = DragDataStore::create();
-    data_store->add_text("text/plain"_utf16_fly_string, Utf16String::from_utf16(text));
-    m_event_handler.perform_paste_action(data_store, nullptr);
+    m_event_handler.perform_paste_action(nullptr, Utf16String::from_utf16(text));
 }
 
 void LocalNavigable::paste_from_clipboard(Vector<Clipboard::SystemClipboardItem> system_clipboard_data)
 {
     // The UI process hands over the system clipboard's contents with its Paste command, keeping every supported
     // clipboard representation — where a bare-text handover would keep only the text.
-    (void)m_event_handler.perform_paste_action(move(system_clipboard_data));
+    (void)m_event_handler.perform_paste_action(&system_clipboard_data);
 }
 
 void LocalNavigable::undo()
@@ -3750,406 +3684,22 @@ void LocalNavigable::redo()
     DOM::RustFFI::rust_editing_perform_history_action(document.ptr(), DOM::RustFFI::HistoryAction::Redo);
 }
 
-bool LocalNavigable::dispatch_composition_event(Utf16FlyString const& event_name, Utf16View data)
+void LocalNavigable::set_marked_text_from_input_method(Utf16String const& text)
 {
-    // https://w3c.github.io/uievents/#events-compositionevents
-    auto document = active_document();
-    if (!document || !document->is_fully_active())
-        return true;
-
-    // https://w3c.github.io/uievents/#event-type-compositionstart
-    // Event.target: focused element processing the composition
-    GC::Ptr<DOM::EventTarget> target = document->focused_area();
-    if (!target)
-        target = document->body();
-    if (!target)
-        target = &document->root();
-
-    UIEvents::UIEventInit event_init {};
-    // https://w3c.github.io/uievents/#event-type-compositionstart
-    //   Bubbles: Yes, Cancelable: Yes
-    // https://w3c.github.io/uievents/#event-type-compositionupdate
-    //   Bubbles: Yes, Cancelable: No
-    // https://w3c.github.io/uievents/#event-type-compositionend
-    //   Bubbles: Yes, Cancelable: No
-    event_init.bubbles = true;
-    event_init.cancelable = event_name == UIEvents::EventNames::compositionstart;
-    // INTEROP: All engines also mark composition events as composed (Blink ComposedMode::kComposed, WebKit
-    //          IsComposed::Yes). So, they cross shadow boundaries — like the keyboard events they accompany.
-    event_init.composed = true;
-    // UIEvent.view: Window
-    event_init.view = document->window() ? GC::Ptr<HTML::WindowProxy> { document->window()->window() } : nullptr;
-
-    // https://w3c.github.io/uievents/#dom-compositionevent-data
-    // data holds the value of the characters generated by an input method.
-    auto event_data = Utf16String::from_utf16(data);
-    auto event = UIEvents::create_composition_event(event_name, event_init, event_data, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document)));
-    return target->dispatch_event(event);
+    if (auto document = active_document())
+        DOM::RustFFI::rust_editing_set_marked_text(document.ptr(), text.raw_identity());
 }
 
-void LocalNavigable::set_marked_text_from_input_method(Utf16View text)
+void LocalNavigable::commit_text_from_input_method(Utf16String const& text, i32 replacement_start, i32 replacement_length)
 {
-    // Platform input methods call this on each composition update, with the current marked/preedit text. LibWeb owns
-    // the marked-text range – so each update replaces the previously-marked text. The UI doesn't track the preedit
-    // extent or pass a replacement length. An empty marked string means there's no preedit: so, clear any text marked
-    // thus far, and end the composition — rather than starting or keeping a composition that has no marked text.
-    if (text.is_empty()) {
-        if (m_input_method_composition_node || m_input_method_composition_active) {
-            if (m_input_method_composition_node)
-                replace_input_method_marked_text(text);
-            // https://w3c.github.io/uievents/#event-type-compositionend
-            // CompositionEvent.data: the string comprising the final result of the composition session, which MAY be
-            // the empty string if the content has been deleted or if the composition process has been canceled
-            end_input_method_composition(text);
-        }
-        return;
-    }
-    replace_input_method_marked_text(text);
-}
-
-void LocalNavigable::commit_text_from_input_method(Utf16View text, i32 replacement_start, i32 replacement_length)
-{
-    // Committed text that ends a word ends it as a typed character does, so the word gets the user's text replacement.
-    GC::Ptr<DOM::Document> document = active_document();
-    GC::Ptr<DOM::Node> typed_into = document ? DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) : nullptr;
-    auto caret_before = document ? document->cursor_position() : nullptr;
-    ScopeGuard replace_word { [&] {
-        if (!typed_into || text.is_empty() || document != active_document())
-            return;
-        // A commit the page canceled inserted nothing, and leaves the caret where it was.
-        auto caret_after = document->cursor_position();
-        if (!caret_after || (caret_before && caret_before->node() == caret_after->node() && caret_before->offset() == caret_after->offset()))
-            return;
-        // NB: A compositionend listener can have moved focus away from what the text went into.
-        if (DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr) != typed_into.ptr())
-            return;
-        Editing::replace_word_after_typing(document.ptr(), typed_into.ptr(), text.code_unit_at(text.length_in_code_units() - 1));
-    } };
-
-    if ((replacement_start != 0 || replacement_length != 0) && apply_input_method_commit_replacement(text, replacement_start, replacement_length)) {
-        end_input_method_composition(text);
-        return;
-    }
-
-    // The input method has committed text and finished the composition. Replace the marked text with the committed
-    // text, then end the composition — so the text becomes ordinary editable content.
-    // INTEROP: Like Blink (InputMethodController::ReplaceComposition) and WebKit (Editor::confirmComposition), commit-
-    //          ted text is inserted as one last composition update: inputType insertCompositionText, with isComposing
-    //          true — and then, compositionend is dispatched. No separate insertText pair is fired for the commit.
-    replace_input_method_marked_text(text);
-    end_input_method_composition(text);
+    if (auto document = active_document())
+        DOM::RustFFI::rust_editing_commit_composition(document.ptr(), text.raw_identity(), replacement_start, replacement_length);
 }
 
 void LocalNavigable::unmark_text_from_input_method()
 {
-    // The input method has finished the composition — leaving the current marked text in place. End the composition
-    // without altering the content.
-    // https://w3c.github.io/uievents/#event-type-compositionend
-    // A user agent MUST dispatch this event when a text composition system completes or cancels the current composition
-    // session, and the compositionend event MUST be dispatched after the control is updated.
-    end_input_method_composition({});
-}
-
-// Drop every trace of a composition session without dispatching anything. Only for when the document a session belonged
-// to is gone: A LocalNavigable outlives its documents — so session state left behind here would leak into the next one.
-void LocalNavigable::forget_input_method_composition_session()
-{
     if (auto document = active_document())
-        document->set_is_input_method_composing(false);
-    m_input_method_composition_node = nullptr;
-    m_input_method_composition_active = false;
-    m_input_method_last_marked_text = {};
-}
-
-void LocalNavigable::end_input_method_composition(Optional<Utf16View> final_text)
-{
-    // Only a session that actually began (and so dispatched compositionstart) ends with compositionend.
-    // https://w3c.github.io/uievents/#events-compositionevents
-    auto was_active = m_input_method_composition_active;
-    m_input_method_composition_active = false;
-    m_input_method_composition_node = nullptr;
-    auto last_marked_text = move(m_input_method_last_marked_text);
-    if (auto document = active_document())
-        document->set_is_input_method_composing(false);
-    if (!was_active)
-        return;
-
-    if (auto document = active_document()) {
-        Editing::queue_editing_tasks(*document, DOM::RustFFI::rust_editing_did_end_input_method_composition(document.ptr(), Editing::editing_services(document.ptr())));
-    }
-
-    // https://w3c.github.io/uievents/#event-type-compositionend
-    // A user agent MUST dispatch this event when a text composition system completes or cancels the current composition
-    // session, and the compositionend event MUST be dispatched after the control is updated.
-    // https://w3c.github.io/uievents/#events-composition-input-events
-    // Since there are no DOM updates associated with the compositionend event, beforeinput and input events should not
-    // be sent at that time.
-    // https://w3c.github.io/uievents/#event-type-compositionend
-    // CompositionEvent.data: the string comprising the final result of the composition session
-    // NB: When the input method finishes without committing new text (unmark), the marked text stays in place and is
-    //     that final result.
-    dispatch_composition_event(UIEvents::EventNames::compositionend, final_text.has_value() ? *final_text : last_marked_text.utf16_view());
-}
-
-// Dispatching an event runs author script — which may move focus, detach the editable, or navigate. So, a target
-// resolved before a dispatch may no longer be the one the input method addressed. Anything that edits through a
-// target across a dispatch re-checks it with this first — and abandons the composition when it no longer holds.
-static bool input_method_target_is_still(DOM::Document& document, DOM::Node const* expected)
-{
-    return document.is_fully_active() && DOM::RustFFI::rust_html_active_input_events_target(&document, nullptr) == expected;
-}
-
-static void set_input_method_selection(DOM::Node& target, DOM::Node& anchor_node, size_t anchor_offset, DOM::Node& focus_node, size_t focus_offset)
-{
-    DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::SetSelectionAnchor, &anchor_node, static_cast<u32>(anchor_offset), nullptr, nullptr, 0);
-    DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::SetSelectionFocus, &focus_node, static_cast<u32>(focus_offset), nullptr, nullptr, 0);
-}
-
-static void insert_composition_text(DOM::Node& target, Utf16View text)
-{
-    if (text.has_latin1_storage())
-        DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::InsertCompositionText, nullptr, 0, text.latin1_span().data(), nullptr, text.length_in_code_units());
-    else
-        DOM::RustFFI::rust_html_input_events_target_edit(&target, DOM::RustFFI::InputEventsTargetCommand::InsertCompositionText, nullptr, 0, nullptr, reinterpret_cast<u16 const*>(text.utf16_span().data()), text.length_in_code_units());
-}
-
-// Dispatch the beforeinput that precedes an input-method insertion. Every such insertion needs one: Neither editing
-// hosts nor text controls dispatch it themselves — the editing command and the text control's value change each fire
-// only the matching input event.
-static void dispatch_composition_beforeinput(DOM::Document& document, Utf16View text)
-{
-    UIEvents::InputEventOptions input_event_init;
-    input_event_init.input_type = UIEvents::InputTypes::insertCompositionText;
-    input_event_init.data = Utf16String::from_utf16(text);
-    // https://w3c.github.io/uievents/#dom-inputevent-iscomposing
-    // true while a composition session is in progress — which is what the matching input event will report too.
-    input_event_init.is_composing = document.is_input_method_composing();
-
-    // https://w3c.github.io/input-events/#event-order-during-composition
-    // The beforeinput and input events:
-    // - Have a targetRange that surrounds the active text passage of the composition
-    GC::RootVector<GC::Ref<DOM::StaticRange>> target_ranges;
-    if (auto selection = document.get_selection(); selection) {
-        if (auto range = selection->range())
-            target_ranges.append(DOM::StaticRange::create(range->start_container(), range->start_offset(), range->end_container(), range->end_offset()));
-    }
-    auto beforeinput = UIEvents::create_input_event_from_platform_event(UIEvents::EventNames::beforeinput, input_event_init, target_ranges, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(document)));
-    // https://w3c.github.io/input-events/#event-order-during-composition
-    // The beforeinput and input events:
-    // - Are not cancellable
-    beforeinput->set_cancelable(false);
-    GC::Ptr<DOM::EventTarget> event_target = document.focused_area();
-    if (!event_target)
-        event_target = document.body();
-    if (!event_target)
-        event_target = &document.root();
-    event_target->dispatch_event(beforeinput);
-}
-
-void LocalNavigable::replace_input_method_marked_text(Utf16View text)
-{
-    // Insert text from a platform input method into the currently-focused editable, via the same input-events target
-    // that keyboard typing uses — so observers see the correct InputEvent.inputType.
-    auto document = active_document();
-    if (!document || !document->is_fully_active()) {
-        // No document left to dispatch compositionend at. Forget the session outright: This navigable outlives its
-        // documents — so a session left marked active here would make the next document's first preedit look like the
-        // continuation of one that document never saw begin.
-        forget_input_method_composition_session();
-        return;
-    }
-    GC::Ptr<DOM::Node> target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
-    if (!target) {
-        // Nothing editable to compose into. The document is still here, so end the session properly rather than
-        // forgetting it.
-        end_input_method_composition(Utf16View { u""sv });
-        return;
-    }
-
-    // Drop a stale composition start (for example, if the editable content was replaced out from under us, or focus moved
-    // to a different editable).
-    // NB: The offset is checked against the node's current length as well. Script that runs from a composition event
-    //     can shorten the node, and set_selection_anchor() below reaches Selection::collapse() through MUST() — which
-    //     throws IndexSizeError for an offset past the node's length, and so would be fatal.
-    if (m_input_method_composition_node
-        && (!m_input_method_composition_node->is_connected()
-            || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), m_input_method_composition_node.ptr()) != target.ptr()
-            || m_input_method_composition_offset > m_input_method_composition_node->length())) {
-        m_input_method_composition_node = nullptr;
-    }
-
-    // https://w3c.github.io/uievents/#event-type-compositionstart
-    // CompositionEvent.data: the original string being edited, otherwise the empty string
-    // NB: Read the selected text before anything below collapses or replaces it. Selection::to_string() returns a
-    //     focused text control's own selected text as well — which its document Selection doesn't otherwise reflect.
-    Utf16String original_string;
-    if (auto selection = document->get_selection(); selection)
-        original_string = selection->to_string();
-
-    // https://w3c.github.io/uievents/#event-type-compositionstart
-    // A user agent MUST dispatch this event when a text composition system is enabled and a new composition session is
-    // about to begin (or has begun, depending on the text composition system) in preparation for composing a passage
-    // of text.
-    if (!m_input_method_composition_active) {
-        document->set_is_input_method_composing(true);
-        if (document->editing_follows_caret())
-            DOM::RustFFI::rust_editing_did_start_input_method_composition(document.ptr());
-        m_input_method_composition_active = true;
-        // https://w3c.github.io/uievents/#events-composition-canceling
-        // If the initial compositionstart event is canceled then the text composition session SHOULD be terminated.
-        // Regardless of whether or not the composition session is terminated, the compositionend event MUST be sent.
-        // INTEROP: Blink honors the cancel the same way (InputMethodController::SetComposition returns without
-        //          composing, when DispatchCompositionStartEvent() reports the event was canceled).
-        if (!dispatch_composition_event(UIEvents::EventNames::compositionstart, original_string)) {
-            end_input_method_composition(Utf16View { u""sv });
-            return;
-        }
-        if (!input_method_target_is_still(*document, target.ptr())) {
-            end_input_method_composition(Utf16View { u""sv });
-            return;
-        }
-    }
-
-    // When a marked-text range is already tracked, select it [composition start, caret] — so this update replaces it.
-    // Otherwise, on the first update with a caret, remember that caret as where the marked text begins: the pre-insert
-    // caret is used (rather than one derived after the insertion) because inserting into an editing host can replace
-    // the text node — which would leave a post-insert start stale on the next update.
-    // A caret is available whenever the selection is collapsed; a text control with a non-collapsed selection has none.
-    if (auto caret = document->cursor_position(); caret) {
-        if (m_input_method_composition_node) {
-            set_input_method_selection(*target, *m_input_method_composition_node, m_input_method_composition_offset, caret->node(), caret->offset());
-        } else {
-            m_input_method_composition_node = caret->node();
-            m_input_method_composition_offset = caret->offset();
-        }
-    }
-
-    // https://w3c.github.io/input-events/#event-order-during-composition
-    // During a composition session, whenever a text composition system updates its active text passage, a
-    // compositionupdate event is dispatched. After each compositionupdate event, a pair of beforeinput and input events
-    // are dispatched. The beforeinput and input events:
-    //   Are not cancellable
-    //   Have an inputType set to "insertCompositionText"
-    //   Have a data attribute equal to that of the compositionupdate event
-    //   Have a targetRange that surrounds the active text passage of the composition
-    // The DOM contents of the active text passage are updated after the beforeinput event is dispatched and before the
-    // input event is dispatched.
-    //
-    // NB: The UI Events spec (https://w3c.github.io/uievents/#events-composition-input-events) orders those the other
-    //     way around: beforeinput, then compositionupdate, then the DOM update, then input. But no engine does that;
-    //     Blink (InputMethodController::SetComposition), WebKit (Editor::setComposition) and Gecko (TextComposition)
-    //     all dispatch compositionupdate first, then beforeinput, then update the DOM.
-    // https://github.com/w3c/uievents/issues/354
-    // INTEROP: We match the ordering in other engines and the Input Events spec — rather than the UI-Events-spec order.
-    //
-    // https://w3c.github.io/uievents/#event-type-compositionupdate
-    // A user agent SHOULD dispatch this event during a composition session when a text composition system updates its
-    // active text passage with a new character, which is reflected in the string in CompositionEvent.data. In text
-    // composition systems which keep the ongoing composition in sync with the input control, the compositionupdate event
-    // MUST be dispatched before the control is updated.
-    m_input_method_last_marked_text = Utf16String::from_utf16(text);
-    dispatch_composition_event(UIEvents::EventNames::compositionupdate, text);
-
-    // The beforeinput event for this insertion, targeting the active text passage.
-    dispatch_composition_beforeinput(*document, text);
-    if (!input_method_target_is_still(*document, target.ptr())) {
-        end_input_method_composition(Utf16View { u""sv });
-        return;
-    }
-
-    // The DOM update, which fires the matching input event (inputType insertCompositionText, isComposing true) from the
-    // editing command for an editing host, or from the text control's value change for a form control.
-    insert_composition_text(*target, text);
-
-    // The first update over a non-collapsed selection had no pre-insert caret to remember as the marked-text start.
-    // Derive it now from the post-insert caret — which the insertion above collapsed to the end of the inserted text.
-    // So the marked text begins text's length before it.
-    if (!m_input_method_composition_node) {
-        if (auto end_caret = document->cursor_position(); end_caret && end_caret->offset() >= text.length_in_code_units()) {
-            m_input_method_composition_node = end_caret->node();
-            m_input_method_composition_offset = end_caret->offset() - text.length_in_code_units();
-        }
-    }
-}
-
-// The events that precede a replacement commit's insertion. Returns whether the insertion may still proceed: the
-// dispatches below run author script — which can move focus out from under the target.
-// INTEROP: Blink runs the same pair for a commit that replaces a range (CommitText -> ReplaceComposition ->
-//          InsertTextDuringCompositionWithEvents — which dispatches compositionupdate and then beforeinput).
-bool LocalNavigable::dispatch_input_method_replacement_events(DOM::Document& document, DOM::Node const* target, Utf16View text)
-{
-    // Only within a session; a compositionupdate outside one would've had no compositionstart to belong to. A
-    // replacement can arrive without a session at all — an input method correcting a word that was never composed.
-    if (m_input_method_composition_active) {
-        m_input_method_last_marked_text = Utf16String::from_utf16(text);
-        dispatch_composition_event(UIEvents::EventNames::compositionupdate, text);
-        if (!input_method_target_is_still(document, target))
-            return false;
-    }
-
-    dispatch_composition_beforeinput(document, text);
-    return input_method_target_is_still(document, target);
-}
-
-bool LocalNavigable::apply_input_method_commit_replacement(Utf16View text, i32 replacement_start, i32 replacement_length)
-{
-    if (replacement_length < 0)
-        return false;
-
-    auto document = active_document();
-    if (!document || !document->is_fully_active()) {
-        forget_input_method_composition_session();
-        return true;
-    }
-    GC::Ptr<DOM::Node> target = DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
-    if (!target) {
-        end_input_method_composition(Utf16View { u""sv });
-        return true;
-    }
-
-    if (m_input_method_composition_node && (!m_input_method_composition_node->is_connected() || DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), m_input_method_composition_node.ptr()) != target.ptr()))
-        m_input_method_composition_node = nullptr;
-
-    auto caret = document->cursor_position();
-    if (!caret) {
-        if (!m_input_method_composition_node) {
-            if (!dispatch_input_method_replacement_events(*document, target.ptr(), text))
-                return true;
-            insert_composition_text(*target, text);
-            return true;
-        }
-        return false;
-    }
-
-    auto preedit_start_node = m_input_method_composition_node ? m_input_method_composition_node : caret->node();
-    auto preedit_start_offset = m_input_method_composition_node ? m_input_method_composition_offset : caret->offset();
-    if (!preedit_start_node || preedit_start_node != caret->node())
-        return false;
-
-    size_t replacement_start_offset = preedit_start_offset;
-    if (replacement_start < 0) {
-        auto offset_delta = static_cast<size_t>(-static_cast<i64>(replacement_start));
-        if (offset_delta > preedit_start_offset)
-            return false;
-        replacement_start_offset -= offset_delta;
-    } else {
-        auto offset_delta = static_cast<size_t>(replacement_start);
-        if (offset_delta > NumericLimits<size_t>::max() - replacement_start_offset)
-            return false;
-        replacement_start_offset += offset_delta;
-    }
-
-    auto replacement_length_as_size = static_cast<size_t>(replacement_length);
-    if (replacement_start_offset > preedit_start_node->length() || replacement_length_as_size > preedit_start_node->length() - replacement_start_offset)
-        return false;
-
-    set_input_method_selection(*target, *preedit_start_node, replacement_start_offset, *preedit_start_node, replacement_start_offset + replacement_length_as_size);
-    // INTEROP: A commit that replaces text around the caret is still composition-typed input (Blink CommitText ->
-    //          kInsertCompositionText) — so it carries inputType insertCompositionText, like every other IME insertion.
-    if (!dispatch_input_method_replacement_events(*document, target.ptr(), text))
-        return true;
-    insert_composition_text(*target, text);
-    return true;
+        DOM::RustFFI::rust_editing_finish_composition(document.ptr());
 }
 
 // https://drafts.csswg.org/css-view-transitions-1/#snapshot-containing-block
@@ -4734,6 +4284,9 @@ bool LocalNavigable::take_recording_in_flight_in(TakeIn take_in)
     auto landing = take_landing();
     // A frame whose recording renders SVG images waits for the main thread to render them, and flies again with them.
     while (landing == Layout::RustFFI::FfiRecordingLanding::NeedsVectorImages) {
+        // NB: Rendering them reads the document's rows, which takes a layout in flight in.
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(document);
+        VERIFY(m_recording_in_flight);
         {
             Layout::ForcedReadScope read { *document };
             Painting::render_vector_images(read, *document);
@@ -4776,7 +4329,6 @@ void LocalNavigable::finish_recording_in_flight(RecordingInFlight& in_flight, La
         auto const hit_test_items_stand = landing == Layout::RustFFI::FfiRecordingLanding::LandedBehindRows ? Painting::HitTestItemsStand::No : Painting::HitTestItemsStand::Yes;
         Layout::RustFFI::render_state_take_recording_trace(document.ptr(), document->layout_node_arena().host(), read);
         hit_test_items_adoption = document->adopt_published_recording(hit_test_items_stand, *in_flight.recording);
-        document->decode_images_at_sizes_drawn();
     }
     // A frame that kept its hit-test items, and sent no visual context tree, placed them as the frame before it did,
     // unless it sent other scroll offsets. The hover waits for a scroll of the user's to stop instead (see
@@ -4976,6 +4528,8 @@ void LocalNavigable::fail_screenshot_frame(Page& page, Compositing::ScreenshotRe
 
 void LocalNavigable::reset_zoom()
 {
+    if (auto document = active_document())
+        main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
     web_navigable_scrolling_zoom_visual_viewport(scrolling(), VisualViewportZoom::Reset, {}, 0);
 }
 

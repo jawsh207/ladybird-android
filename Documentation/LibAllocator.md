@@ -117,9 +117,9 @@ Return raw ownership only to the same owner type that released it.
 ## How the heap works
 
 An [allocator](../Libraries/LibAllocator/src/heap.rs) chooses a layout
-on first use. Each of the 13 domains gets up to 1 GiB for slabs and
+on first use. Each of the 14 domains gets up to 1 GiB for slabs and
 4 GiB for runs, including guards. The largest layout occupies about
-68 GiB of virtual address space including side metadata. The OS supplies
+73 GiB of virtual address space including side metadata. The OS supplies
 physical pages on demand. On Linux, the heap opts out of transparent
 huge pages. Each domain touches a few pages at a time in ranges far
 apart, and each of those could otherwise cost 2 MiB. Windows charges memory when a process commits
@@ -251,11 +251,16 @@ its threshold, frees also return the pages of free runs that did not
 change for one to two epochs of 50 ms, so that memory a burst no longer
 needs does not wait for a sweep.
 
-Linux uses `MADV_DONTNEED`. Windows uses `MEM_RESET` and then unlocks the
-pages, which takes them out of the working set but leaves them committed.
-Whole empty slabs, holes of at least 64 KiB and the free end of each run
-region are decommitted instead, and committed again on reuse. If that
-fails at the commit limit, the allocation fails and changes nothing.
+Linux uses `MADV_FREE`, which leaves the pages mapped until the kernel
+needs memory, so reusing them before then takes no page fault. Until
+then they count toward RSS; subtract `LazyFree` to leave them out.
+
+Windows uses `MEM_RESET` and then unlocks the pages, which takes them out
+of the working set but leaves them committed. Whole empty slabs, holes of
+at least 64 KiB and the free end of each run region are decommitted
+instead, and committed again on reuse. If that fails at the commit limit,
+the allocation fails and changes nothing.
+
 macOS uses `MADV_FREE_REUSABLE`, which takes
 a page out of the process footprint at once but can leave it resident
 until the kernel needs it. A bitmap with one bit per page records the

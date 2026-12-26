@@ -39,7 +39,8 @@
 namespace Web {
 
 extern "C" {
-// Called by Bindings/Rust/src/html/html_link_element.rs.
+// Called by Bindings/Rust/src/loader/resource_loader.rs.
+bool web_loader_may_make_speculative_request();
 void web_loader_prefetch_dns(DOM::Document&, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
 void web_loader_preconnect(DOM::Document*, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
 }
@@ -108,6 +109,10 @@ void ResourceLoader::stop_all_requests()
     auto active_requests = m_active_requests;
     for (auto const& request : active_requests)
         request->stop();
+
+    // Releasing a client queues its unanswered lookups. Drain those callbacks while the agent's heap is alive.
+    m_site_request_clients.clear();
+    m_request_client = nullptr;
 }
 
 bool ResourceLoader::is_initialized()
@@ -228,6 +233,11 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
     // FIXME: We could put this request in a queue until the client connection is re-established.
     if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
         request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
+}
+
+bool web_loader_may_make_speculative_request()
+{
+    return ResourceLoader::may_make_speculative_request();
 }
 
 void web_loader_prefetch_dns(DOM::Document& document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
@@ -479,7 +489,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         FileLoadResult load_result {
             .data = maybe_data.value().bytes(),
-            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().size(), st_or_error.value().st_mtime),
+            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().bytes(), st_or_error.value().st_mtime),
         };
         on_file(load_result);
     });

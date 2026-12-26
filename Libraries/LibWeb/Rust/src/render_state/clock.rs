@@ -2101,23 +2101,6 @@ pub extern "C" fn document_host_take_hover_events_owed(
     true
 }
 
-/// Answers whether a tick of the lanes of `host`'s document took the pointer move of the mouse event with the input event
-/// id `input_event_id`, as the rendering update handling it took the lanes in, and writes the style node id of the
-/// element the lane hovered there to `target`, or 0 for none: that is the element the screen shows the hover on, which
-/// the host's events hover in place of the one its own layout has under the pointer.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_lane_hover_target_for(
-    host: &DocumentHost,
-    input_event_id: u64,
-    target: &mut u32,
-) -> bool {
-    let Some(hovered) = host.lane_hover_target_for(input_event_id) else {
-        return false;
-    };
-    *target = hovered.map_or(0, StyleNodeID::raw);
-    true
-}
-
 /// What the lane of the frame `host`'s document presented last does, once the lane of a frame presented by then has
 /// come together. For a test.
 pub(crate) fn clock_lane_state_for_testing(host: &DocumentHost) -> FfiClockLaneState {
@@ -2172,12 +2155,7 @@ pub(crate) fn presented_color_for_testing(host: &DocumentHost, element: StyleNod
 /// Whether the mouse event with the input event id `input_event_id` is older than the newest pointer move `host`'s
 /// document knows of, and notes the id of one that is not, which the host handles: an older event moves neither the
 /// hover nor the pointer.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_mouse_event_is_outdated(
-    host: &DocumentHost,
-    input_event_id: u64,
-    is_wheel_event: bool,
-) -> bool {
+pub(crate) fn mouse_event_is_outdated(host: &DocumentHost, input_event_id: u64, is_wheel_event: bool) -> bool {
     let outdated = host.mouse_event_is_outdated(input_event_id, is_wheel_event);
     if outdated && hover::logs_hover() {
         ak::warnln!(
@@ -2186,6 +2164,16 @@ pub extern "C" fn document_host_mouse_event_is_outdated(
         );
     }
     outdated
+}
+
+/// See [`mouse_event_is_outdated`], for C++.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_mouse_event_is_outdated(
+    host: &DocumentHost,
+    input_event_id: u64,
+    is_wheel_event: bool,
+) -> bool {
+    mouse_event_is_outdated(host, input_event_id, is_wheel_event)
 }
 
 /// The properties compositor animations drove on the box of `element` in the last frame a tick of a lane of `host`'s

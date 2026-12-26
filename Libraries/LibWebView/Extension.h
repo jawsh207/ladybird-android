@@ -464,7 +464,6 @@ public:
     // The JSON list of the items of the extension that a context menu shows, for the context as JSON, see
     // LibWebView/Rust/src/web_extensions/menus.rs.
     String menu_items_json(StringView context_json) const;
-    bool has_selection_menu_items() const;
     // The user clicked the item with the ID, as JSON, in a menu for the context. Returns the JSON of the OnClickData of
     // menus.onClicked, if the item is still there for the menu. The tab shows the page with the URL now.
     Optional<String> click_menu_item(StringView item_id_json, StringView context_json, URL::URL const& tab_url) const;
@@ -574,8 +573,8 @@ public:
     bool keeps_state_of_documents() const;
     // Calls the callback for each of the documents whose webRequest listeners the event of the request goes to, with
     // whether they block the request and the JSON of the event's arguments. The documents are those of the extension
-    // that are active, and it forgets the listeners of any other.
-    void for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
+    // that are active, and it forgets the listeners of any other. Returns whether it forgot any.
+    bool for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
     // What the JSON answer of a blocking webRequest listener of the extension to the event of the request with the URL
     // asks for.
     ExtensionBlockingResponse parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url, StringView resource_type, Optional<URL::URL> const& document_url) const;

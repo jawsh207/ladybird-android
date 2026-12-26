@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::named_colors::named_color_from_name;
-use crate::dom::character_data::units_of_view;
+use crate::dom::strings::units_of_view;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use libwebcommon_rust::infra::strings::strip_leading_and_trailing_ascii_whitespace;
 
@@ -942,25 +942,6 @@ pub(crate) fn table_column_span(value: Option<Utf16StringUnits<'_>>) -> u32 {
     }
 }
 
-/// Step 8 of the algorithm for processing rows: the colspan of a cell whose colspan attribute has the value C++ passes
-/// as a view, see with_view(), where `present`, and that has none otherwise.
-/// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
-///
-/// # Safety
-///
-/// The code units must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_table_cell_column_span(
-    present: bool,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let value = present.then(|| unsafe { units_of_view(latin1, utf16, length) });
-    table_cell_column_span(value)
-}
-
 /// Step 8 of the algorithm for processing rows: the colspan of a cell whose colspan attribute has the value `value`.
 /// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
 pub(crate) fn table_cell_column_span(value: Option<Utf16StringUnits<'_>>) -> u32 {
@@ -977,25 +958,6 @@ pub(crate) fn table_cell_column_span(value: Option<Utf16StringUnits<'_>>) -> u32
         // If colspan is greater than 1000, let it be 1000 instead.
         Some(Some(value)) => value.min(1000) as u32,
     }
-}
-
-/// Step 9 of the algorithm for processing rows: the rowspan of a cell whose rowspan attribute has the value C++ passes
-/// as a view, see with_view(), where `present`, and that has none otherwise.
-/// https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows
-///
-/// # Safety
-///
-/// The code units must be live for the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_table_cell_row_span(
-    present: bool,
-    latin1: *const u8,
-    utf16: *const u16,
-    length: usize,
-) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let value = present.then(|| unsafe { units_of_view(latin1, utf16, length) });
-    table_cell_row_span(value)
 }
 
 /// Step 9 of the algorithm for processing rows: the rowspan of a cell whose rowspan attribute has the value `value`.

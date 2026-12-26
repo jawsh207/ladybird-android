@@ -142,6 +142,10 @@ pub struct DocumentHost {
     adopts_lane_transitions: Cell<bool>,
     /// Whether the frame in flight waits for a test to release it.
     frame_held_for_testing: Cell<bool>,
+    /// Whether a read that waits for the frame in flight has it run the layout round it has not begun.
+    keeps_unbegun_round: Cell<bool>,
+    /// Whether a box of the document other than its viewport was ever scrolled.
+    may_have_scrolled_boxes: Cell<bool>,
     /// The root and the sealed document computation inputs of the last style update the host took or let fly,
     /// which the hover of a lane takes its own transactions with.
     style_inputs: RefCell<Option<(StyleNodeID, Arc<SealedStyleInputs>)>>,
@@ -163,9 +167,6 @@ pub struct DocumentHost {
     lanes_taken_in: Cell<Option<u64>>,
     /// Whether the last plan the host sealed was one, which the lanes may still follow: with none, they do nothing.
     lanes_planned: Cell<bool>,
-    /// How large the recording the document took in last draws the images that the host decodes at the size their
-    /// draws need.
-    image_draw_scales_of_landed_recording: RefCell<Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]>>,
 }
 
 /// Writes the host streamed to the render state, with what the state is made from where they are the first.
@@ -200,6 +201,13 @@ enum FlownStyle {
     Landed(Box<StyleJobAnswer>),
     /// The host drains the transaction's reactions.
     Draining,
+}
+
+/// Whether a frame in flight that the host waits for skips the layout round it has not begun.
+#[derive(Clone, Copy)]
+enum SkipsUnbegunRound {
+    Yes,
+    No,
 }
 
 impl DocumentHost {
@@ -252,6 +260,8 @@ impl DocumentHost {
             lane_transitions: RefCell::default(),
             adopts_lane_transitions: Cell::default(),
             frame_held_for_testing: Cell::default(),
+            keeps_unbegun_round: Cell::default(),
+            may_have_scrolled_boxes: Cell::default(),
             style_inputs: RefCell::default(),
             hover_target: Cell::default(),
             hover_events_owed: Cell::default(),
@@ -259,32 +269,21 @@ impl DocumentHost {
             lane_move: Cell::default(),
             lanes_taken_in: Cell::default(),
             lanes_planned: Cell::default(),
-            image_draw_scales_of_landed_recording: RefCell::default(),
         }
     }
 
-    /// Takes in the output of a recording that the host published or that presented itself: queues it for the render
-    /// state, and keeps how large it draws images for the host.
+    /// Queues the output of a recording that the host published or that presented itself for the render state.
     pub(crate) fn take_in_recording(
         &self,
         output: Arc<crate::painting::record::RecordingOutput>,
         publishes_recording: bool,
     ) {
-        *self.image_draw_scales_of_landed_recording.borrow_mut() = Arc::clone(&output.image_draw_scales);
         self.queue_change(ArenaChange::Paint(
             crate::painting::paint_changes::PaintChange::TakeInRecording {
                 output,
                 publishes_recording,
             },
         ));
-    }
-
-    /// How large the recording the document took in last draws the images that the host decodes at the size their
-    /// draws need.
-    pub(crate) fn image_draw_scales_of_landed_recording(
-        &self,
-    ) -> Arc<[crate::painting::record::image_draw_scales::ImageDrawScale]> {
-        Arc::clone(&self.image_draw_scales_of_landed_recording.borrow())
     }
 
     /// A host with a render state, for a unit test.
@@ -593,6 +592,7 @@ impl DocumentHost {
         self.streamed.set(false);
         let (flight, held_for_testing) = flight(self.document, self.seed.take(), self.lend_marks());
         self.frame_held_for_testing.set(held_for_testing);
+        self.keeps_unbegun_round.set(false);
         let previous = self.away.borrow_mut().replace(flight);
         assert!(previous.is_none(), "one frame of a document flies at a time");
         self.note_frame_wait();
@@ -603,7 +603,19 @@ impl DocumentHost {
     #[inline]
     fn take_frame_in(&self, read: impl RenderWait) {
         if self.away.borrow().is_some() {
-            self.land(read.into_forced_read());
+            let skips_unbegun_round = if self.keeps_unbegun_round.get() {
+                SkipsUnbegunRound::No
+            } else {
+                SkipsUnbegunRound::Yes
+            };
+            self.land(read.into_forced_read(), skips_unbegun_round);
+        }
+    }
+
+    /// Takes the frame in flight in, where one flies, waiting for the whole of it, its layout round included.
+    fn take_whole_frame_in(&self, read: impl RenderWait) {
+        if self.away.borrow().is_some() {
+            self.land(read.into_forced_read(), SkipsUnbegunRound::No);
         }
     }
 
@@ -655,7 +667,7 @@ impl DocumentHost {
 
     /// The element the lanes' hover put the hover on at the pointer move with the input event id `input_event_id`, or
     /// nothing, where a tick of theirs took that move and hovered it, as the last rendering update took them in.
-    pub(super) fn lane_hover_target_for(&self, input_event_id: u64) -> Option<Option<StyleNodeID>> {
+    pub(crate) fn lane_hover_target_for(&self, input_event_id: u64) -> Option<Option<StyleNodeID>> {
         self.lane_move
             .get()
             .filter(|hover_move| input_event_id != 0 && hover_move.input_event_id == input_event_id)
@@ -739,7 +751,7 @@ impl DocumentHost {
 
     /// Lands the frame in flight, waiting for it, spending `read`: the style update that flew with it waits to be
     /// drained.
-    fn land(&self, read: ForcedRead) {
+    fn land(&self, read: ForcedRead, skips_unbegun_round: SkipsUnbegunRound) {
         if let Some(flight) = self.away.take() {
             // A frame the Render thread has not begun the host takes back and runs itself, rather than waiting for
             // the thread to wake for it.
@@ -750,9 +762,15 @@ impl DocumentHost {
             }
             let landing = match reclaimed {
                 Some(job) => super::on_render_side(self.away_tree_depth.get(), move || {
-                    job(&crate::stage_thread::StopWord::said())
+                    job(&match skips_unbegun_round {
+                        SkipsUnbegunRound::Yes => crate::stage_thread::StopWord::said(),
+                        SkipsUnbegunRound::No => crate::stage_thread::StopWord::default(),
+                    })
                 }),
-                None => flight.join(read),
+                None => match skips_unbegun_round {
+                    SkipsUnbegunRound::Yes => flight.join(read),
+                    SkipsUnbegunRound::No => flight.join_whole(read),
+                },
             };
             self.landed(landing);
         }
@@ -1118,6 +1136,11 @@ impl DocumentHost {
         false
     }
 
+    /// The last pointer input the host took in, excluding moves only the render clock has heard of.
+    pub(crate) fn last_handled_pointer_input_event(&self) -> u64 {
+        self.newest_pointer_input_event.get()
+    }
+
     /// Takes the boundary events a hover a rendering update kept owes, where the host handled no mouse move since: where
     /// the pointer was, in the context's device pixels, or none where it left the context, and the element a lane's hover
     /// put the hover on there, if one did.
@@ -1160,6 +1183,12 @@ impl DocumentHost {
         *flown = Some(FlownStyle::Draining);
         self.changes.stop_holding_style();
         *answer
+    }
+
+    /// Whether the host published as it drained the style update that flew, and holds the publication until the drain
+    /// ends.
+    pub(crate) fn holds_publication_of_style_drain(&self) -> bool {
+        self.changes.holds_publication_of_drain()
     }
 
     /// Whether the render state installed `style_record`, the record of the element `style_node` names, in its box ahead
@@ -1679,6 +1708,14 @@ impl DocumentHost {
         self.compositor_animations.take()
     }
 
+    pub(crate) fn note_scrolled_box(&self) {
+        self.may_have_scrolled_boxes.set(true);
+    }
+
+    pub(crate) fn keep_unbegun_round(&self) {
+        self.keeps_unbegun_round.set(true);
+    }
+
     pub(crate) fn note_scrolled_since_layout_update(&self) {
         if self
             .known_arena_facts()
@@ -1825,16 +1862,45 @@ pub extern "C" fn document_host_read_scope_view(host: &DocumentHost) -> FfiReadS
     }
 }
 
-/// The last pointer input the host took in, excluding moves only the render clock has heard of.
-#[unsafe(no_mangle)]
-pub extern "C" fn document_host_last_handled_pointer_input_event(host: &DocumentHost) -> u64 {
-    host.newest_pointer_input_event.get()
-}
-
 /// Whether the frame of `host`'s document flies, where the host has not taken it in yet, whether or not it landed.
 #[unsafe(no_mangle)]
 pub extern "C" fn document_host_frame_flies(host: &DocumentHost) -> bool {
     host.frame_flies()
+}
+
+/// Whether a box of `host`'s document other than its viewport was ever scrolled.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_may_have_scrolled_boxes(host: &DocumentHost) -> bool {
+    host.may_have_scrolled_boxes.get()
+}
+
+/// Whether `host` wrote anything since its last job or frame that may have style to update.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_wrote_style(host: &DocumentHost) -> bool {
+    host.engine_memo().has_unpublished_writes() || host.changes.has_style_writes()
+}
+
+/// Whether a write `host` queued since its last job or frame may leave the layout of its document out of date.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_queued_writes_may_stale_layout(host: &DocumentHost) -> bool {
+    host.changes.moves().arena_facts
+}
+
+/// Has every read that waits for the frame of `host`'s document in flight run the layout round it has not begun.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_keep_unbegun_round(host: &DocumentHost) {
+    host.keep_unbegun_round();
+}
+
+/// Takes the frame of `host`'s document in flight in, where one flies, once the whole of it has run: a read that waits
+/// for it otherwise has it skip the layout round it has not begun.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_take_whole_frame_in(host: &DocumentHost, read: &BegunRead) {
+    assert!(
+        read.reaches(host),
+        "a begun read reaches only the render state of its own document"
+    );
+    host.take_whole_frame_in(read);
 }
 
 /// Sets the writes `host` queued aside, for the host to read its document's render state as the frame that flew last
@@ -1897,6 +1963,7 @@ impl DocumentHost {
 mod tests {
     use super::*;
     use crate::css::style::boundary::StyleChange;
+    use crate::css::style::engine_calls::EngineWrite;
     use crate::css::style::input_types::STYLE_REACTION_PSEUDO_INPUTS_MAY_HAVE_CHANGED;
     use crate::render_state::ScriptForcedRead;
 
@@ -1922,6 +1989,40 @@ mod tests {
     fn begin_drain(host: &DocumentHost) {
         *host.flown_style.borrow_mut() = Some(FlownStyle::Draining);
         host.changes.stop_holding_style();
+    }
+
+    /// How many rows the engine's table of text nodes grows by: it only notices a gap that reaches past them.
+    const TEXT_ROWS_PER_GROWTH: u32 = 64;
+
+    fn queue_text_arrival(host: &DocumentHost, index: u32) {
+        host.queue_change(ArenaChange::Engine(
+            crate::css::style::engine_calls::EngineWrite::text_arrival_for_test(StyleNodeID::text(index)),
+        ));
+    }
+
+    #[test]
+    fn text_nodes_take_their_identities_in_order_beside_a_style_update_that_flew() {
+        let host = TestHost::new();
+        let host = host.host();
+        host.changes.take_for_flight(true);
+        (1..=TEXT_ROWS_PER_GROWTH).for_each(|index| queue_text_arrival(host, index));
+        begin_drain(host);
+        queue_text_arrival(host, TEXT_ROWS_PER_GROWTH + 1);
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        host.end_style_drain();
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+    }
+
+    #[test]
+    fn text_nodes_take_their_identities_in_order_as_writes_are_set_aside() {
+        let host = TestHost::new();
+        let host = host.host();
+        (1..=TEXT_ROWS_PER_GROWTH).for_each(|index| queue_text_arrival(host, index));
+        host.set_writes_aside();
+        queue_text_arrival(host, TEXT_ROWS_PER_GROWTH + 1);
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        host.queue_writes_set_aside();
+        host.ask(ScriptForcedRead::for_test(), |_| ());
     }
 
     #[test]
@@ -2075,7 +2176,7 @@ mod tests {
     fn clearing_paint_facts_the_rows_never_held_queues_nothing() {
         let (host, viewport) = host_with_fresh_layout();
         crate::painting::paint_changes::set_layer_image_paint_facts(&host, viewport, Vec::new());
-        crate::painting::paint_changes::render_state_clear_search_text(&host);
+        crate::painting::paint_changes::clear_search_text(&host);
         assert!(host.changes.is_empty());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
     }
@@ -2120,6 +2221,47 @@ mod tests {
         host.ask(ScriptForcedRead::for_test(), |state| {
             assert!(!state.engine_mut().has_deferred_element_style_input(node));
         });
+    }
+
+    /// Writes a row of the host's and publishes it.
+    fn publish_a_row(host: &DocumentHost) {
+        crate::css::style::engine_calls::mint_style_nodes(host, 1);
+        host.publish_element_writes();
+    }
+
+    #[test]
+    fn a_publication_of_a_style_drain_stays_behind_those_made_beside_the_update() {
+        let host = TestHost::new();
+        let host = host.host();
+        host.changes.take_for_flight(true);
+        publish_a_row(host);
+        begin_drain(host);
+        assert!(!host.holds_publication_of_style_drain());
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+        publish_a_row(host);
+        assert!(host.holds_publication_of_style_drain());
+        host.queue_change(ArenaChange::Engine(EngineWrite::SlotAssignedNodes));
+        assert_eq!(host.changes.held_style.borrow().len(), 3);
+        assert!(matches!(
+            host.changes.held_style.borrow().last(),
+            Some(ArenaChange::Engine(EngineWrite::SlotAssignedNodes))
+        ));
+        host.end_style_drain();
+        assert!(!host.holds_publication_of_style_drain());
+        assert!(host.changes.held_style.borrow().is_empty());
+        host.ask(ScriptForcedRead::for_test(), |_| ());
+    }
+
+    #[test]
+    fn a_publication_of_a_style_drain_waits_for_no_other() {
+        let host = TestHost::new();
+        let host = host.host();
+        host.changes.take_for_flight(true);
+        begin_drain(host);
+        publish_a_row(host);
+        assert!(!host.holds_publication_of_style_drain());
+        assert!(host.changes.held_style.borrow().is_empty());
+        host.end_style_drain();
     }
 
     #[test]

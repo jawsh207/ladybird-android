@@ -7,20 +7,19 @@
 //! The accessible name and description computation.
 //! https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_te
 
-use core::ffi::c_void;
 use std::collections::HashSet;
 
 use ak::Utf16StringUnits;
 
+use crate::css::css_enums::{content_visibility, visibility};
+use crate::dom::collection::for_each_label;
+use crate::dom::cssom_view::{document_and_host, forced_read, layout_node};
+use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_IMAGE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
-use crate::dom::hooks;
-use crate::dom::hooks::AccessibleNameElements;
-use crate::dom::hooks::AccessibleNameStep;
-use crate::dom::hooks::AriaStep;
-use crate::dom::node::NodeCell;
+use crate::dom::hooks::{self, LayoutRead};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_ref::NodeRef;
@@ -30,26 +29,27 @@ use crate::dom::rooted_nodes::with_rooted_node_list;
 use crate::dom::slots;
 use crate::dom::strings::{push_units, units_equal_ascii};
 use crate::editing::algorithms::is_text;
-use crate::html::aria_role::AriaRole;
-use crate::html::aria_role::{element_default_role, role_from_raw};
-use crate::html::input_state::type_state;
+use crate::html::aria_attributes::{append_elements_referred_to, value_or_default_semantics};
+use crate::html::aria_role::{AriaRole, NameCheck, element_default_role, role_with_name_check};
+use crate::html::attr_associated::ReflectedElementsAttribute;
+use crate::html::document_accessibility::is_referenced_from_aria;
+use crate::html::input_state::{self, type_state};
+use crate::html::label::is_labelable;
 use crate::html::presentational_hints::attribute;
+use crate::html::select;
+use crate::layout::counters::CounterOwner;
+use crate::layout::node_data::{GENERATED_FOR_AFTER, GENERATED_FOR_BEFORE};
+use crate::layout::script_entries::{generated_content_accessible_text, rendered_text_of_text_row};
+use crate::painting::style_queries;
+use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types;
 use libwebcommon_rust::infra::strings::strip_and_collapse_ascii_whitespace;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IsDescendant {
-    No,
-    Yes,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShouldComputeRole {
     No,
     Yes,
 }
@@ -107,24 +107,140 @@ fn first_child_of_class(parent: NodeRef, class_id: NodeClassId) -> Option<NodeRe
 
 struct Computation<'a, 'b> {
     main_thread: &'a mut MainThread<'b>,
-    /// The context of the computation that C++ began, which it reads as the hooks ask it about nodes.
-    context: *const c_void,
     visited_nodes: HashSet<NodePointer>,
+    /// Whether to go by the default role of the element being named, rather than by its role attribute.
+    ignore_role_attribute: bool,
 }
 
 impl Computation<'_, '_> {
-    fn step(&mut self, node: NodeRef, step: AccessibleNameStep) -> Option<ak::Utf16String> {
-        hooks::accessible_name_step(self.main_thread, self.context, node, step)
+    /// The value of the ARIA attribute of `element` whose name has the raw word `name`, or its default semantics for it.
+    fn aria_value(&self, element: NodeRef, name: usize) -> Option<ak::Utf16String> {
+        value_or_default_semantics(self.main_thread, element, name)
     }
 
-    fn role(&mut self, element: NodeRef, step: AriaStep) -> Option<AriaRole> {
-        role_from_raw(hooks::aria_step(self.main_thread, element, step))
+    /// The layout of the document of `node`, once it is up to date for `node`.
+    fn updated_layout(&mut self, node: NodeRef) -> Option<&'static DocumentHost> {
+        hooks::update_layout_if_needed_for_node(self.main_thread, node, LayoutRead::ComputedStyle);
+        document_and_host(self.main_thread, node.document())
+    }
+
+    /// The text of the generated content of the pseudo-element of kind `generated_for` on `element`.
+    fn append_generated_content(&mut self, text: &mut Vec<u16>, element: NodeRef, generated_for: u8) {
+        // NB: The generated content of a pseudo-element is only known once layout has built its box.
+        let Some(host) = self.updated_layout(element) else {
+            return;
+        };
+        let Some(style_node) = element.read(self.main_thread).core().style_node_id() else {
+            return;
+        };
+        if host
+            .row_identities(forced_read())
+            .bound_pseudo_element_row(style_node, generated_for)
+            .is_none()
+        {
+            return;
+        }
+        // NB: The build that registers this box also resolves its content — and it stays put until the box is
+        //     rebuilt. So, a registered box in an up-to-date layout tree always has one.
+        let owner = CounterOwner {
+            element: style_node,
+            generated_for,
+        };
+        text.extend_from_slice(&generated_content_accessible_text(host, owner));
+    }
+
+    /// Whether the text of `child` is set apart by a space from that before it.
+    fn child_takes_space(&mut self, child: NodeRef) -> bool {
+        let Some(host) = self.updated_layout(child) else {
+            return true;
+        };
+        let Some(slot) = layout_node(self.main_thread, host, child) else {
+            return true;
+        };
+        if !child.is_element() {
+            return false;
+        }
+        host.read_rows(forced_read(), false, |rows| {
+            let display = style_queries::display(rows, slot);
+            !(display.is_inline_outside() && display.is_flow_inside())
+        })
+    }
+
+    fn has_layout_node(&self, node: NodeRef) -> bool {
+        document_and_host(self.main_thread, node.document())
+            .is_some_and(|host| layout_node(self.main_thread, host, node).is_some())
+    }
+
+    fn is_hidden(&self, element: NodeRef) -> bool {
+        let style = as_element(self.main_thread, element).installed_style();
+        let values = style.as_ref().map(|style| style.computed_values());
+        // https://drafts.csswg.org/css-display-3/#valdef-display-contents
+        // The element itself does not generate any boxes, but its children and pseudo-elements still generate boxes and text sequences as normal.
+        if !values.is_some_and(|values| values.display().is_contents()) && !self.has_layout_node(element) {
+            return true;
+        }
+        if values.is_some_and(|values| values.visibility() != visibility::VISIBLE) {
+            return true;
+        }
+        let mut self_or_ancestor = Some(element);
+        while let Some(node) = self_or_ancestor {
+            self_or_ancestor = node.parent_or_shadow_host();
+            let Some(element) = node.read(self.main_thread).as_element() else {
+                continue;
+            };
+            // NB: A boxless display:contents element can also be inside an undisplayed subtree.
+            if element.installed_style().is_some_and(|style| {
+                let values = style.computed_values();
+                values.display().is_none() || values.content_visibility() == content_visibility::HIDDEN
+            }) {
+                return true;
+            }
+            if attribute(element, ak::fly_string_raw!("aria-hidden"))
+                .is_some_and(|hidden| units_equal_ascii(hidden.units(), "true"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_hidden_ancestor(&self, element: NodeRef) -> bool {
+        core::iter::successors(Some(element), |node| node.parent_or_shadow_host())
+            .any(|node| node.is_element() && self.is_hidden(node))
+    }
+
+    fn has_referenced_and_hidden_ancestor(&mut self, element: NodeRef) -> bool {
+        core::iter::successors(element.parent_or_shadow_host(), |node| node.parent_or_shadow_host())
+            .any(|node| node.is_element() && is_referenced_from_aria(self.main_thread, node) && self.is_hidden(node))
+    }
+
+    /// The textual contents of the text node `text`, unless they are hidden and nothing refers to them.
+    fn text_alternative(&mut self, text: NodeRef) -> Option<Vec<u16>> {
+        if let Some(parent) = text.parent().filter(|parent| parent.is_element())
+            && !(is_referenced_from_aria(self.main_thread, parent)
+                || !self.is_hidden(parent)
+                || !self.has_hidden_ancestor(parent)
+                || self.has_referenced_and_hidden_ancestor(parent))
+        {
+            return None;
+        }
+        if let Some(host) = document_and_host(self.main_thread, text.document())
+            && let Some(slot) = layout_node(self.main_thread, host, text)
+        {
+            let rendered_text = rendered_text_of_text_row(host, slot);
+            if !rendered_text.is_empty() {
+                return Some(rendered_text);
+            }
+        }
+        let mut data = Vec::new();
+        self.append_data(&mut data, text);
+        Some(data)
     }
 
     /// The aria-label of `element`, or its default semantics for it, where it is not undefined, not the empty string,
     /// nor ASCII whitespace alone.
     fn non_blank_aria_label(&mut self, element: NodeRef) -> Option<ak::Utf16String> {
-        self.step(element, AccessibleNameStep::AriaLabel)
+        self.aria_value(element, ak::fly_string_raw!("aria-label"))
             .filter(|label| !label.is_empty() && !is_ascii_whitespace(label.as_units()))
     }
 
@@ -144,13 +260,6 @@ impl Computation<'_, '_> {
             .is_some_and(|element| attribute(element, name).is_some())
     }
 
-    fn has_local_name(&self, element: NodeRef, local_name: &str) -> bool {
-        element
-            .read(self.main_thread)
-            .as_element()
-            .is_some_and(|element| units_equal_ascii(element.local_name().units(), local_name))
-    }
-
     fn text_content(&self, node: NodeRef) -> ak::Utf16String {
         descendant_text_content(self.main_thread, node)
     }
@@ -161,11 +270,20 @@ impl Computation<'_, '_> {
 
     /// The value of an input element that has a value attribute.
     fn append_input_value_if_specified(&mut self, builder: &mut Vec<u16>, input: NodeRef) {
-        if self.has_attribute(input, ak::fly_string_raw!("value"))
-            && let Some(value) = self.step(input, AccessibleNameStep::InputValue)
-        {
-            append_string(builder, &value);
+        if self.has_attribute(input, ak::fly_string_raw!("value")) {
+            append_string(builder, &input_state::value(self.main_thread, input));
         }
+    }
+
+    fn role(&mut self, element: NodeRef) -> Option<AriaRole> {
+        role_with_name_check(self.main_thread, element, NameCheck::NamingAttributes)
+    }
+
+    fn role_of_named_element(&mut self, element: NodeRef) -> Option<AriaRole> {
+        if self.ignore_role_attribute {
+            return element_default_role(self.main_thread, element, NameCheck::NamingAttributes);
+        }
+        self.role(element)
     }
 
     /// Sets `used_title` where the tooltip attribute of `root_node` supplies the text alternative.
@@ -174,7 +292,6 @@ impl Computation<'_, '_> {
         &mut self,
         root_node: NodeRef,
         is_descendant: IsDescendant,
-        should_compute_role: ShouldComputeRole,
         used_title: Option<&mut bool>,
     ) -> Vec<u16> {
         // The text alternative for a given element is computed as follows:
@@ -185,27 +302,6 @@ impl Computation<'_, '_> {
 
         if root_node.is_element() {
             let element = root_node;
-            let mut role = None;
-            // Per https://w3c.github.io/aria/#document-handling_author-errors_roles, determining whether to ignore certain
-            // specified landmark roles requires first determining, in the ARIAMixin code, whether the element for which the
-            // role is specified has an accessible name — that is, calling into this name_or_description code. But if we
-            // then try to retrieve a role for such elements here, that’d then end up calling right back into this
-            // name_or_description code — which would cause the calls to loop infinitely. So to avoid that, the caller
-            // in the ARIAMixin code can pass the shouldComputeRole parameter to indicate we must skip the role lookup.
-            if should_compute_role == ShouldComputeRole::Yes {
-                role = self.role(element, AriaStep::RoleFromRoleAttribute);
-            }
-            // Per https://w3c.github.io/html-aam/#el-aside and https://w3c.github.io/html-aam/#el-section, computing a
-            // default role for an aside element or section element requires first computing its accessible name — that is,
-            // calling into this name_or_description code. But if we then try to determine a default role for the aside
-            // element or section element here, that’d then end up calling right back into this name_or_description code —
-            // which would cause the calls to loop infinitely. So to avoid that, we only compute a default role here if this
-            // isn’t an aside element or section element.
-            // https://github.com/w3c/aria/issues/2391
-            if role.is_none() && !self.has_local_name(element, "aside") && !self.has_local_name(element, "section") {
-                role = element_default_role(self.main_thread, element);
-            }
-
             // 2. Compute the text alternative for the current node:
 
             // A. Hidden Not Referenced: If the current node is hidden and is:
@@ -240,10 +336,10 @@ impl Computation<'_, '_> {
             // SAFETY: The call is made on the main thread.
             let result = unsafe {
                 with_rooted_node_list(|referenced_elements| {
-                    hooks::accessible_name_elements(
+                    append_elements_referred_to(
                         self.main_thread,
                         element,
-                        AccessibleNameElements::LabelledBy,
+                        ReflectedElementsAttribute::AriaLabelledBy,
                         referenced_elements,
                     );
                     if referenced_elements.is_empty() {
@@ -275,7 +371,7 @@ impl Computation<'_, '_> {
                         // AppendTextEquivFromContent) and Blink (AXNodeObject::ShouldIncludeContentInTextAlternative takes any
                         // aria_label_or_description_root) do. Step F itself never looks for references — so a referenced node
                         // computing its own name gets its content only if its role allows name from content.
-                        let result = self.name_or_description(node, IsDescendant::Yes, ShouldComputeRole::Yes, None);
+                        let result = self.name_or_description(node, IsDescendant::Yes, None);
                         // c. Append the result, with a space, to the accumulated text.
                         total_accumulated_text.push(u16::from(b' '));
                         total_accumulated_text.extend_from_slice(&result);
@@ -320,16 +416,13 @@ impl Computation<'_, '_> {
             // C. Embedded Control: Otherwise, if the current node is a control embedded within the label (e.g. any element
             //    directly referenced by aria-labelledby) for another widget, where the user can adjust the embedded control's
             //    value, then return the embedded control as part of the text alternative in the following manner:
-            if element.class_id().is_a(NodeClassId::HTMLElement) {
+            if is_labelable(element) {
                 // SAFETY: The call is made on the main thread.
                 let result = unsafe {
                     with_rooted_node_list(|labels| {
-                        hooks::accessible_name_elements(
-                            self.main_thread,
-                            element,
-                            AccessibleNameElements::Labels,
-                            labels,
-                        );
+                        for_each_label(self.main_thread, element, |label| {
+                            labels.push(label);
+                        });
                         if labels.is_empty() {
                             return None;
                         }
@@ -421,7 +514,11 @@ impl Computation<'_, '_> {
             // AccessibilityObject::dependsOnTextUnderElement() is a switch over the roles that name from content, and
             // AXNodeObject::ShouldIncludeContentInTextAlternative needs SupportsNameFromContents() when there's no
             // aria_label_or_description_root.
-            if role.is_some_and(allows_name_from_content) || is_descendant == IsDescendant::Yes {
+            if is_descendant == IsDescendant::Yes
+                || self
+                    .role_of_named_element(element)
+                    .is_some_and(allows_name_from_content)
+            {
                 // i. Set the accumulated text to the empty string.
                 total_accumulated_text.clear();
 
@@ -433,9 +530,7 @@ impl Computation<'_, '_> {
                 // b. For ::after pseudo elements, User agents MUST append CSS textual content, without a space, to the textual
                 //    content of the current node. NOTE: The code for handling the ::after pseudo elements case is further below,
                 //    following the “iii. For each child node of the current node” code.
-                if let Some(text) = self.step(element, AccessibleNameStep::GeneratedContentBefore) {
-                    append_string(&mut total_accumulated_text, &text);
-                }
+                self.append_generated_content(&mut total_accumulated_text, element, GENERATED_FOR_BEFORE);
 
                 // SAFETY: The call is made on the main thread.
                 unsafe {
@@ -448,20 +543,14 @@ impl Computation<'_, '_> {
                             if !child_node.is_element() && !is_text(child_node) {
                                 continue;
                             }
-                            let should_add_space = hooks::accessible_name_condition(
-                                self.main_thread,
-                                self.context,
-                                child_node,
-                                AccessibleNameStep::ChildTakesSpace,
-                            );
+                            let should_add_space = self.child_takes_space(child_node);
                             if self.visited_nodes.contains(&child_node.pointer()) {
                                 continue;
                             }
 
                             // a. Set the current node to the child node.
                             // b. Compute the text alternative of the current node beginning with step 2. Set the result to that text alternative.
-                            let result =
-                                self.name_or_description(child_node, IsDescendant::Yes, should_compute_role, None);
+                            let result = self.name_or_description(child_node, IsDescendant::Yes, None);
 
                             // J. Append a space character and the result of each step above to the total accumulated text.
                             // AD-HOC: Doing the space-adding here is in a different order from what the spec states.
@@ -476,9 +565,7 @@ impl Computation<'_, '_> {
                 }
 
                 // NOTE: See step ii.b above.
-                if let Some(text) = self.step(element, AccessibleNameStep::GeneratedContentAfter) {
-                    append_string(&mut total_accumulated_text, &text);
-                }
+                self.append_generated_content(&mut total_accumulated_text, element, GENERATED_FOR_AFTER);
 
                 // v. Return the accumulated text if it is not the empty string ("").
                 if !total_accumulated_text.is_empty() {
@@ -499,9 +586,9 @@ impl Computation<'_, '_> {
         // cause traversal through element subtrees in way that’s necessary to check for descendants that are referenced by
         // aria-labelledby or aria-describedby and/or un-hidden. See the comment for substep A above.
         if is_text(root_node)
-            && let Some(text) = self.step(root_node, AccessibleNameStep::TextAlternative)
+            && let Some(text) = self.text_alternative(root_node)
         {
-            return to_vec(&text);
+            return text;
         }
 
         // H. Otherwise, if the current node is a descendant of an element whose Accessible Name or Accessible Description
@@ -557,7 +644,7 @@ impl Computation<'_, '_> {
                 }
 
                 if node.is_element() {
-                    let role = self.role(node, AriaStep::RoleOrDefault);
+                    let role = self.role(node);
                     let is_input = node.class_id().is_a(NodeClassId::HTMLInputElement);
                     let is_select = node.class_id().is_a(NodeClassId::HTMLSelectElement);
 
@@ -574,33 +661,31 @@ impl Computation<'_, '_> {
                         if is_input {
                             self.append_input_value_if_specified(&mut builder, node);
                         } else if is_select {
-                            if let Some(value) = self.step(node, AccessibleNameStep::SelectFormValue) {
-                                append_string(&mut builder, &value);
-                            }
+                            append_string(&mut builder, &select::value(self.main_thread, node));
                         } else {
                             append_string(&mut builder, &self.text_content(node));
                         }
                     } else if role == Some(AriaRole::listbox) {
                         // ii. Combobox/Listbox: If the embedded control has role combobox or listbox, return the text
                         //     alternative of the chosen option.
-                        if is_select && let Some(value) = self.step(node, AccessibleNameStep::SelectFormValue) {
-                            append_string(&mut builder, &value);
+                        if is_select {
+                            append_string(&mut builder, &select::value(self.main_thread, node));
                         }
                         let mut next_option = node.first_child();
                         while let Some(child) = next_option {
                             next_option = child.next_sibling();
                             if child.is_element()
-                                && self.role(child, AriaStep::RoleOrDefault) == Some(AriaRole::option)
+                                && self.role(child) == Some(AriaRole::option)
                                 && self
-                                    .step(child, AccessibleNameStep::AriaSelected)
+                                    .aria_value(child, ak::fly_string_raw!("aria-selected"))
                                     .is_some_and(|selected| units_equal_ascii(selected.as_units(), "true"))
                             {
                                 append_string(&mut builder, &self.text_content(child));
                             }
                         }
                     } else if role == Some(AriaRole::spinbutton) || role == Some(AriaRole::slider) {
-                        let aria_valuenow = self.step(node, AccessibleNameStep::AriaValueNow);
-                        let aria_valuetext = self.step(node, AccessibleNameStep::AriaValueText);
+                        let aria_valuenow = self.aria_value(node, ak::fly_string_raw!("aria-valuenow"));
+                        let aria_valuetext = self.aria_value(node, ak::fly_string_raw!("aria-valuetext"));
 
                         // iii. Range: If the embedded control has role range (e.g., a spinbutton or slider):
                         // a. If the aria-valuetext property is present, return its value,
@@ -683,37 +768,37 @@ fn to_flat_string(text: &[u16]) -> ak::Utf16String {
     ak::Utf16String::from_utf16(&strip_and_collapse_ascii_whitespace(text))
 }
 
-/// The accessible name of `node`, and whether its title supplied it, where `context` is the context of the computation
-/// that C++ began, which the hooks read.
+/// The accessible name of `node`, and whether its title supplied it.
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
-pub(crate) fn accessible_name(
+pub(crate) fn accessible_name(main_thread: &mut MainThread<'_>, node: NodeRef) -> (ak::Utf16String, bool) {
+    compute_accessible_name(main_thread, node, false)
+}
+
+/// Whether `element` would have an accessible name without its role attribute.
+pub(crate) fn has_name_without_role_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    !compute_accessible_name(main_thread, element, true).0.is_empty()
+}
+
+fn compute_accessible_name(
     main_thread: &mut MainThread<'_>,
-    context: *const c_void,
     node: NodeRef,
-    should_compute_role: bool,
+    ignore_role_attribute: bool,
 ) -> (ak::Utf16String, bool) {
     let mut computation = Computation {
         main_thread,
-        context,
         visited_nodes: HashSet::new(),
-    };
-    let should_compute_role = if should_compute_role {
-        ShouldComputeRole::Yes
-    } else {
-        ShouldComputeRole::No
+        ignore_role_attribute,
     };
     // User agents MUST compute an accessible name using the rules outlined below in the section titled Accessible Name and Description Computation.
     let mut name_used_title = false;
-    let name = computation.name_or_description(node, IsDescendant::No, should_compute_role, Some(&mut name_used_title));
+    let name = computation.name_or_description(node, IsDescendant::No, Some(&mut name_used_title));
     (to_flat_string(&name), name_used_title)
 }
 
-/// The accessible description of `node`, given whether its title supplied its name, where `context` is the context of
-/// the computation that C++ began, which the hooks read.
+/// The accessible description of `node`, given whether its title supplied its name.
 /// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_description
 pub(crate) fn accessible_description(
     main_thread: &mut MainThread<'_>,
-    context: *const c_void,
     node: NodeRef,
     name_used_title: bool,
 ) -> ak::Utf16String {
@@ -725,16 +810,16 @@ pub(crate) fn accessible_description(
 
     let mut computation = Computation {
         main_thread,
-        context,
         visited_nodes: HashSet::new(),
+        ignore_role_attribute: false,
     };
     // SAFETY: The call is made on the main thread.
     let builder = unsafe {
         with_rooted_node_list(|described_by_elements| {
-            hooks::accessible_name_elements(
+            append_elements_referred_to(
                 computation.main_thread,
                 node,
-                AccessibleNameElements::DescribedBy,
+                ReflectedElementsAttribute::AriaDescribedBy,
                 described_by_elements,
             );
             if described_by_elements.is_empty() {
@@ -746,12 +831,8 @@ pub(crate) fn accessible_description(
                 // the "text alternative computation" for referenced elements. IsDescendant::Yes marks this as an
                 // aria-describedby traversal, so step 2F takes the referenced element's content whatever its role — see the
                 // notes at step 2B and step 2F in name_or_description().
-                let description = computation.name_or_description(
-                    described_by_elements.get(index),
-                    IsDescendant::Yes,
-                    ShouldComputeRole::Yes,
-                    None,
-                );
+                let description =
+                    computation.name_or_description(described_by_elements.get(index), IsDescendant::Yes, None);
                 if !description.is_empty() {
                     if !builder.is_empty() {
                         builder.push(u16::from(b' '));
@@ -766,7 +847,7 @@ pub(crate) fn accessible_description(
         return to_flat_string(&builder);
     }
 
-    if let Some(description) = computation.step(node, AccessibleNameStep::AriaDescription) {
+    if let Some(description) = computation.aria_value(node, ak::fly_string_raw!("aria-description")) {
         return to_flat_string(&to_vec(&description));
     }
     // https://www.w3.org/TR/html-aam-1.0/#accdesc-computation
@@ -778,24 +859,4 @@ pub(crate) fn accessible_description(
         return to_flat_string(&title);
     }
     ak::Utf16String::default()
-}
-
-/// The accessible name of the node, as the raw word of a reference to a string that passes to the caller. C++ passes
-/// the context of the computation, which the hooks read.
-/// https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_accessible_name(
-    node: &NodeCell,
-    context: *const c_void,
-    should_compute_role: bool,
-) -> usize {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, node) = unsafe { main_thread_and_node(node) };
-    accessible_name(&mut main_thread, context, node, should_compute_role)
-        .0
-        .into_raw()
 }

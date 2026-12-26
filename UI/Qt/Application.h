@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/AtomicRefCounted.h>
 #include <AK/ByteString.h>
 #include <AK/Function.h>
 #include <AK/Optional.h>
@@ -14,6 +15,7 @@
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
+#include <LibIPC/Reply.h>
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/Page/PageId.h>
@@ -154,6 +156,8 @@ public:
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
     void open_file();
+    static Optional<URL::URL> choose_file_to_open(QWidget*, WebView::IsPrivate);
+    static void remember_open_file(QString const& path, WebView::IsPrivate);
 
     void restart_private_browsing_session();
     void focus_location_editor();
@@ -323,11 +327,11 @@ private:
     void open_navigation_in_new_window(Web::HTML::PreparedNavigationDescriptor, WebView::IsPrivate);
 
     virtual void resolve_external_url_handler(URL::URL const&, WebView::ExternalURLHandlerCallback) const override;
-    void resolve_external_url_handler_for_hub(u64 request_id, URL::URL const&);
-    void launch_external_url(u64 handler_id, u64 request_id, URL::URL const&);
+    void resolve_external_url_handler_for_hub(URL::URL const&, IPC::Reply<Optional<u64>, String, bool>);
+    void launch_external_url(u64 handler_id, URL::URL const&, IPC::Reply<bool>);
     void release_external_url_handler(u64 handler_id);
 
-    void ask_user_for_download_path(u64 request_id, ByteString const& file) const;
+    void ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const;
     void display_download_confirmation_dialog(StringView download_name, ByteString const& path) const;
     void display_error_dialog(StringView error_message) const;
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
@@ -404,6 +408,14 @@ private:
     WebView::BrowserOptions m_browser_options;
     Optional<int> m_exit_status_if_done;
     Core::Platform::ProcessStatistics m_ui_process_statistics;
+    // What this process used when it was last measured off the main thread. Only the main thread reads or writes
+    // its members.
+    struct MemoryInUse : public AtomicRefCounted<MemoryInUse> {
+        Optional<u64> bytes;
+        Optional<MonotonicTime> measured_at;
+        bool is_pending { false };
+    };
+    NonnullRefPtr<MemoryInUse> m_ui_memory_in_use { make_ref_counted<MemoryInUse>() };
 #if defined(AK_OS_MACOS)
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
 #endif

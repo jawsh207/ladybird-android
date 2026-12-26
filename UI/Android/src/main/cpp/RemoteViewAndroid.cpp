@@ -54,6 +54,7 @@ static struct {
     jmethodID on_request_date_picker;
     jmethodID on_request_permission;
     jmethodID on_cancel_permission_prompt;
+    jmethodID on_withdraw_question;
     jmethodID on_request_passkey_choice;
     jmethodID on_dismiss_passkey_prompt;
     jmethodID on_web_content_crashed;
@@ -102,7 +103,8 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_request_color_picker = get("onRequestColorPicker", "(I)V");
     s_methods.on_request_date_picker = get("onRequestDatePicker", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     s_methods.on_request_permission = get("onRequestPermission", "(JILjava/lang/String;Z)V");
-    s_methods.on_cancel_permission_prompt = get("onCancelPermissionPrompt", "()V");
+    s_methods.on_cancel_permission_prompt = get("onCancelPermissionPrompt", "(J)V");
+    s_methods.on_withdraw_question = get("onWithdrawQuestion", "(I)V");
     s_methods.on_request_passkey_choice = get("onRequestPasskeyChoice", "(JILjava/lang/String;[Ljava/lang/String;)V");
     s_methods.on_dismiss_passkey_prompt = get("onDismissPasskeyPrompt", "()V");
     s_methods.on_web_content_crashed = get("onWebContentCrashed", "()V");
@@ -336,32 +338,59 @@ void RemoteViewAndroid::take_full_screenshot(u64 request_id)
 
 void RemoteViewAndroid::request_selected_text(u64 request_id)
 {
-    HubConnection::the().async_view_request_selected_text(m_view_id, request_id);
+    HubConnection::the().async_view_request_selected_text(m_view_id, [view_id = m_view_id, request_id](IPC::ReplyOr<ByteString> text) {
+        if (auto* view = find(view_id))
+            view->did_receive_selected_text(request_id, text.is_error() ? Optional<ByteString> {} : text.release_value());
+    });
+}
+
+template<typename... Values>
+void RemoteViewAndroid::keep_reply(Question question, Optional<IPC::Reply<Values...>>& kept, IPC::Reply<Values...> reply)
+{
+    reply.on_cancelled([view_id = m_view_id, question, &kept] {
+        // NB: The reply is a part of the view, so it's there if the view is.
+        auto* view = find(view_id);
+        if (!view || !kept.has_value())
+            return;
+        kept.clear();
+        view->call_java(s_methods.on_withdraw_question, to_underlying(question));
+    });
+    kept = move(reply);
+}
+
+// Answers with the values if the Hub still waits for them.
+template<typename... Values, typename... Arguments>
+static void answer_with(Optional<IPC::Reply<Values...>>& kept, Arguments const&... values)
+{
+    if (!kept.has_value())
+        return;
+    auto reply = kept.release_value();
+    reply(values...);
 }
 
 void RemoteViewAndroid::alert_closed()
 {
-    HubConnection::the().async_view_alert_closed(m_view_id);
+    answer_with(m_alert_reply);
 }
 
 void RemoteViewAndroid::confirm_closed(bool accepted)
 {
-    HubConnection::the().async_view_confirm_closed(m_view_id, accepted);
+    answer_with(m_confirm_reply, accepted);
 }
 
 void RemoteViewAndroid::prompt_closed(Optional<Utf16String> response)
 {
-    HubConnection::the().async_view_prompt_closed(m_view_id, move(response));
+    answer_with(m_prompt_reply, response);
 }
 
 void RemoteViewAndroid::select_dropdown_closed(Optional<u32> item_id)
 {
-    HubConnection::the().async_view_select_dropdown_closed(m_view_id, m_select_dropdown_request_id, item_id);
+    answer_with(m_select_dropdown_reply, item_id);
 }
 
 void RemoteViewAndroid::file_picker_closed(Vector<Web::HTML::SelectedFile> files)
 {
-    HubConnection::the().async_view_file_picker_closed(m_view_id, move(files));
+    answer_with(m_file_picker_reply, files);
 }
 
 void RemoteViewAndroid::color_picker_update(Color color)
@@ -376,17 +405,17 @@ void RemoteViewAndroid::color_picker_closed(Optional<Color> color)
 
 void RemoteViewAndroid::date_picker_closed(Optional<Utf16String> value)
 {
-    HubConnection::the().async_view_date_picker_closed(m_view_id, move(value));
+    answer_with(m_date_picker_reply, value);
 }
 
 void RemoteViewAndroid::answer_passkey_choice(u64 answer_id, Optional<u32> index)
 {
-    HubConnection::the().async_view_answer_passkey_choice(m_view_id, answer_id, index);
+    HubConnection::the().passkey_choices().answer(answer_id, index);
 }
 
 void RemoteViewAndroid::answer_permission_request(u64 answer_id, Web::Permissions::PromptOutcome outcome)
 {
-    HubConnection::the().async_view_answer_permission_request(m_view_id, answer_id, outcome);
+    HubConnection::the().permission_requests().answer(answer_id, outcome);
 }
 
 void RemoteViewAndroid::commit_text(Utf16String const& text)
@@ -1033,18 +1062,21 @@ void RemoteViewAndroid::request_context_menu_image()
     HubConnection::the().async_view_copy_context_menu_image(m_view_id);
 }
 
-void RemoteViewAndroid::did_request_alert(Utf16String const& message)
+void RemoteViewAndroid::did_request_alert(Utf16String const& message, IPC::Reply<> reply)
 {
+    keep_reply(Question::Dialog, m_alert_reply, move(reply));
     call_java_with_string(s_methods.on_request_alert, message.to_utf8());
 }
 
-void RemoteViewAndroid::did_request_confirm(Utf16String const& message)
+void RemoteViewAndroid::did_request_confirm(Utf16String const& message, IPC::Reply<bool> reply)
 {
+    keep_reply(Question::Dialog, m_confirm_reply, move(reply));
     call_java_with_string(s_methods.on_request_confirm, message.to_utf8());
 }
 
-void RemoteViewAndroid::did_request_prompt(Utf16String const& message, Utf16String const& default_value)
+void RemoteViewAndroid::did_request_prompt(Utf16String const& message, Utf16String const& default_value, IPC::Reply<Optional<Utf16String>> reply)
 {
+    keep_reply(Question::Dialog, m_prompt_reply, move(reply));
     JavaEnvironment env(global_vm);
     auto jmessage = env.jstring_from_ak_string(message.to_utf8());
     auto jdefault = env.jstring_from_ak_string(default_value.to_utf8());
@@ -1053,10 +1085,23 @@ void RemoteViewAndroid::did_request_prompt(Utf16String const& message, Utf16Stri
     env.get()->DeleteLocalRef(jdefault);
 }
 
-void RemoteViewAndroid::did_request_select_dropdown(u64 request_id, Vector<Web::HTML::SelectItem> const& items)
+void RemoteViewAndroid::did_request_select_dropdown(Vector<Web::HTML::SelectItem> const& items, IPC::Reply<Optional<u32>> reply)
 {
-    // The Hub tells a closed dropdown by its request, and the activity shows one dropdown at a time.
-    m_select_dropdown_request_id = request_id;
+    keep_reply(Question::SelectDropdown, m_select_dropdown_reply, move(reply));
+    show_select_dropdown(items);
+}
+
+void RemoteViewAndroid::did_update_select_dropdown(Vector<Web::HTML::SelectItem> const& items)
+{
+    if (!m_select_dropdown_reply.has_value())
+        return;
+    // A dialog with the new items takes the place of the open one.
+    call_java(s_methods.on_withdraw_question, to_underlying(Question::SelectDropdown));
+    show_select_dropdown(items);
+}
+
+void RemoteViewAndroid::show_select_dropdown(Vector<Web::HTML::SelectItem> const& items)
+{
     // FIXME: Offer datalist suggestions. The dropdown is a modal dialog, which would take the keyboard from the input
     //        while the user types, so the suggestions are dismissed for now.
     if (!items.is_empty() && items.first().has<Web::HTML::DataListSuggestion>()) {
@@ -1128,8 +1173,9 @@ static jobjectArray java_string_array(JavaEnvironment& env, Vector<String> const
     return array;
 }
 
-void RemoteViewAndroid::did_request_file_picker(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)
+void RemoteViewAndroid::did_request_file_picker(Web::HTML::FileFilter const& accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files, IPC::Reply<Vector<Web::HTML::SelectedFile>> reply)
 {
+    keep_reply(Question::FilePicker, m_file_picker_reply, move(reply));
     // MIME types as Android's pickers take them. Kotlin turns the extensions, which start with a dot, into MIME types.
     Vector<String> types;
     for (auto const& filter : accepted_file_types.filters) {
@@ -1162,8 +1208,9 @@ void RemoteViewAndroid::did_request_color_picker(Color current_color)
     call_java(s_methods.on_request_color_picker, static_cast<jint>(current_color.with_alpha(255).value()));
 }
 
-void RemoteViewAndroid::did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum)
+void RemoteViewAndroid::did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum, IPC::Reply<Optional<Utf16String>> reply)
 {
+    keep_reply(Question::DatePicker, m_date_picker_reply, move(reply));
     JavaEnvironment env(global_vm);
     jstring strings[] = {
         env.jstring_from_ak_string(input_type.to_utf8()),
@@ -1187,9 +1234,9 @@ void RemoteViewAndroid::did_request_permission(u64 answer_id, WebView::Permissio
     env.get()->DeleteLocalRef(jorigin);
 }
 
-void RemoteViewAndroid::did_cancel_permission_prompt()
+void RemoteViewAndroid::did_cancel_permission_prompt(u64 answer_id)
 {
-    call_java(s_methods.on_cancel_permission_prompt);
+    call_java(s_methods.on_cancel_permission_prompt, static_cast<jlong>(answer_id));
 }
 
 // Kinds of passkey choice, mirrored in LadybirdActivity.kt.

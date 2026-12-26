@@ -18,6 +18,7 @@ use super::super::container_queries::{ContainerRecords, ContainerVerdict};
 use super::super::custom_property_cascade::{
     LonghandCustomPropertyReads, PreparedCustomFunctions, StyleQueryReferences, value_reads_substitution_subject,
 };
+use super::super::pointer_key::{PointerKey, PointerLookup};
 use super::super::publication::pseudo_kind;
 use super::super::random_bases::RandomBaseRequest;
 use super::super::*;
@@ -601,6 +602,9 @@ struct Scratch<'a> {
     sharing: SharingCache,
     tested_names: super::sharing::TestedNames,
     moved_names: super::custom_property_moves::MovedCustomProperties,
+    /// Updated records keyed by the previous record and the store inherited from the parent.
+    /// The key retains the previous record and the updated record retains the inherited store.
+    moved_records: crate::fast_hash::FastMap<PointerKey<std::sync::Arc<Record>, usize>, std::sync::Arc<Record>>,
     /// The hashes of the keys of the elements and pseudo-elements whose computations waited on
     /// fonts or random base values, where the pass lets another with the same key, which mostly
     /// asks for the same ones, wait for its next round without computing what the first one threw
@@ -651,6 +655,7 @@ impl<'a> Scratch<'a> {
             sharing: SharingCache::default(),
             tested_names: Default::default(),
             moved_names: Default::default(),
+            moved_records: Default::default(),
             waiting_keys: SmallVec::new(),
             own_declaration_lookups: OwnDeclarationLookups::default(),
             table_flags: SmallVec::new(),
@@ -896,7 +901,15 @@ impl<'a> Scratch<'a> {
         if only_matches_moved && !self.reason_flipped && context.records.keep_previous(node) {
             return Self::children_are_styled(context, node);
         }
-        if let (true, Some(reasons)) = (rematched, reasons) {
+        // A change to inherited values can require a new style even when every selector
+        // still gives the same answer. Keep the rule IDs until we know whether we can share.
+        let deferred_matches = if rematched && !self.reason_flipped && !only_matches_moved {
+            context.records.matches_of(node)
+        } else {
+            None
+        };
+        let have_full_matches = rematched && deferred_matches.is_none();
+        if let (true, Some(reasons)) = (have_full_matches, reasons) {
             self.merge_reason_answers(context, node, reasons);
             // NB: Nor does its style move where the entries answering otherwise decide nothing.
             if only_matches_moved && self.flipped_reasons_lose(context, node, reasons) {
@@ -920,8 +933,8 @@ impl<'a> Scratch<'a> {
                     host_facts.adjustment_facts,
                 )
             });
-        // A rematched element already has all its matches, including the ones that
-        // revalidate for style sharing. Only a fresh match needs the ancestor filter.
+        // A rematched element knows its matches, including the ones that revalidate
+        // for style sharing. Only a fresh match needs the ancestor filter.
         if !rematched {
             // Match against the ancestors in the element's own tree, even when it inherits along the flat tree.
             self.ancestors.enter_parent(&state.projection, parent);
@@ -940,13 +953,21 @@ impl<'a> Scratch<'a> {
                 // Keep a full match we already have, including one we waited to share.
                 if !have_matches {
                     matches.clear();
-                    matcher
-                        .match_revalidation_entries(node, facts, filter, key.is_reached_from_other_trees(), matches)
-                        .ok()?;
+                    if let Some(entries) = deferred_matches {
+                        for &entry in entries.iter() {
+                            if context.index.entries.view(entry as usize).revalidates() {
+                                matches.push(matcher.element_match(node, entry));
+                            }
+                        }
+                    } else {
+                        matcher
+                            .match_revalidation_entries(node, facts, filter, key.is_reached_from_other_trees(), matches)
+                            .ok()?;
+                    }
                 }
                 Some(super::sharing::revalidation_of(context.index, matches))
             })?;
-            let (record, matches) = context.records.insert_shared(node, identity);
+            let (_, matches) = context.records.insert_shared(node, identity);
             if let Some((root, before)) = matched_before {
                 scratch.backing_elements_moved = Self::moves_backing_elements(
                     context,
@@ -968,10 +989,15 @@ impl<'a> Scratch<'a> {
                 matches: None,
                 outcome: Outcome::Shared,
             });
-            Some(record.is_displayed())
+            Some(Self::children_are_styled(context, node))
         };
-        if let Some(style_children) = share(self, rematched) {
+        if let Some(style_children) = share(self, have_full_matches) {
             return style_children;
+        }
+        if let Some(entries) = deferred_matches {
+            self.matches.clear();
+            self.matches
+                .extend(entries.iter().map(|&entry| self.matcher.element_match(node, entry)));
         }
         let matched = rematched || {
             self.matches.clear();
@@ -1045,6 +1071,7 @@ impl<'a> Scratch<'a> {
                         );
                     }
                     let matches = context.keeps_matches.then(|| self.interned_matches());
+                    let reads_container_units = record.rare().reads.container_units != 0;
                     context.records.insert(node, record, matches);
                     // The document element's font is what the root-relative lengths of every
                     // element after it resolve against.
@@ -1058,7 +1085,10 @@ impl<'a> Scratch<'a> {
                     if let (true, Some(key), false) = (
                         facts.is_some(),
                         key,
-                        computed.element_dependent || pseudo_elements_element_dependent || self.gated,
+                        computed.element_dependent
+                            || reads_container_units
+                            || pseudo_elements_element_dependent
+                            || self.gated,
                     ) {
                         let revalidation = super::sharing::revalidation_of(context.index, &self.matches).collect();
                         self.sharing.insert(context.records, key, node, revalidation);
@@ -1270,7 +1300,7 @@ impl<'a> Scratch<'a> {
         let mut pseudo_element_records = super::records::PseudoElementRecords::new();
         let mut element_dependent = false;
         let element = context.records.get_shared(node).cloned()?;
-        if element.facts().display().is_none() {
+        if !context.records.displays_descendants(node) {
             return Some((pseudo_element_records, element_dependent));
         }
         // NB: Only what a rule styles generates a box here, the marker of a list item and the
@@ -1401,15 +1431,22 @@ impl<'a> Scratch<'a> {
         if let Some(record) = matched_key.as_ref().and_then(|key| {
             context
                 .matched_declarations()
-                .find(state, node, Declared::Matched(matches), key, context.root_font())
+                .find(
+                    state,
+                    node,
+                    Declared::Matched(matches, &[]),
+                    key,
+                    context.root_font(),
+                    &PassContainerRecords(context),
+                )
                 .map(|(record, _)| record)
         }) {
             if self.cache_audit.is_some() {
                 self.pseudo_element_cache_hits.push(target);
             }
             return PseudoElementOutcome::Computed {
+                element_dependent: record.rare().reads.container_units != 0,
                 record,
-                element_dependent: false,
             };
         }
         let matched_hash = matched_key.as_ref().map(MatchedKey::hash);
@@ -1631,7 +1668,7 @@ impl<'a> Scratch<'a> {
                 self.recascades_monospace_font_size(&computed),
             );
             return PseudoElementOutcome::GeneratesNoBox {
-                element_dependent: computed.element_dependent,
+                element_dependent: computed.element_dependent || computed.reads.container_units != 0,
             };
         }
         let storable = !asked_own_style
@@ -1686,15 +1723,15 @@ impl<'a> Scratch<'a> {
             context.matched_declarations().insert(
                 state,
                 node,
-                Declared::Matched(matches),
+                Declared::Matched(matches, &self.cascade.winners),
                 matched_key,
-                matched_conditions(context, computed.reads),
+                matched_conditions(context, node, &matched_key, computed.reads),
                 record.clone(),
             );
         }
         PseudoElementOutcome::Computed {
             record,
-            element_dependent: computed.element_dependent,
+            element_dependent: computed.element_dependent || computed.reads.container_units != 0,
         }
     }
 
@@ -1796,6 +1833,16 @@ impl<'a> Scratch<'a> {
         let Some((handed_down, held)) = records.custom_stores_of(parent) else {
             return false;
         };
+        // Elements without custom declarations take the inherited store unchanged.
+        let inherited_store = old
+            .custom_declarations()
+            .is_none()
+            .then(|| custom_store_identity(handed_down.as_deref()));
+        if let Some(store) = inherited_store
+            && let Some(record) = self.moved_records.get(&PointerLookup::new(old, store))
+        {
+            return self.keep_moved(records, node, record.clone());
+        }
         let custom_properties = match &old.custom_declarations() {
             Some(declarations) => {
                 let subject = SubstitutionSubject::new(context, node, None, Some(parent));
@@ -1847,6 +1894,9 @@ impl<'a> Scratch<'a> {
                 .with_custom_properties(custom_properties.as_ref()),
             header: super::records::RecordHeader::new(old.facts()),
         });
+        if let Some(store) = inherited_store {
+            self.moved_records.insert(PointerKey::new(old, store), record.clone());
+        }
         self.keep_moved(records, node, record)
     }
 
@@ -1861,8 +1911,7 @@ impl<'a> Scratch<'a> {
     fn children_are_styled(context: &PassContext<'_>, node: StyleNodeID) -> bool {
         // The descendants of an element that is not displayed have no style to compute.
         // A successful computation or reuse has put the base record in this pass.
-        // As when deciding which pseudo-elements to style, read display before animations.
-        context.records.get(node).is_some_and(Record::is_displayed)
+        context.records.displays_descendants(node)
     }
 
     /// Compute the style of `node` from its cascade into a record.
@@ -1886,11 +1935,14 @@ impl<'a> Scratch<'a> {
                 animation_name_scope: self.cascade.animation_name_scope,
                 position_try_fallbacks_scope: self.cascade.position_try_fallbacks_scope,
             };
-            if let Some((record, conditions)) =
-                context
-                    .matched_declarations()
-                    .find(state, node, declared, picked_key, context.root_font())
-            {
+            if let Some((record, conditions)) = context.matched_declarations().find(
+                state,
+                node,
+                declared,
+                picked_key,
+                context.root_font(),
+                &PassContainerRecords(context),
+            ) {
                 let matches = match self.gated {
                     true => &self.applied,
                     false => &self.matches,
@@ -1898,7 +1950,7 @@ impl<'a> Scratch<'a> {
                 context.matched_declarations().insert(
                     state,
                     node,
-                    Declared::Matched(matches),
+                    Declared::Matched(matches, &self.cascade.winners),
                     *key,
                     conditions,
                     record.clone(),
@@ -2184,13 +2236,20 @@ impl<'a> Scratch<'a> {
         if let Some(key) = key
             && storable
         {
-            let conditions = matched_conditions(context, computed.reads);
+            let conditions = matched_conditions(context, node, &key, computed.reads);
             let matches = match self.gated {
                 true => &self.applied,
                 false => &self.matches,
             };
             let cache = context.matched_declarations();
-            cache.insert(state, node, Declared::Matched(matches), key, conditions, record.clone());
+            cache.insert(
+                state,
+                node,
+                Declared::Matched(matches, &self.cascade.winners),
+                key,
+                conditions,
+                record.clone(),
+            );
             if let Some(picked_key) = picked_key {
                 let declared = Declared::Picked {
                     winners: &self.cascade.winners,
@@ -2442,7 +2501,6 @@ impl<'a> Scratch<'a> {
         !computed.element_dependent
             && !computed.reads.reads_sibling_position
             && !computed.reads.reads_attributes
-            && computed.reads.container_units == 0
             && !computed.reads.display_none_is_animated
     }
 
@@ -2462,25 +2520,32 @@ impl<'a> Scratch<'a> {
             .find(
                 context.state,
                 node,
-                Declared::Matched(matches),
+                Declared::Matched(matches, &[]),
                 key,
                 context.root_font(),
+                &PassContainerRecords(context),
             )
             .map(|(record, _)| record)
     }
 }
 
-/// The identity of a store of custom properties a parent holds, which an entry of the matched
-/// declarations cache holds the parent's record for.
+/// The caller must keep the store alive while using its address as a cache key.
 fn custom_store_identity(store: Option<&std::sync::Arc<crate::css::custom_properties::CustomPropertyStore>>) -> usize {
     store.map_or(0, |store| std::sync::Arc::as_ptr(store) as usize)
 }
 
 /// What a computation that read `reads` needs to hold still for an entry of the matched declarations
 /// cache to answer for another element.
-fn matched_conditions(context: &PassContext<'_>, reads: super::records::ComputationReads) -> MatchedConditions {
+fn matched_conditions(
+    context: &PassContext<'_>,
+    node: StyleNodeID,
+    key: &MatchedKey<'_>,
+    reads: super::records::ComputationReads,
+) -> MatchedConditions {
     MatchedConditions {
         root_font: (reads.reads_root_font != RootFontReads::None).then(|| context.root_font()),
+        container_sizes: (reads.container_units != 0)
+            .then(|| key.container_sizes(context.state, &PassContainerRecords(context), node)),
         reads_parent_reset_values: reads.parent_reset_groups != 0,
     }
 }
@@ -3075,8 +3140,9 @@ fn style_trees<'scope, 'a: 'scope>(
             if styles_children {
                 // The elements below one that describes another container than it did, or below
                 // such an element, read their containers anew.
+                let check_container = restyled || (moved_custom_properties && context.index.gates_ask_container_style);
                 let containers_moved = match hint & CONTAINERS_MOVED != 0
-                    || record_moved
+                    || check_container
                         && context
                             .records
                             .container_moved(node, context.index.gates_ask_container_style)
@@ -3089,6 +3155,7 @@ fn style_trees<'scope, 'a: 'scope>(
                     && hint & RESTYLE_DESCENDANTS == 0
                     && context.state.projection.style_children(node).next().is_some()
                 {
+                    true if moved_custom_properties => context.records.child_impact_after_custom_property_move(node),
                     true => context.records.child_impact(node),
                     false => ChildImpact::None,
                 };

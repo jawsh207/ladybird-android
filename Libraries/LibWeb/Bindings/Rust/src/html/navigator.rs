@@ -22,8 +22,8 @@ use liburl_rust::origin::Origin;
 use libwebcommon_rust::fetch::cors::is_cors_safelisted_request_header;
 
 use crate::bindings::callback::CallbackFunction;
-use crate::bindings::conversions::{CppInterface, UsvString};
-use crate::bindings::dom_node::{dom_exception, wrapped_cpp_object};
+use crate::bindings::conversions::{FrozenArray, UsvString};
+use crate::bindings::dom_node::dom_exception;
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context_and_callbacks};
@@ -51,7 +51,7 @@ use crate::html::plugin_array::PluginArray;
 use crate::html::user_activation::UserActivation;
 use crate::html::window_or_worker_global_scope::global_scope_objects;
 use crate::media_capabilities_api::media_capabilities::{self, MediaCapabilities};
-use crate::media_capture::media_devices::run_get_user_media_steps;
+use crate::media_capture::media_devices::MediaDevices;
 use crate::media_capture::media_stream_constraints::MediaStreamConstraints;
 use crate::media_session::media_session::MediaSession;
 use crate::permissions_api::permissions::Permissions;
@@ -69,6 +69,7 @@ unsafe extern "C" {
 #[derive(Trace)]
 pub(crate) struct Navigator {
     window: CppWindow,
+    languages: navigator_mixins::Languages,
 
     // https://w3c.github.io/clipboard-apis/#dom-navigator-clipboard
     clipboard: OnceCell<Ref<Clipboard>>,
@@ -124,6 +125,7 @@ impl Navigator {
         }
         let navigator = allocate(vm, |_| Self {
             window: window.clone(),
+            languages: navigator_mixins::Languages::default(),
             clipboard: OnceCell::new(),
             geolocation: OnceCell::new(),
             user_activation: OnceCell::new(),
@@ -319,8 +321,8 @@ impl Navigator {
         Ok(navigator_mixins::language())
     }
 
-    pub(crate) fn languages(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Vec<Utf16String>> {
-        Ok(navigator_mixins::languages())
+    pub(crate) fn languages(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<FrozenArray> {
+        self.languages.get(cx)
     }
 
     pub(crate) fn on_line(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {
@@ -401,10 +403,8 @@ impl Navigator {
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
-    pub(crate) fn media_devices(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<CppInterface> {
-        let media_devices = self.window.media_devices();
-        // SAFETY: The MediaDevices is live.
-        Ok(unsafe { wrapped_cpp_object(cx, media_devices.as_ptr()) }.expect("a Window has a MediaDevices"))
+    pub(crate) fn media_devices(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<MediaDevices>> {
+        Ok(self.window.media_devices())
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-navigator-getusermedia
@@ -422,7 +422,11 @@ impl Navigator {
         // 4. Run the steps specified by the getUserMedia() algorithm with constraints as the argument, and let p be the
         //    resulting promise.
         let p = StoredPromise::create(cx.vm(), self.window.realm());
-        run_get_user_media_steps(cx.vm(), &self.window.media_devices(), p, &constraints);
+        if let Err(exception) =
+            MediaDevices::run_get_user_media_steps(self.window.media_devices(), cx.vm(), p, &constraints)
+        {
+            p.reject_with_exception(cx.vm(), exception);
+        }
 
         // 5. Upon fulfillment of p with value stream, run the following step:
         //     1. Invoke successCallback with stream as the argument.
@@ -634,6 +638,7 @@ impl Navigator {
             &materialize(&req),
             &FetchAlgorithms {
                 body_intent: BodyIntent::DrainAndDiscard,
+                process_response: None,
                 process_response_consume_body: None,
             },
             UseParallelQueue::No,

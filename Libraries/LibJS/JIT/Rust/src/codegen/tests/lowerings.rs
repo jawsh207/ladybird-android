@@ -1332,6 +1332,7 @@ fn fake_object_layout() -> RuntimeLayout {
         object_flag_is_htmldda: HTMLDDA_FLAG,
         object_flag_is_platform_object: FLAG_IS_PLATFORM_OBJECT,
         host_object_host_class: 72,
+        host_object_wrappable: 80,
         host_class_parent: 0,
         object_flag_is_global_object: FLAG_IS_GLOBAL_OBJECT,
         object_flag_requires_slow_add_own_property: FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY,
@@ -2615,6 +2616,7 @@ fn instance_of_global_functions_walks_prototype_chains() {
                     has_instance: Some(OrdinaryHasInstanceSnapshot {
                         shape: CellId::from_address(shape),
                         dictionary_generation: None,
+                        prototype_chain_validity: None,
                         prototype_offset: 1,
                     }),
                 }),
@@ -3134,11 +3136,21 @@ fn get_by_id_through_property_caches() {
     // Properties of a prototype, while its chain is valid.
     let prototype = FakeCachedObject::new(&[value::TRUE]);
     let mut validity = vec![1u64];
-    fake.set_entry(3, 0, false);
+    fake.set_entry(5, 0, false);
     fake.entry[4] = prototype.object.as_ptr() as u64;
     fake.entry[5] = validity.as_ptr() as u64;
     assert_eq!(fake.get(fake.value()), value::TRUE);
     assert_eq!(fake.get_length(), value::TRUE);
+    validity[0] = 0;
+    std::hint::black_box(&validity);
+    assert_eq!(fake.get(fake.value()), MARKER);
+
+    // Values an accessor of the chain keeps on the object, while the chain
+    // is valid: entries of the chain without a prototype.
+    validity[0] = 1;
+    std::hint::black_box(&validity);
+    fake.entry[4] = 0;
+    assert_eq!(fake.get(fake.value()), value::int32(10));
     validity[0] = 0;
     std::hint::black_box(&validity);
     assert_eq!(fake.get(fake.value()), MARKER);
@@ -3221,12 +3233,12 @@ fn run_direct_getter(
                     function,
                     intrinsic: None,
                     inline_executable: None,
-                    cached_value_offset: None,
                     native: Some(NativeCallTarget {
                         function,
                         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
                         entry: core::num::NonZeroU64::new(fake_native_getter as *const () as u64),
                         direct_getter: Some(crate::test_zone().alloc(fields)),
+                        host_member: None,
                     }),
                 });
                 entries.push(entry);
@@ -3815,6 +3827,7 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
         entry: core::num::NonZeroU64::new(fake_native_setter as *const () as u64),
         direct_getter: None,
+        host_member: None,
     };
     let mut entry = own(
         PropertyCacheEntryType::ChangePropertyInPrototypeChain,
@@ -3829,7 +3842,6 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         function: target.function,
         intrinsic: None,
         inline_executable: None,
-        cached_value_offset: None,
         native: Some(target),
     });
     let program = assemble(|_| {

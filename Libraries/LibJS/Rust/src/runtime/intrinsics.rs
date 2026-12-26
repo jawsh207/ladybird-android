@@ -12,10 +12,12 @@ use ak::{Utf16FlyString, Utf16String};
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, define_cell};
+use crate::gc::gc_ref_cell::GcRefCell;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::runtime_functions::unimplemented_runtime_function;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellHeader, Gc};
+use crate::layout::host_class::JSHostClass;
 use crate::layout::member::NullableMember;
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::construct;
@@ -177,6 +179,15 @@ pub(crate) static IS_FINITE_FUNCTION: crate::layout_forward::RawNativeFunctionPo
 pub(crate) static PARSE_INT_FUNCTION: crate::layout_forward::RawNativeFunctionPointer =
     raw_native!(GlobalObject::parse_int);
 
+/// The root shape of the host objects of a host class whose own lookup answers for names (see
+/// `Intrinsics::shape_for_new_host_object_answering_for_names()`).
+#[derive(Trace)]
+struct HostClassRootShape {
+    /// The address of a host class table, which is static.
+    host_class: usize,
+    root: Gc<Shape>,
+}
+
 /// Declares the intrinsics' slots, which all start out empty.
 macro_rules! define_intrinsics {
     ($($slot:ident: $type:ty,)*) => {
@@ -189,6 +200,10 @@ macro_rules! define_intrinsics {
         }
 
         impl Intrinsics {
+            #[cfg_attr(
+                ladybird_gc_lints,
+                expect(gc_container_on_stack, reason = "new intrinsics have no root shapes of host classes yet")
+            )]
             fn new(realm: Gc<Realm>) -> Self {
                 Self {
                     header: CellHeader::for_class(Self::CLASS),
@@ -206,6 +221,13 @@ define_intrinsics! {
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
     new_promise_shape: NullableMember<Shape>,
+    // NB: Two objects share a shape only if their own lookups answer for the same names. Property lookup caches apply
+    //     what they found for one object to every object of its shape, so an object whose own lookup answers for a
+    //     name itself, before its prototype chain does, must not share a shape with an object that left that name to
+    //     its prototype chain. Each class of such objects starts from a root shape of its own, which no object of
+    //     another class reaches.
+    typed_array_root_shape: NullableMember<Shape>,
+    host_class_root_shapes: GcRefCell<Vec<HostClassRootShape>>,
     bound_function_shape: NullableMember<Shape>,
     proxy_object_shape: NullableMember<Shape>,
 
@@ -1586,6 +1608,53 @@ impl Intrinsics {
             .create_prototype_transition(vm, Some(self.promise_prototype(vm)));
         self.new_promise_shape.set(Some(shape));
         shape
+    }
+
+    /// The shape of a new typed array with `prototype`. Typed arrays of every kind answer for all canonical numeric
+    /// strings themselves, whatever their prototype chain holds, so they start from a root shape of their own (see
+    /// the NB at `typed_array_root_shape`).
+    pub fn shape_for_new_typed_array(&self, vm: &Vm, prototype: Gc<Object>) -> Gc<Shape> {
+        let root = self.typed_array_root_shape.get().unwrap_or_else(|| {
+            let root = Shape::create(vm, self.realm);
+            self.typed_array_root_shape.set(Some(root));
+            root
+        });
+        root.create_prototype_transition(vm, Some(prototype))
+    }
+
+    /// The shape of a new host object of `host_class`, whose own lookup answers for names itself, with `prototype`.
+    /// Host classes answer for different names, like DOMStringMap for those of data- attributes and HTMLFormElement
+    /// for those of its controls, so each of them starts from a root shape of its own (see the NB at
+    /// `typed_array_root_shape`).
+    pub(crate) fn shape_for_new_host_object_answering_for_names(
+        &self,
+        vm: &Vm,
+        host_class: &'static JSHostClass,
+        prototype: Option<Gc<Object>>,
+    ) -> Gc<Shape> {
+        let host_class = core::ptr::from_ref(host_class).addr();
+        let known_root = self
+            .host_class_root_shapes
+            .borrow()
+            .iter()
+            .find(|root_shape| root_shape.host_class == host_class)
+            .map(|root_shape| root_shape.root);
+        let root = known_root.unwrap_or_else(|| {
+            let root = Shape::create(vm, self.realm);
+            self.host_class_root_shapes
+                .borrow_mut(vm)
+                .push(HostClassRootShape { host_class, root });
+            root
+        });
+        match prototype {
+            Some(prototype) => root.create_prototype_transition(vm, Some(prototype)),
+            None => root,
+        }
+    }
+
+    /// The shape of a new promise with %Promise.prototype%, once something has made a promise with it.
+    pub fn new_promise_shape_if_created(&self) -> Option<Gc<Shape>> {
+        self.new_promise_shape.get()
     }
 
     /// The shape of a new array with %Array.prototype%, once CreateIntrinsics has created it.

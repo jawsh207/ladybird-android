@@ -1,14 +1,24 @@
-[Exposed=Nobody]
+dictionary ReceivedDualRumbleEffect {
+    required unsigned short lowFrequencyRumble;
+    required unsigned short highFrequencyRumble;
+};
+
+dictionary ReceivedTriggerRumbleEffect {
+    required unsigned short leftRumble;
+    required unsigned short rightRumble;
+};
+
+[Exposed=Nobody, ImplementedIn=Rust]
 interface InternalGamepad {
-    [ImplementedIn=Rust] readonly attribute sequence<long> buttons;
-    [ImplementedIn=Rust] readonly attribute sequence<long> axes;
-    [ImplementedIn=Rust] readonly attribute sequence<long> triggers;
+    readonly attribute sequence<long> buttons;
+    readonly attribute sequence<long> axes;
+    readonly attribute sequence<long> triggers;
 
-    [ImplementedIn=Rust] undefined setButton(long button, boolean down);
-    [ImplementedIn=Rust] undefined setAxis(long axis, short value);
+    undefined setButton(long button, boolean down);
+    undefined setAxis(long axis, short value);
 
-    [ImplementedIn=Rust] any getReceivedRumbleEffects();
-    [ImplementedIn=Rust] any getReceivedRumbleTriggerEffects();
+    sequence<ReceivedDualRumbleEffect> getReceivedRumbleEffects();
+    sequence<ReceivedTriggerRumbleEffect> getReceivedRumbleTriggerEffects();
 
-    [ImplementedIn=Rust] undefined disconnect();
+    undefined disconnect();
 };

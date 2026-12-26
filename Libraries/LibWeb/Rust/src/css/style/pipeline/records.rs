@@ -687,9 +687,13 @@ impl ChildImpact {
             }
             impact => impact,
         };
+        impact.including_custom_properties(new, old)
+    }
+
+    fn including_custom_properties(self, new: &Record, old: &Record) -> Self {
         let stores_moved = !same_arc(new.custom_properties(), old.custom_properties())
             || !same_arc(new.inheritable_custom_properties(), old.inheritable_custom_properties());
-        match (impact, stores_moved) {
+        match (self, stores_moved) {
             (ChildImpact::None, true) => ChildImpact::CustomProperties,
             (ChildImpact::ResetReaders, true) => ChildImpact::ResetReadersAndCustomProperties,
             (impact, _) => impact,
@@ -1222,6 +1226,15 @@ impl RetainedState {
             return None;
         }
         Some(self.custom_property_environments.store(held.identity))
+    }
+
+    /// Whether the descendants of `node`, which holds `record`, have styles. See [`Records::displays_descendants`].
+    pub(super) fn displays_descendants(&self, node: StyleNodeID, record: &Arc<Record>) -> bool {
+        record.is_displayed()
+            || self
+                .computed_group_sets
+                .composition_over_record(node, record)
+                .is_some_and(|composition| are_displayed(composition.payloads))
     }
 
     /// Install the record of a style the host made holding `payloads`, whose computed values are
@@ -2045,6 +2058,13 @@ pub(super) struct Records<'a> {
     inherits_after_change_styles: bool,
 }
 
+/// Whether the computed values `payloads` hold generate boxes, or have descendants that do.
+pub(in super::super) fn are_displayed(payloads: &crate::css::computed_values::StyleGroups) -> bool {
+    !crate::css::computed_value_views::ComputedValuesView::of(payloads)
+        .display()
+        .is_none()
+}
+
 impl<'a> Records<'a> {
     /// The root font inputs the last pass that styled the document element `node` resolved
     /// against, where one did.
@@ -2102,6 +2122,17 @@ impl<'a> Records<'a> {
             return None;
         }
         Some(composition)
+    }
+
+    /// Whether the descendants of `node` have styles: whether its record is displayed, or the animations the host
+    /// composes over that record display it, as a transition does while an element goes to `display: none`.
+    pub(super) fn displays_descendants(&self, node: StyleNodeID) -> bool {
+        self.get(node).is_some_and(|record| {
+            record.is_displayed()
+                || self
+                    .composition_with_transitions(node)
+                    .is_some_and(|composition| are_displayed(composition.payloads))
+        })
     }
 
     fn composition_with_transitions(&self, node: StyleNodeID) -> Option<computed::StyleRecordView<'a>> {
@@ -2256,6 +2287,27 @@ impl<'a> Records<'a> {
             return ChildImpact::All;
         }
         self.state.child_impact_of_records(node, &new.record, old)
+    }
+
+    /// Moving custom properties preserves the longhands and excludes pseudo-elements and sampled custom
+    /// properties. Children may still have inherited a composition over the previous record.
+    pub(super) fn child_impact_after_custom_property_move(&self, node: StyleNodeID) -> ChildImpact {
+        let old = self
+            .previous
+            .and_then(|previous| previous.get(node))
+            .expect("a move has a previous record");
+        if self
+            .state
+            .computed_group_sets
+            .composition_over_record(node, old)
+            .is_some()
+        {
+            return self.child_impact(node);
+        }
+        let new = self.get(node).expect("a move kept a record");
+        let impact = ChildImpact::None.including_custom_properties(new, old);
+        debug_assert!(impact == self.child_impact(node));
+        impact
     }
 
     /// Whether the records this pass computed for the highlight pseudo-elements of `node` hold

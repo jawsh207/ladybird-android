@@ -126,7 +126,8 @@ class ExtensionPopup(
         override fun onRequestColorPicker(color: Int) {}
         override fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String) {}
         override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) {}
-        override fun onCancelPermissionPrompt() {}
+        override fun onCancelPermissionPrompt(answerId: Long) {}
+        override fun onWithdrawQuestion(question: Int) {}
         override fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) {}
         override fun onDismissPasskeyPrompt() {}
         override fun onWebContentCrashed() = dismiss()

@@ -19,7 +19,6 @@ use libjs_rust::api::{
 use crate::bindings::conversions::{ToJs, to_promise_in_realm};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::report_an_exception_to_global_object;
 use crate::bindings::promise::create_rejected_promise;
 use crate::bindings::realm_data::is_of_another_world;
@@ -33,6 +32,7 @@ use crate::html::environments::{
     prepare_to_run_a_callback, prepare_to_run_script, run_in_realm_of_world,
 };
 use crate::html::microtask_queue::verify_script_is_allowed;
+use libweb_rust::dom::bindings::ListenerCallback;
 
 unsafe extern "C" {
     /// Whether the origins of the settings objects are same origin-domain.
@@ -46,7 +46,7 @@ unsafe extern "C" {
 }
 
 /// The offset of the callback context in a WebIDL::CallbackType, at which CallbackType.cpp reads it.
-const CALLBACK_CONTEXT_OFFSET: usize = libweb_rust::dom::event_listeners::CALLBACK_TYPE_CONTEXT_OFFSET;
+const CALLBACK_CONTEXT_OFFSET: usize = 12;
 
 const _: () = assert!(
     EmbedderCell::<CallbackTypeData>::VALUE_OFFSET + core::mem::offset_of!(CallbackTypeData, callback_context)
@@ -57,7 +57,7 @@ const _: () = assert!(
         == libweb_rust::dom::event_listeners::CALLBACK_TYPE_CALLBACK_OFFSET
 );
 const _: () = assert!(size_of::<EmbedderCell<CallbackTypeData>>() == 24);
-// A DOMEventListener also holds CallbackTypeData inline. See InlineCallback in event_listeners.rs.
+// An event listener also holds CallbackTypeData inline. See InlineCallback in event_listeners.rs.
 const _: () = assert!(size_of::<CallbackTypeData>() == 8 && align_of::<CallbackTypeData>() == 4);
 const _: () = assert!(core::mem::offset_of!(CallbackTypeData, callback_context) == 0);
 const _: () = assert!(core::mem::offset_of!(CallbackTypeData, callback) == 4);
@@ -69,6 +69,23 @@ const _: () = assert!(core::mem::offset_of!(CallbackTypeData, callback) == 4);
 pub(crate) struct CallbackTypeData {
     callback_context: ForeignCellMember,
     callback: Member<Object>,
+}
+
+impl CallbackTypeData {
+    pub(crate) fn new(callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
+        let callback_context_cell = NonNull::new(callback_context.as_ptr()).expect("a settings object is a cell");
+        Self {
+            // SAFETY: The settings object is a live cell of the heap.
+            callback_context: unsafe { ForeignCellMember::new(callback_context_cell) },
+            callback: Member::new(callback),
+        }
+    }
+
+    /// The callback of a listener.
+    pub(crate) fn of_listener<'a>(callback: &'a ListenerCallback<'_>) -> &'a Self {
+        // SAFETY: The listener keeps its live CallbackTypeData alive, whose layout is asserted above.
+        unsafe { &*callback.as_ptr().cast() }
+    }
 }
 
 static CALLBACK_TYPE_CLASS: EmbedderClass<CallbackTypeData> = EmbedderClass::new("CallbackType");
@@ -126,12 +143,7 @@ struct CallbackType(Gc<EmbedderCell<CallbackTypeData>>);
 impl CallbackType {
     /// A new WebIDL::CallbackType of the object, with the callback context.
     fn create(vm: &Vm, callback: Gc<Object>, callback_context: &CppEnvironmentSettingsObject) -> Self {
-        let callback_context = NonNull::new(callback_context.as_ptr()).expect("a settings object is a cell");
-        Self(CALLBACK_TYPE_CLASS.allocate(vm, |_| CallbackTypeData {
-            // SAFETY: The settings object is a live cell of the heap.
-            callback_context: unsafe { ForeignCellMember::new(callback_context) },
-            callback: Member::new(callback),
-        }))
+        Self(CALLBACK_TYPE_CLASS.allocate(vm, |_| CallbackTypeData::new(callback, callback_context)))
     }
 
     /// # Safety
@@ -176,7 +188,7 @@ impl core::ops::Deref for CallbackType {
 impl CallbackTypeData {
     /// The object of the callback function value or the callback interface value.
     #[inline(always)]
-    fn callback_object(&self) -> Gc<Object> {
+    pub(crate) fn callback_object(&self) -> Gc<Object> {
         self.callback.get()
     }
 
@@ -209,7 +221,7 @@ impl CallbackTypeData {
 
     /// https://webidl.spec.whatwg.org/#dfn-callback-context
     #[inline(always)]
-    fn callback_context(&self) -> CppEnvironmentSettingsObject {
+    pub(crate) fn callback_context(&self) -> CppEnvironmentSettingsObject {
         // SAFETY: The callback keeps its callback context, a live settings object, alive.
         unsafe { CppEnvironmentSettingsObject::from_raw(self.callback_context.get().as_ptr()) }
     }
@@ -701,9 +713,18 @@ impl CallbackInterface {
         )))
     }
 
+    pub(crate) fn from_lent(callback: &LentCppCell<cpp_class::CallbackType>) -> Self {
+        // SAFETY: A lent callback is a live WebIDL::CallbackType.
+        Self(unsafe { CallbackType::from_raw(NonNull::from(callback).as_ptr().cast()) })
+    }
+
     /// The WebIDL::CallbackType, which this keeps alive.
     pub(crate) fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
+    }
+
+    pub(crate) fn cell(&self) -> Gc<EmbedderCell<CallbackTypeData>> {
+        self.0.0
     }
 
     /// Calls the user object's operation `operation_name` with the arguments, converted for the world of the user
@@ -907,18 +928,4 @@ impl PromiseCallbackFunction {
         };
         promise.into()
     }
-}
-
-/// The Window that is the global object of the associated realm of the WebIDL::CallbackType, or null if it is not a
-/// Window, for C++, https://webidl.spec.whatwg.org/#dfn-associated-realm
-///
-/// # Safety
-///
-/// `callback` must be a live WebIDL::CallbackType.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_callback_associated_window(callback: *mut c_void) -> *mut c_void {
-    // SAFETY: The caller passes a live callback.
-    let callback = unsafe { CallbackType::from_raw(callback) };
-    window_from_global_object(callback.associated_realm().global_object())
-        .map_or(core::ptr::null_mut(), |window| window.as_ptr())
 }

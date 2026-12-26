@@ -95,7 +95,7 @@ static bool subtree_has_referenceable_svg_element(DOM::Element const& target)
 {
     bool has_referenceable_svg_element = false;
     target.for_each_in_inclusive_subtree_of_type<SVG::SVGElement>([&](SVG::SVGElement const& element) {
-        if (!element.is_referenceable_in_display_none_subtree())
+        if (!DOM::RustFFI::rust_svg_element_is_referenceable_in_display_none_subtree(&element))
             return TraversalDecision::Continue;
         has_referenceable_svg_element = true;
         return TraversalDecision::Break;
@@ -107,7 +107,7 @@ static bool subtree_has_referenceable_svg_element(DOM::Element const& target)
 // NB: SVG resources keep their style under display: none, where boxes elsewhere in the document can reference them.
 static bool target_is_unseen_in_display_none_subtree(DOM::Element const& target)
 {
-    if (target.has_layout_box() || !target.has_inclusive_ancestor_with_display_none_ignoring_animations())
+    if (target.has_layout_box() || !CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(&target))
         return false;
     return !subtree_has_referenceable_svg_element(target);
 }
@@ -257,7 +257,7 @@ static bool is_in_display_none_subtree_ignoring_animations(DOM::AbstractElement 
 {
     if (abstract_element.pseudo_element().has_value() && abstract_element.element().installed_style(abstract_element.pseudo_element()).display_is_none_ignoring_animations())
         return true;
-    return abstract_element.element().has_inclusive_ancestor_with_display_none_ignoring_animations();
+    return CSS::StyleEngineFFI::rust_css_has_inclusive_ancestor_hidden_by_display_none(&abstract_element.element());
 }
 
 void EffectRef::update_computed_properties(AnimationUpdateContext& context) const
@@ -309,9 +309,9 @@ static bool style_around_node_depends_on_size_container_query(DOM::Node& node)
     if (auto* element = as_if<DOM::Element>(node)) {
         inheriting_element = DOM::AbstractElement { *element };
     } else if (auto* shadow_root = as_if<DOM::ShadowRoot>(node)) {
-        if (shadow_root->host()->style_depends_on_size_container_query())
+        if (host_of(*shadow_root)->style_depends_on_size_container_query())
             return true;
-        inheriting_element = DOM::AbstractElement { *shadow_root->host() };
+        inheriting_element = DOM::AbstractElement { *host_of(*shadow_root) };
     }
     if (inheriting_element.has_value()) {
         for (auto ancestor = inheriting_element->element_to_inherit_style_from(); ancestor.has_value(); ancestor = ancestor->element_to_inherit_style_from()) {
@@ -440,6 +440,9 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
         auto keyframe_effect = animation.effect();
         if (!keyframe_effect.has_value())
             return;
+        // NB: Whether the style update can be skipped is a question about the target's box.
+        if (auto* target = keyframe_effect->target())
+            HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(target->document());
         if (keyframe_effect->can_skip_per_frame_style_update()) {
             if (auto* target = keyframe_effect->target())
                 target->document().note_throttled_animation_style_update();
@@ -455,6 +458,9 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
         static_cast<DOM::Element*>(effect.element)->disassociate_with_animation(animation, EffectRef { *effect.effect });
         return;
     case Kind::RecomputeEffectStyle: {
+        // NB: Sampling the effect looks up its target's box.
+        if (auto* target = EffectRef { *effect.effect }.target())
+            HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(target->document());
         AnimationUpdateContext context;
         EffectRef { *effect.effect }.update_computed_properties(context);
         return;
@@ -477,6 +483,7 @@ extern "C" {
 // Declared in Rust/src/animations/timeline_host.rs.
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document*);
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document*);
+void web_animation_prepare_to_take_frame_in(DOM::Document*);
 
 // Declared in Rust/src/animations/timeline_source.rs.
 void web_animation_update_layout_for_timeline_source(DOM::Element*, bool is_view);
@@ -486,6 +493,11 @@ DOM::Element* web_animation_referenced_element(DOM::Element*, u8 pseudo_element)
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* document)
 {
     return &document->document_animations();
+}
+
+void web_animation_prepare_to_take_frame_in(DOM::Document* document)
+{
+    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*document);
 }
 
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
@@ -540,7 +552,8 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
     if (effect->pseudo_element_type().has_value() || (namespace_uri != Namespace::HTML && namespace_uri != Namespace::SVG && namespace_uri != Namespace::MathML))
         return CommitStylesResult::TargetCannotHaveInlineStyle;
 
-    OrderedHashMap<CSS::PropertyNameAndID, NonnullRefPtr<CSS::StyleValue const>> declarations;
+    Vector<CSS::StyleProperty> declared_properties;
+    OrderedHashMap<Utf16FlyString, CSS::StyleProperty> declared_custom_properties;
     {
         // 2. If, after applying any pending style changes, target is not being rendered, throw an "InvalidStateError"
         //    DOMException and abort these steps.
@@ -619,10 +632,10 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
                         value = CSS::compute_registered_custom_property_initial_value(document, *registration);
                 }
                 if (value)
-                    declarations.set(property, value.release_nonnull());
+                    declared_custom_properties.set(property.name(), { .property_id = CSS::PropertyID::Custom, .value = value.release_nonnull() });
             } else {
                 auto value = CSS::wrap_computed_longhand_slot(CSS::ComputedValuesFFI::rust_animation_working_set_effective_value(committed_style.ptr(), to_underlying(property.id())));
-                declarations.set(property, CSS::unscaled_by_zoom(property.id(), move(value), computed_style->effective_zoom()));
+                declared_properties.append({ .property_id = property.id(), .value = CSS::unscaled_by_zoom(property.id(), move(value), computed_style->effective_zoom()) });
             }
         }
     }
@@ -633,7 +646,7 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
     auto inline_style = target->style();
     // 5.5. Set a CSS declaration of property for effect value in inline style.
     // 6. Update style attribute for inline style.
-    inline_style->set_computed_properties(declarations);
+    inline_style->set_properties({ move(declared_properties), move(declared_custom_properties) });
     return CommitStylesResult::Committed;
 }
 

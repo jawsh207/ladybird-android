@@ -1,10 +1,8 @@
 set(SOURCES
     Clipboard/SystemClipboard.cpp
     ContentSecurityPolicy/Directives/Directive.cpp
-    ContentSecurityPolicy/Directives/KeywordSources.cpp
     ContentSecurityPolicy/Directives/Names.cpp
     ContentSecurityPolicy/Directives/SerializedDirective.cpp
-    ContentSecurityPolicy/Directives/SourceExpression.cpp
     ContentSecurityPolicy/Policy.cpp
     ContentSecurityPolicy/PolicyList.cpp
     ContentSecurityPolicy/RemoteViolationDirective.cpp
@@ -12,6 +10,7 @@ set(SOURCES
     CSS/PreferredColorScheme.cpp
     CSS/StyleSheetIdentifier.cpp
     CSS/SystemColor.cpp
+    DOM/AncestorOrigins.cpp
     Fetch/Infrastructure/DataURL.cpp
     Fetch/Infrastructure/HTTP/CORS.cpp
     Fetch/Infrastructure/HTTP/MIME.cpp
@@ -75,7 +74,6 @@ set(SOURCES
     MimeSniff/Resource.cpp
     Page/DragEvent.cpp
     Page/InputEvent.cpp
-    Page/InputRoutingDecision.cpp
     Page/InputTrace.cpp
     Page/MediaContextMenu.cpp
     Page/SpellingError.cpp
@@ -208,13 +206,15 @@ endif()
 ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT)
 # NB: The enumerations of LibWeb's IDL modules are generated into LibWebCommon along with LibWeb's bindings.
 add_dependencies(LibWebCommon generate_bindings)
+# NB: The endpoints of WebContent use types of LibCompositing, which links LibWebCommon rather than the other way around.
+add_dependencies(LibWebCommon generate_TypesCodecs.h)
 target_link_libraries(LibWebCommon PRIVATE LibCore LibCrypto LibGfx LibHTTP LibIPC LibRequests LibTextCodec LibURL)
 
 import_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust FEATURES allocator FFI_HEADER RustFFI.h)
 target_link_libraries(LibWebCommon PRIVATE libwebcommon_rust)
 target_link_libraries(libwebcommon_rust INTERFACE LibUnicode LibRegex)
 get_target_property(_libwebcommon_rust_lib libwebcommon_rust IMPORTED_LOCATION)
-set_property(SOURCE ContentSecurityPolicy/Directives/SourceExpression.cpp Fetch/Infrastructure/DataURL.cpp Fetch/Infrastructure/HTTP/CORS.cpp HTML/SandboxingFlagSet.cpp HighResolutionTime/Clocks.cpp IndexedDB/Backend.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp WebExtensions/MatchPatternSet.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
+set_property(SOURCE Fetch/Infrastructure/DataURL.cpp Fetch/Infrastructure/HTTP/CORS.cpp HTML/SandboxingFlagSet.cpp HighResolutionTime/Clocks.cpp IndexedDB/Backend.cpp Loader/DownloadFilename.cpp MimeSniff/MimeType.cpp MimeSniff/Resource.cpp WebExtensions/MatchPatternSet.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libwebcommon_rust_lib})
 test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libwebcommon_rust)
 
 if (ENABLE_INSTALL_HEADERS)

@@ -2,7 +2,7 @@
 #
 # Makes a release of Ladybird for Android:
 #
-#   UI/Android/release.sh <version> [--publish | --publish-prerelease]
+#   UI/Android/release.sh <version>
 #
 # 1. Checks that the tree is clean, that CHANGELOG.md has notes under "## Unreleased", and that the store listing's
 #    changelog made from them stays within 400 characters (F-Droid shows 500). If it doesn't, write a shorter one in
@@ -11,9 +11,8 @@
 # 3. Turns those notes into the section of <version> and, without a written one, the store listing's changelog, sets
 #    the version in version.properties, commits all of that, and tags the commit v<version>.
 # 4. Builds the native code (build-native.sh) and a release APK, Build/release/Vedalia-<version>-arm64-v8a.apk.
-# 5. With --publish, pushes the commit and the tag, and makes a GitHub release with the APK and the version's notes.
-#    Then it updates the F-Droid repository (fdroid-repo.sh), if this computer has one.
-#    With --publish-prerelease, it makes a GitHub prerelease instead, which stays out of the F-Droid repository.
+#
+# That stays on this computer: android only takes commits from pull requests, so what's published goes through one.
 #
 # The workflow release.yml takes the same steps one at a time. Each but the first works on the version in
 # version.properties:
@@ -35,7 +34,7 @@
 set -e
 
 usage() {
-    echo "usage: $0 <major.minor.patch[.fix]> [--publish | --publish-prerelease]" >&2
+    echo "usage: $0 <major.minor.patch[.fix]>" >&2
     echo "       $0 prepare <version> | notes | build | sign <unsigned APK> | draft | publish <SHA-256>" >&2
     exit 1
 }
@@ -45,15 +44,8 @@ case "$1" in
     prepare | notes | build | sign | draft | publish) STEP=$1; shift ;;
 esac
 ARGUMENT=$1
-PUBLISH=no
-PRERELEASE=no
-if [ "$STEP" = all ]; then
-    case "$2" in
-        "") ;;
-        --publish) PUBLISH=yes ;;
-        --publish-prerelease) PUBLISH=yes PRERELEASE=yes ;;
-        *) usage ;;
-    esac
+if [ "$STEP" = all ] && [ -n "$2" ]; then
+    usage
 fi
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -322,16 +314,5 @@ case "$STEP" in
         build_apk
         sign_apk "$UNSIGNED_APK"
         rm -f "$UNSIGNED_APK"
-        if [ "$PUBLISH" = yes ]; then
-            git push origin HEAD "$TAG"
-            write_release_text
-            KIND=--latest
-            [ "$PRERELEASE" = yes ] && KIND=--prerelease
-            gh release create "$TAG" --repo "$GITHUB_REPO" --target android --verify-tag "$KIND" --title "Vedalia (Ladybird) $VERSION" \
-                --notes-file "Build/release/notes-$VERSION.md" "$APK"
-            if [ "$PRERELEASE" = no ] && [ -f "${LADYBIRD_FDROID_DIR:-$HOME/.config/ladybird-android/fdroid}/config.yml" ]; then
-                "$SCRIPT_DIR/fdroid-repo.sh" --publish
-            fi
-        fi
         ;;
 esac

@@ -56,6 +56,9 @@ pub(crate) struct Item {
     pub(super) bidi_inline_box_edges: Option<Box<bidi::InlineBoxEdges>>,
     pub(crate) entered_right_to_left_end_margin: CssPixels,
     pub(crate) exited_right_to_left_end_margin: CssPixels,
+    /// The prepared item has no internal soft wraps, grapheme continuation or whitespace
+    /// collapse into a preceding space. Shortening the item preserves this guarantee.
+    has_simple_breaks: bool,
     pub(crate) is_collapsible_whitespace: bool,
     pub(crate) can_break_before: bool,
     pub(crate) preceded_by_unattached_inline_start_edges: bool,
@@ -410,6 +413,7 @@ impl Item {
             bidi_inline_box_edges: None,
             entered_right_to_left_end_margin: CssPixels::default(),
             exited_right_to_left_end_margin: CssPixels::default(),
+            has_simple_breaks: false,
             is_collapsible_whitespace: false,
             can_break_before: false,
             preceded_by_unattached_inline_start_edges: false,
@@ -422,13 +426,17 @@ impl Item {
     /// Whether this is collapsible white space that follows another collapsible space, so that it has no advance
     /// wherever lines break.
     pub(crate) fn collapses_into_preceding_space(&self, prepared: &PreparedInlineContent) -> bool {
-        self.type_ == ItemType::Text
+        !self.has_simple_breaks
+            && self.type_ == ItemType::Text
             && self
                 .prepared_item(prepared)
                 .has(PreparedItem::COLLAPSES_INTO_PRECEDING_SPACE)
     }
 
-    fn prepared_item<'prepared>(&self, prepared: &'prepared PreparedInlineContent) -> &'prepared PreparedItem {
+    pub(super) fn prepared_item<'prepared>(
+        &self,
+        prepared: &'prepared PreparedInlineContent,
+    ) -> &'prepared PreparedItem {
         let prepared_item = &prepared.items[self.prepared_item_index as usize];
         debug_assert_eq!(
             prepared_item.node(),
@@ -444,6 +452,30 @@ impl Item {
             position.offset += self.offset_in_node - self.prepared_item(prepared).offset_in_node();
         }
         Some(position)
+    }
+
+    pub(super) fn glyph_count(&self, prepared: &PreparedInlineContent) -> usize {
+        debug_assert_eq!(self.type_, ItemType::Text);
+        match &self.owned_glyph_run {
+            Some(owned) => owned.glyphs.len(),
+            None => self.prepared_item(prepared).shape().glyphs().len(),
+        }
+    }
+
+    /// The unaltered glyphs of a horizontal item that continues a left-to-right run.
+    pub(super) fn horizontal_ltr_glyphs<'a>(
+        &self,
+        prepared: &'a PreparedInlineContent,
+    ) -> Option<&'a libgfx_rust::text_layout::GlyphBuffer> {
+        debug_assert_eq!(self.type_, ItemType::Text);
+        let item = self.prepared_item(prepared);
+        if self.owned_glyph_run.is_some()
+            || item.has(PreparedItem::UPRIGHT)
+            || item.text_type() == line_box_fragment::GLYPH_TEXT_TYPE_RTL
+        {
+            return None;
+        }
+        Some(item.shape().glyphs())
     }
 
     /// The glyphs of a text item, read against the content the item was resolved from.
@@ -599,6 +631,9 @@ impl Item {
         item.length_in_node = prepared_item.length_in_node();
         item.inline_size = inline_size;
         item.trailing_whitespace = prepared_item.trailing_whitespace(inline_size);
+        item.has_simple_breaks = !prepared_item.has(
+            PreparedItem::SOFT_WRAPS | PreparedItem::CONTINUES_GRAPHEME | PreparedItem::COLLAPSES_INTO_PRECEDING_SPACE,
+        );
         item.is_collapsible_whitespace = prepared_item.has(PreparedItem::COLLAPSIBLE_WHITESPACE);
         item.can_break_before = prepared_item.has(PreparedItem::CAN_BREAK_BEFORE);
         item
@@ -680,6 +715,18 @@ impl Item {
             || self.margin_end != none
             || self.entered_right_to_left_end_margin != none
             || self.exited_right_to_left_end_margin != none
+    }
+
+    /// Text whose whole contribution to a fitting line is its non-negative advance.
+    pub(super) fn is_simple_wrapping_text(&self) -> bool {
+        self.type_ == ItemType::Text
+            && self.has_simple_breaks
+            && self.length_in_node != 0
+            && self.inline_size >= CssPixels::default()
+            && (self.is_collapsible_whitespace || self.trailing_whitespace.length_in_code_units == 0)
+            && !self.carries_inline_box_edges()
+            && self.bidi_inline_box_edges.is_none()
+            && self.owned_glyph_run.is_none()
     }
 
     /// A text item always takes its style from the text node's parent.
@@ -783,7 +830,7 @@ impl Item {
 
     #[inline]
     pub(crate) fn has_soft_wraps(&self, prepared: &PreparedInlineContent) -> bool {
-        if self.type_ != ItemType::Text {
+        if self.has_simple_breaks || self.type_ != ItemType::Text {
             return false;
         }
         let item = self.prepared_item(prepared);
@@ -801,7 +848,7 @@ impl Item {
 
     /// Whether this item's current start is a shaping boundary inside a grapheme of the same text node.
     pub(super) fn continues_grapheme(&self, prepared: &PreparedInlineContent) -> bool {
-        if self.type_ != ItemType::Text {
+        if self.has_simple_breaks || self.type_ != ItemType::Text {
             return false;
         }
         let item = self.prepared_item(prepared);
@@ -862,7 +909,7 @@ impl Item {
         prepared: &PreparedInlineContent,
         style: StyleValues<'_>,
     ) -> Option<(usize, CssPixels)> {
-        if self.type_ != ItemType::Text {
+        if self.has_simple_breaks || self.type_ != ItemType::Text {
             return None;
         }
         prepared.first_soft_wrap_with_width(
@@ -1362,17 +1409,61 @@ impl Item {
         Some(CssPixels::nearest_value_for_f32(width))
     }
 
-    pub(crate) fn grapheme_cluster_inline_sizes(
+    /// Measure the graphemes that split_for_overflow_break would take at zero available width.
+    fn simple_grapheme_inline_sizes(
+        &self,
+        prepared: &PreparedInlineContent,
+        segmenter: &text_chunker::GraphemeSegmenter,
+    ) -> Option<GraphemeWidths> {
+        let glyphs = self.horizontal_ltr_glyphs(prepared)?;
+        let zero = CssPixels::default();
+        if !matches!(segmenter, text_chunker::GraphemeSegmenter::SingleCodeUnits { .. })
+            || !self.has_simple_breaks
+            || glyphs.len() < 2
+            || glyphs.len() != self.length_in_node
+            || glyphs.stored_glyph_at(0).is_some()
+            || self.border_box_inline_size() <= zero
+            || self.margin_start + self.border_start + self.padding_start < zero
+        {
+            return None;
+        }
+        // With derived placements the second glyph starts at the first glyph's advance.
+        // A positive advance forces a break there, including after each split.
+        let (last, prefixes) = glyphs.split_last()?;
+        let mut remaining = f64::from(self.prepared_item(prepared).shape().width());
+        let mut sizes = GraphemeWidths::default();
+        for glyph in prefixes {
+            let width = CssPixels::nearest_value_for_f32(glyph.advance);
+            if glyph.length_in_code_units() != 1 || width <= zero {
+                return None;
+            }
+            sizes.note_prefix(width);
+            remaining -= f64::from(glyph.advance);
+        }
+        // Subtract in the same precision as split_at_shaped_glyph. A positive remainder
+        // means none of the earlier splits would have exhausted the run's width.
+        let width = CssPixels::nearest_value_for_f32(remaining as f32);
+        if last.length_in_code_units() != 1 || width <= zero || width + self.padding_end + self.border_end <= zero {
+            return None;
+        }
+        sizes.last = width;
+        Some(sizes)
+    }
+
+    pub(super) fn grapheme_cluster_inline_sizes(
         &self,
         prepared: &PreparedInlineContent,
         text: &[u16],
         segmenter: &text_chunker::GraphemeSegmenter,
         letter_spacing: f32,
         word_spacing: f32,
-    ) -> Vec<CssPixels> {
+    ) -> GraphemeWidths {
         assert_eq!(self.type_, ItemType::Text);
+        if let Some(sizes) = self.simple_grapheme_inline_sizes(prepared, segmenter) {
+            return sizes;
+        }
         let mut remainder = self.clone();
-        let mut sizes = Vec::new();
+        let mut sizes = GraphemeWidths::default();
         while remainder.border_box_inline_size() > CssPixels::default()
             && let Some(prefix) = remainder.split_for_overflow_break(
                 prepared,
@@ -1384,10 +1475,30 @@ impl Item {
                 true,
             )
         {
-            sizes.push(prefix.inline_size);
+            sizes.note_prefix(prefix.inline_size);
         }
-        sizes.push(remainder.inline_size);
+        sizes.last = remainder.inline_size;
         sizes
+    }
+}
+
+/// For min-content each split ends a line. Only the first and last pieces
+/// can share their line with other content or carry the item's edges.
+#[derive(Default)]
+pub(super) struct GraphemeWidths {
+    /// A single unsplit piece is stored in `last` alone.
+    pub(super) first: Option<CssPixels>,
+    pub(super) widest_middle: Option<CssPixels>,
+    pub(super) last: CssPixels,
+}
+
+impl GraphemeWidths {
+    fn note_prefix(&mut self, width: CssPixels) {
+        if self.first.is_none() {
+            self.first = Some(width);
+        } else {
+            self.widest_middle = self.widest_middle.max(Some(width));
+        }
     }
 }
 
@@ -1567,6 +1678,16 @@ impl PreparedInlineContent {
         InlineContentPreparer::prepare(&pass, block_container, inline_basis)
     }
 
+    /// Text between inline box edges, with no tab stops to position.
+    fn resolved_text_items(&self, range: std::ops::Range<usize>) -> impl Iterator<Item = Item> {
+        let start = range.start;
+        self.items[range].iter().enumerate().map(move |(offset, item)| {
+            let mut item = Item::from_prepared_text(start + offset, item);
+            item.add_autospace_gap(self);
+            item
+        })
+    }
+
     pub(crate) fn resolve_items_for_run(
         self: std::sync::Arc<Self>,
         context: &mut inline_formatting_context::InlineFormattingContext<'_>,
@@ -1576,24 +1697,22 @@ impl PreparedInlineContent {
         if !context.atomic_items_are_right_to_left {
             context.bidi_paragraphs = self.bidi_paragraphs();
         }
-        // OPTIMIZATION: With only text and no inline boxes or tabs, every item takes its prepared width.
-        //               We can skip looking for atomic inlines and tracking box edges for each item.
-        if self.box_events.is_empty()
-            && self.tab_stops.is_empty()
-            && self.items.iter().all(|item| item.type_() == ItemType::Text)
-        {
-            let items = self
-                .items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| {
-                    let mut item = Item::from_prepared_text(index, item);
-                    item.add_autospace_gap(&self);
-                    item
-                })
-                .collect::<Vec<_>>();
+        // With only text and no inline edges or tabs, every item takes its prepared width.
+        // The inline boxes still get placed and contribute their struts and line pieces.
+        if self.can_resolve_text_directly && (self.box_events.is_empty() || !context.pass.is_discarded_run()) {
+            if !self.box_events.is_empty() {
+                context.keep_plain_inline_boxes(self.clone());
+            }
+            let mut entered_box_model_nodes = Vec::with_capacity(self.box_events.len() / 2);
+            for node in self.box_events.iter().filter_map(InlineBoxEvent::entered_box) {
+                if context.run.fragments.is_some() && context.run.fragmentainer.is_none() {
+                    context.place_inline_box(node);
+                }
+                entered_box_model_nodes.push(node);
+            }
+            let items = self.resolved_text_items(0..self.items.len()).collect::<Vec<_>>();
             return InlineLevelIterator {
-                entered_box_model_nodes: Vec::new(),
+                entered_box_model_nodes,
                 empty_inline_boxes: Default::default(),
                 items: ItemQueue::Owned(items.into_iter()),
                 items_kept_for_looking_ahead: 0,
@@ -1701,8 +1820,59 @@ impl<'pass> InlineContentPreparer<'pass> {
                 inline_edge_basis: preparer.bidi.inline_edge_basis,
             }));
         }
+        prepared.can_resolve_text_directly = Self::can_resolve_text_directly(pass, &prepared);
         pass.return_inline_content_preparation_buffers(preparer.buffers);
         prepared
+    }
+
+    /// Check once, while preparing the text. Subsequent layouts may use different
+    /// containing block sizes, so no metrics may depend on a percentage basis.
+    fn can_resolve_text_directly(pass: &LayoutPass<'_>, prepared: &PreparedInlineContent) -> bool {
+        if !prepared.tab_stops.is_empty() || !prepared.items.iter().all(|item| item.type_() == ItemType::Text) {
+            return false;
+        }
+        for event in &prepared.box_events {
+            if event.position() != InlineBoxEvent::position_at(event.item_index(), false) {
+                return false;
+            }
+            let Some(node) = event.entered_box() else {
+                // NB: The walk looks one node ahead. A box can open and close at the same
+                //     item and still contain it. Leave empty boxes to the resolver.
+                if event.leaves_before_item() || event.item_index() == prepared.items.len() {
+                    return false;
+                }
+                continue;
+            };
+            if prepared.empty_inline_bidi_position(node).is_some() {
+                return false;
+            }
+            let facts = NodeFacts::new(pass, node);
+            let style = facts.style();
+            // Ruby also qualifies as flow inside, but needs to be grouped into columns.
+            if style.display() != FfiDisplay::inline()
+                || !style.width().is_auto()
+                || !style.height().is_auto()
+                || style.position() != crate::css::css_enums::positioning::STATIC
+                || facts.insets_use_anchor_functions()
+                || style.margin_left().contains_percentage()
+                || style.margin_right().contains_percentage()
+                || style.margin_top().contains_percentage()
+                || style.margin_bottom().contains_percentage()
+                || style.padding_left().contains_percentage()
+                || style.padding_right().contains_percentage()
+                || style.padding_top().contains_percentage()
+                || style.padding_bottom().contains_percentage()
+            {
+                return false;
+            }
+            // cells_before_sizing leaves both auto sizes indefinite for an inline.
+            let mut sides = used_values::RootInputCells::default();
+            sides.resolve_box_model(&style, CssPixels::default());
+            if sides != used_values::RootInputCells::default() {
+                return false;
+            }
+        }
+        true
     }
 
     fn style(&self, node: Node) -> StyleValues<'pass> {
@@ -1862,7 +2032,11 @@ impl<'pass> InlineContentPreparer<'pass> {
             let facts = self.facts(node);
             if !facts.is_text_node() {
                 let style = self.style(node);
-                if style.direction() == direction::RTL || style.unicode_bidi() != unicode_bidi::NORMAL {
+                // ::marker has unicode-bidi: isolate, but the bidi resolver
+                // leaves an outside marker out of the paragraph altogether.
+                if (style.direction() == direction::RTL || style.unicode_bidi() != unicode_bidi::NORMAL)
+                    && !facts.is_outside_marker_for_bidi()
+                {
                     return false;
                 }
             } else if self.pass.text_content(node).features.may_require_bidi_processing {
@@ -2448,6 +2622,73 @@ impl<'pass> InlineContentPreparer<'pass> {
         Some(item)
     }
 
+    // Between two spaces a single word has no joining context. Take a run of
+    // such words with their spaces in one pass, reusing the prepared font and
+    // direction. Stop before the last chunk so it can take the trailing edges.
+    fn prepare_words_after_space(&mut self, context: &mut TextNodeContext<'pass, '_>) {
+        use text_chunker::{GraphemeContinuation, SoftWraps};
+
+        let Some((font_index, level, space)) = &context.interior_space else {
+            return;
+        };
+        let chunks = context.chunks;
+        let cursor = &mut context.cursor;
+        if cursor.offset != 0 || context.writing_mode != writing_mode::HORIZONTAL_TB {
+            return;
+        }
+        let same_run = |chunk: &text_chunker::TextChunk| {
+            chunk.font_index == *font_index
+                && chunk.bidi_level == *level
+                && chunk.wraps == SoftWraps::None
+                && chunk.grapheme_continuation == GraphemeContinuation::None
+                && !chunk.has_breaking_newline
+                && !chunk.has_breaking_tab
+        };
+        let style = &context.chunk_style;
+        let text_type =
+            libgfx_rust::text_layout::TextType::try_from(space.text_type()).expect("invalid Gfx::GlyphRun::TextType");
+        while let Some([word, next, _, ..]) = chunks.get(cursor.index..) {
+            let start = word.start();
+            let end = start + word.length();
+            if !same_run(word)
+                || !same_run(next)
+                || word.is_all_whitespace
+                || !next.is_all_whitespace
+                || next.length != 1
+                || next.start() != end
+                || start == 0
+                || context.text[start - 1] != 0x20
+                || context.text[end] != 0x20
+                || is_ascii_space(context.text[end - 1])
+            {
+                break;
+            }
+            let text = &context.text[start..end];
+            let shape = libgfx_rust::text_layout::shape_text_shared(
+                chunks.font_of(word),
+                text,
+                text_type,
+                style.letter_spacing,
+                style.word_spacing,
+                Default::default(),
+                false,
+                style.shaping_language,
+            );
+            self.buffers.items.push(PreparedItem::text(
+                space.node(),
+                start..end,
+                shape,
+                space.text_type(),
+                space.font_index(),
+                0,
+            ));
+            // The word ends in a non-space, so the following space cannot collapse
+            // into a preceding space and leaves the collapse state unchanged.
+            self.buffers.items.push(space.at_offset(next.start));
+            cursor.index += 2;
+        }
+    }
+
     fn prepare_items(&mut self) {
         let mut chunks = text_chunker::ChunkedText::default();
         let mut follows_collapsible_space = false;
@@ -2458,7 +2699,14 @@ impl<'pass> InlineContentPreparer<'pass> {
                 let mut context = self.enter_text_node(node, facts, &mut chunks);
                 while let Some(mut item) = self.prepare_text_item(node, &mut context) {
                     Self::collapse_into_preceding_space(&mut item, &context, &mut follows_collapsible_space);
+                    let after_space = item.has(PreparedItem::TRAILING_WHITESPACE_IS_WHOLE_ITEM)
+                        && item.length_in_node() == 1
+                        && context.text[item.offset_in_node()] == 0x20
+                        && !self.previous_chunk_can_break_after;
                     self.buffers.items.push(item);
+                    if after_space {
+                        self.prepare_words_after_space(&mut context);
+                    }
                 }
                 // A node with no combined runs has no shaping work to save on the next preparation.
                 if context.can_memoize_independent_chunks && (1..usize::MAX).contains(&context.independent_chunks_until)
@@ -2699,7 +2947,10 @@ impl<'context> RunItemResolver<'_, 'context> {
         let prepared = self.prepared;
         let mut items: Vec<Item> = Vec::with_capacity(prepared.items.len());
         let mut next_non_whitespace = 0;
-        for (index, prepared_item) in prepared.items.iter().enumerate() {
+        let mut next_item = 0;
+        while let Some(prepared_item) = prepared.items.get(next_item) {
+            let index = next_item;
+            next_item += 1;
             self.item_count = items.len();
             self.apply_inline_box_events_at(index, false);
             // Between inline box edges, text already has its final metrics. Once past the last tab
@@ -2709,11 +2960,18 @@ impl<'context> RunItemResolver<'_, 'context> {
                 && self.closed_bidi_empty_boxes.is_empty()
                 && self.next_tab_stop == prepared.tab_stops.len()
             {
-                self.in_flow_item_count += 1;
+                // No box can open or close until the next event. Resolve the whole
+                // run of text before it without checking the edges of every word.
+                let end = prepared
+                    .box_events
+                    .get(self.next_box_event)
+                    .map_or(prepared.items.len(), InlineBoxEvent::item_index);
+                while next_item < end && prepared.items[next_item].type_() == ItemType::Text {
+                    next_item += 1;
+                }
+                self.in_flow_item_count += next_item - index;
                 self.inline_boxes_ending_with_item.clear();
-                let mut item = Item::from_prepared_text(index, prepared_item);
-                item.add_autospace_gap(prepared);
-                items.push(item);
+                items.extend(prepared.resolved_text_items(index..next_item));
                 continue;
             }
             if !self.pending_inline_edges.is_empty()
@@ -3027,12 +3285,16 @@ impl<'context> RunItemResolver<'_, 'context> {
         let sides = self.context().sides_of_entered_inline_box(node);
         // NB: No item tells the line builder about an inline box that holds no in-flow item, so it's kept apart, for
         //     the line it's on to place it and take its strut from.
-        if in_flow_item_count_at_start == self.in_flow_item_count {
-            if !self.context().atomic_items_are_right_to_left
-                && self.prepared.empty_inline_bidi_position(node).is_some()
-            {
-                self.closed_bidi_empty_boxes.push(node);
-            }
+        let is_empty = in_flow_item_count_at_start == self.in_flow_item_count;
+        if !self.context().atomic_items_are_right_to_left
+            && self
+                .prepared
+                .empty_inline_bidi_position(node)
+                .is_some_and(|empty| is_empty || empty.requires_whitespace_collapse)
+        {
+            self.closed_bidi_empty_boxes.push(node);
+        }
+        if is_empty {
             let empty_box = EmptyInlineBox {
                 position: self.item_count,
                 node,
@@ -3325,6 +3587,16 @@ fn lay_out_entered_inline_box(
     sides.resolve_box_model(&style, basis);
     let insets = context.compute_inset(node);
     context.keep_entered_inline_box(node, sides, insets);
+    place_entered_inline_box(context, node, sides, insets);
+    (sides, style.display())
+}
+
+fn place_entered_inline_box(
+    context: &inline_formatting_context::InlineFormattingContext<'_>,
+    node: Node,
+    sides: used_values::RootInputCells,
+    insets: abspos_engine::InFlowBoxInsets,
+) {
     if context.run.fragments.is_some() && context.run.fragmentainer.is_none() {
         formatting_context::place_child(
             context.run,
@@ -3339,7 +3611,6 @@ fn lay_out_entered_inline_box(
             None,
         );
     }
-    (sides, style.display())
 }
 
 struct SharedInlineItems {
@@ -3445,6 +3716,17 @@ impl InlineLevelIterator {
         let iterator = context
             .prepare_inline_content()
             .resolve_items_for_run(context, AtomicInlineSizing::Layout);
+        // The column measurement keeps whole block layouts. If the lines
+        // can't split, the next pass normally places that block directly.
+        // Leave the smaller prepared text in the cache and avoid copying
+        // every word to a second buffer in case we have to rewrap it.
+        if iterator.prepared.can_resolve_text_directly
+            && context.parent.keeps_column_box_layouts()
+            && !context.parent.allows_unforced_breaks()
+            && !context.pass.is_discarded_run()
+        {
+            return iterator;
+        }
         if !iterator.items.as_slice().iter().all(|item| item.type_.stays_on_lines()) {
             return iterator;
         }

@@ -26,8 +26,8 @@ use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     TemplateMatch, append_replacement_part, append_substitution_with_captures, call_function_object,
-    call_native_function_with_steps, construct, length_of_array_like, max_js_string_length, replace_with_template,
-    species_constructor,
+    call_native_function_with_steps, checked_js_string_length_sum, construct, length_of_array_like,
+    max_js_string_length, replace_with_template, species_constructor,
 };
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
@@ -255,6 +255,20 @@ pub struct RegexCache {
 }
 
 impl RegexCache {
+    pub(crate) fn get(&self, pattern: &Utf16String, flags: RegExpFlags) -> Option<Rc<EcmaScriptRegex>> {
+        let key = RegexCacheKey {
+            pattern: pattern.clone(),
+            flags,
+        };
+        self.regexes.borrow().get(&key).cloned()
+    }
+
+    pub(crate) fn insert(&self, pattern: Utf16String, flags: RegExpFlags, regex: Rc<EcmaScriptRegex>) {
+        self.regexes
+            .borrow_mut()
+            .insert(RegexCacheKey { pattern, flags }, regex);
+    }
+
     /// Lets go of every regex, for a process that is short of memory.
     pub(crate) fn clear(&self) {
         let mut regexes = self.regexes.borrow_mut();
@@ -270,7 +284,7 @@ impl RegexCache {
 }
 
 /// get_or_compile_regex(): the compiled regex of a RegExp object, which is compiled the first time it is asked for.
-/// Returns None for a pattern the regex engine cannot compile.
+/// Returns None if there is too little stack left to compile it. Its pattern is valid, so nothing else can go wrong.
 fn get_or_compile_regex(vm: &Vm, regexp_object: &RegExpObject) -> Option<Rc<EcmaScriptRegex>> {
     // Fast path: check the inline cache on the RegExpObject.
     if let Some(cached) = regexp_object.cached_regex() {
@@ -280,33 +294,24 @@ fn get_or_compile_regex(vm: &Vm, regexp_object: &RegExpObject) -> Option<Rc<Ecma
     let pattern = regexp_object.pattern();
     let flag_bits = regexp_object.flag_bits();
 
-    let cache_key = RegexCacheKey {
-        pattern,
-        flags: flag_bits,
-    };
-
-    if let Some(cached) = vm.regex_cache().regexes.borrow().get(&cache_key).cloned() {
+    if let Some(cached) = vm.regex_cache().get(&pattern, flag_bits) {
         regexp_object.set_cached_regex(Some(Rc::clone(&cached)));
         return Some(cached);
     }
-    let pattern = &cache_key.pattern;
 
     let unicode = flag_bits.has(RegExpFlags::UNICODE);
     let unicode_sets = flag_bits.has(RegExpFlags::UNICODE_SETS);
 
     // Normalize non-ASCII code units to ASCII escapes before compiling the pattern.
     let mut pattern_code_units = Vector::new();
-    Utf16View::of_string(pattern).append_to(&mut pattern_code_units);
+    Utf16View::of_string(&pattern).append_to(&mut pattern_code_units);
     let normalized_pattern = parse_regex_pattern(&pattern_code_units, unicode, unicode_sets).ok()?;
 
     let compiled =
         EcmaScriptRegex::compile(Utf16View::Utf16(&normalized_pattern), compile_flags_for(flag_bits)).ok()?;
 
     let compiled = Rc::new(compiled);
-    vm.regex_cache()
-        .regexes
-        .borrow_mut()
-        .insert(cache_key, Rc::clone(&compiled));
+    vm.regex_cache().insert(pattern, flag_bits, Rc::clone(&compiled));
     regexp_object.set_cached_regex(Some(Rc::clone(&compiled)));
     Some(compiled)
 }
@@ -413,6 +418,24 @@ struct BuiltinMatch {
 
 /// Matching that ran into the backtracking limit, where RegExpBuiltinExec throws an InternalError.
 pub(crate) struct BacktrackLimitExceeded;
+
+/// Why RegExpBuiltinExec throws an InternalError instead of matching to the end. The error is not made yet, and nothing
+/// has changed.
+enum MatchFailure {
+    BacktrackLimitExceeded,
+    /// There was too little stack left to compile the pattern.
+    OutOfStack,
+}
+
+impl MatchFailure {
+    #[cold]
+    fn throw<T>(self, vm: &Vm) -> ThrowCompletionOr<T> {
+        match self {
+            Self::BacktrackLimitExceeded => throw_backtrack_limit_exceeded(vm),
+            Self::OutOfStack => vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]),
+        }
+    }
+}
 
 /// Why the fast path of RegExp.prototype[@@replace] or [@@split] stops short of its result: the steps throw, or matching
 /// ran into the backtracking limit, where they throw an InternalError, which is not made yet. What the steps have
@@ -681,20 +704,19 @@ fn regexp_builtin_match(
     regexp_object: Gc<RegExpObject>,
     string: Gc<PrimitiveString>,
 ) -> ThrowCompletionOr<Option<BuiltinMatch>> {
-    regexp_builtin_match_within_backtrack_limit(vm, regexp_object, string)?
-        .or_else(|BacktrackLimitExceeded| throw_backtrack_limit_exceeded(vm))
+    regexp_builtin_match_or_failure(vm, regexp_object, string)?.or_else(|failure| failure.throw(vm))
 }
 
-/// regexp_builtin_match(), which gives BacktrackLimitExceeded where matching runs into the backtracking limit, before
-/// it has changed anything: the steps throw an InternalError there.
+/// regexp_builtin_match(), which gives a MatchFailure where the steps throw an InternalError, before it has changed
+/// anything.
 // 22.2.7.2 RegExpBuiltinExec ( regexp, string ), https://tc39.es/ecma262/#sec-regexpbuiltinexec
 // NB: Inlined into regexp_builtin_match(), which is the common caller.
 #[inline(always)]
-fn regexp_builtin_match_within_backtrack_limit(
+fn regexp_builtin_match_or_failure(
     vm: &Vm,
     regexp_object: Gc<RegExpObject>,
     string: Gc<PrimitiveString>,
-) -> ThrowCompletionOr<Result<Option<BuiltinMatch>, BacktrackLimitExceeded>> {
+) -> ThrowCompletionOr<Result<Option<BuiltinMatch>, MatchFailure>> {
     let realm = vm.current_realm().expect("RegExpBuiltinExec runs in a realm");
     let regexp_as_object: Gc<Object> = regexp_object.upcast();
 
@@ -769,14 +791,14 @@ fn regexp_builtin_match_within_backtrack_limit(
     let last_index = last_index as usize;
 
     let Some(compiled_regex) = get_or_compile_regex(vm, &regexp_object) else {
-        return Ok(Ok(None));
+        return Ok(Err(MatchFailure::OutOfStack));
     };
 
     // 13.c. Let result be matcher(input, inputIndex).
     let utf16_view = string.utf16_string_view();
     let exec_result = exec_with_unicode_last_index(&compiled_regex, utf16_view, last_index, full_unicode);
     if exec_result.result == MatchResult::LimitExceeded {
-        return Ok(Err(BacktrackLimitExceeded));
+        return Ok(Err(MatchFailure::BacktrackLimitExceeded));
     }
     let mut matched = exec_result.result == MatchResult::Match;
 
@@ -944,9 +966,13 @@ pub(crate) enum HandOver {
     BacktrackLimitExceeded,
 }
 
-impl From<BacktrackLimitExceeded> for HandOver {
-    fn from(_: BacktrackLimitExceeded) -> Self {
-        Self::BacktrackLimitExceeded
+impl From<MatchFailure> for HandOver {
+    fn from(failure: MatchFailure) -> Self {
+        match failure {
+            MatchFailure::BacktrackLimitExceeded => Self::BacktrackLimitExceeded,
+            // NB: The steps try to compile the pattern again, and throw if that fails there too.
+            MatchFailure::OutOfStack => Self::Steps,
+        }
     }
 }
 
@@ -1330,7 +1356,7 @@ impl RegExpPrototype {
             if !Self::reading_last_index_is_unobservable(&typed_regexp_object) {
                 return Err(HandOver::BuiltinExec(typed_regexp));
             }
-            let builtin_match = regexp_builtin_match_within_backtrack_limit(vm, typed_regexp, string).must()?;
+            let builtin_match = regexp_builtin_match_or_failure(vm, typed_regexp, string).must()?;
             return Ok(regexp_builtin_exec_result(vm, typed_regexp, string, builtin_match));
         }
         if flag_bits.has(RegExpFlags::STICKY)
@@ -1510,9 +1536,7 @@ impl RegExpPrototype {
         if !Self::reading_last_index_is_unobservable(&regexp_object) {
             return None;
         }
-        let builtin_match = regexp_builtin_match_within_backtrack_limit(vm, typed_regexp, string)
-            .must()
-            .ok()?;
+        let builtin_match = regexp_builtin_match_or_failure(vm, typed_regexp, string).must().ok()?;
         Some(regexp_builtin_exec_result(vm, typed_regexp, string, builtin_match))
     }
 
@@ -2466,13 +2490,16 @@ impl RegExpPrototype {
             regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, Value::from_i32(0));
         }
         // NB: lastIndex is 0 now, which RegExpBuiltinExec reads without running code.
-        let Ok(builtin_match) = regexp_builtin_match_within_backtrack_limit(vm, typed_regexp, string).must() else {
-            // NB: The steps set lastIndex to 0 before they throw, which they do again from the previous value.
-            if !same_value(previous_last_index, Value::from_i32(0)) {
-                regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, previous_last_index);
-                return Err(HandOver::Steps);
+        let builtin_match = match regexp_builtin_match_or_failure(vm, typed_regexp, string).must() {
+            Ok(builtin_match) => builtin_match,
+            Err(failure) => {
+                // NB: The steps set lastIndex to 0 before they throw, which they do again from the previous value.
+                if !same_value(previous_last_index, Value::from_i32(0)) {
+                    regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, previous_last_index);
+                    return Err(HandOver::Steps);
+                }
+                return Err(failure.into());
             }
-            return Err(HandOver::BacktrackLimitExceeded);
         };
         let current_last_index = regexp_object.get_direct(NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET);
         if !same_value(current_last_index, previous_last_index) {
@@ -2593,10 +2620,10 @@ impl RegExpPrototype {
         // 5. Let src be R.[[OriginalSource]].
         // 6. Let flags be R.[[OriginalFlags]].
         // 7. Return EscapeRegExpPattern(src, flags).
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            typed_regexp_object.escape_regexp_pattern(),
-        )))
+        let Some(source) = typed_regexp_object.escape_regexp_pattern() else {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+        };
+        Ok(Value::from_string(PrimitiveString::create(vm, source)))
     }
 
     // 22.2.6.14 RegExp.prototype [ @@split ] ( string, limit ), https://tc39.es/ecma262/#sec-regexp.prototype-@@split
@@ -3129,22 +3156,28 @@ impl RegExpPrototype {
         // 3. Let pattern be ? ToString(? Get(R, "source")).
         let source_attribute =
             regexp_object.get_with_cache(vm, &NAMES.source, cache(vm, CacheSite::RegExpPrototypeToStringSource))?;
-        let pattern = source_attribute.to_utf16_string(vm)?;
+        let pattern = source_attribute.to_primitive_string(vm)?;
 
         // 4. Let flags be ? ToString(? Get(R, "flags")).
         let flags_attribute =
             regexp_object.get_with_cache(vm, &NAMES.flags, cache(vm, CacheSite::RegExpPrototypeToStringFlags))?;
-        let flags = flags_attribute.to_utf16_string(vm)?;
+        let flags = flags_attribute.to_primitive_string(vm)?;
 
         // 5. Let result be the string-concatenation of "/", pattern, "/", and flags.
+        checked_js_string_length_sum(
+            vm,
+            pattern.length_in_utf16_code_units() + 2,
+            flags.length_in_utf16_code_units(),
+            ErrorType::StringSizeMustNotOverflow,
+        )?;
         // 6. Return result.
         Ok(Value::from_string(PrimitiveString::create(
             vm,
             concatenate(&[
                 Utf16View::Ascii(b"/"),
-                Utf16View::of_string(&pattern),
+                pattern.utf16_string_view(),
                 Utf16View::Ascii(b"/"),
-                Utf16View::of_string(&flags),
+                flags.utf16_string_view(),
             ]),
         )))
     }

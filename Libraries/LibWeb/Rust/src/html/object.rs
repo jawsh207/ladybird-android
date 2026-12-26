@@ -9,6 +9,7 @@
 //!
 //! C++ fetches the resource of the element, see HTML/HTMLObjectElement.cpp.
 
+use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -38,7 +39,6 @@ use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
 use crate::dom::hooks::{self, IsSubtreeRoot};
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
@@ -48,8 +48,6 @@ use crate::dom::trace::WrappableMember;
 use crate::painting::host::FfiNaturalSize;
 use crate::stage::MainThread;
 use crate::svg::svg_image_element::ImageElementFetchEnd;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     /// Fetches `url`, a URL::FFI::RustUrl, for `object`. Calls rust_html_object_element_resource_did_load(),
@@ -68,6 +66,7 @@ enum Representation {
     Image,
     ContentNavigable,
     Children,
+    ChildrenHiddenByAncestor,
 }
 
 /// The state of an object element.
@@ -235,7 +234,7 @@ pub(crate) fn box_kind(element: Element<'_>) -> ElementBoxKind {
     let object = NodeRef::from(element.node());
     let core = object_core(&object);
     match core.representation.get() {
-        Representation::Children => box_kinds::html_element(element),
+        Representation::Children | Representation::ChildrenHiddenByAncestor => box_kinds::html_element(element),
         Representation::ContentNavigable => ElementBoxKind::NavigableContainerViewport,
         Representation::Image => {
             if core.image.image_data().is_some() {
@@ -342,7 +341,7 @@ fn run_object_representation_steps(main_thread: &mut MainThread<'_>, object: Nod
 
         // 2. Let url be the result of encoding-parsing a URL given the data attribute's value, relative to the
         //    element's node document.
-        let url = hooks::encoding_parse_url(main_thread, object, &data);
+        let url = object.document_object().encoding_parse_url(data.as_units());
 
         // 3. If url is failure, then fire an event named error at the element and jump to the step below labeled
         //    fallback.
@@ -401,13 +400,9 @@ fn take_pending_fetch(object: NodeRef, fetch_id: u64) -> bool {
         .remove(&fetch_id)
 }
 
-/// # Safety
-///
-/// `object` must be a live object element, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_object_element_fetch_stopped(object: &NodeCell, fetch_id: u64) {
-    // SAFETY: Guaranteed by the caller.
-    let (_, object) = unsafe { main_thread_and_node(object) };
+pub extern "C" fn rust_html_object_element_fetch_stopped(object: EntryNode<'_>, fetch_id: u64) {
+    let (_, object) = object.enter();
 
     // AD-HOC: A stopped fetch, such as one of a document that was stopped, never processes its response. Stop
     //         delaying the load event on it then, as if the user agent had given up on loading it.
@@ -417,14 +412,9 @@ pub unsafe extern "C" fn rust_html_object_element_fetch_stopped(object: &NodeCel
 }
 
 /// https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element:concept-event-fire-2
-///
-/// # Safety
-///
-/// As for [`rust_html_object_element_fetch_stopped`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_object_element_resource_did_fail(object: &NodeCell, fetch_id: u64) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, object) = unsafe { main_thread_and_node(object) };
+pub extern "C" fn rust_html_object_element_resource_did_fail(object: EntryNode<'_>, fetch_id: u64) {
+    let (mut main_thread, object) = object.enter();
     if !take_pending_fetch(object, fetch_id) {
         return;
     }
@@ -446,14 +436,13 @@ pub unsafe extern "C" fn rust_html_object_element_resource_did_fail(object: &Nod
 /// As for [`rust_html_object_element_fetch_stopped`], and the caller must keep the URL alive.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_object_element_resource_did_load(
-    object: &NodeCell,
+    object: EntryNode<'_>,
     fetch_id: u64,
     response_url: *const c_void,
     content_type: ak::Span<'_, u8>,
     data: ak::Span<'_, u8>,
 ) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, object) = unsafe { main_thread_and_node(object) };
+    let (mut main_thread, object) = object.enter();
     if !take_pending_fetch(object, fetch_id) {
         return;
     }
@@ -626,7 +615,8 @@ fn run_object_representation_handler_steps(
     }
     // -> If the resource type starts with "image/", and support for images has not been disabled
     // FIXME: Handle disabling image support.
-    else if resource_type.essence().is_image() {
+    // NB: An XML MIME type only gets here if it is not displayed, so it goes to the fallback content below.
+    else if resource_type.essence().is_image() && !resource_type.essence().is_xml() {
         // Destroy a child navigable given the object element.
         destroy_the_child_navigable(main_thread, object);
 
@@ -684,13 +674,19 @@ fn run_object_representation_fallback_steps(main_thread: &mut MainThread<'_>, ob
     //    Destroy a child navigable given the element.
     destroy_the_child_navigable(main_thread, object);
 
-    update_layout_and_child_objects(main_thread, object, Representation::Children);
+    // NB: An object can represent its children without showing them while an ancestor hides its fallback content.
+    let representation = if has_ancestor_media_element_or_object_element_not_showing_fallback_content(object) {
+        Representation::ChildrenHiddenByAncestor
+    } else {
+        Representation::Children
+    };
+    update_layout_and_child_objects(main_thread, object, representation);
 }
 
 fn load_image(main_thread: &mut MainThread<'_>, object: NodeRef) {
     // FIXME: This currently reloads the image instead of reusing the resource we've already downloaded.
     let data = data_attribute(main_thread, object).unwrap_or_default();
-    let Some(url) = hooks::encoding_parse_url(main_thread, object, &data) else {
+    let Some(url) = object.document_object().encoding_parse_url(data.as_units()) else {
         run_object_representation_fallback_steps(main_thread, object);
         return;
     };
@@ -707,16 +703,9 @@ fn load_image(main_thread: &mut MainThread<'_>, object: NodeRef) {
     unsafe { web_html_object_element_fetch_image(object, request) };
 }
 
-/// # Safety
-///
-/// As for [`rust_html_object_element_fetch_stopped`].
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_object_element_image_fetch_ended(
-    object: &NodeCell,
-    fetch_end: ImageElementFetchEnd,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, object) = unsafe { main_thread_and_node(object) };
+pub extern "C" fn rust_html_object_element_image_fetch_ended(object: EntryNode<'_>, fetch_end: ImageElementFetchEnd) {
+    let (mut main_thread, object) = object.enter();
     let core = object_core(&object);
     match fetch_end {
         ImageElementFetchEnd::Loaded => {
@@ -730,23 +719,25 @@ pub unsafe extern "C" fn rust_html_object_element_image_fetch_ended(
 }
 
 fn update_layout_and_child_objects(main_thread: &mut MainThread<'_>, object: NodeRef, representation: Representation) {
-    let core = object_core(&object);
-    if representation == Representation::Children {
-        for child in object.children() {
-            if child.class_id() == NodeClassId::HTMLObjectElement {
-                queue_element_task_to_run_object_representation_steps(main_thread, child);
-            }
-        }
-        if core.representation.get() != Representation::Children {
-            for descendant in object.descendants() {
-                if descendant.class_id() == NodeClassId::HTMLEmbedElement {
-                    embed::ancestor_object_started_showing_fallback_content(main_thread, descendant);
-                }
+    let previous_representation = object_core(&object).representation.replace(representation);
+    let was_showing_fallback_content = previous_representation == Representation::Children;
+    let is_showing_fallback_content = representation == Representation::Children;
+
+    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-object-element
+    // Whenever one of the following conditions occur:
+    // - one of the element's ancestor object elements changes to or from showing its fallback content,
+    if was_showing_fallback_content != is_showing_fallback_content {
+        for descendant in object.descendants() {
+            if descendant.class_id() == NodeClassId::HTMLObjectElement {
+                // ...the user agent must queue an element task on the DOM manipulation task source given the object
+                // element to run the following steps to (re)determine what the object element represents.
+                queue_element_task_to_run_object_representation_steps(main_thread, descendant);
+            } else if is_showing_fallback_content && descendant.class_id() == NodeClassId::HTMLEmbedElement {
+                embed::ancestor_object_started_showing_fallback_content(main_thread, descendant);
             }
         }
     }
 
-    core.representation.set(representation);
     // The representation decides which box the element asks for, and what that box is sized from.
     record_element_facts(main_thread, object, ELEMENT_FACTS_BOX_KIND);
     // SAFETY: The element is live.

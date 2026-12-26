@@ -9,7 +9,8 @@ use crate::css::ffi_support::{FfiUtf16View, OwnedRc};
 use crate::css::media_list::MediaList;
 use crate::css::parser::query_parser::{FfiMediaEnvironment, MediaEnvironment};
 use crate::css::rule::read::{NativeRuleView, RuleRef};
-use crate::css::rule::{FfiRuleTraversalOrder, NativeRuleList, NativeRuleType};
+use crate::css::rule::{FfiRuleTraversalOrder, NativeRule, NativeRuleList, NativeRuleType};
+use crate::css::style::scope_sheets::ScopeSheet;
 use crate::css::style::shared_sheets::SharedCompiledSheet;
 use crate::css::style::sheet_owners::SheetEngineState;
 use crate::fast_hash::FastMap;
@@ -126,7 +127,7 @@ impl NativeStyleSheet {
         self.flags.get() & flag as u8 != 0
     }
 
-    pub(crate) fn set_flag(&self, flag: NativeStyleSheetFlag, value: bool) {
+    pub fn set_flag(&self, flag: NativeStyleSheetFlag, value: bool) {
         let mask = flag as u8;
         self.flags.set(if value {
             self.flags.get() | mask
@@ -208,7 +209,7 @@ impl NativeStyleSheet {
         self.media.matches()
     }
 
-    pub(super) fn rules(&self) -> &NativeRuleList {
+    pub(crate) fn rules(&self) -> &NativeRuleList {
         &self.rules
     }
 
@@ -216,8 +217,42 @@ impl NativeStyleSheet {
         &self.rules
     }
 
-    pub(super) fn imported_sheet(&self, identity: u64) -> Option<Rc<Self>> {
+    pub(crate) fn imported_sheet(&self, identity: u64) -> Option<Rc<Self>> {
         self.imports.borrow().get(&identity).cloned()
+    }
+
+    /// The sheet that `rule`, an @import rule of this sheet, loaded.
+    pub fn loaded_import(&self, rule: &NativeRule) -> Option<ScopeSheet> {
+        self.imported_sheet(rule.cssom_identity())
+            .map(|sheet| ScopeSheet::new(&sheet))
+    }
+
+    /// The media queries of the sheet, which a MediaList shares.
+    pub fn media_list(&self) -> MediaList {
+        self.media.clone()
+    }
+
+    /// The active @import rules, each by its index in the list of the rules and its identity.
+    pub(crate) fn active_import_rules(&self) -> Vec<(usize, u64)> {
+        // "Any @import rules must precede all other valid at-rules and style rules in a style sheet (ignoring @charset
+        // and @layer statement rules) and must not have any other valid at-rules or style rules between it and
+        // previous @import rules, or else the @import rule is invalid."
+        // https://drafts.csswg.org/css-cascade-5/#at-import
+        let mut imports = Vec::new();
+        let mut seen_namespace = false;
+        let mut index = 0;
+        let _ = self.rules().visit_rules(&mut |rule| {
+            match rule.rule_type() {
+                NativeRuleType::Import if !seen_namespace => imports.push((index, rule.identity())),
+                NativeRuleType::Import => {}
+                NativeRuleType::Namespace => seen_namespace = true,
+                NativeRuleType::LayerStatement => {}
+                _ => return ControlFlow::Break(()),
+            }
+            index += 1;
+            ControlFlow::Continue(())
+        });
+        imports
     }
 
     /// Visit loaded sheets in the order of their active @import rules.
@@ -225,23 +260,7 @@ impl NativeStyleSheet {
         if self.imports.borrow().is_empty() {
             return;
         }
-
-        // "Any @import rules must precede all other valid at-rules and style rules in a style sheet (ignoring @charset
-        // and @layer statement rules) and must not have any other valid at-rules or style rules between it and
-        // previous @import rules, or else the @import rule is invalid."
-        // https://drafts.csswg.org/css-cascade-5/#at-import
-        let mut imports = Vec::new();
-        let mut seen_namespace = false;
-        let _ = self.rules().visit_rules(&mut |rule| {
-            match rule.rule_type() {
-                NativeRuleType::Import if !seen_namespace => imports.push(rule.identity()),
-                NativeRuleType::Import => {}
-                NativeRuleType::Namespace => seen_namespace = true,
-                _ => return ControlFlow::Break(()),
-            }
-            ControlFlow::Continue(())
-        });
-        for identity in imports {
+        for (_, identity) in self.active_import_rules() {
             if let Some(imported) = self.imported_sheet(identity) {
                 callback(&imported);
             }
@@ -1003,10 +1022,10 @@ pub extern "C" fn rust_style_sheet_set_flag(sheet: &NativeStyleSheet, flag: Nati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::css::media_list::rust_media_list_length;
+    use crate::css::declaration_block::SharedDeclarationBlock;
     use crate::css::parser::syntax_parser::{ParsedStyleSheet, parse_shared_stylesheet};
     use crate::css::parser::value_parser::ParseContext;
-    use crate::css::rule::{rust_rule_list_count, rust_rule_list_remove};
+    use crate::css::rule::rust_rule_list_count;
 
     fn parse(source: &str) -> std::sync::Arc<ParsedStyleSheet> {
         let units: Vec<_> = source.encode_utf16().collect();
@@ -1027,6 +1046,114 @@ mod tests {
         sheet
             .media
             .set_text(crate::css::css_tokenizer::TokenizerInput::Utf16(&units));
+    }
+
+    #[test]
+    fn native_publication_keeps_style_data_immutable() {
+        use crate::css::style::StyleEngine;
+        use crate::css::style::pipeline::rule_store::{CascadeOrigin, RuleKind};
+        let rules = NativeRuleList::from_parsed(parse(".文字 { width: 13px; transition: width 1s; }"));
+        let rule = &rules.rule_at(0);
+        let style = rule.style_rule();
+        assert!(style.declarations.is_immutable());
+        let declarations = rule.cascade_declarations().unwrap();
+        assert!(SharedDeclarationBlock::ptr_eq(
+            &declarations,
+            &style.declarations.data()
+        ));
+        assert!(
+            declarations
+                .properties()
+                .entries()
+                .iter()
+                .any(|entry| { crate::css::property_metadata::property_defines_a_css_transition(entry.property()) })
+        );
+        let mut engine = StyleEngine::new();
+        let sheet = engine.add_sheet(CascadeOrigin::Author);
+        let id = engine.add_non_matching_rule(sheet, None, RuleKind::Style);
+        engine.publish_block_declarations(id, &declarations);
+        assert!(style.declarations.is_immutable());
+    }
+
+    #[test]
+    fn cascade_targets_retain_immutable_snapshots_without_promoting_style_owners() {
+        use crate::css::property_metadata::property_id;
+        use crate::css::style::StyleEngine;
+        use crate::css::style::pipeline::rule_store::{CascadeOrigin, RuleKind};
+        use crate::css::style::rule_writes::publish_native_rule_declarations;
+
+        let rules = NativeRuleList::from_parsed(parse(".文字 { width: 13px; --幅: 19px; }"));
+        let media = MediaList::new(Default::default());
+        let source = NativeStyleSheet::new(rules.clone(), media);
+        let source_lifetime = Rc::downgrade(&source);
+        let source_identity = source.identity();
+        let rule = rules.rule_at(0);
+        let retained_rule = Rc::clone(&rule);
+        let rule_lifetime = Rc::downgrade(&retained_rule);
+        drop(retained_rule);
+        let style = rule.style_rule();
+        let mut engine = StyleEngine::new();
+        let sheet = engine.add_sheet(CascadeOrigin::Author);
+        let id = engine.add_non_matching_rule(sheet, None, RuleKind::Style);
+        engine.register_native_rule(
+            id,
+            rule.cssom_identity(),
+            source.identity(),
+            std::sync::Arc::default(),
+            Box::default(),
+            false,
+        );
+        // NB: The engine reads the declarations through the rule, which holds the block published to it.
+        publish_native_rule_declarations(&mut engine, rule.cascade_declarations(), id);
+        let source_of = |engine: &StyleEngine| engine.rule_source(id);
+        let target = source_of(&engine).unwrap();
+        let snapshot = target.declarations;
+        assert_eq!(target.sheet_identity, source_identity);
+        assert!(style.declarations.is_immutable());
+        assert!(SharedDeclarationBlock::ptr_eq(&snapshot, &style.declarations.data()));
+        let identity = target.identity;
+
+        let declarations = style.declarations.clone();
+        assert!(declarations.remove(property_id::WIDTH));
+        let owner = rule
+            .declaration_owner_identity()
+            .and_then(|identity| engine.native_rule_id(identity))
+            .expect("the rule owns its declarations");
+        publish_native_rule_declarations(&mut engine, rule.cascade_declarations(), owner);
+        let target = source_of(&engine).unwrap();
+        let edited_snapshot = target.declarations;
+        assert_eq!(target.identity, identity);
+        assert!(!SharedDeclarationBlock::ptr_eq(&snapshot, &edited_snapshot));
+        drop(declarations);
+        drop(rule);
+        rules.clear();
+        drop(source);
+        drop(rules);
+        assert!(source_lifetime.upgrade().is_none());
+        assert!(rule_lifetime.upgrade().is_none());
+        // The program reads its published snapshot, not a live document-local rule record.
+        let target = source_of(&engine).unwrap();
+        assert!(SharedDeclarationBlock::ptr_eq(&edited_snapshot, &target.declarations));
+        assert_eq!(target.identity, identity);
+        assert_eq!(target.sheet_identity, source_identity);
+        engine.remove_style_rule(id);
+        assert!(source_of(&engine).is_none());
+        drop(engine);
+        assert!(
+            snapshot
+                .properties()
+                .iter()
+                .any(|property| property.property_id == property_id::WIDTH)
+        );
+        assert!(edited_snapshot.properties().is_empty());
+        assert_eq!(
+            snapshot.custom_properties().get(0).unwrap().name.units(),
+            "--幅".encode_utf16().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            edited_snapshot.custom_properties().get(0).unwrap().name.units(),
+            snapshot.custom_properties().get(0).unwrap().name.units()
+        );
     }
 
     #[test]
@@ -1140,10 +1267,10 @@ mod tests {
         rust_style_sheet_set_flag(&first, NativeStyleSheetFlag::Disabled, false);
         assert!(rust_style_sheet_flag(&first, NativeStyleSheetFlag::Constructed));
         assert!(rust_style_sheet_flag(&second, NativeStyleSheetFlag::OriginClean));
-        rust_rule_list_remove(&first.rules, 0);
+        first.rules.remove(0);
         set_media(&first, "print, screen");
         assert_eq!(rust_rule_list_count(&second.rules), 2);
-        assert_eq!(rust_media_list_length(&second.media), 1);
+        assert_eq!(second.media.length(), 1);
         assert_eq!(rust_rule_list_count(&sheet(&parsed).rules), 2);
         drop(parsed);
 
@@ -1153,7 +1280,7 @@ mod tests {
         let media = retained.media.clone();
         drop(retained);
         assert_eq!(rust_rule_list_count(&rules), 1);
-        assert_eq!(rust_media_list_length(&media), 2);
+        assert_eq!(media.length(), 2);
     }
 
     fn layer_names(sheet: &NativeStyleSheet) -> Vec<Vec<u16>> {
@@ -1210,7 +1337,7 @@ mod tests {
         let counter = sheet(&parse(
             "@media all { @counter-style custom { system: cyclic; symbols: x; } }",
         ));
-        let has_counter_styles = crate::css::rule::read::rust_rule_list_has_counter_style_rules;
+        let has_counter_styles = crate::css::rule::read::rule_list_has_counter_style_rules;
         assert!(has_counter_styles(counter.rules()));
         first.rules.insert(0, counter.rules.rule_at(0));
         assert!(has_counter_styles(first.rules()));
@@ -1425,14 +1552,30 @@ mod tests {
     }
 
     #[test]
+    fn imports_after_layer_statements_are_active() {
+        let root = sheet(&parse(
+            "@layer a; @import 'first.css'; @layer b; @import 'second.css'; .c {}",
+        ));
+        let children = [sheet(&parse(".first {}")), sheet(&parse(".second {}"))];
+        let imports = root.active_import_rules();
+        assert_eq!(imports.iter().map(|import| import.0).collect::<Vec<_>>(), [1, 3]);
+        for ((_, identity), child) in imports.iter().zip(&children) {
+            root.set_import(*identity, Some(child.clone()));
+        }
+        let mut visited = Vec::new();
+        root.for_each_loaded_import(|imported| visited.push(imported.identity()));
+        assert_eq!(visited, children.map(|child| child.identity()));
+    }
+
+    #[test]
     fn imports_retain_children_until_replaced_or_detached() {
         let root = sheet(&parse("@import 'middle.css' layer(外); @layer 末;"));
         let middle = sheet(&parse("@import 'leaf.css' layer(中); @layer 隣;"));
         let leaf = sheet(&parse("@layer 内;"));
         let root_import = &root.rules.rule_at(0);
         let middle_import = &middle.rules.rule_at(0);
-        let root_id = crate::css::rule::rust_rule_identity(root_import);
-        let middle_id = crate::css::rule::rust_rule_identity(middle_import);
+        let root_id = root_import.cssom_identity();
+        let middle_id = middle_import.cssom_identity();
         middle.set_import(middle_id, Some(leaf.clone()));
         root.set_import(root_id, Some(middle.clone()));
         let weak_middle = Rc::downgrade(&middle);
@@ -1468,10 +1611,7 @@ mod tests {
         for _ in 0..20_000 {
             let parent = sheet(&parsed);
             let rule = &parent.rules.rule_at(0);
-            parent
-                .imports
-                .borrow_mut()
-                .insert(crate::css::rule::rust_rule_identity(rule), child);
+            parent.imports.borrow_mut().insert(rule.cssom_identity(), child);
             child = parent;
         }
         drop(parsed);

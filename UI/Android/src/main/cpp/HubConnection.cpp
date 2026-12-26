@@ -236,17 +236,17 @@ void HubConnection::app_set_clipboard_text(String text, WebView::Application::Cl
     AndroidApplication::set_clipboard_text(text);
 }
 
-void HubConnection::app_read_clipboard_text(u64 request_id, WebView::Application::ClipboardType)
+void HubConnection::app_read_clipboard_text(WebView::Application::ClipboardType, IPC::Reply<Utf16String> reply)
 {
-    async_answer_clipboard_text(request_id, Utf16String::from_utf8(AndroidApplication::clipboard_text()));
+    reply(Utf16String::from_utf8(AndroidApplication::clipboard_text()));
 }
 
-void HubConnection::app_read_clipboard_item(u64 request_id)
+void HubConnection::app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemClipboardItem> reply)
 {
     Web::Clipboard::SystemClipboardItem item;
     if (auto text = AndroidApplication::clipboard_text(); !text.is_empty())
         item.system_clipboard_representations.append({ "text/plain"_string, text.to_byte_string() });
-    async_answer_clipboard_item(request_id, move(item));
+    reply(item);
 }
 
 // Of what the browser copies, the UI only takes the images it asked for, which have a PNG.
@@ -285,14 +285,14 @@ void HubConnection::media_session_update(Optional<Web::MediaSession::MediaSessio
     AndroidApplication::media_session_changed(state);
 }
 
-void HubConnection::translator_detect_language(u64 request_id, Web::TranslationLanguageSample sample)
+void HubConnection::translator_detect_language(Web::TranslationLanguageSample sample, IPC::Reply<Optional<String>> reply)
 {
-    AndroidApplication::translator_detect_language(request_id, sample);
+    AndroidApplication::translator_detect_language(m_language_detections.add(move(reply)), sample);
 }
 
-void HubConnection::translator_target_languages(u64 request_id, String source_language, Vector<String> candidates)
+void HubConnection::translator_target_languages(String source_language, Vector<String> candidates, IPC::Reply<Vector<WebView::Translator::TargetLanguage>> reply)
 {
-    AndroidApplication::translator_target_languages(request_id, source_language, candidates);
+    AndroidApplication::translator_target_languages(m_target_language_requests.add(move(reply)), source_language, candidates);
 }
 
 // NB: Android has one kind of model, so there's no higher quality to prefer.
@@ -306,9 +306,9 @@ void HubConnection::translator_close_session(u64 session_id)
     AndroidApplication::translator_close_session(session_id);
 }
 
-void HubConnection::translator_translate(u64 request_id, u64 session_id, Web::TranslationUnit unit)
+void HubConnection::translator_translate(u64 session_id, Web::TranslationUnit unit, IPC::Reply<Optional<Vector<Web::TranslationRun>>> reply)
 {
-    AndroidApplication::translator_translate(request_id, session_id, unit);
+    AndroidApplication::translator_translate(m_translations.add(move(reply)), session_id, unit);
 }
 
 void HubConnection::translator_open_language_download_settings()
@@ -336,14 +336,14 @@ void HubConnection::isolated_process_launcher_taken()
     AndroidApplication::isolated_process_launcher_taken();
 }
 
-void HubConnection::external_url_resolve_handler(u64 request_id, URL::URL url)
+void HubConnection::external_url_resolve_handler(URL::URL url, IPC::Reply<Optional<u64>, String, bool> reply)
 {
-    AndroidApplication::resolve_external_url_handler(request_id, url.serialize());
+    AndroidApplication::resolve_external_url_handler(m_external_url_handlers.add(move(reply)), url.serialize());
 }
 
-void HubConnection::external_url_launch(u64 handler_id, u64 request_id, URL::URL url)
+void HubConnection::external_url_launch(u64 handler_id, URL::URL url, IPC::Reply<bool> reply)
 {
-    AndroidApplication::launch_external_url(handler_id, request_id, url.serialize());
+    AndroidApplication::launch_external_url(handler_id, m_external_url_launches.add(move(reply)), url.serialize());
 }
 
 void HubConnection::external_url_release_handler(u64 handler_id)
@@ -351,15 +351,15 @@ void HubConnection::external_url_release_handler(u64 handler_id)
     AndroidApplication::release_external_url_handler(handler_id);
 }
 
-void HubConnection::view_request_external_url_confirmation(u64 view_id, u64 answer_id, URL::URL url, URL::Origin initiator_origin, String application_name)
+void HubConnection::view_request_external_url_confirmation(u64 view_id, URL::URL url, URL::Origin initiator_origin, String application_name, IPC::Reply<bool> reply)
 {
     auto* view = RemoteViewAndroid::find(view_id);
     if (!view) {
-        async_view_answer(view_id, answer_id, false);
+        reply(false);
         return;
     }
     auto initiator = initiator_origin.is_opaque() ? String {} : initiator_origin.serialize();
-    AndroidApplication::request_external_url_confirmation(view_id, answer_id, url.serialize(), initiator, application_name, view->is_private());
+    AndroidApplication::request_external_url_confirmation(m_confirmations.add(move(reply)), url.serialize(), initiator, application_name, view->is_private());
 }
 
 #define FOR_VIEW(view_id, action)                       \
@@ -518,34 +518,51 @@ void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuR
     FOR_VIEW(view_id, did_request_context_menu(request));
 }
 
-void HubConnection::view_request_alert(u64 view_id, Utf16String message)
+void HubConnection::view_request_alert(u64 view_id, URL::Origin, Utf16String message, IPC::Reply<> reply)
 {
-    FOR_VIEW(view_id, did_request_alert(message));
+    if (auto* view = RemoteViewAndroid::find(view_id))
+        view->did_request_alert(message, move(reply));
+    else
+        reply();
 }
 
-void HubConnection::view_request_confirm(u64 view_id, Utf16String message)
+void HubConnection::view_request_confirm(u64 view_id, URL::Origin, Utf16String message, IPC::Reply<bool> reply)
 {
-    FOR_VIEW(view_id, did_request_confirm(message));
+    if (auto* view = RemoteViewAndroid::find(view_id))
+        view->did_request_confirm(message, move(reply));
+    else
+        reply(false);
 }
 
-void HubConnection::view_request_prompt(u64 view_id, Utf16String message, Utf16String default_value)
+void HubConnection::view_request_prompt(u64 view_id, URL::Origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply)
 {
-    FOR_VIEW(view_id, did_request_prompt(message, default_value));
+    if (auto* view = RemoteViewAndroid::find(view_id))
+        view->did_request_prompt(message, default_value, move(reply));
+    else
+        reply({});
 }
 
-void HubConnection::view_request_select_dropdown(u64 view_id, u64 request_id, Gfx::IntRect, float, Vector<Web::HTML::SelectItem> items)
+void HubConnection::view_request_select_dropdown(u64 view_id, Gfx::IntRect, float, Vector<Web::HTML::SelectItem> items, IPC::Reply<Optional<u32>> reply)
 {
-    FOR_VIEW(view_id, did_request_select_dropdown(request_id, items));
+    if (auto* view = RemoteViewAndroid::find(view_id))
+        view->did_request_select_dropdown(items, move(reply));
+    else
+        reply({});
 }
 
-void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files)
+void HubConnection::view_update_select_dropdown(u64 view_id, Gfx::IntRect, float, Vector<Web::HTML::SelectItem> items)
+{
+    FOR_VIEW(view_id, did_update_select_dropdown(items));
+}
+
+void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter accepted_file_types, Web::HTML::AllowMultipleFiles allow_multiple_files, IPC::Reply<Vector<Web::HTML::SelectedFile>> reply)
 {
     auto* view = RemoteViewAndroid::find(view_id);
     if (!view) {
-        async_view_file_picker_closed(view_id, {});
+        reply({});
         return;
     }
-    view->did_request_file_picker(accepted_file_types, allow_multiple_files);
+    view->did_request_file_picker(accepted_file_types, allow_multiple_files, move(reply));
 }
 
 void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
@@ -558,29 +575,27 @@ void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
     view->did_request_color_picker(current_color);
 }
 
-void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum)
+void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>> reply)
 {
     auto* view = RemoteViewAndroid::find(view_id);
     if (!view) {
-        async_view_date_picker_closed(view_id, {});
+        reply({});
         return;
     }
-    view->did_request_date_picker(input_type, value, minimum, maximum);
+    view->did_request_date_picker(input_type, value, minimum, maximum, move(reply));
 }
 
-void HubConnection::view_request_permission(u64 view_id, u64 answer_id, WebView::PermissionPromptRequest request)
+void HubConnection::view_request_permission(u64 view_id, WebView::PermissionPromptRequest request, IPC::Reply<Web::Permissions::PromptOutcome> reply)
 {
     auto* view = RemoteViewAndroid::find(view_id);
     if (!view) {
-        async_view_answer_permission_request(view_id, answer_id, Web::Permissions::PromptOutcome::Cancelled);
+        reply(Web::Permissions::PromptOutcome::Cancelled);
         return;
     }
+    auto answer_id = m_permission_requests.add(move(reply), [view_id](u64 answer_id) {
+        FOR_VIEW(view_id, did_cancel_permission_prompt(answer_id));
+    });
     view->did_request_permission(answer_id, request);
-}
-
-void HubConnection::view_cancel_permission_prompt(u64 view_id, WebView::PermissionPromptRequest)
-{
-    FOR_VIEW(view_id, did_cancel_permission_prompt());
 }
 
 // Notifications are Android's, which LadybirdActivity.kt posts and reports on.
@@ -605,15 +620,15 @@ void HubConnection::app_open_url_in_new_tab_from_notification(URL::URL url, Opti
 }
 
 // Asks the user to let the app use the microphone or the camera, once a site they allowed it starts to capture.
-void HubConnection::capture_request_authorization(WebView::CaptureDevice device)
+void HubConnection::capture_request_authorization(WebView::CaptureDevice device, IPC::Reply<WebView::CaptureAuthorization> reply)
 {
-    AndroidApplication::request_capture_authorization(device);
+    AndroidApplication::request_capture_authorization(m_capture_requests.add(move(reply)), device);
 }
 
 // The settings page asks to make Ladybird the default browser, which Android's role of the browser decides.
-void HubConnection::default_browser_make_default()
+void HubConnection::default_browser_make_default(IPC::Reply<WebView::MakeDefaultBrowserResult> reply)
 {
-    AndroidApplication::make_default_browser();
+    AndroidApplication::make_default_browser(m_default_browser_requests.add(move(reply)));
 }
 
 // The location comes from Android's LocationManager, which LadybirdActivity.kt asks.
@@ -622,14 +637,32 @@ void HubConnection::geolocation_start()
     AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::Start, 0);
 }
 
-void HubConnection::geolocation_request_position(u64 id)
+// Kotlin's Geolocation has one kind of ID for the Hub's watches and our requests for a position, so this bit sets the
+// requests apart. The Hub counts its watches from the bottom.
+static constexpr u64 position_request_bit = 1ull << 62;
+
+void HubConnection::geolocation_request_position(IPC::Reply<Hub::GeolocationResult> reply)
 {
-    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::Position, id);
+    auto id = m_position_requests.add(move(reply), [](u64 id) {
+        AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::CancelPosition, id | position_request_bit);
+    });
+    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::Position, id | position_request_bit);
 }
 
-void HubConnection::geolocation_cancel_position_request(u64 id)
+void HubConnection::did_get_position(u64 id, Core::GeolocationCoordinates const& coordinates)
 {
-    AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::CancelPosition, id);
+    if (id & position_request_bit)
+        m_position_requests.answer(id & ~position_request_bit, coordinates);
+    else
+        async_geolocation_position(id, coordinates);
+}
+
+void HubConnection::did_fail_to_get_position(u64 id, Core::GeolocationError const& error)
+{
+    if (id & position_request_bit)
+        m_position_requests.answer(id & ~position_request_bit, error);
+    else
+        async_geolocation_error(id, error);
 }
 
 void HubConnection::geolocation_start_watching(u64 id)
@@ -642,14 +675,14 @@ void HubConnection::geolocation_stop_watching(u64 id)
     AndroidApplication::geolocation_request(AndroidApplication::GeolocationRequest::StopWatching, id);
 }
 
-void HubConnection::view_request_passkey_choice(u64 view_id, u64 answer_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options)
+void HubConnection::view_request_passkey_choice(u64 view_id, WebView::PasskeyChoiceKind kind, String rp_id, Vector<Utf16String> options, IPC::Reply<Optional<u32>> reply)
 {
     auto* view = RemoteViewAndroid::find(view_id);
     if (!view) {
-        async_view_answer_passkey_choice(view_id, answer_id, {});
+        reply({});
         return;
     }
-    view->did_request_passkey_choice(answer_id, kind, rp_id, options);
+    view->did_request_passkey_choice(m_passkey_choices.add(move(reply)), kind, rp_id, options);
 }
 
 void HubConnection::view_dismiss_passkey_prompt(u64 view_id)
@@ -660,19 +693,19 @@ void HubConnection::view_dismiss_passkey_prompt(u64 view_id)
 // The engine has no security keys or phones to sign in with on Android, and the passkeys that the app keeps are confirmed
 // with the system's prompt, not a PIN, so these are not asked. Without an answer, the page would wait for one.
 
-void HubConnection::view_request_security_key_prompt(u64 view_id, u64 answer_id, WebView::SecurityKeyPromptKind, String, ByteBuffer)
+void HubConnection::view_request_security_key_prompt(u64, WebView::SecurityKeyPromptKind, String, ByteBuffer, IPC::Reply<> reply)
 {
-    async_view_answer(view_id, answer_id, false);
+    reply();
 }
 
-void HubConnection::view_request_pin(u64 view_id, u64 answer_id, WebView::PinPromptReason, String)
+void HubConnection::view_request_pin(u64, WebView::PinPromptReason, String, IPC::Reply<Optional<String>> reply)
 {
-    async_view_answer_pin(view_id, answer_id, {});
+    reply({});
 }
 
-void HubConnection::spell_checker_find_text_replacement(u64 request_id, i64, Utf16String)
+void HubConnection::spell_checker_find_text_replacement(i64, Utf16String, IPC::Reply<Optional<Web::TextReplacement>> reply)
 {
-    async_spell_checker_found_text_replacement(request_id, {});
+    reply({});
 }
 
 void HubConnection::view_find_in_page(u64 view_id, size_t current_match_index, Optional<size_t> total_match_count)
@@ -703,11 +736,6 @@ void HubConnection::view_exit_fullscreen_window(u64 view_id)
 void HubConnection::view_did_take_full_screenshot(u64 view_id, u64 request_id, Optional<ByteString> path)
 {
     FOR_VIEW(view_id, did_take_full_screenshot(request_id, path));
-}
-
-void HubConnection::view_selected_text(u64 view_id, u64 request_id, Optional<ByteString> text)
-{
-    FOR_VIEW(view_id, did_receive_selected_text(request_id, text));
 }
 
 void HubConnection::view_page_content(u64 view_id, u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html)
@@ -756,7 +784,7 @@ static void append_permission_groups(StringBuilder& builder, Vector<Hub::Extensi
     }
 }
 
-void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt)
+void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt, IPC::Reply<bool> reply)
 {
     StringBuilder message;
     if (!prompt.version_line.is_empty()) {
@@ -774,20 +802,15 @@ void HubConnection::extension_install_prompt(Hub::ExtensionInstallPrompt prompt)
         message.append("\n\n"sv);
         message.append(prompt.notice);
     }
-    AndroidApplication::extension_prompt(prompt.request_id, true, prompt.title, message.to_string_without_validation());
+    AndroidApplication::extension_prompt(m_confirmations.add(move(reply), AndroidApplication::extension_prompt_close), true, prompt.title, message.to_string_without_validation());
 }
 
-void HubConnection::extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt)
+void HubConnection::extension_permission_prompt(Hub::ExtensionPermissionPrompt prompt, IPC::Reply<bool> reply)
 {
     StringBuilder message;
     message.append(prompt.intro);
     append_permission_groups(message, prompt.groups);
-    AndroidApplication::extension_prompt(prompt.request_id, false, prompt.title, message.to_string_without_validation());
-}
-
-void HubConnection::extension_permission_prompt_close(u64 request_id)
-{
-    AndroidApplication::extension_prompt_close(request_id);
+    AndroidApplication::extension_prompt(m_confirmations.add(move(reply), AndroidApplication::extension_prompt_close), false, prompt.title, message.to_string_without_validation());
 }
 
 void HubConnection::extension_notice(String title, String text)
@@ -806,29 +829,31 @@ void HubConnection::extension_sidebar_open(u64 view_id, u64, String)
     async_destroy_view(view_id);
 }
 
-void HubConnection::window_request(WebView::WindowRequest request)
+void HubConnection::window_request(WebView::WindowRequest request, IPC::Reply<Optional<String>, Optional<u64>> reply)
 {
-    AndroidApplication::window_request(request);
+    AndroidApplication::window_request(m_window_requests.add(move(reply)), request);
 }
 
 // FIXME: Let extensions search the history, read the bookmarks and the recently closed tabs, which the app keeps in
 //        BrowserStore.kt. Until then they find none, rather than waiting for an answer forever.
-void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search)
+void HubConnection::extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply)
 {
-    async_extension_history_search_done(search.id, {});
+    reply({});
 }
 
-void HubConnection::extension_bookmarks_read(u64 request_id)
+void HubConnection::extension_bookmarks_read(IPC::Reply<String> reply)
 {
-    async_extension_bookmarks_read(request_id, "[]"_string);
+    reply("[]"_string);
 }
 
-void HubConnection::extension_sessions_request(u64 request_id, bool restore, Optional<u64>)
+void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
 {
-    if (restore)
-        async_extension_closed_tab_restored(request_id, "There is no such closed tab"_string, 0);
-    else
-        async_extension_closed_tabs_read(request_id, "[]"_string);
+    reply("[]"_string);
+}
+
+void HubConnection::extension_restore_closed_tab(Optional<u64>, IPC::Reply<Optional<String>, u64> reply)
+{
+    reply("There is no such closed tab"_string, 0);
 }
 
 }

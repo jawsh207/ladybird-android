@@ -14,6 +14,7 @@
 
 use ak::Utf16StringUnits;
 
+use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::attributes::set_an_attribute_value;
 use crate::dom::element::as_element;
 use crate::dom::element_core::BUTTON_TYPE_STATE_AUTO;
@@ -26,17 +27,19 @@ use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
+use crate::dom::queries::containing_shadow_root;
 use crate::dom::queries::is_shadow_including_inclusive_descendant_of;
 use crate::dom::strings::units_equal_ascii;
 use crate::dom::strings::{BorrowedString, units_start_with_ascii};
 use crate::html::attr_associated::ReflectedElementAttribute;
+use crate::html::attr_associated::ReflectedTarget;
 use crate::html::attr_associated::clear_explicitly_set_attr_element;
 use crate::html::attr_associated::get_the_attr_associated_element;
 use crate::html::dialog;
+use crate::html::focus::meets_focusable_area_rendering_requirements;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
@@ -44,8 +47,6 @@ use crate::html::form_owner::submit_button_state_changed;
 use crate::html::popover;
 use crate::html::presentational_hints::attribute;
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 /// The type attribute state of `button`, a button element.
 fn type_state(button: NodeRef) -> u8 {
@@ -81,6 +82,20 @@ fn parse_type_attribute(value: Option<Utf16StringUnits<'_>>) -> u8 {
     }
 }
 
+/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-button-element
+/// https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
+pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, button: NodeRef) -> bool {
+    // NB: The buttons an input's own shadow tree holds, such as its spin buttons and its search clear button, work the
+    //     input from the pointer alone, and focus stays with the input.
+    let is_in_shadow_tree_of_input = containing_shadow_root(button)
+        .filter(|shadow_root| shadow_root.is_user_agent_internal_shadow_root())
+        .and_then(NodeRef::host)
+        .is_some_and(|host| host.class_id() == NodeClassId::HTMLInputElement);
+    !is_in_shadow_tree_of_input
+        && !is_disabled_form_control(main_thread, button)
+        && meets_focusable_area_rendering_requirements(main_thread, button)
+}
+
 /// The attribute change steps of button elements.
 pub(crate) fn attribute_change_steps(
     main_thread: &mut MainThread<'_>,
@@ -105,20 +120,30 @@ pub(crate) fn attribute_change_steps(
                 .expect("a button element is an element")
                 .set_class_state(state);
             // NB: The type decides whether the button is a candidate for constraint validation.
-            hooks::invalidate_style_after_validity_change(main_thread, button);
+            invalidate_after_validity_change(main_thread, button);
         }
         b"popovertarget" => {
             // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:concept-element-attributes-change-ext
             // 1. If localName is not attr or namespace is not null, then return.
             // 2. Set element's explicitly set attr-element to null.
-            clear_explicitly_set_attr_element(main_thread, button, ReflectedElementAttribute::PopoverTarget);
+            clear_explicitly_set_attr_element(
+                main_thread,
+                button,
+                ReflectedTarget::Element,
+                ReflectedElementAttribute::PopoverTarget,
+            );
             return;
         }
         b"commandfor" => {
             // https://html.spec.whatwg.org/multipage/common-dom-interfaces.html#reflecting-content-attributes-in-idl-attributes:concept-element-attributes-change-ext
             // 1. If localName is not attr or namespace is not null, then return.
             // 2. Set element's explicitly set attr-element to null.
-            clear_explicitly_set_attr_element(main_thread, button, ReflectedElementAttribute::CommandFor);
+            clear_explicitly_set_attr_element(
+                main_thread,
+                button,
+                ReflectedTarget::Element,
+                ReflectedElementAttribute::CommandFor,
+            );
         }
         b"command" => {}
         _ => return,
@@ -173,10 +198,10 @@ pub enum ButtonMember {
 
 impl ButtonMember {
     /// The raw word of the interned local name of the content attribute that the member writes.
-    const fn local_name(self) -> usize {
+    const fn local_name(self) -> BorrowedString<'static> {
         match self {
-            Self::Type => ak::fly_string_raw!("type"),
-            Self::Command => ak::fly_string_raw!("command"),
+            Self::Type => const { BorrowedString::constant("type") },
+            Self::Command => const { BorrowedString::constant("command") },
         }
     }
 }
@@ -198,7 +223,7 @@ pub(crate) fn set_member(
     value: ak::Utf16String,
 ) {
     // NB: Both members are [ReflectSetter], whose setter steps set the content attribute to the given value.
-    set_an_attribute_value(main_thread, button, member.local_name(), value, 0, 0);
+    set_an_attribute_value(main_thread, button, member.local_name(), value, None, None);
 }
 
 /// The keywords of the command attribute, and the states they map to, but for the Custom state.
@@ -331,7 +356,12 @@ pub(crate) fn activation_behavior(main_thread: &mut MainThread<'_>, element: Nod
     }
 
     // 4. Let target be the result of running element's get the commandfor-associated element.
-    let target = get_the_attr_associated_element(main_thread, element, ReflectedElementAttribute::CommandFor);
+    let target = get_the_attr_associated_element(
+        main_thread,
+        element,
+        ReflectedTarget::Element,
+        ReflectedElementAttribute::CommandFor,
+    );
 
     // 5. If target is not null:
     if let Some(target) = target {
@@ -470,8 +500,13 @@ pub(crate) fn popover_target_element(main_thread: &MainThread<'_>, node: NodeRef
     }
 
     // 4. Let popoverElement be the result of running node's get the popovertarget-associated element.
-    let popover_element = get_the_attr_associated_element(main_thread, node, ReflectedElementAttribute::PopoverTarget)
-        .filter(|element| element.class_id().is_a(NodeClassId::HTMLElement));
+    let popover_element = get_the_attr_associated_element(
+        main_thread,
+        node,
+        ReflectedTarget::Element,
+        ReflectedElementAttribute::PopoverTarget,
+    )
+    .filter(|element| element.class_id().is_a(NodeClassId::HTMLElement));
 
     // 5. If popoverElement is null, then return null.
     let popover_element = popover_element?;
@@ -543,17 +578,4 @@ pub(crate) fn popover_target_attribute_activation_behavior(
             popover::show_popover_from(main_thread, popover, node);
         }
     }
-}
-
-/// Whether `node` is a button, for C++.
-/// https://html.spec.whatwg.org/multipage/forms.html#concept-button
-///
-/// # Safety
-///
-/// The node must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_is_button(node: &NodeCell) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let (_, node) = unsafe { main_thread_and_node(node) };
-    is_button(node)
 }

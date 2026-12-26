@@ -6,10 +6,10 @@
 
 use super::*;
 use crate::connection::scripted_peer::{
-    connect_again, connections_made, disconnect_server, fail_to_connect_with, send_from_server, take_posted,
+    connect_again, connections_made, disconnect_server, drop_clients, send_from_server, take_posted,
     take_posted_message_ids,
 };
-use crate::event_loop::testing::{pump, pump_until};
+use crate::event_loop::testing::pump_until;
 use crate::ipc_types::{screen_capture_client, screen_capture_server::messages};
 use crate::test_support::{
     Event, FRAME_RATE, Recorder, configuration, open_stream, reader_and_writer, reader_hears_writer, stream_opened,
@@ -20,7 +20,7 @@ use libipc_rust::wire::EndpointMessage;
 fn open_and_wait_until_opened(session_id: u64) -> (Rc<CaptureStream>, Rc<Recorder>) {
     let (stream, recorder) = open_stream(session_id);
     assert_eq!(take_posted_message_ids(), [messages::OpenStream::MESSAGE_ID]);
-    send_from_server(stream_opened(stream.id(), SurfaceKind::Monitor));
+    stream_opened(stream.id(), SurfaceKind::Monitor);
     assert!(pump_until(|| recorder.event_count() == 1));
     assert_eq!(
         recorder.take_events(),
@@ -51,11 +51,11 @@ fn each_stream_has_an_id_greater_than_the_one_before_and_says_how_it_opened() {
     assert_eq!(opened_streams[0].configuration, configuration());
     assert_eq!(first.state(), StreamState::Opening);
 
-    send_from_server(stream_opened(1, SurfaceKind::Window));
-    send_from_server(screen_capture_client::messages::StreamOpenFailed {
-        stream_id: 2,
-        failure: ScreenCapture_StreamOpenFailure::SessionEnded,
-    });
+    stream_opened(1, SurfaceKind::Window);
+    crate::connection::scripted_peer::answer_open(
+        2,
+        ScreenCapture_OpenResult::Failed(ScreenCapture_StreamOpenFailure::SessionEnded),
+    );
     assert!(pump_until(|| second_recorder.event_count() == 1));
     assert_eq!(
         first_recorder.take_events(),
@@ -116,11 +116,11 @@ fn a_configuration_that_the_server_would_refuse_is_never_sent() {
 
 #[test]
 fn without_a_server_a_stream_fails_to_open_from_the_event_loop() {
-    fail_to_connect_with("The Browser did not connect a screen capture server");
+    drop_clients();
     let (stream, recorder) = open_stream(1);
-    assert_eq!(stream.state(), StreamState::OpenFailed(OpenFailure::ServerGone));
     assert_eq!(recorder.event_count(), 0);
-    pump();
+    assert!(pump_until(|| recorder.event_count() == 1));
+    assert_eq!(stream.state(), StreamState::OpenFailed(OpenFailure::ServerGone));
     assert_eq!(recorder.take_events(), [Event::OpenFailed(OpenFailure::ServerGone)]);
 
     // Hub hands out a connection once a server is there.
@@ -155,7 +155,7 @@ fn a_reader_is_attached_while_the_stream_is_opening_or_open() {
     stream.attach_reader(reader);
     assert_eq!(attached_stream_ids(), [1]);
 
-    send_from_server(stream_opened(1, SurfaceKind::Monitor));
+    stream_opened(1, SurfaceKind::Monitor);
     assert!(pump_until(|| recorder.event_count() == 1));
     let (reader, writer) = reader_and_writer();
     stream.attach_reader(reader);
@@ -168,9 +168,9 @@ fn a_reader_is_attached_while_the_stream_is_opening_or_open() {
 
 #[test]
 fn no_reader_is_attached_to_a_stream_that_is_over() {
-    fail_to_connect_with("The Browser did not connect a screen capture server");
+    drop_clients();
     let (without_server, without_server_recorder) = open_stream(1);
-    pump();
+    assert!(pump_until(|| without_server_recorder.event_count() == 1));
     assert_eq!(
         without_server_recorder.take_events(),
         [Event::OpenFailed(OpenFailure::ServerGone)]
@@ -189,10 +189,10 @@ fn no_reader_is_attached_to_a_stream_that_is_over() {
     ended.attach_reader(reader_and_writer().0);
 
     let (failed, failed_recorder) = open_stream(3);
-    send_from_server(screen_capture_client::messages::StreamOpenFailed {
-        stream_id: 3,
-        failure: ScreenCapture_StreamOpenFailure::Failed,
-    });
+    crate::connection::scripted_peer::answer_open(
+        3,
+        ScreenCapture_OpenResult::Failed(ScreenCapture_StreamOpenFailure::Failed),
+    );
     assert!(pump_until(|| failed_recorder.event_count() == 1));
     failed.attach_reader(reader_and_writer().0);
     assert_eq!(take_posted_message_ids(), [messages::OpenStream::MESSAGE_ID]);

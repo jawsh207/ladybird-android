@@ -285,6 +285,61 @@ impl Path {
         hit_test::surely_covers_rect(&self.geometry, rect, winding_rule)
     }
 
+    pub fn matches_rounded_rect(&self, rect: FloatRect, radii: [FloatSize; 4]) -> bool {
+        let [tl, tr, br, bl] = radii.map(|radius| {
+            if radius.is_empty() {
+                FloatSize::default()
+            } else {
+                radius
+            }
+        });
+        if tl.width + tr.width > rect.width
+            || bl.width + br.width > rect.width
+            || tl.height + bl.height > rect.height
+            || tr.height + br.height > rect.height
+        {
+            return false;
+        }
+        let (left, top, right, bottom) = (rect.x, rect.y, rect.right(), rect.bottom());
+        let point = |x, y| FloatPoint { x, y };
+        let start = point(left + tl.width, top);
+        let mut elements = self.geometry.elements();
+        if elements.next() != Some(PathElement::MoveTo(start)) {
+            return false;
+        }
+        let mut current = start;
+        for (from, corner, to) in [
+            (
+                point(right - tr.width, top),
+                point(right, top),
+                point(right, top + tr.height),
+            ),
+            (
+                point(right, bottom - br.height),
+                point(right, bottom),
+                point(right - br.width, bottom),
+            ),
+            (
+                point(left + bl.width, bottom),
+                point(left, bottom),
+                point(left, bottom - bl.height),
+            ),
+            (point(left, top + tl.height), point(left, top), start),
+        ] {
+            if elements.next() != Some(PathElement::Segment(Segment::Line([current, from]))) {
+                return false;
+            }
+            if from != to {
+                let arc = Segment::Conic([from, corner, to], std::f32::consts::FRAC_1_SQRT_2);
+                if elements.next() != Some(PathElement::Segment(arc)) {
+                    return false;
+                }
+            }
+            current = to;
+        }
+        elements.next() == Some(PathElement::Close([start, start])) && elements.next().is_none()
+    }
+
     /// The outline of the area that stroking this path with the given style covers, as a path to fill with the
     /// nonzero winding rule.
     pub fn stroke_to_fill(&self, style: &StrokeStyle) -> Path {
@@ -305,41 +360,53 @@ impl Path {
     pub fn serialize_for_canvas_stroke_into(&self, bytes: &mut Vec<u8>) {
         // OPTIMIZATION: Most strokes can use the existing contours. Like elements(), leave out the final move
         //               that close() adds for subsequent path operations.
-        if !self.can_stroke_without_pruning() {
+        let verbs = self.geometry.verbs();
+        let points = self.geometry.points();
+        let trailing_move = usize::from(verbs.last() == Some(&PathVerb::Move));
+        let verbs = &verbs[..verbs.len() - trailing_move];
+        if !self.can_stroke_without_pruning(verbs) {
             self.without_zero_length_segments().serialize_into(bytes);
             return;
         }
 
-        let verbs = self.geometry.verbs();
-        let points = self.geometry.points();
-        let trailing_move = usize::from(verbs.last() == Some(&PathVerb::Move));
         encoding::encode_contours_into(
             self.geometry.fill_rule(),
-            &verbs[..verbs.len() - trailing_move],
+            verbs,
             &points[..points.len() - trailing_move],
             self.geometry.conic_weights(),
             bytes,
         );
     }
 
-    fn can_stroke_without_pruning(&self) -> bool {
-        if !self.geometry.has_geometry() || self.geometry.verbs().len() < 2 {
+    fn can_stroke_without_pruning(&self, verbs: &[PathVerb]) -> bool {
+        // A decoded conic with unit weight is rewritten as a quadratic by contour_conic_to().
+        if !self.geometry.has_geometry() || verbs.is_empty() || self.geometry.conic_weights().contains(&1.0) {
             return false;
         }
+        // Check the stored points in place instead of constructing a Segment for each verb.
+        // Each segment starts at the last point of the previous move or segment. A close
+        // stores no points, and the next contour starts with a move.
+        let mut points = self.geometry.points();
+        let mut previous = None;
         let mut empty_subpath = false;
-        for element in self.geometry.elements() {
-            match element {
-                PathElement::Segment(segment) => {
-                    // A decoded conic with unit weight is rewritten as a quadratic by contour_conic_to().
-                    if segment.is_degenerate() || matches!(segment, Segment::Conic(_, 1.0)) {
+        for verb in verbs {
+            let (stored, rest) = points.split_at(verb.stored_point_count());
+            points = rest;
+            match verb {
+                PathVerb::Move | PathVerb::Close if empty_subpath => return false,
+                PathVerb::Move => empty_subpath = true,
+                PathVerb::Close => {}
+                _ => {
+                    let Some(start) = previous else {
+                        return false;
+                    };
+                    if stored.iter().all(|point| point == start) {
                         return false;
                     }
                     empty_subpath = false;
                 }
-                _ if empty_subpath => return false,
-                PathElement::MoveTo(_) => empty_subpath = true,
-                PathElement::Close(_) => {}
             }
+            previous = stored.last();
         }
         !empty_subpath
     }
@@ -609,6 +676,23 @@ mod tests {
         path.move_to(point(1.0, 1.0));
         path.close();
         path.line_to(point(3.0, 4.0));
+        check(&path);
+
+        path.clear();
+        let start = point(2.0, 3.0);
+        let control = point(4.0, 5.0);
+        path.move_to(start);
+        path.quadratic_bezier_curve_to(control, start);
+        path.close();
+        path.cubic_bezier_curve_to(start, control, start);
+        check(&path);
+        path.cubic_bezier_curve_to(start, start, start);
+        check(&path);
+        path.clear();
+        path.move_to(start);
+        path.line_to(control);
+        path.close();
+        path.quadratic_bezier_curve_to(start, start);
         check(&path);
 
         let mut bytes = Vec::new();

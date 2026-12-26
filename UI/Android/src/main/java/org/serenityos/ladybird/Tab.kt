@@ -32,7 +32,9 @@ interface TabHost {
     fun onTabColorPicker(tab: Tab, color: Int)
     fun onTabDatePicker(tab: Tab, type: String, value: String, minimum: String, maximum: String)
     fun onTabPermissionRequest(tab: Tab, answerId: Long, permission: Int, origin: String, systemDenied: Boolean)
-    fun onTabCancelPermissionPrompt(tab: Tab)
+    fun onTabCancelPermissionPrompt(answerId: Long)
+    /** The page no longer waits for the answer to a question, one of WebViewImplementation's QUESTION_* kinds. */
+    fun onTabWithdrawQuestion(tab: Tab, question: Int)
     fun onTabPasskeyChoice(tab: Tab, answerId: Long, kind: Int, rpId: String, options: Array<String>)
     fun onTabDismissPasskeyPrompt(tab: Tab)
     /** The process of the tab's page ended, by a crash if [Tab.isCrashed], or else while the user wasn't looking at it. */
@@ -377,7 +379,8 @@ class Tab(
         host.onTabDatePicker(this, type, value, minimum, maximum)
     override fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean) =
         host.onTabPermissionRequest(this, answerId, permission, origin, systemDenied)
-    override fun onCancelPermissionPrompt() = host.onTabCancelPermissionPrompt(this)
+    override fun onCancelPermissionPrompt(answerId: Long) = host.onTabCancelPermissionPrompt(answerId)
+    override fun onWithdrawQuestion(question: Int) = host.onTabWithdrawQuestion(this, question)
     override fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>) =
         host.onTabPasskeyChoice(this, answerId, kind, rpId, options)
     override fun onDismissPasskeyPrompt() = host.onTabDismissPasskeyPrompt(this)

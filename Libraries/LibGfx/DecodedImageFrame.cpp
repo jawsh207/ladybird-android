@@ -5,16 +5,20 @@
  */
 
 #include <AK/Checked.h>
+#include <AK/MemoryStream.h>
+#include <AK/Queue.h>
 #include <LibGfx/DecodedImageFrame.h>
 #include <LibIPC/Attachment.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/File.h>
+#include <LibIPC/RawAttachment.h>
 #include <RustFFI.h>
 
 extern "C" {
 void* ladybird_gfx_decoded_image_frame_retain(void const*, Gfx::FFI::FfiImageFrameSnapshot*);
 void ladybird_gfx_decoded_image_frame_release(void*);
+void* ladybird_gfx_decoded_image_frame_receive(ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>, u64 id);
 }
 
 static_assert(to_underlying(Gfx::BitmapFormat::RGBA8888) == 4);
@@ -29,9 +33,6 @@ extern "C" void* ladybird_gfx_decoded_image_frame_retain(void const* frame, Gfx:
         .id = typed_frame.id(),
         .width = typed_frame.width(),
         .height = typed_frame.height(),
-        .natural_width = typed_frame.natural_size().width(),
-        .natural_height = typed_frame.natural_size().height(),
-        .image_id = typed_frame.image_id(),
         .bitmap_format_value = to_underlying(typed_frame.format()),
         .alpha_type_value = to_underlying(typed_frame.alpha_type()),
         .pixels = typed_frame.pixels().data(),
@@ -43,6 +44,16 @@ extern "C" void* ladybird_gfx_decoded_image_frame_retain(void const* frame, Gfx:
 extern "C" void ladybird_gfx_decoded_image_frame_release(void* frame)
 {
     delete static_cast<Gfx::DecodedImageFrame*>(frame);
+}
+
+extern "C" void* ladybird_gfx_decoded_image_frame_receive(ReadonlyBytes bytes, ReadonlySpan<IPC::RawAttachment> raw_attachments, u64 id)
+{
+    auto frame = Gfx::DecodedImageFrame::receive_from_rust(bytes, raw_attachments);
+    if (frame.is_error()) {
+        dbgln("Could not map a decoded image: {}", frame.error());
+        return nullptr;
+    }
+    return new Gfx::DecodedImageFrame(id != 0 ? frame.value().with_id(id) : frame.release_value());
 }
 
 namespace Gfx {
@@ -60,6 +71,12 @@ DecodedImageFrame::SharedIdentity::~SharedIdentity()
         observer(*this);
 }
 
+u64 DecodedImageFrame::allocate_id()
+{
+    static Atomic<u64> s_next_id { 1 };
+    return s_next_id.fetch_add(1, AK::MemoryOrder::memory_order_relaxed);
+}
+
 ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_shared_memory(Core::AnonymousBuffer shared_memory, size_t offset_of_pixels, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
 {
     if (!is_valid_bitmap_format(to_underlying(format)))
@@ -75,62 +92,116 @@ ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_shared_memory(Core::An
 }
 
 #ifdef AK_OS_MACOS
+static u32 iosurface_pixel_format_of(BitmapFormat format)
+{
+    switch (format) {
+    case BitmapFormat::BGRx8888:
+    case BitmapFormat::BGRA8888:
+        return 'BGRA';
+    case BitmapFormat::RGBx8888:
+    case BitmapFormat::RGBA8888:
+        return 'RGBA';
+    case BitmapFormat::Invalid:
+        break;
+    }
+    VERIFY_NOT_REACHED();
+}
+
+static ErrorOr<void> validate_iosurface_holds_pixels_of(Core::IOSurfaceHandle const& iosurface, BitmapFormat format, IntSize size)
+{
+    if (!is_valid_bitmap_format(to_underlying(format)))
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface format is invalid");
+    if (size.is_empty() || Bitmap::size_would_overflow(format, size))
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface size is invalid");
+    if (iosurface.plane_count() != 0 || iosurface.bytes_per_element() != 4 || iosurface.pixel_format() != iosurface_pixel_format_of(format))
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface does not hold pixels of its format");
+    if (iosurface.width() != static_cast<size_t>(size.width()) || iosurface.height() != static_cast<size_t>(size.height()))
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface is not of its size");
+
+    auto bytes_per_row = iosurface.bytes_per_row();
+    if (bytes_per_row < Bitmap::minimum_pitch(size.width(), format) || bytes_per_row % alignof(RawPixel) != 0)
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface rows are invalid");
+    Checked<size_t> size_of_pixels = bytes_per_row;
+    size_of_pixels *= static_cast<size_t>(size.height());
+    if (size_of_pixels.has_overflow() || size_of_pixels.value() > iosurface.alloc_size())
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface rows are outside of its memory");
+    if (!iosurface.data())
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface is not mapped");
+    return {};
+}
+
+// Copies the pixels into memory that the GPU can sample without another copy.
+static ErrorOr<Core::IOSurfaceHandle> copy_to_iosurface(Bitmap const& bitmap)
+{
+    // NB: The rows of a surface only a few pixels wide are mostly padding, which would take more memory than shared
+    //     memory and a copy of it on the GPU take together.
+    auto row_size = Bitmap::minimum_pitch(bitmap.width(), bitmap.format());
+    if (Core::IOSurfaceHandle::bytes_per_row_aligned_as_the_system_aligns_it(row_size) > 2 * row_size)
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface rows would be mostly padding");
+
+    auto iosurface = TRY(Core::IOSurfaceHandle::try_create_with_four_bytes_per_pixel(bitmap.width(), bitmap.height(), iosurface_pixel_format_of(bitmap.format())));
+    TRY(validate_iosurface_holds_pixels_of(iosurface, bitmap.format(), bitmap.size()));
+    if (!iosurface.lock_for_writing())
+        return Error::from_string_literal("Gfx::DecodedImageFrame IOSurface cannot be written to");
+    for (int y = 0; y < bitmap.height(); ++y)
+        memcpy(static_cast<u8*>(iosurface.data()) + y * iosurface.bytes_per_row(), bitmap.scanline_u8(y), row_size);
+    iosurface.unlock_after_writing();
+    return iosurface;
+}
+
 ErrorOr<DecodedImageFrame> DecodedImageFrame::create_over_iosurface(Core::IOSurfaceHandle iosurface, IntSize size, BitmapFormat format, AlphaType alpha_type, ColorSpace color_space)
 {
-    TRY(Bitmap::validate_iosurface_holds_pixels_of(iosurface, format, size));
+    TRY(validate_iosurface_holds_pixels_of(iosurface, format, size));
     auto shared_iosurface = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) SharedIOSurface(move(iosurface))));
     return DecodedImageFrame { move(shared_iosurface), size, format, alpha_type, move(color_space) };
 }
 #endif
 
-ErrorOr<DecodedImageFrame> DecodedImageFrame::create_base_frame(Bitmap const& bitmap, ColorSpace color_space)
+ErrorOr<DecodedImageFrame> DecodedImageFrame::create(Bitmap const& bitmap, ColorSpace color_space)
 {
-#ifdef AK_OS_MACOS
-    if (auto const* iosurface = bitmap.iosurface_for_sharing())
-        return create_over_iosurface(Core::IOSurfaceHandle::from_ref(iosurface->core_foundation_pointer()), bitmap.size(), bitmap.format(), bitmap.alpha_type(), move(color_space));
-#endif
-    if (bitmap.anonymous_buffer().is_valid())
-        return create_over_shared_memory(bitmap.anonymous_buffer(), 0, bitmap.size(), bitmap.format(), bitmap.alpha_type(), move(color_space));
-
     if (bitmap.size().is_empty())
         return Error::from_string_literal("Gfx::DecodedImageFrame size is invalid");
 
-    auto bitmap_in_shareable_memory = TRY(bitmap.to_bitmap_shareable_with_gpu_access());
-    return create_base_frame(*bitmap_in_shareable_memory, move(color_space));
+#ifdef AK_OS_MACOS
+    if (!bitmap.anonymous_buffer().is_valid()) {
+        if (auto iosurface = copy_to_iosurface(bitmap); !iosurface.is_error())
+            return create_over_iosurface(iosurface.release_value(), bitmap.size(), bitmap.format(), bitmap.alpha_type(), move(color_space));
+    }
+#endif
+    auto shareable_bitmap = TRY(bitmap.to_bitmap_backed_by_anonymous_buffer());
+    return create_over_shared_memory(shareable_bitmap->anonymous_buffer(), 0, bitmap.size(), bitmap.format(), bitmap.alpha_type(), move(color_space));
 }
 
-ErrorOr<DecodedImageFrame> DecodedImageFrame::create(Bitmap const& bitmap, ColorSpace color_space, Optional<GainMap> gain_map)
+ErrorOr<DecodedImageFrame> DecodedImageFrame::receive_from_rust(ReadonlyBytes bytes, ReadonlySpan<IPC::RawAttachment> raw_attachments)
 {
-    auto frame = TRY(create_base_frame(bitmap, move(color_space)));
-    TRY(frame.set_gain_map(gain_map));
-    return frame;
+    FixedMemoryStream stream { bytes };
+    Queue<IPC::Attachment> attachments;
+    for (auto& attachment : IPC::adopt_raw_attachments(raw_attachments))
+        attachments.enqueue(move(attachment));
+    IPC::Decoder decoder { stream, attachments };
+    return decoder.decode<DecodedImageFrame>();
 }
 
-ErrorOr<DecodedImageFrame> DecodedImageFrame::create_with_id(u64 id, Bitmap const& bitmap, ColorSpace color_space, Optional<GainMap> gain_map)
-{
-    auto frame = TRY(create_base_frame(bitmap, move(color_space)));
-    frame.m_identity = adopt_ref(*new SharedIdentity(id));
-    TRY(frame.set_gain_map(gain_map));
-    return frame;
-}
-
-DecodedImageFrame DecodedImageFrame::with_new_id() const
+DecodedImageFrame DecodedImageFrame::with_id(u64 id) const
 {
     auto frame = *this;
-    frame.m_identity = adopt_ref(*new SharedIdentity(next_id()));
+    frame.m_identity = adopt_ref(*new SharedIdentity(id));
     frame.m_identity->m_gain_map = m_identity->m_gain_map;
-    frame.m_identity->m_natural_size = m_identity->m_natural_size;
-    frame.m_identity->m_image_id = m_identity->m_image_id;
     return frame;
 }
 
-ErrorOr<void> DecodedImageFrame::set_gain_map(Optional<GainMap> const& gain_map)
+DecodedImageFrame DecodedImageFrame::without_gain_map() const
 {
-    if (!gain_map.has_value())
-        return {};
-    auto image = TRY(create_base_frame(*gain_map->image, {}));
-    set_gain_map(TRY(adopt_nonnull_ref_or_enomem(new (nothrow) DecodedGainMap(move(image), gain_map->metadata))));
-    return {};
+    auto frame = *this;
+    frame.m_identity = adopt_ref(*new SharedIdentity(allocate_id()));
+    return frame;
+}
+
+DecodedImageFrame DecodedImageFrame::with_pixels_reinterpreted_in(ColorSpace color_space) const
+{
+    auto frame = with_id(allocate_id());
+    frame.m_color_space = move(color_space);
+    return frame;
 }
 
 void DecodedImageFrame::set_gain_map(NonnullRefPtr<DecodedGainMap const> gain_map)
@@ -173,7 +244,7 @@ static ErrorOr<void> encode_pixel_storage(Encoder& encoder, Gfx::DecodedImageFra
     return {};
 }
 
-static ErrorOr<void> encode_frame_pixels(Encoder& encoder, Gfx::DecodedImageFrame const& frame)
+static ErrorOr<void> encode_pixels_of_frame(Encoder& encoder, Gfx::DecodedImageFrame const& frame)
 {
     TRY(encode_pixel_storage(encoder, frame));
     TRY(encoder.encode(frame.size()));
@@ -186,12 +257,12 @@ static ErrorOr<void> encode_frame_pixels(Encoder& encoder, Gfx::DecodedImageFram
 template<>
 ErrorOr<void> encode(Encoder& encoder, Gfx::DecodedImageFrame const& frame)
 {
-    TRY(encode_frame_pixels(encoder, frame));
+    TRY(encode_pixels_of_frame(encoder, frame));
     auto const* gain_map = frame.gain_map();
     TRY(encoder.encode(gain_map != nullptr));
     if (gain_map) {
         TRY(encoder.encode(gain_map->metadata));
-        TRY(encode_frame_pixels(encoder, gain_map->image));
+        TRY(encode_pixels_of_frame(encoder, gain_map->image));
     }
     return {};
 }

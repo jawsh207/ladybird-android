@@ -128,6 +128,133 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     @Test
+    fun answersDialogsOfAPage() = PageServer().use { server ->
+        // NB: The page waits for a touch, as the prompt to be the default browser goes first.
+        server.servePage("/dialogs", "Dialogs", body = """
+            <button id="ask" style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)"></button>
+            <script>
+                ask.onclick = () => {
+                    alert("An alert");
+                    report("alert", "closed");
+                    report("accepted", confirm("Yes?"));
+                    report("refused", confirm("No?"));
+                    report("prompt", prompt("A prompt", "Grüße 🐞"));
+                };
+            </script>
+        """)
+        browse(server.url("/dialogs")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            val ok = string(android.R.string.ok)
+            pressButtonUnder("An alert", ok)
+            server.waitForReport("alert", "closed")
+            pressButtonUnder("Yes?", ok)
+            pressButtonUnder("No?", string(android.R.string.cancel))
+            pressButtonUnder("A prompt", ok)
+            server.waitForReport("accepted", "true")
+            server.waitForReport("refused", "false")
+            server.waitForReport("prompt", "Grüße 🐞")
+        }
+    }
+
+    @Test
+    fun picksFromAMenuAndADate() = PageServer().use { server ->
+        val style = "display: block; width: 100%; height: 100vh; border: none"
+        server.servePage("/menu", "Menu", body = """
+            <select style="$style; background: rgb(200, 230, 200)" onchange="report('picked', value)"><option>First</option><option>Second</option></select>
+        """)
+        server.servePage("/date", "Date", body = """
+            <button style="$style; background: rgb(200, 200, 250)" onclick="date.showPicker()"></button>
+            <input id="date" type="date" value="2026-12-25" onchange="report('date', '[' + value + ']')">
+        """)
+        browse(server.url("/menu")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("The menu didn't open", pressButton("Second", timeoutSeconds = 20))
+            server.waitForReport("picked", "Second")
+            onPageView(scenario) { it.loadURL(server.url("/date")) }
+            waitForPageColor(scenario, Color.rgb(200, 200, 250))
+            touchPage(scenario)
+            assertTrue("The date picker didn't open", pressButton(string(R.string.clear), timeoutSeconds = 20))
+            server.waitForReport("date", "[]")
+        }
+    }
+
+    /** The page goes away while its menu is open, which the next page must not get the answer of. */
+    @Test
+    fun closesTheMenuOfAPageThatWentAway() = PageServer().use { server ->
+        server.servePage("/menu", "Menu", body = """
+            <select style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)"
+                onpointerdown="setTimeout(() => location = '/next', 4000)"><option>First</option><option>Second</option></select>
+        """)
+        server.servePage("/next", "Next", color = "rgb(30, 30, 200)")
+        browse(server.url("/menu")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("The menu didn't open", waitUntil { isOnScreen("Second") })
+            server.waitForReport("shown", "/next")
+            assertTrue("The menu stayed open", waitUntil { !isOnScreen("Second") })
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+        }
+    }
+
+    @Test
+    fun asksBeforeAPageGetsTheLocation() = PageServer().use { server ->
+        server.servePage("/location", "Location", body = """
+            <script>
+                setTimeout(() => navigator.geolocation.getCurrentPosition(() => report("location", "given"), error => report("location", error.code)), 1000);
+            </script>
+        """)
+        browse(server.url("/location")) {
+            assertTrue("The app didn't ask", pressButton(string(R.string.block), timeoutSeconds = 40))
+            // PERMISSION_DENIED
+            server.waitForReport("location", "1")
+        }
+    }
+
+    @Test
+    fun blocksWhatTheFilterRulesSay() = PageServer().use { server ->
+        server.serve("/advert.js", "text/javascript", ByteArray(0))
+        // Loads the script over and over, as the rules apply a moment after they're set.
+        server.servePage("/blocker", "Blocker", head = """
+            <script>
+                function load() {
+                    const script = document.createElement("script");
+                    script.src = "/advert.js";
+                    script.onload = () => { report("script", "loaded"); setTimeout(load, 500); };
+                    script.onerror = () => report("script", "blocked");
+                    document.head.append(script);
+                }
+                load();
+            </script>
+        """)
+        browse(server.url("/blocker")) { scenario ->
+            server.waitForReport("script", "loaded")
+            try {
+                scenario.onActivity {
+                    it.engineSettings.setCustomFilters("/advert.js")
+                    // Not setContentBlockingEnabled(), which downloads filter lists.
+                    it.engineSettings.set("contentBlockers.enabled", true)
+                }
+                server.waitForReport("script", "blocked")
+            } finally {
+                scenario.onActivity {
+                    it.engineSettings.set("contentBlockers.enabled", false)
+                    it.engineSettings.setCustomFilters("")
+                }
+            }
+        }
+    }
+
+    private fun string(id: Int) = instrumentation.targetContext.getString(id)
+
+    /** Waits for a dialog that says [message], and presses its button [text]. */
+    private fun pressButtonUnder(message: String, text: String) {
+        assertTrue("There's no dialog that says '$message'", waitUntil(timeoutSeconds = 40) { isOnScreen(message) })
+        assertTrue("There's no button '$text' to press", pressButton(text, timeoutSeconds = 10))
+    }
+
+    @Test
     fun switchesBetweenLightAndDark() = PageServer().use { server ->
         server.servePage("/theme", "Theme", head = """
             <style>
@@ -160,7 +287,13 @@ internal class BrowsingTest : BrowserTest() {
         onView(withId(R.id.list_recycler)).inRoot(isDialog())
             .perform(RecyclerViewActions.actionOnItem<RecyclerView.ViewHolder>(hasDescendant(withText(context.getString(R.string.theme))), click()))
         onView(withText(theme)).inRoot(isDialog()).perform(click())
-        onView(withId(R.id.list_back)).inRoot(isDialog()).perform(click())
+        // The app opens the settings again in the new colors, which can be just after the old ones took the press.
+        assertTrue("The settings stay open", waitUntil {
+            onView(withId(R.id.list_back)).inRoot(isDialog()).perform(click())
+            Thread.sleep(1000)
+            instrumentation.waitForIdleSync()
+            !isOnScreen(context.getString(R.string.settings))
+        })
     }
 
     private fun nightModeOf(scenario: ActivityScenario<LadybirdActivity>): Int {

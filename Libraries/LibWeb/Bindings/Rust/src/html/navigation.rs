@@ -45,6 +45,7 @@ use crate::dom::event::Event;
 use crate::dom::event::EventInit;
 use crate::dom::event::EventInterface;
 use crate::html::exception_reporting::extract_error_information;
+use crate::html::history::HistoryHandlingBehavior;
 use crate::html::navigate_event::{InterceptionState, NavigateEvent, NavigateEventFields, dom_exception};
 use crate::html::navigation_activation::NavigationActivation;
 use crate::html::navigation_current_entry_change_event::NavigationCurrentEntryChangeEvent;
@@ -59,7 +60,6 @@ use crate::webidl::quota_exceeded_error;
 use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
-    fn web_html_window_navigation(window: *mut c_void) -> *mut c_void;
     fn web_html_navigation_must_be_a_replace(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_can_have_its_url_rewritten(document: *mut c_void, url: *const RustUrl) -> bool;
     fn web_html_navigation_navigate(
@@ -95,11 +95,10 @@ unsafe extern "C" {
         has_serialized_data: bool,
         serialized_data: ak::Span<'_, u8>,
         is_push: bool,
+        kind: SameDocumentNavigationKind,
     );
     fn web_html_navigation_active_session_history_entry(window: *mut c_void) -> *mut c_void;
     fn web_html_navigation_navigable_is_top_level_traversable(window: *mut c_void) -> bool;
-    fn web_html_navigation_has_history_action_activation(window: *mut c_void) -> bool;
-    fn web_html_navigation_consume_history_action_user_activation(window: *mut c_void);
     fn web_html_navigation_is_same_origin_domain_with_element_document(
         document: *mut c_void,
         element: *mut c_void,
@@ -276,9 +275,8 @@ impl GetTheParent for Navigation {
 }
 
 /// The navigation API of the Window, https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigation-api
-pub(crate) fn navigation_of_window(_vm: &Vm, window: &CppWindow) -> Ref<Navigation> {
-    // SAFETY: The Window is live, and LibWeb returns the cell of its live Navigation.
-    unsafe { cell_from_abi::<Navigation>(web_html_window_navigation(window.as_ptr())) }
+pub(crate) fn navigation_of_window(vm: &Vm, window: &CppWindow) -> Ref<Navigation> {
+    window.state().navigation(vm)
 }
 
 /// Whether the document can have its URL rewritten to the URL,
@@ -289,13 +287,21 @@ pub(crate) fn can_have_its_url_rewritten(document: &CppDocument, target_url: &Ur
     unsafe { web_html_navigation_can_have_its_url_rewritten(document.as_ptr(), &raw const target_url) }
 }
 
-/// The URL and history update steps given the document and the URL, with the serialized data, if any, and the history
-/// handling of a push or a replace, https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+/// The kinds of a Web::SameDocumentNavigationKind that the URL and history update steps take.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum SameDocumentNavigationKind {
+    UrlAndHistoryUpdate = 1,
+    UrlAndHistoryUpdateOfCreation = 2,
+}
+
+/// https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
 pub(crate) fn perform_url_and_history_update_steps(
     document: &CppDocument,
     new_url: &Url,
     serialized_data: Option<&[u8]>,
-    is_push: bool,
+    history_handling: HistoryHandlingBehavior,
+    kind: SameDocumentNavigationKind,
 ) {
     let new_url = RustUrl::from_url(new_url);
     // SAFETY: The Document is live, and the URL and the serialized data are lent for the call.
@@ -305,7 +311,8 @@ pub(crate) fn perform_url_and_history_update_steps(
             &raw const new_url,
             serialized_data.is_some(),
             ak::Span::new(serialized_data.unwrap_or_default()),
-            is_push,
+            history_handling == HistoryHandlingBehavior::Push,
+            kind,
         );
     }
 }
@@ -1476,8 +1483,7 @@ impl Navigation {
             unsafe { web_html_navigation_navigable_is_top_level_traversable(window.as_ptr()) }
                 && destination.is_same_document()
                 && (user_involvement != UserNavigationInvolvement::BrowserUI
-                // SAFETY: The Window is live.
-                || unsafe { web_html_navigation_has_history_action_activation(window.as_ptr()) });
+                    || window.state().has_history_action_activation());
 
         // 9. If either:
         //      - navigationType is not "traverse"; or
@@ -1584,8 +1590,7 @@ impl Navigation {
         if !dispatch_result {
             // 1. If navigationType is "traverse", then consume history-action user activation given navigation's relevant global object.
             if navigation_type == NavigationType::Traverse {
-                // SAFETY: The Window is live.
-                unsafe { web_html_navigation_consume_history_action_user_activation(window.as_ptr()) };
+                window.state().consume_history_action_user_activation(vm);
             }
 
             // 2. If event's abort controller's signal is not aborted, then abort the ongoing navigation given navigation.
@@ -1787,7 +1792,12 @@ impl Navigation {
                             &document,
                             &event.destination_object().raw_url(),
                             serialized_data,
-                            navigation_type == NavigationType::Push,
+                            if navigation_type == NavigationType::Push {
+                                HistoryHandlingBehavior::Push
+                            } else {
+                                HistoryHandlingBehavior::Replace
+                            },
+                            SameDocumentNavigationKind::UrlAndHistoryUpdate,
                         );
                     }
 
@@ -2252,13 +2262,6 @@ impl Navigation {
 }
 
 // What follows is the interface of the navigation API for LibWeb's C++ code.
-
-/// A new Navigation, the navigation API of the Window.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_navigation_create(window: &LentCppCell<cpp_class::Window>) -> *mut c_void {
-    let vm = window.vm();
-    cell_into_abi(Navigation::create(vm, CppWindow::from_lent(window)))
-}
 
 /// Calls the callback with each session history entry of the entries of the Navigation, which are none if it has
 /// entries and events disabled.

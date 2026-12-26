@@ -20,16 +20,17 @@ use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use ak::{Utf16FlyString, Utf16String};
+use ak::Utf16FlyString;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     Attribute, CellHeader, DeferGc, DirectGetter, DirectGetterClass, DirectGetterFunction, EmbedderCell, EmbedderClass,
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
-    JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, NativeAccessorFunctions, Object,
-    PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction, RawNativeFunctionPointer, Realm,
-    ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets, get_function_realm, host_class_of,
-    host_data_of, is_host_instance_of,
+    JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks,
+    NativeAccessorFunctions, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
+    RawNativeFunctionPointer, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
+    get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
+use libweb_rust::dom::bindings::InterfaceObjectRef;
 
 use libweb_rust::dom::direct_getters::{self, Field, node_class_id_range};
 use libweb_rust::dom::node_class::NodeClassId;
@@ -60,6 +61,9 @@ use crate::html::{cross_origin, exception_reporting};
 /// What an implementation can tell the bindings about its objects, as a C++ implementation object does by overriding
 /// the virtual functions of Web::Bindings::Wrappable.
 pub(crate) trait Wrappable {
+    const WRAPPER_HOOKS: Option<&'static JSHostObjectHooks> = None;
+    const EXTRA_WRAPPER_FLAGS: u32 = 0;
+
     /// The realm of the relevant global object of the object, which the wrapper of the object in the main world is
     /// created in, as Wrappable::relevant_global_impl() decides for a C++ implementation object. Without one, the
     /// wrapper is created in the realm that first asks for it.
@@ -109,11 +113,6 @@ pub(crate) trait Wrappable {
     where
         Self: Trace + Sized,
     {
-    }
-
-    /// Whether the name is a supported property name, or None to look for it among the supported property names.
-    fn is_supported_property_name(&self, _cx: &BrandedCallContext<'_>, _name: &Utf16String) -> Option<bool> {
-        None
     }
 
     /// The C++ EventTarget that the object owns, which its wrappers hold as their wrappable
@@ -166,16 +165,42 @@ pub(crate) type Ref<T> = Gc<EmbedderCell<Wrapped<T>>>;
 /// interface: where an object of the interface keeps what it is as an object of the inherited interface. The
 /// attributes and operations of the inherited interface run on that.
 pub(crate) trait Inherits<Parent> {
-    /// Whether the parent is at the start of the implementation, where a [DirectGetter] of the parent finds its field.
-    const PARENT_IS_AT_START: bool = false;
-
     fn parent(&self) -> &Parent;
 }
 
+/// # Safety
+/// The child must contain a Parent at offset zero, at the same offset in its wrapped cell.
+pub(crate) unsafe trait InlineParent<Parent>: Inherits<Parent> {}
+
+macro_rules! inherits {
+    ($child:ty, $parent:ty, $field:ident) => {
+        const _: () = {
+            use $crate::bindings::interface::Wrapped;
+
+            // A reference could coerce through Deref to a separately allocated parent.
+            let _: fn(&$child) -> *const $parent = |child| &raw const child.$field;
+            assert!(core::mem::offset_of!($child, $field) == 0);
+            assert!(
+                Wrapped::<$child>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<$parent>::IMPLEMENTATION_OFFSET_IN_CELL
+            );
+        };
+
+        impl $crate::bindings::interface::Inherits<$parent> for $child {
+            fn parent(&self) -> &$parent {
+                &self.$field
+            }
+        }
+
+        // SAFETY: The field type and both offsets are checked above.
+        unsafe impl $crate::bindings::interface::InlineParent<$parent> for $child {}
+    };
+}
+
+pub(crate) use inherits;
+
 /// The cell is still of its own class, so wrapping the result would make a wrapper of the wrong interface.
-pub(crate) fn upcast<T: Interface + Inherits<P>, P: Interface>(object: Ref<T>) -> Ref<P> {
+pub(crate) fn upcast<T: Interface + InlineParent<P>, P: Interface>(object: Ref<T>) -> Ref<P> {
     const {
-        assert!(T::PARENT_IS_AT_START);
         assert!(Wrapped::<T>::IMPLEMENTATION_OFFSET_IN_CELL == Wrapped::<P>::IMPLEMENTATION_OFFSET_IN_CELL);
     };
     // SAFETY: The cell is live, and its implementation starts with that of `P`, at the same offset.
@@ -205,6 +230,14 @@ impl<T: Wrappable + Trace> ExternalMemorySize for Wrapped<T> {
     fn external_memory_size(&self) -> usize {
         self.implementation.external_memory_size()
     }
+}
+
+pub(crate) const fn wrapper_host_class<T: Wrappable>(mut host: JSHostClass) -> JSHostClass {
+    if let Some(hooks) = T::WRAPPER_HOOKS {
+        host.hooks = core::ptr::from_ref(hooks).cast();
+    }
+    host.flags |= T::EXTRA_WRAPPER_FLAGS;
+    host
 }
 
 /// The class of the cells of the objects of an interface, which the generated bindings of the interface define once.
@@ -395,6 +428,41 @@ fn this_is_no_object_of_host_class(
     // NB: This runs after the check above, which no Window or Location object passes.
     perform_a_security_check(vm, this_value, identifier, check_type)?;
     vm.throw_completion(ErrorKind::TypeError, ErrorType::NotAnObjectOfType, &[&name])
+}
+
+/// An inherited member borrows the base implementation without getting a Ref<T> it could wrap as the base class.
+pub(super) struct Receiver<T: Interface> {
+    cell: Gc<CellHeader>,
+    implementation: core::marker::PhantomData<T>,
+}
+
+impl<T: Interface> Receiver<T> {
+    pub(super) fn of_wrapper(wrapper: Gc<Object>) -> Self {
+        assert!(is_host_instance_of(&wrapper, T::wrapper_class()));
+        // SAFETY: The wrapper passed the receiver check for T.
+        unsafe { Self::of_checked_wrapper(wrapper) }
+    }
+
+    /// # Safety
+    /// The wrapper must have passed the receiver check for T.
+    pub(super) unsafe fn of_checked_wrapper(wrapper: Gc<Object>) -> Self {
+        let cell = host_data_of(&wrapper).expect("a wrapper holds the cell of its object");
+        Self {
+            // SAFETY: The wrapper keeps its implementation cell alive.
+            cell: unsafe { Gc::from_non_null(cell.cast()) },
+            implementation: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: Interface> Deref for Receiver<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        let cell = self.cell.as_ptr();
+        // SAFETY: The bindings require InlineParent at each step from the wrapper's class to T.
+        unsafe { &*cell.byte_add(Wrapped::<T>::IMPLEMENTATION_OFFSET_IN_CELL).cast::<T>() }
+    }
 }
 
 /// The object that a wrapper of exactly the interface wraps.
@@ -658,6 +726,19 @@ pub(crate) fn cell_into_abi<T: Interface>(object: Ref<T>) -> *mut c_void {
     object.as_ptr().cast()
 }
 
+/// The object of the interface, as libweb_rust holds it.
+pub(crate) fn interface_object_ref<T: Interface>(object: Ref<T>) -> InterfaceObjectRef {
+    let cell = NonNull::new(cell_into_abi(object)).expect("a cell has an address");
+    // SAFETY: The object is live, and the bindings implement its interface.
+    unsafe { InterfaceObjectRef::from_cell(cell) }
+}
+
+/// The cell of an object that libweb_rust holds, whose interface it says. The caller holds the object on the stack.
+pub(crate) fn interface_cell(object: &InterfaceObjectRef) -> &InterfaceCell {
+    // SAFETY: The object is live for as long as it is held, and the bindings implement its interface.
+    unsafe { InterfaceCell::from_raw(object.cell().as_ptr()) }
+}
+
 /// The cell of an object of an interface implemented in Rust, which LibWeb's C++ code holds as a pointer to a class that
 /// derives from Web::Bindings::RustInterfaceCell, and lends the exports of the crate for as long as they run. The
 /// exports take a `&InterfaceCell` where C++ passes such a cell, as they take a `&Vm` where it passes the VM, so a
@@ -910,24 +991,6 @@ pub(crate) unsafe fn entry_point_arguments<'vm>(
     let object = NonNull::new(object.cast::<Object>()).expect("C++ passes an object");
     // SAFETY: The caller guarantees that the object is live.
     (vm, realm, unsafe { Gc::from_non_null(object) })
-}
-
-/// Unwraps the wrapper that the internal methods of a legacy platform object pass the entry points of its special
-/// operations, with the VM whose heap it lives in and its realm.
-///
-/// # Safety
-///
-/// The pointer must be a live wrapper.
-pub(crate) unsafe fn wrapper_entry_point_arguments<'vm>(wrapper: *mut c_void) -> (&'vm Vm, Gc<Realm>, Gc<Object>) {
-    let object = NonNull::new(wrapper.cast::<Object>()).expect("the caller passes a wrapper");
-    // SAFETY: The caller guarantees that the wrapper is live.
-    let (vm, object) = unsafe {
-        (
-            crate::bindings::cpp_cell::vm_of_cell(wrapper.cast_const()),
-            Gc::from_non_null(object),
-        )
-    };
-    (vm, object.shape().realm(), object)
 }
 
 /// Unwraps the realm that LibWeb's C++ bindings pass an entry point, along with the VM whose heap it lives in.

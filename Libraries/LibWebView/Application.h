@@ -34,7 +34,11 @@
 #include <LibGfx/Point.h>
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/ChannelEnd.h>
+#include <LibIPC/File.h>
 #include <LibIPC/Forward.h>
+#include <LibIPC/Reply.h>
+#include <LibIPC/ReplyScope.h>
 #include <LibMain/Main.h>
 #include <LibRequests/Forward.h>
 #include <LibURL/URL.h>
@@ -71,6 +75,9 @@
 #include <LibWebView/WebContentPage.h>
 #include <LibWebView/WebDriverSessionConfig.h>
 #include <RequestServer/SiteBinding.h>
+
+class CompositorWebContentServerEndpoint;
+class VideoPresentationClientEndpoint;
 
 #if defined(AK_OS_MACOS)
 #    include <LibIPC/TransportBootstrapMach.h>
@@ -187,7 +194,7 @@ public:
     // Grants the extension the optional permissions, as JSON that permissions.request() made in the document of the
     // page, once the user accepts the prompt that this has the UI show, and resolves the request with whether they were
     // granted. One prompt shows at a time.
-    void request_extension_permissions(Extension&, WebContentPage&, Web::HTML::CrossProcessId document_id, u64 request_id, String const& permissions_json);
+    void request_extension_permissions(Extension&, WebContentPage&, ExtensionAPIReply reply, String const& permissions_json);
     void answer_extension_permission_prompt(u64 request_id, bool accepted);
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/permissions/remove
     // Returns false if the change could not be kept, which then changes nothing.
@@ -424,8 +431,8 @@ public:
     ErrorOr<void> connect_web_content_to_compositor(WebContentClient&);
     // Hands the Compositor its end of a video presentation channel for the renderer. False if the renderer has no
     // Compositor connection to pair it with.
-    bool connect_video_presentation_to_compositor(WebContentClient&, IPC::TransportHandle compositor_end);
-    void connect_worker_to_compositor(WebWorkerClient&);
+    bool connect_video_presentation_to_compositor(WebContentClient&, IPC::ChannelEnd<VideoPresentationClientEndpoint> compositor_end);
+    void connect_worker_to_compositor(WebWorkerClient&, IPC::ChannelEnd<CompositorWebContentServerEndpoint> client, IPC::Reply<u64> reply);
     // Counts the Compositor processes that were launched, so that a client can tell which one it is connected to.
     u64 compositor_generation() const { return m_compositor_generation; }
     size_t compositor_restart_count() const { return m_compositor_restart_count; }
@@ -454,8 +461,8 @@ public:
     void show_context_in_remote_layer(u64 remote_layer_id, Optional<Web::CompositorContextId>, Compositing::RemoteLayerWaitForFrame);
     void set_remote_layer_fit(u64 remote_layer_id, Optional<Gfx::IntSize> fit_within);
     void begin_synchronized_resize(u64 remote_layer_id, u64 token);
-    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize);
-    void commit_synchronized_resize(u64 remote_layer_id, u64 token);
+    void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, IPC::ReplyCallback<void> on_reply);
+    void commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC::ReplyCallback<void> on_reply);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
     // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
     // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
@@ -593,6 +600,14 @@ public:
     // Wait for this launch's probe only until the startup deadline, then use the facts available.
     void when_platform_features_are_current(Function<void()>);
     PlatformFeatures::ProcessFeatures platform_features_for(FeatureProcess) const;
+
+    // What a VideoDecoderServer can decode with the current GPU and features, as one gave it, for a MediaServer to read.
+    // This is empty while it is not known.
+    Optional<ByteBuffer> video_decoder_capabilities() const;
+    // Answers a MediaServer once they are known for the current GPU and features, for which a VideoDecoderServer is asked
+    // if need be. The answer is empty if no server could be launched, or if it did not answer in time.
+    void request_video_decoder_capabilities(IPC::Reply<Optional<ByteBuffer>>);
+
     // Whether GPU painting is in the features the Compositor was last launched with. Until the Compositor first launches,
     // it counts as enabled.
     bool compositor_gpu_painting_enabled() const { return m_compositor_gpu_painting_enabled; }
@@ -667,6 +682,8 @@ private:
     bool is_window_of_compositor_process(u64 window_handle);
 #endif
     void compositor_reported_gpu_device(CompositorGpuDevice);
+    void update_video_decoder_capabilities();
+    void answer_video_decoder_capabilities_requests();
     void handle_compositor_process_death();
     void recover_compositor_process();
     void relaunch_compositor_process(bool counts_as_crash);
@@ -674,7 +691,8 @@ private:
     ErrorOr<void> launch_devtools_server();
     // Returns whether the combined rules changed.
     ErrorOr<bool> load_content_blocker_lists();
-    void install_content_blocker_rules_in_ui_process();
+    ErrorOr<void> install_content_blocker_rules_in_ui_process(IPC::File const* compiled_rules_file, u64 compiled_rules_size);
+    void send_content_blockers(WebContentClient&);
     void apply_content_blocker_settings();
     void rebuild_content_blocker_list_paths();
     ByteString content_blocker_list_path(StringView identifier) const;
@@ -730,9 +748,7 @@ private:
     virtual void remove_indexed_database_change_listener(DevTools::TabDescription const&, u64) const override;
     virtual void inspect_tab(DevTools::TabDescription const&, OnTabInspectionComplete) const override;
     virtual void inspect_accessibility_tree(DevTools::TabDescription const&, OnAccessibilityTreeInspectionComplete) const override;
-    virtual void listen_for_dom_properties(DevTools::TabDescription const&, OnDOMNodePropertiesReceived) const override;
-    virtual void stop_listening_for_dom_properties(DevTools::TabDescription const&) const override;
-    virtual void inspect_dom_node(DevTools::TabDescription const&, DOMNodeProperties::Type, Web::UniqueNodeID, Optional<Web::CSS::PseudoElement>, JsonObject options = {}) const override;
+    virtual void inspect_dom_node(DevTools::TabDescription const&, DOMNodeProperties::Type, Web::UniqueNodeID, Optional<Web::CSS::PseudoElement>, JsonObject options, OnDOMNodePropertiesReceived) const override;
     virtual void clear_inspected_dom_node(DevTools::TabDescription const&) const override;
     virtual void start_node_picker(DevTools::TabDescription const&, OnNodePickerEvent) const override;
     virtual void stop_node_picker(DevTools::TabDescription const&) const override;
@@ -760,9 +776,7 @@ private:
     virtual void clone_dom_node(DevTools::TabDescription const&, Web::UniqueNodeID, OnDOMNodeEditComplete) const override;
     virtual void remove_dom_node(DevTools::TabDescription const&, Web::UniqueNodeID, OnDOMNodeEditComplete) const override;
     virtual void retrieve_style_sheets(DevTools::TabDescription const&, OnStyleSheetsReceived) const override;
-    virtual void retrieve_style_sheet_source(DevTools::TabDescription const&, Web::CSS::StyleSheetIdentifier const&) const override;
-    virtual void listen_for_style_sheet_sources(DevTools::TabDescription const&, OnStyleSheetSourceReceived) const override;
-    virtual void stop_listening_for_style_sheet_sources(DevTools::TabDescription const&) const override;
+    virtual void retrieve_style_sheet_source(DevTools::TabDescription const&, Web::CSS::StyleSheetIdentifier const&, OnStyleSheetSourceReceived) const override;
     virtual void retrieve_sources(DevTools::TabDescription const&, OnSourcesReceived) const override;
     virtual void retrieve_source(DevTools::TabDescription const&, Web::HTML::ScriptRegistryIdentifier, OnSourceReceived) const override;
     virtual void listen_for_sources(DevTools::TabDescription const&, OnSourceAvailable) const override;
@@ -837,6 +851,9 @@ private:
     OwnPtr<Gfx::FontService> m_font_service;
     JsonValue m_site_compatibility_data;
     Optional<Core::AnonymousBuffer> m_content_blocker_list_buffer;
+    // What the lists compile to, which every process that uses the rules maps. Absent where there are no rules.
+    Optional<IPC::File> m_compiled_content_blocker_rules;
+    u64 m_compiled_content_blocker_rules_size { 0 };
     RefPtr<Core::Timer> m_content_blocker_list_update_timer;
     ByteString m_instance_data_directory;
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
@@ -866,8 +883,7 @@ private:
         u64 prompt_id { 0 };
         NonnullRefPtr<Extension> extension;
         NonnullRefPtr<WebContentPage> page;
-        Web::HTML::CrossProcessId document_id;
-        u64 request_id { 0 };
+        ExtensionAPIReply reply;
         String permissions_json;
         // Whether the UI shows it, rather than a test answering it.
         bool is_shown { false };
@@ -914,12 +930,20 @@ private:
     OwnPtr<RequestServerManager> m_request_server_manager;
     OwnPtr<ImageDecoderManager> m_image_decoder_manager;
     RefPtr<CompositorClient> m_compositor_client;
-    Vector<WeakPtr<WebWorkerClient>> m_workers_awaiting_compositor;
+    struct PendingWorkerConnection {
+        WeakPtr<WebWorkerClient> worker;
+        IPC::ChannelEnd<CompositorWebContentServerEndpoint> client;
+        IPC::Reply<u64> reply;
+    };
+    Vector<PendingWorkerConnection> m_workers_awaiting_compositor;
+    i32 m_next_web_content_connection_id { 0 };
 
     struct PendingScreenshot {
         WeakPtr<WebContentClient> client;
         Web::PageId page_id;
         Function<void(Optional<Gfx::ShareableBitmap>)> callback;
+        // The request to the Compositor, if it was asked already.
+        OwnPtr<IPC::ReplyScope> request {};
     };
     void ask_compositor_for_screenshot(Compositing::ScreenshotRequestId, i32 web_content_connection_id);
     void did_take_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
@@ -943,6 +967,27 @@ private:
     // The last GPU a Compositor reported, which outlives that Compositor until its replacement reports.
     Optional<CompositorGpuDevice> m_compositor_gpu_device;
     Vector<CompositorGpuDeviceCallback> m_callbacks_awaiting_compositor_gpu_device;
+
+    // What the decoders of a VideoDecoderServer depend on.
+    struct VideoDecoderEnvironment {
+        CompositorGpuDevice gpu_device;
+        ByteString platform_features;
+
+        bool operator==(VideoDecoderEnvironment const&) const = default;
+    };
+    VideoDecoderEnvironment video_decoder_environment() const;
+
+    struct VideoDecoderCapabilities {
+        VideoDecoderEnvironment environment;
+        ByteBuffer capabilities;
+    };
+    // Every MediaServer is told of each change.
+    void set_video_decoder_capabilities(Optional<VideoDecoderCapabilities>);
+    Optional<VideoDecoderCapabilities> m_video_decoder_capabilities;
+    Vector<IPC::Reply<Optional<ByteBuffer>>> m_video_decoder_capabilities_requests;
+    bool m_is_querying_video_decoder_capabilities { false };
+    RefPtr<Core::Timer> m_video_decoder_capabilities_startup_timer;
+
     size_t m_compositor_restart_count { 0 };
     MonotonicTime m_compositor_launch_time { MonotonicTime::now() };
     AK::Duration m_compositor_stable_uptime { AK::Duration::from_seconds(60) };
@@ -987,14 +1032,8 @@ private:
     // The RequestServer clients of the UI process itself, which may use the cookies of any site.
     HashTable<int> m_unrestricted_request_server_clients;
 
-    struct PromptForCredentials {
-        WeakPtr<ViewImplementation> view;
-        Optional<u64> authentication_request;
-    };
-    void prompt_for_credentials(int client_id, u64 prompt_id, ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, Function<void(Optional<u64> entry_id)> on_complete);
-    void close_prompt_for_credentials(int client_id, u64 prompt_id);
-    // The prompts of each RequestServer client, by the ID the client gave them.
-    HashMap<int, HashMap<u64, PromptForCredentials>> m_prompts_for_credentials;
+    // Has the user asked for the credentials that a RequestServer client requests.
+    static void prompt_for_credentials(ViewImplementation&, NonnullRefPtr<BrowsingSession>, Utf16String top_level_site, URL::URL, ByteString realm, IPC::Reply<Optional<u64>>);
 
     // Whether a RequestServer client may use cookies in the given context for a request for url.
     bool request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const&) const;

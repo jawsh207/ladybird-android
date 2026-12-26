@@ -11,7 +11,7 @@ use super::css_rule::CSSRule;
 use super::css_rule::RuleText;
 use super::css_rule::impl_rule_wrappable;
 use crate::bindings::WebIdlResult;
-use crate::bindings::interface::{Inherits, Ref, allocate};
+use crate::bindings::interface::{Ref, allocate, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::css::font_computer::{font_computer_of_sheet, synchronize_fonts_after_rule_change};
 use ak::Utf16String;
@@ -24,17 +24,14 @@ use std::rc::Rc;
 const FONT_FACE_AT_RULE: u8 = 0;
 
 #[derive(Trace)]
+#[repr(C)]
 pub(crate) struct CSSFontFaceRule {
     rule: CSSRule,
 }
 
 impl_rule_wrappable!(CSSFontFaceRule);
 
-impl Inherits<CSSRule> for CSSFontFaceRule {
-    fn parent(&self) -> &CSSRule {
-        &self.rule
-    }
-}
+inherits!(CSSFontFaceRule, CSSRule, rule);
 
 impl CSSFontFaceRule {
     pub(crate) fn create(vm: &Vm, native_rule: Rc<NativeRule>) -> Ref<Self> {
@@ -49,7 +46,7 @@ impl CSSFontFaceRule {
 
     // https://drafts.csswg.org/css-fonts/#dom-cssfontfacerule-style
     pub(crate) fn style(&self, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<CSSFontFaceDescriptors>> {
-        Ok(self.rule.descriptors_object(cx.vm(), |vm, rule| {
+        Ok(self.rule.declarations_object(cx.vm(), |vm, rule| {
             CSSFontFaceDescriptors::create(vm, rule, FONT_FACE_AT_RULE)
         }))
     }

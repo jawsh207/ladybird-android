@@ -23,28 +23,30 @@ use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
 use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
-use super::storage::{Storage, StorageType};
+use super::storage::Storage;
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
 use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::Ref;
 use crate::bindings::interface::{InterfaceCell, cell_from_abi, cell_into_abi, wrap};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
+use crate::css::highlight_registry;
 use crate::dom::event::EventInit;
+use crate::dom::event_hooks;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::html::port_channel::give_up_on_parked_end;
 use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder, TransferPayload};
 use crate::html::structured_serialize::transfer_record::TransferRecord;
-use crate::storage_api::storage_area_mirror::StorageEndpointType;
-use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
+use crate::html::{close_watcher, file_input, form_submission, html_media_element};
 use crate::storage_api::storage_key::StorageKey;
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
@@ -219,6 +221,12 @@ unsafe extern "C" {
 /// web_rust_release_agent_vm().
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_create_agent_vm() {
+    event_hooks::register();
+    close_watcher::register();
+    file_input::register();
+    form_submission::register();
+    highlight_registry::register();
+    html_media_element::register();
     // SAFETY: The caller's thread has no VM.
     unsafe { js_embedder_create_vm() };
 }
@@ -297,27 +305,6 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
         },
     });
     BroadcastChannel::deliver_message_locally(vm, message, None);
-}
-
-/// A new Storage object of the type, 0 for "local" and 1 for "session", for the Window whose relevant settings object
-/// this is, whose map is a new storage proxy map over the bottle for that settings object: steps 2 to 4 of the
-/// localStorage and sessionStorage getters. Null when obtaining the bottle map fails.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_create_storage(
-    settings: &LentCppCell<cpp_class::EnvironmentSettingsObject>,
-    storage_type: u8,
-) -> *mut c_void {
-    let vm = settings.vm();
-    let storage_type = StorageType::from_abi(storage_type);
-    let environment = CppEnvironmentSettingsObject::from_lent(settings);
-    let realm = environment.realm();
-    let map = match storage_type {
-        StorageType::Local => obtain_a_local_storage_bottle_map(&environment, StorageEndpointType::LocalStorage),
-        StorageType::Session => obtain_a_session_storage_bottle_map(&environment, StorageEndpointType::SessionStorage),
-    };
-    map.map_or(core::ptr::null_mut(), |map| {
-        cell_into_abi(Storage::create(vm, realm, storage_type, map))
-    })
 }
 
 /// Loads the map of the Storage object now rather than on first access, so changes other processes make start
@@ -410,7 +397,7 @@ pub unsafe extern "C" fn web_window_queue_posted_message(
     // SAFETY: The caller lends the Window, the source, the record and the origins.
     unsafe {
         let posted_message = PostedMessage {
-            target_window: CppCell::from_lent(target_window),
+            target_window: CppWindow::from_lent(target_window),
             serialize_with_transfer_result: TransferRecord::from_cpp(vm, SerializedTransferRecord::from_raw(record)),
             target_origin: target_origin.as_ref().map(|origin| origin.to_origin()),
             origin: (*origin).to_origin(),
