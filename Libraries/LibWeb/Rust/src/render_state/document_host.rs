@@ -472,8 +472,12 @@ impl DocumentHost {
 
     /// Whether the render state may apply the writes the host queued now: no job runs, as a host callback of one does,
     /// no frame flies or waits to be taken in, and the host reads the state as of its writes.
+    ///
+    /// On Android, writes always wait for the host's next job. Between two threads that sleep in turns, a phone runs both
+    /// on slower cores and at low clock speeds, which costs far more than applying the writes beside the host saves.
     fn may_stream_writes(&self) -> bool {
-        if self.in_job.get()
+        if cfg!(target_os = "android")
+            || self.in_job.get()
             || self.away.borrow().is_some()
             || self.waits_for_frame.get()
             || self.flown_style.borrow().is_some()
