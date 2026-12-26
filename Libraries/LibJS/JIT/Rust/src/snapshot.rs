@@ -90,6 +90,8 @@ pub struct ExecutableSnapshot {
     pub layout: FrameLayout,
     /// NaN-boxed constant values, in constant slot order.
     pub constants: List<u64>,
+    /// Whether every string in `constants` is interned.
+    pub string_constants_are_interned: bool,
     pub exception_handlers: List<ExceptionHandler>,
     /// Places where speculation already failed. The compiler never repeats a
     /// speculation of the same kind at the same pc.
@@ -144,10 +146,10 @@ pub struct ExecutableSnapshot {
     /// besides `length` and their indices (that `GetById` never names).
     pub string_prototype: Option<CellId>,
     /// `%Number.prototype%` of the executable's realm, where `GetById`
-    /// looks up the properties of numbers, which have no own properties.
+    /// and `GetByValue` look up the properties of numbers, which have no own properties.
     pub number_prototype: Option<CellId>,
     /// `%Boolean.prototype%` of the executable's realm, where `GetById`
-    /// looks up the properties of booleans, which have no own properties,
+    /// and `GetByValue` look up the properties of booleans, which have no own properties,
     /// if the realm created it. Booleans take the slow path otherwise.
     pub boolean_prototype: Option<CellId>,
     /// The shapes object literals reached before (`NewObject` with a cache
@@ -976,6 +978,9 @@ pub struct AccessorFunctionSnapshot {
     /// The function as a raw native function that JIT code may call
     /// directly, if it is one.
     pub native: Option<NativeCallTarget>,
+    /// The function as an ECMAScript function that JIT code may call
+    /// directly, if it is one that needs no function environment.
+    pub direct_call: Option<DirectCallTarget>,
 }
 
 // NB: Positions and ends past the end of the string clamp to its length, like the ones absent arguments stand for.
@@ -1484,16 +1489,20 @@ intrinsics! {
     //     either in a realm makes the shape of objects with its
     //     prototype (see `ObjectCreate`).
     RegExpPrototypeSymbolMatchAll: helper(Value; [String] => Value, reads(NAMED), writes(NAMED_SLOTS | SHAPES));
-    /// `Map.prototype.get`.
+    /// The lookup of a key that `Map.prototype.get` and
+    /// `Map.prototype.has` both take, so that code that calls both finds
+    /// the entry once.
     // NB: The helpers decline for receivers that are no collection of
     //     their kind, which the builtins throw for. They hash and
     //     compare keys without making cells. A collection of garbage
     //     drops only the entries of weak collections whose keys died,
     //     which no code can look up anymore, so a lookup stays right
     //     across allocations.
-    MapPrototypeGet: helper(Value; [Value] => Lookup, reads(COLLECTIONS));
+    MapLookup: helper(Value; [Value] => Entry, reads(COLLECTIONS));
+    /// `Map.prototype.get`.
+    MapPrototypeGet: like(MapLookup);
     /// `Map.prototype.has`.
-    MapPrototypeHas: like(MapPrototypeGet);
+    MapPrototypeHas: like(MapLookup);
     /// `Map.prototype.set`.
     MapPrototypeSet: helper(Value; [Value, Value] => Value, reads(COLLECTIONS), writes(COLLECTIONS));
     /// `Map.prototype.delete`.
@@ -1502,19 +1511,21 @@ intrinsics! {
     //     that cannot be held weakly, which the builtins throw for.
     MapPrototypeDelete: helper(Value; [Value] => Value, reads(COLLECTIONS), writes(COLLECTIONS));
     /// `Set.prototype.has`.
-    SetPrototypeHas: like(MapPrototypeGet);
+    SetPrototypeHas: helper(Value; [Value] => Lookup, reads(COLLECTIONS));
     /// `Set.prototype.add`.
     SetPrototypeAdd: like(MapPrototypeDelete);
     /// `Set.prototype.delete`.
     SetPrototypeDelete: like(MapPrototypeDelete);
+    /// The lookup of `WeakMap.prototype.get` and `WeakMap.prototype.has`.
+    WeakMapLookup: like(MapLookup);
     /// `WeakMap.prototype.get`.
-    WeakMapPrototypeGet: like(MapPrototypeGet);
+    WeakMapPrototypeGet: like(MapLookup);
     /// `WeakMap.prototype.has`.
-    WeakMapPrototypeHas: like(MapPrototypeGet);
+    WeakMapPrototypeHas: like(MapLookup);
     /// `WeakMap.prototype.set`.
     WeakMapPrototypeSet: like(MapPrototypeSet);
     /// `WeakSet.prototype.has`.
-    WeakSetPrototypeHas: like(MapPrototypeGet);
+    WeakSetPrototypeHas: like(SetPrototypeHas);
     /// `WeakSet.prototype.add`.
     WeakSetPrototypeAdd: like(MapPrototypeDelete);
     /// The getter of `Map.prototype.size`.
@@ -1569,8 +1580,8 @@ intrinsics! {
     //     elements of an array source.
     TypedArrayPrototypeSet: helper(
         Value; [Value, Int32 { absent: Some(0) }] => Value,
-        reads(ELEMENTS_AND_COUNTS | TYPED_ARRAY_STORAGE),
-        writes(ELEMENTS),
+        reads(ELEMENTS_AND_COUNTS | BUFFER_BYTES | TYPED_ARRAY_STORAGE),
+        writes(BUFFER_BYTES),
     );
     /// `%TypedArray%.prototype.fill`.
     // NB: The end is undefined or an int32. The helper declines for
@@ -1578,7 +1589,7 @@ intrinsics! {
     //     values of another type than the elements, which the builtin
     //     converts, and ends of other types.
     TypedArrayPrototypeFill: helper(
-        Value; [Value, Int32 { absent: Some(0) }, OptionalValue] => Value, reads(TYPED_ARRAY_STORAGE), writes(ELEMENTS)
+        Value; [Value, Int32 { absent: Some(0) }, OptionalValue] => Value, reads(TYPED_ARRAY_STORAGE), writes(BUFFER_BYTES)
     );
     /// `%TypedArray%.prototype.subarray`.
     // NB: The end is undefined or an int32. The helper declines for
@@ -1652,7 +1663,7 @@ intrinsics! {
     //     indices and accesses out of bounds, which the builtins
     //     throw for.
     DataViewPrototypeGetFloat16: helper(
-        Value; [Int32 { absent: Some(0) }, Int32 { absent: Some(0) }] => Value, reads(ELEMENTS | TYPED_ARRAY_STORAGE)
+        Value; [Int32 { absent: Some(0) }, Int32 { absent: Some(0) }] => Value, reads(BUFFER_BYTES | TYPED_ARRAY_STORAGE)
     );
     /// `DataView.prototype.getBigInt64`, like `DataViewPrototypeGetFloat16`.
     DataViewPrototypeGetBigInt64: like(DataViewPrototypeGetFloat16);
@@ -1666,7 +1677,7 @@ intrinsics! {
     DataViewPrototypeSetFloat16: helper(
         Value; [Int32 { absent: Some(0) }, Value, Int32 { absent: Some(0) }] => Value,
         reads(TYPED_ARRAY_STORAGE),
-        writes(ELEMENTS),
+        writes(BUFFER_BYTES),
     );
     /// `DataView.prototype.setBigInt64`, like `DataViewPrototypeSetFloat16`.
     DataViewPrototypeSetBigInt64: like(DataViewPrototypeSetFloat16);
@@ -1864,7 +1875,7 @@ impl From<HelperResult> for crate::code::Repr {
         match result {
             HelperResult::Int32 => Self::Int32,
             HelperResult::Bool => Self::Bool,
-            HelperResult::String | HelperResult::Value | HelperResult::Lookup => Self::Tagged,
+            HelperResult::String | HelperResult::Value | HelperResult::Lookup | HelperResult::Entry => Self::Tagged,
         }
     }
 }
@@ -2332,9 +2343,7 @@ pub struct DynamicCallLayout {
 ///    is 8, `cell` is the pointer at `cursor` in the allocator's array of
 ///    free cell addresses outside the heap region. Otherwise `cell` is
 ///    `cursor` itself, in a contiguous run of free cells.
-/// 5. Store `allocated + cell_size` to `heap + heap_allocated_bytes_offset`,
-///    and add `cell_size` to the u64 at
-///    `heap + heap_total_allocated_bytes_offset`.
+/// 5. Store `allocated + cell_size` to `heap + heap_allocated_bytes_offset`.
 /// 6. Copy `template` (`8 * template.len()` bytes, the start of every cell) to
 ///    `cell`. Then store `inline_capacity` (a u8) at
 ///    `cell + inline_capacity_offset`, the shape at `cell + shape_offset`,
@@ -2362,7 +2371,6 @@ pub struct ObjectAllocationInfo {
     pub heap: u64,
     pub heap_allocated_bytes_offset: u32,
     pub heap_threshold_offset: u32,
-    pub heap_total_allocated_bytes_offset: u32,
     /// Offsets in an allocator's local free cells, relative to its `allocator` address.
     pub local_cursor_offset: u32,
     pub local_end_offset: u32,
@@ -2616,8 +2624,6 @@ pub struct RuntimeOffsets {
     /// The bit of `Object::class_bits` of an ECMAScript function that has
     /// a private environment field.
     pub ecmascript_function_flag_has_rare_data: u32,
-    /// `VmHead::execution_generation` (u32).
-    pub vm_execution_generation: u32,
 }
 
 /// How much one compile job inlines, in bytecode instructions of the callees.
@@ -3022,11 +3028,8 @@ pub struct RuntimeLayout {
     pub object_flag_is_extensible: u16,
     /// `Object::Flag::HasMagicalLengthProperty`, which only arrays have.
     pub object_flag_has_magical_length: u16,
-    /// The classes (pointers) of plain objects, of `StringObject`s and of
-    /// `%String.prototype%`.
+    /// The class (pointer) of plain objects.
     pub object_class: u64,
-    pub string_object_class: u64,
-    pub string_prototype_class: u64,
     /// `Object::Flag::MayInterfereWithIndexedPropertyAccess`.
     pub object_flag_may_interfere: u16,
     /// Where an array keeps its flags (u8), and the bits of them that say that its length is not writable and that it
@@ -3047,6 +3050,8 @@ pub struct RuntimeLayout {
     pub host_object_wrappable: u32,
     pub host_class_parent: u32,
     pub object_flag_is_global_object: u16,
+    /// The flag of objects with other properties than those of their shape.
+    pub object_flag_has_properties_beyond_shape: u16,
     /// `Object::Flag::RequiresSlowAddOwnProperty`.
     pub object_flag_requires_slow_add_own_property: u16,
     /// The capacity (u32) of heap named property storage, relative to the
@@ -3290,10 +3295,6 @@ pub struct RuntimeLayout {
     /// `ObjectMethods::internal_is_extensible`, which is null for objects
     /// whose [[IsExtensible]] is the ordinary one.
     pub object_methods_is_extensible: u32,
-    /// `ObjectMethods::is_cacheable_for_property_absence`, a bool that is
-    /// true for classes whose objects have no other properties than those of
-    /// their shape, or 0 if JIT code does not check it.
-    pub object_methods_is_cacheable_for_property_absence: u32,
     /// The entries of the VM's keyed property lookup cache, which remembers
     /// lookups of names on shapes for keyed accesses whose own caches do not
     /// have them, or 0 if JIT code does not look in it. The primary slot

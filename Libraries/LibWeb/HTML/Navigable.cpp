@@ -9,20 +9,30 @@
 #include <LibURL/URL.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Navigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
 #include <LibWeb/HTML/PreparedNavigationDescriptor.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/SourceSnapshotParams.h>
+#include <LibWeb/HTML/TokenizedFeatures.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebIDL/DOMException.h>
+#include <LibWebCommon/HTML/ActivateTab.h>
+#include <LibWebCommon/HTML/WebViewHints.h>
 
 namespace Web::HTML {
 
-Navigable::Navigable(GC::Ref<Page> page)
+Navigable::Navigable(GC::Ref<Page> page, IsLocal is_local)
     : m_page(page)
 {
+    // NB: Rust reads a Navigable as the NavigablePrefix it starts with.
+    static_assert(offsetof(Navigable, m_core) == offsetof(DOM::RustFFI::NavigablePrefix, core));
+    static_assert(offsetof(Navigable, m_core) >= sizeof(GC::Cell));
+    static_assert(sizeof(Navigable) == sizeof(DOM::RustFFI::NavigablePrefix));
+
+    m_core.is_local = is_local == IsLocal::Yes;
 }
 
 Navigable::~Navigable() = default;
@@ -116,6 +126,18 @@ GC::Ptr<DOM::Node> Navigable::focused_area_shown_by_focused_navigable_regardless
             return container;
     }
     return nullptr;
+}
+
+void append_navigable(void* navigables, Navigable* navigable)
+{
+    static_cast<Vector<GC::Root<Navigable>>*>(navigables)->append(*navigable);
+}
+
+Vector<GC::Root<Navigable>> Navigable::active_document_inclusive_descendant_navigables()
+{
+    Vector<GC::Root<Navigable>> navigables;
+    DOM::RustFFI::rust_html_navigable_active_document_inclusive_descendant_navigables(this, &navigables, append_navigable);
+    return navigables;
 }
 
 void Navigable::set_parent(GC::Ptr<Navigable> parent)
@@ -273,50 +295,108 @@ Vector<GC::Root<Navigable>> top_level_navigables_in_browsing_context_group(Optio
 // NB: What Rust/src/html/navigable.rs asks of C++.
 namespace Web::DOM::RustFFI {
 
-NavigableCore* web_html_navigable_core(HTML::Navigable* navigable)
-{
-    return &navigable->core();
-}
-
-bool web_html_navigable_is_local(HTML::Navigable* navigable)
-{
-    return is<HTML::LocalNavigable>(*navigable);
-}
-
 void web_html_navigable_set_has_been_destroyed(HTML::Navigable* navigable)
 {
     navigable->set_has_been_destroyed();
 }
 
-void web_html_local_navigable_stop_delaying_load_events(HTML::LocalNavigable* navigable)
+void web_html_local_navigable_report_state_to_remote_container(HTML::LocalNavigable* navigable)
 {
-    navigable->set_delaying_load_events(false);
+    navigable->report_state_to_remote_container();
 }
 
-void web_html_inform_the_navigation_api_about_child_navigable_destruction(HTML::LocalNavigable* navigable)
+void web_html_local_navigable_report_navigation_stopped(HTML::LocalNavigable* navigable, size_t raw_navigation_id)
 {
-    navigable->inform_the_navigation_api_about_child_navigable_destruction();
+    navigable->page().client().navigation_stopped(navigable->id(), Utf16String::from_raw(raw_navigation_id));
 }
 
-Node* web_html_local_navigable_active_document(HTML::LocalNavigable* navigable)
+bool web_html_local_navigable_should_block_pop_ups(HTML::LocalNavigable* navigable)
 {
-    return navigable->active_document().ptr();
+    return navigable->page().should_block_pop_ups();
 }
 
-HTML::Navigable* web_html_local_navigable_choose_a_navigable(HTML::LocalNavigable* navigable, size_t raw_name, bool no_opener, ActivateTab activate_tab)
+struct RequestedWebView {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    PageClient::NewWebViewResult new_web_view;
+    GC::Root<Page> page;
+};
+
+void* web_html_local_navigable_request_a_new_web_view(HTML::LocalNavigable* navigable, size_t raw_name, bool no_opener, ActivateTab activate_tab, FfiWebViewHints const* ffi_hints, HTML::WindowType* window_type)
 {
-    auto name = Utf16String::from_raw(raw_name);
-    return navigable->choose_a_navigable(name, no_opener ? HTML::TokenizedFeature::NoOpener::Yes : HTML::TokenizedFeature::NoOpener::No, static_cast<HTML::ActivateTab>(activate_tab)).navigable.ptr();
+    auto device_pixels = [](i32 const* value) -> Optional<DevicePixels> {
+        if (!value)
+            return {};
+        return DevicePixels { *value };
+    };
+    HTML::WebViewHints hints;
+    hints.popup = ffi_hints->popup;
+    hints.width = device_pixels(ffi_hints->width);
+    hints.height = device_pixels(ffi_hints->height);
+    hints.screen_x = device_pixels(ffi_hints->screen_x);
+    hints.screen_y = device_pixels(ffi_hints->screen_y);
+
+    auto new_web_view = navigable->page().client().page_did_request_new_web_view(static_cast<HTML::ActivateTab>(activate_tab), hints, navigable->id(), Utf16String::from_raw(raw_name), no_opener ? HTML::TokenizedFeature::NoOpener::Yes : HTML::TokenizedFeature::NoOpener::No, navigable->active_document()->base_url());
+    if (!new_web_view.page)
+        return nullptr;
+
+    *window_type = new_web_view.window_type;
+    GC::Root<Page> page { new_web_view.page };
+    return new RequestedWebView { move(new_web_view), move(page) };
 }
 
-void* web_html_navigable_active_window_proxy(HTML::Navigable* navigable)
+HTML::LocalNavigable* web_html_create_a_new_top_level_traversable(void* requested_web_view, HTML::BrowsingContext* opener, HTML::SandboxingFlagSet popup_sandboxing_flags)
 {
-    return navigable->active_window_proxy().ptr();
+    auto web_view = adopt_own(*static_cast<RequestedWebView*>(requested_web_view));
+    return HTML::LocalTraversableNavigable::create_for_new_web_view(move(web_view->new_web_view), opener, popup_sandboxing_flags).ptr();
 }
 
-bool web_html_navigable_delays_the_load_event_of_its_container(HTML::Navigable* navigable)
+void web_html_local_navigable_set_is_created_by_web_content(HTML::LocalNavigable* navigable, bool is_created_by_web_content)
 {
-    return navigable->delays_the_load_event_of_its_container();
+    as<HTML::LocalTraversableNavigable>(*navigable).set_is_created_by_web_content(is_created_by_web_content);
+}
+
+size_t web_html_navigable_target_name(HTML::Navigable* navigable)
+{
+    return Utf16String { navigable->target_name() }.to_raw_leaked();
+}
+
+void web_html_navigable_for_each_top_level_navigable_in_browsing_context_group(HTML::Navigable* navigable, void* context, ReceiveNavigable receive)
+{
+    for (auto const& top_level_navigable : HTML::top_level_navigables_in_browsing_context_group(navigable->browsing_context_group_id()))
+        receive(context, top_level_navigable.ptr());
+}
+
+bool web_html_remote_navigable_active_browsing_context_is_auxiliary(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_browsing_context_is_auxiliary();
+}
+
+HTML::Navigable* web_html_remote_navigable_active_browsing_context_opener_navigable(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_browsing_context_opener_navigable().ptr();
+}
+
+bool web_html_remote_navigable_active_document_is_fully_active(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_document_is_fully_active();
+}
+
+void web_html_remote_navigable_for_each_child_navigable(HTML::Navigable* navigable, void* context, ReceiveNavigable receive)
+{
+    for (auto const& child : as<HTML::RemoteNavigable>(*navigable).children())
+        receive(context, child.ptr());
+}
+
+void* web_html_remote_navigable_active_window_proxy(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_window_proxy().ptr();
+}
+
+bool web_html_remote_navigable_delays_the_load_event_of_its_container(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).delays_the_load_event_of_its_container();
 }
 
 static_assert(to_underlying(NavigationHistoryBehavior::Auto) == to_underlying(Bindings::NavigationHistoryBehavior::Auto));
@@ -328,23 +408,38 @@ static_assert(to_underlying(UserNavigationInvolvement::BrowserUI) == to_underlyi
 static_assert(to_underlying(UserNavigationInvolvement::Activation) == to_underlying(HTML::UserNavigationInvolvement::Activation));
 static_assert(to_underlying(UserNavigationInvolvement::None) == to_underlying(HTML::UserNavigationInvolvement::None));
 
-void web_html_navigable_active_document_url(HTML::Navigable* navigable, void* context, ReceiveLentValue receive)
+void web_html_remote_navigable_active_document_url(HTML::Navigable* navigable, void* context, ReceiveLentValue receive)
 {
-    if (auto url = navigable->active_document_url(); url.has_value()) {
+    if (auto url = as<HTML::RemoteNavigable>(*navigable).active_document_url(); url.has_value()) {
         auto rust_url = url->to_rust();
         receive(context, &rust_url);
     }
 }
 
-void web_html_navigable_active_document_origin(HTML::Navigable* navigable, void* context, ReceiveLentValue receive)
+void web_html_remote_navigable_active_document_origin(HTML::Navigable* navigable, void* context, ReceiveLentValue receive)
 {
-    if (auto origin = navigable->active_document_origin(); origin.has_value())
+    if (auto origin = as<HTML::RemoteNavigable>(*navigable).active_document_origin(); origin.has_value())
         URL::RustIntegration::lend_origin_to_ffi(*origin, [&](auto const& ffi_origin) { receive(context, &ffi_origin); });
 }
 
-HTML::Navigable* web_html_navigable_one_permitted_sandboxed_navigator(HTML::Navigable* navigable)
+Node* web_html_navigable_currently_focused_area_shown_by_focused_navigable(HTML::Navigable* navigable)
 {
-    return navigable->active_browsing_context_one_permitted_sandboxed_navigator().ptr();
+    return navigable->currently_focused_area_shown_by_focused_navigable().ptr();
+}
+
+HTML::SandboxingFlagSet web_html_remote_navigable_active_document_sandboxing_flag_set(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_document_sandboxing_flag_set();
+}
+
+bool web_html_remote_navigable_active_document_has_cross_site_ancestor(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_document_has_cross_site_ancestor();
+}
+
+HTML::Navigable* web_html_remote_navigable_one_permitted_sandboxed_navigator(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_browsing_context_one_permitted_sandboxed_navigator().ptr();
 }
 
 SourceSnapshotParams web_html_snapshot_source_snapshot_params(Node* source_document)

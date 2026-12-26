@@ -67,6 +67,14 @@ pub trait Input: Copy {
         (start..end).find(|&pos| ranges.contains(u32::from(self.code_unit(pos))) != negated)
     }
 
+    /// Which of the 16 code units from `start` on match the class, with the first unit in the lowest bit.
+    #[inline(always)]
+    fn matches_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> u16 {
+        (start..self.len().min(start + 16)).fold(0, |matches, pos| {
+            matches | u16::from(ranges.contains(u32::from(self.code_unit(pos))) != negated) << (pos - start)
+        })
+    }
+
     #[inline(always)]
     fn is_empty(self) -> bool {
         self.len() == 0
@@ -141,9 +149,23 @@ impl Input for &[u16] {
     }
 
     #[inline(always)]
+    fn matches_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> u16 {
+        ranges.matches_at_start(&self[start..], negated)
+    }
+
+    #[inline(always)]
     fn find_code_unit(self, start: usize, end: usize, ch16: u16) -> Option<usize> {
-        let offset = self.get(start..end)?.iter().position(|&c| c == ch16)?;
-        Some(start + offset)
+        // OPTIMIZATION: Looking at all code units of a block before branching on them lets the compiler compare them with
+        //               vector instructions.
+        let units = self.get(start..end)?;
+        let (blocks, _) = units.as_chunks::<16>();
+        let blocks_without = blocks
+            .iter()
+            .take_while(|block| !block.iter().fold(false, |found, &unit| found | (unit == ch16)))
+            .count();
+        let skipped = blocks_without * 16;
+        let offset = units[skipped..].iter().position(|&unit| unit == ch16)?;
+        Some(start + skipped + offset)
     }
 
     #[inline(always)]
@@ -176,6 +198,11 @@ impl Input for &[u8] {
     #[inline(always)]
     fn find_in_class(self, start: usize, end: usize, ranges: &CharRanges, negated: bool) -> Option<usize> {
         ranges.find(self.get(start..end)?, negated).map(|pos| start + pos)
+    }
+
+    #[inline(always)]
+    fn matches_in_class(self, start: usize, ranges: &CharRanges, negated: bool) -> u16 {
+        ranges.matches_at_start(&self[start..], negated)
     }
 
     #[inline(always)]
@@ -363,6 +390,41 @@ fn extract_trailing_literal(program: &Program, assert_end_pc: usize) -> Option<V
     Some(suffix)
 }
 
+/// The ASCII characters that can be last in the input if a match has to end with a character there, as a bitmap. Any other
+/// character can be last too.
+fn trailing_characters(program: &Program) -> Option<u128> {
+    let instructions = &program.instructions;
+    let [
+        before_end @ ..,
+        Instruction::AssertEnd { multiline: false },
+        Instruction::Save(1),
+        Instruction::Match,
+    ] = instructions.as_slice()
+    else {
+        return None;
+    };
+    let last = before_end
+        .iter()
+        .rposition(|instruction| !matches!(instruction, Instruction::Save(_)))?;
+    let matches_one_set = matches!(
+        instructions[last],
+        Instruction::Char(_)
+            | Instruction::CharNoCase(..)
+            | Instruction::CharClass { .. }
+            | Instruction::BuiltinClass(_)
+            | Instruction::UnicodeProperty(_)
+            | Instruction::SimpleMatch(_)
+            | Instruction::GreedyLoop { .. }
+            | Instruction::LazyLoop(_)
+    );
+    if program.multiline || !matches_one_set || !suffix_has_linear_tail(instructions, last) {
+        return None;
+    }
+    // NB: A loop that can be empty gives None here, as the match might not continue with a character.
+    let characters = CharactersAt::instructions(program, vec![last], StartsAt::Elsewhere)?;
+    (characters.ascii != u128::MAX).then_some(characters.ascii)
+}
+
 fn suffix_has_linear_tail(instructions: &[Instruction], suffix_start: usize) -> bool {
     if suffix_start + 1 >= instructions.len() {
         return false;
@@ -419,11 +481,18 @@ fn for_each_successor(instruction: &Instruction, pc: usize, instruction_count: u
 }
 
 #[inline(always)]
-fn fails_trailing_literal_hint<I: Input>(input: I, hints: &PatternHints) -> bool {
-    let Some(suffix) = hints.trailing_literal.as_deref() else {
-        return false;
-    };
-    !input.ends_with_u16(suffix)
+fn fails_trailing_text_hints<I: Input>(input: I, hints: &PatternHints) -> bool {
+    if let Some(suffix) = hints.trailing_literal.as_deref()
+        && !input.ends_with_u16(suffix)
+    {
+        return true;
+    }
+    hints.trailing_characters.is_some_and(|ascii| {
+        input.is_empty() || {
+            let last = input.code_unit(input.len() - 1);
+            last < 0x80 && ascii & (1 << last) == 0
+        }
+    })
 }
 
 #[inline(always)]
@@ -527,9 +596,13 @@ pub(crate) fn matches_ascii_case_insensitive_u16_at<I: Input>(input: I, pos: usi
 }
 
 #[inline(always)]
-fn fails_required_literal_hint<I: Input>(input: I, start: usize, hints: &PatternHints) -> bool {
-    if hints.starts_with_anchor && !hints.anchor_multiline {
-        return false;
+fn fails_hints_from<I: Input>(input: I, start: usize, hints: &PatternHints) -> bool {
+    // NB: The start of the input settles most inputs of these patterns, without a search for the literal.
+    if hints.matches_only_at_input_start() {
+        return hints
+            .start_characters
+            .as_ref()
+            .is_some_and(|start_characters| !start_characters.can_start_at(input, start));
     }
     missing_required_literal(input, start, hints)
 }
@@ -669,10 +742,10 @@ pub fn execute_into_with_scratch<I: Input>(
     out: &mut [i32],
     scratch: &mut VmScratch,
 ) -> VmResult {
-    if fails_trailing_literal_hint(input, hints) {
+    if fails_trailing_text_hints(input, hints) {
         return VmResult::NoMatch;
     }
-    if fails_required_literal_hint(input, start_pos, hints) {
+    if fails_hints_from(input, start_pos, hints) {
         return VmResult::NoMatch;
     }
 
@@ -680,6 +753,9 @@ pub fn execute_into_with_scratch<I: Input>(
     // NB: Simple scans never hit the step limit (no backtracking).
     if let Some(ref scan) = hints.simple_scan {
         return write_whole_match(find_simple_scan(program, input, start_pos, scan), out);
+    }
+    if let Some(loop_to_end) = &hints.loop_to_end {
+        return write_whole_match(loop_to_end.find(input, start_pos), out);
     }
 
     execute_into_impl(program, input, start_pos, hints, out, scratch)
@@ -696,7 +772,7 @@ pub fn execute_anchored_into_with_scratch<I: Input>(
     out: &mut [i32],
     scratch: &mut VmScratch,
 ) -> VmResult {
-    if fails_trailing_literal_hint(input, hints) {
+    if fails_trailing_text_hints(input, hints) {
         return VmResult::NoMatch;
     }
     let mut vm = Vm::new(program, input, start_pos, scratch);
@@ -716,10 +792,10 @@ pub(crate) fn find_all_with_scratch<I: Input>(
     sink: &mut impl MatchSink,
     scratch: &mut VmScratch,
 ) -> Result<(), LimitExceeded> {
-    if fails_trailing_literal_hint(input, hints) {
+    if fails_trailing_text_hints(input, hints) {
         return Ok(());
     }
-    if fails_required_literal_hint(input, start_pos, hints) {
+    if fails_hints_from(input, start_pos, hints) {
         return Ok(());
     }
 
@@ -728,11 +804,17 @@ pub(crate) fn find_all_with_scratch<I: Input>(
         find_all_simple_scan(program, input, start_pos, scan, sink);
         return Ok(());
     }
+    if let Some(loop_to_end) = &hints.loop_to_end {
+        if let Some(found) = loop_to_end.find(input, start_pos) {
+            sink.push(found);
+        }
+        return Ok(());
+    }
 
     let mut vm = Vm::new(program, input, start_pos, scratch);
 
     // Anchored non-multiline: only try the requested start position.
-    if hints.starts_with_anchor && !hints.anchor_multiline {
+    if hints.matches_only_at_input_start() {
         return match vm.run_at_single_position(hints) {
             VmResult::Match => {
                 sink.push(vm.whole_match());
@@ -771,45 +853,6 @@ pub(crate) fn find_all_with_scratch<I: Input>(
 }
 
 /// Find all matches for simple scan patterns (no VM needed).
-#[inline(always)]
-fn find_all_greedy_code_units<I: Input, F: Fn(u16) -> bool>(
-    input: I,
-    start_pos: usize,
-    min: u32,
-    max: Option<u32>,
-    sink: &mut impl MatchSink,
-    predicate: F,
-) {
-    let len = input.len();
-    let min = min as usize;
-    let mut pos = start_pos;
-    while pos < len {
-        if !predicate(input.code_unit(pos)) {
-            pos += 1;
-            continue;
-        }
-        let match_start = pos;
-        pos += 1;
-        let limit = match max {
-            Some(m) => (match_start + m as usize).min(len),
-            None => len,
-        };
-        while pos < limit && predicate(input.code_unit(pos)) {
-            pos += 1;
-        }
-        if (pos - match_start) >= min
-            && !sink.push(MatchPair {
-                start: match_start,
-                end: pos,
-            })
-        {
-            return;
-        }
-        // A run that stopped short of its limit ended at a code unit we already know can't match.
-        pos += usize::from(pos < limit);
-    }
-}
-
 fn find_all_simple_scan<I: Input>(
     program: &Program,
     input: I,
@@ -817,53 +860,74 @@ fn find_all_simple_scan<I: Input>(
     scan: &SimpleScan,
     sink: &mut impl MatchSink,
 ) {
-    if !program.unicode
-        && let SimpleScan::GreedyQuantifier { matcher, min, max } = scan
-        && *min >= 1
-    {
-        match matcher {
-            SimpleMatch::CharClass { ranges, negated } => {
-                let negated = *negated;
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| {
-                    ranges.contains(u32::from(cu)) != negated
-                });
+    match scan {
+        SimpleScan::CodeUnitClass {
+            ranges,
+            negated,
+            min,
+            max,
+        } => find_all_in_class(input, start_pos, ranges, *negated, *min, *max, sink),
+        SimpleScan::Matcher { .. } => find_all_from(start_pos, input.len(), sink, |pos| {
+            find_simple_scan(program, input, pos, scan)
+        }),
+    }
+}
+
+/// Pushes the matches of a greedy quantifier of a class to `sink` until it is full.
+fn find_all_in_class<I: Input>(
+    input: I,
+    start_pos: usize,
+    ranges: &CharRanges,
+    negated: bool,
+    min: u32,
+    max: Option<u32>,
+    sink: &mut impl MatchSink,
+) {
+    let min = min as usize;
+    let max = max.map_or(usize::MAX, |max| max as usize);
+    // Each match in a run of code units in the class takes as many as it can, and the next one starts after it. This
+    // pushes the matches of a run that have at least `shortest` code units, and returns where the rest of the run
+    // starts, or nothing where the sink is full.
+    let mut push_matches_in_run = |mut start: usize, end: usize, shortest: usize| {
+        while end - start >= shortest {
+            let match_end = end.min(start.saturating_add(max));
+            if !sink.push(MatchPair { start, end: match_end }) {
+                return None;
             }
-            SimpleMatch::BuiltinClass(BuiltinCharacterClass::Whitespace) => {
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| {
-                    is_whitespace(u32::from(cu))
-                });
+            start = match_end;
+        }
+        Some(start)
+    };
+
+    // OPTIMIZATION: Look up whole blocks of code units, and only stop where a run starts or ends.
+    let mut run_start = None;
+    for block_start in (start_pos..input.len()).step_by(16) {
+        let matches = input.matches_in_class(block_start, ranges, negated);
+        // The code units that differ from the one before them in whether they match.
+        let mut edges = matches ^ (matches << 1 | u16::from(run_start.is_some()));
+        while edges != 0 {
+            let edge = block_start + edges.trailing_zeros() as usize;
+            edges &= edges - 1;
+            match run_start.take() {
+                None => run_start = Some(edge),
+                Some(start) => {
+                    if push_matches_in_run(start, edge, min).is_none() {
+                        return;
+                    }
+                }
             }
-            SimpleMatch::BuiltinClass(BuiltinCharacterClass::NonWhitespace) => {
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| {
-                    !is_whitespace(u32::from(cu))
-                });
+        }
+        // Matches of the maximum length are known before their run ends, so a sink that is full ends the search early.
+        if let Some(start) = run_start {
+            run_start = push_matches_in_run(start, block_start + 16, max);
+            if run_start.is_none() {
+                return;
             }
-            SimpleMatch::BuiltinClass(BuiltinCharacterClass::Digit) => {
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| is_digit(u32::from(cu)));
-            }
-            SimpleMatch::BuiltinClass(BuiltinCharacterClass::Word) => {
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| {
-                    is_word_char(u32::from(cu))
-                });
-            }
-            SimpleMatch::Char(c) => {
-                let target = *c;
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| u32::from(cu) == target);
-            }
-            SimpleMatch::CharNoCase(c1, c2) => {
-                let (c1, c2) = (*c1, *c2);
-                return find_all_greedy_code_units(input, start_pos, *min, *max, sink, |cu| {
-                    let cp = u32::from(cu);
-                    cp == c1 || cp == c2
-                });
-            }
-            _ => {}
         }
     }
-
-    find_all_from(start_pos, input.len(), sink, |pos| {
-        find_simple_scan(program, input, pos, scan)
-    });
+    if let Some(start) = run_start {
+        push_matches_in_run(start, input.len(), min);
+    }
 }
 
 /// Pushes the matches that `search` finds, from `start` on, to `sink` until it is full.
@@ -895,7 +959,7 @@ fn execute_into_impl<I: Input>(
     let mut vm = Vm::new(program, input, start_pos, scratch);
 
     // Anchored non-multiline: only try the requested start position.
-    if hints.starts_with_anchor && !hints.anchor_multiline {
+    if hints.matches_only_at_input_start() {
         let result = vm.run_at_single_position(hints);
         if result == VmResult::Match {
             copy_captures_to_out(vm.registers, program.capture_count, out);
@@ -989,44 +1053,40 @@ fn execute_into_impl<I: Input>(
 /// The first match of a simple scan from `start_pos`.
 fn find_simple_scan<I: Input>(program: &Program, input: I, start_pos: usize, scan: &SimpleScan) -> Option<MatchPair> {
     match scan {
-        SimpleScan::GreedyQuantifier { matcher, min, max } => {
+        SimpleScan::CodeUnitClass {
+            ranges,
+            negated,
+            min,
+            max,
+        } => find_in_code_unit_class(input, start_pos, ranges, *negated, *min, *max),
+        SimpleScan::Matcher { matcher, min, max } => {
             find_simple_greedy_scan(program, input, start_pos, matcher, *min, *max)
-        }
-        SimpleScan::CharClass { ranges, negated } if !program.unicode => {
-            // Without the u and v flags, every code unit is a character of its own.
-            input
-                .find_in_class(start_pos, input.len(), ranges, *negated)
-                .map(|pos| MatchPair {
-                    start: pos,
-                    end: pos + 1,
-                })
-        }
-        _ => {
-            let mut pos = start_pos;
-            while pos < input.len() {
-                let (cp, length) = code_point_and_len(program.unicode, input, pos);
-                if match_simple_scan(scan, cp) {
-                    return Some(MatchPair {
-                        start: pos,
-                        end: pos + length,
-                    });
-                }
-                pos += length;
-            }
-            None
         }
     }
 }
 
-/// Match a single code point against a SimpleScan pattern.
-#[inline(always)]
-fn match_simple_scan(scan: &SimpleScan, cp: u32) -> bool {
-    match scan {
-        SimpleScan::CharClass { ranges, negated } => ranges.contains(cp) != *negated,
-        SimpleScan::BuiltinClass(class) => match_builtin_class(cp, *class, false),
-        SimpleScan::Char(c) => cp == *c,
-        SimpleScan::GreedyQuantifier { .. } => false, // handled separately
+/// The first match of a greedy quantifier of a class.
+fn find_in_code_unit_class<I: Input>(
+    input: I,
+    start_pos: usize,
+    ranges: &CharRanges,
+    negated: bool,
+    min: u32,
+    max: Option<u32>,
+) -> Option<MatchPair> {
+    // The first code unit in the class starts the run, and the first one outside it ends the run.
+    // Limit the second search to what the quantifier can consume.
+    let mut pos = start_pos;
+    while let Some(start) = input.find_in_class(pos, input.len(), ranges, negated) {
+        let limit = max.map_or(input.len(), |max| input.len().min(start.saturating_add(max as usize)));
+        let end = input.find_in_class(start + 1, limit, ranges, !negated).unwrap_or(limit);
+        if end - start >= min as usize {
+            return Some(MatchPair { start, end });
+        }
+        // A run shorter than the minimum ended at a non-match or the end of the input.
+        pos = end + 1;
     }
+    None
 }
 
 /// Match a single code point against a SimpleMatch, respecting active modifiers.
@@ -1125,7 +1185,7 @@ pub(crate) fn code_point_len<I: Input>(unicode: bool, input: I, pos: usize) -> u
     code_point_and_len(unicode, input, pos).1
 }
 
-/// Fast path for greedy quantifier patterns like \s+, \d+.
+/// Fast path for greedy quantifier patterns like \p{L}+.
 /// Scans for the first position where the matcher matches, then greedily consumes.
 fn find_simple_greedy_scan<I: Input>(
     program: &Program,
@@ -1135,24 +1195,6 @@ fn find_simple_greedy_scan<I: Input>(
     min: u32,
     max: Option<u32>,
 ) -> Option<MatchPair> {
-    // Without u or v, the first code unit in the class starts the run, and the first one
-    // outside it ends the run. Limit the second search to what the quantifier can consume.
-    if !program.unicode
-        && let SimpleMatch::CharClass { ranges, negated } = matcher
-    {
-        let mut pos = start_pos;
-        while let Some(start) = input.find_in_class(pos, input.len(), ranges, *negated) {
-            let limit = max.map_or(input.len(), |max| input.len().min(start.saturating_add(max as usize)));
-            let end = input.find_in_class(start + 1, limit, ranges, !negated).unwrap_or(limit);
-            if end - start >= min as usize {
-                return Some(MatchPair { start, end });
-            }
-            // A run shorter than the minimum ended at a non-match or the end of the input.
-            pos = end + 1;
-        }
-        return None;
-    }
-
     let mut pos = start_pos;
     while pos < input.len() {
         let (cp, length) = code_point_and_len(program.unicode, input, pos);
@@ -1200,7 +1242,8 @@ pub struct PatternHints {
     start_position_hint: Option<StartPositionHint>,
     /// Four required ASCII characters or classes at the start of each alternative.
     alternative_prefixes: Option<Box<AlternativePrefixes>>,
-    /// The characters that a match can start with, if none of the hints above tells where a match can start.
+    /// The characters that a match can start with, if none of the hints above tells where a match can start, or if the
+    /// pattern only matches at the start of the input.
     start_characters: Option<StartCharacters>,
     /// Pattern starts with ^ (AssertStart) — only try at line starts (or input start).
     starts_with_anchor: bool,
@@ -1208,11 +1251,65 @@ pub struct PatternHints {
     anchor_multiline: bool,
     /// Literal suffix immediately before a non-multiline end anchor.
     trailing_literal: Option<Vec<u16>>,
+    /// The ASCII characters that the input can end with if a match has to end with a character at its end.
+    trailing_characters: Option<u128>,
+    /// The pattern is a single greedy loop up to the end of the input, like `\s+$`.
+    loop_to_end: Option<LoopToEnd>,
     /// Literal substring that every match must contain.
     required_literal: Option<RequiredLiteralHint>,
     /// Simple pattern: just a single matcher (Save(0) + matcher + Save(1) + Match).
     /// Can be executed with a fast scan without the full VM.
     simple_scan: Option<SimpleScan>,
+}
+
+struct LoopToEnd {
+    matcher: SimpleMatch,
+    /// At least 1.
+    min: usize,
+}
+
+impl LoopToEnd {
+    fn from_program(program: &Program) -> Option<Self> {
+        let [
+            Instruction::Save(0),
+            Instruction::GreedyLoop { index, .. },
+            Instruction::AssertEnd { multiline: false },
+            Instruction::Save(1),
+            Instruction::Match,
+        ] = program.instructions.as_slice()
+        else {
+            return None;
+        };
+        let simple_loop = program.simple_loop(*index);
+        if program.unicode
+            || program.ignore_case
+            || program.multiline
+            || simple_loop.min == 0
+            || simple_loop.max.is_some()
+        {
+            return None;
+        }
+        // NB: The loop goes to the end in one step if it takes any character.
+        if matches!(simple_loop.matcher, SimpleMatch::AnyChar { dot_all: true }) {
+            return None;
+        }
+        Some(Self {
+            matcher: simple_loop.matcher.clone(),
+            min: simple_loop.min as usize,
+        })
+    }
+
+    /// The only match from `start_pos` on.
+    // OPTIMIZATION: Only the last run of matching characters reaches the end, so look for it from there, and not at each
+    //               run on the way.
+    fn find<I: Input>(&self, input: I, start_pos: usize) -> Option<MatchPair> {
+        let end = input.len();
+        let mut start = end;
+        while start > start_pos && match_simple_match(&self.matcher, u32::from(input.code_unit(start - 1))) {
+            start -= 1;
+        }
+        (end - start >= self.min).then_some(MatchPair { start, end })
+    }
 }
 
 pub(crate) struct RequiredLiteralHint {
@@ -1222,7 +1319,8 @@ pub(crate) struct RequiredLiteralHint {
 
 struct StartPositionHint {
     includes_input_start: bool,
-    literal_code_units: Vec<u16>,
+    /// The one or two literal code units.
+    literals: CharRanges,
 }
 
 struct AlternativePrefixes {
@@ -1305,9 +1403,20 @@ impl CodeUnitSearch<'_> {
 }
 
 impl PatternHints {
+    #[inline(always)]
+    fn matches_only_at_input_start(&self) -> bool {
+        self.starts_with_anchor && !self.anchor_multiline
+    }
+
     #[inline]
     pub(crate) fn single_code_unit_search(&self) -> Option<CodeUnitSearch<'_>> {
-        let SimpleScan::CharClass { ranges, negated } = self.simple_scan.as_ref()? else {
+        let SimpleScan::CodeUnitClass {
+            ranges,
+            negated,
+            min: 1,
+            max: Some(1),
+        } = self.simple_scan.as_ref()?
+        else {
             return None;
         };
         Some(CodeUnitSearch {
@@ -1317,27 +1426,86 @@ impl PatternHints {
     }
 
     /// Not a part of `analyze_pattern()`, whose unit tests are not linked with the C++ LibUnicode that this calls.
-    pub(crate) fn find_start_characters_if_no_other_start_hint(&mut self, program: &Program) {
+    pub(crate) fn find_start_and_trailing_characters(&mut self, program: &Program) {
+        self.trailing_characters = trailing_characters(program);
+        if self.matches_only_at_input_start() {
+            self.start_characters = StartCharacters::of(program, StartsAt::InputStart);
+            return;
+        }
         let has_start_hint = self.first_char.is_some()
             || self.first_filter.is_some()
             || self.start_position_hint.is_some()
             || self.alternative_prefixes.is_some()
             || self.starts_with_anchor;
         if !has_start_hint {
-            self.start_characters = StartCharacters::of(program);
+            self.start_characters = StartCharacters::of(program, StartsAt::Elsewhere);
         }
     }
 }
 
-/// The ASCII characters that a match can start with, other than at the start of the input, as a bitmap. A match can
+/// Where a match starts, or goes on, which tells whether `^` matches there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartsAt {
+    InputStart,
+    Elsewhere,
+}
+
+/// The ASCII characters that a match can start with, at the start of the input or elsewhere, as a bitmap. A match can
 /// start with any other character too.
 struct StartCharacters {
     ascii: u128,
+    /// The ASCII characters that can come second in a match, likewise. None if a match might not have a second one.
+    second_ascii: Option<u128>,
 }
 
 impl StartCharacters {
     /// Returns None if a match might not start with a character, like an empty match or a lookaround.
-    fn of(program: &Program) -> Option<Self> {
+    fn of(program: &Program, starts_at: StartsAt) -> Option<Self> {
+        let first = CharactersAt::instructions(program, vec![0], starts_at)?;
+        let second = CharactersAt::instructions(program, first.next_instructions, StartsAt::Elsewhere);
+        let second_ascii = second
+            .map(|second| second.ascii | first.next_ascii)
+            .filter(|ascii| *ascii != u128::MAX);
+        (first.ascii != u128::MAX || second_ascii.is_some()).then_some(Self {
+            ascii: first.ascii,
+            second_ascii,
+        })
+    }
+
+    #[inline(always)]
+    fn find<I: Input>(&self, input: I, start: usize) -> Option<usize> {
+        if start == 0 {
+            return Some(0);
+        }
+        (start..input.len()).find(|&pos| self.can_start_at(input, pos))
+    }
+
+    #[inline(always)]
+    fn can_start_at<I: Input>(&self, input: I, pos: usize) -> bool {
+        let is_in = |ascii: u128, pos| {
+            pos < input.len() && {
+                let code_unit = input.code_unit(pos);
+                code_unit >= 0x80 || ascii & (1 << code_unit) != 0
+            }
+        };
+        // NB: If the first character is a surrogate pair, its second half passes for any second character.
+        is_in(self.ascii, pos) && self.second_ascii.is_none_or(|ascii| is_in(ascii, pos + 1))
+    }
+}
+
+/// What a match can continue with at some instructions.
+struct CharactersAt {
+    /// The ASCII characters that it can match next, as a bitmap.
+    ascii: u128,
+    /// The instructions that it can be at after that character.
+    next_instructions: Vec<usize>,
+    /// The ASCII characters that it can match after that character within the same instruction.
+    next_ascii: u128,
+}
+
+impl CharactersAt {
+    /// Returns None if the match might not continue with a character.
+    fn instructions(program: &Program, mut pending: Vec<usize>, starts_at: StartsAt) -> Option<Self> {
         let modifiers = ActiveModifiers::of_flags(program);
         let ascii_characters_where =
             |matches: &dyn Fn(u32) -> bool| (0..0x80).fold(0, |ascii, cp| ascii | u128::from(matches(cp)) << cp);
@@ -1346,7 +1514,8 @@ impl StartCharacters {
         };
 
         let mut ascii = 0;
-        let mut pending = vec![0];
+        let mut next_instructions = Vec::new();
+        let mut next_ascii = 0;
         let mut is_visited = vec![false; program.instructions.len()];
         while let Some(pc) = pending.pop() {
             if core::mem::replace(is_visited.get_mut(pc)?, true) {
@@ -1358,75 +1527,120 @@ impl StartCharacters {
                 | Instruction::RepeatStart { .. }
                 | Instruction::Nop => {
                     pending.push(pc + 1);
-                    0
+                    continue;
                 }
                 Instruction::Jump(target) => {
                     pending.push(*target as usize);
-                    0
+                    continue;
                 }
                 Instruction::Split { prefer, other } => {
                     pending.extend([*prefer as usize, *other as usize]);
-                    0
+                    continue;
                 }
-                Instruction::AssertStart { multiline: false } if !modifiers.multiline => 0,
-                Instruction::Char(_) | Instruction::CharNoCase(..) | Instruction::Literal { .. } => {
-                    let (character, ignore_case) = first_char_at(program, pc)?;
-                    ascii_characters_equal_to(character, ignore_case)
+                Instruction::AssertStart { .. } if starts_at == StartsAt::InputStart => {
+                    pending.push(pc + 1);
+                    continue;
                 }
-                Instruction::CharClass { class, negated } => {
-                    let Program {
-                        unicode, unicode_sets, ..
-                    } = *program;
-                    let ranges = program.class(*class);
-                    ascii_characters_where(&|cp| {
-                        match_char_class(cp, ranges, modifiers.ignore_case, unicode, unicode_sets) != *negated
-                    })
-                }
-                Instruction::BuiltinClass(class) => ascii_characters_of(&SimpleMatch::BuiltinClass(*class)),
-                Instruction::UnicodeProperty(index) => {
-                    let property = program.unicode_property(*index);
-                    ascii_characters_where(&|cp| property.matches(cp, modifiers.ignore_case))
-                }
-                Instruction::SimpleMatch(index) => ascii_characters_of(program.matcher(*index)),
+                Instruction::AssertStart { multiline: false } if !modifiers.multiline => continue,
                 Instruction::GreedyLoop { index, .. } | Instruction::LazyLoop(index) => {
                     let simple_loop = program.simple_loop(*index);
+                    let ascii = ascii_characters_of(&simple_loop.matcher);
                     if simple_loop.min == 0 {
                         pending.push(pc + 1);
                     }
-                    ascii_characters_of(&simple_loop.matcher)
+                    if simple_loop.min <= 1 {
+                        next_instructions.push(pc + 1);
+                    }
+                    next_ascii |= ascii;
+                    ascii
                 }
-                _ => return None,
+                Instruction::Literal {
+                    first,
+                    ignore_case,
+                    rest_start,
+                    rest_len,
+                } => {
+                    match program.literal_rest(*rest_start, *rest_len).first() {
+                        Some(second) => next_ascii |= ascii_characters_equal_to(u32::from(*second), *ignore_case),
+                        None => next_instructions.push(pc + 1),
+                    }
+                    ascii_characters_equal_to(u32::from(*first), *ignore_case)
+                }
+                instruction => {
+                    next_instructions.push(pc + 1);
+                    match instruction {
+                        Instruction::Char(character) => ascii_characters_equal_to(*character, false),
+                        Instruction::CharNoCase(character, _) => ascii_characters_equal_to(*character, true),
+                        Instruction::CharClass { class, negated } => {
+                            let Program {
+                                unicode, unicode_sets, ..
+                            } = *program;
+                            let ranges = program.class(*class);
+                            ascii_characters_where(&|cp| {
+                                match_char_class(cp, ranges, modifiers.ignore_case, unicode, unicode_sets) != *negated
+                            })
+                        }
+                        Instruction::BuiltinClass(class) => ascii_characters_of(&SimpleMatch::BuiltinClass(*class)),
+                        Instruction::UnicodeProperty(index) => {
+                            let property = program.unicode_property(*index);
+                            ascii_characters_where(&|cp| property.matches(cp, modifiers.ignore_case))
+                        }
+                        Instruction::SimpleMatch(index) => ascii_characters_of(program.matcher(*index)),
+                        _ => return None,
+                    }
+                }
             };
         }
-        (ascii != u128::MAX).then_some(Self { ascii })
-    }
-
-    #[inline(always)]
-    fn find<I: Input>(&self, input: I, start: usize) -> Option<usize> {
-        if start == 0 {
-            return Some(0);
-        }
-        (start..input.len()).find(|&pos| {
-            let code_unit = input.code_unit(pos);
-            code_unit >= 0x80 || self.ascii & (1 << code_unit) != 0
+        Some(Self {
+            ascii,
+            next_instructions,
+            next_ascii,
         })
     }
 }
 
-/// A simple pattern that can be scanned without the full VM.
+/// A pattern that is just a greedy quantifier of a simple matcher (e.g., [a-z], \s+, .{2,4}), which can be scanned
+/// without the full VM. It takes at least one character.
 enum SimpleScan {
-    /// A single character class.
-    CharClass { ranges: CharRanges, negated: bool },
-    /// A single builtin class.
-    BuiltinClass(BuiltinCharacterClass),
-    /// A single character.
-    Char(u32),
-    /// A greedy quantifier of a simple matcher (e.g., \s+, \d+, .+).
-    GreedyQuantifier {
+    /// Without the u and v flags, every code unit is a character of its own, and most matchers are a class of them.
+    CodeUnitClass {
+        ranges: CharRanges,
+        negated: bool,
+        min: u32,
+        max: Option<u32>,
+    },
+    Matcher {
         matcher: SimpleMatch,
         min: u32,
         max: Option<u32>,
     },
+}
+
+impl SimpleScan {
+    fn new(program: &Program, matcher: SimpleMatch, min: u32, max: Option<u32>) -> Self {
+        debug_assert!(min >= 1 && !program.ignore_case);
+        let class_of = |ranges: &[(u32, u32)]| {
+            let ranges = ranges.iter().map(|&(start, end)| CharRange { start, end });
+            CharRanges::new(ranges.collect())
+        };
+        let (ranges, negated) = match matcher {
+            _ if program.unicode => return Self::Matcher { matcher, min, max },
+            SimpleMatch::CharClass { ranges, negated } => (ranges, negated),
+            SimpleMatch::BuiltinClass(class) => (CharRanges::of_builtin_class(class), false),
+            SimpleMatch::Char(c) => (class_of(&[(c, c)]), false),
+            // The line terminators, see is_line_terminator().
+            SimpleMatch::AnyChar { dot_all: false } => {
+                (class_of(&[(0x0A, 0x0A), (0x0D, 0x0D), (0x2028, 0x2029)]), true)
+            }
+            matcher => return Self::Matcher { matcher, min, max },
+        };
+        Self::CodeUnitClass {
+            ranges,
+            negated,
+            min,
+            max,
+        }
+    }
 }
 
 /// Find a common first character across all alternatives in a Split chain.
@@ -1501,45 +1715,37 @@ fn analyze_start_position_hint(program: &Program, start: usize) -> Option<StartP
         return None;
     };
 
-    let mut hint = StartPositionHint {
-        includes_input_start: false,
-        literal_code_units: Vec::new(),
+    let mut includes_input_start = false;
+    let mut literals = Vec::new();
+    let mut add_start = |start| match start {
+        LeadingAlternativeStart::InputStart => includes_input_start = true,
+        LeadingAlternativeStart::LiteralCodeUnit(ch) => literals.push(CharRange {
+            start: u32::from(ch),
+            end: u32::from(ch),
+        }),
     };
     let mut pc = start;
 
     loop {
         match instructions.get(pc)? {
             Instruction::Split { prefer, other } => {
-                match leading_alternative_start_at(program, *prefer as usize)? {
-                    LeadingAlternativeStart::InputStart => hint.includes_input_start = true,
-                    LeadingAlternativeStart::LiteralCodeUnit(ch) => {
-                        if !hint.literal_code_units.contains(&ch) {
-                            hint.literal_code_units.push(ch);
-                        }
-                    }
-                }
+                add_start(leading_alternative_start_at(program, *prefer as usize)?);
                 pc = *other as usize;
             }
             _ => {
-                match leading_alternative_start_at(program, pc)? {
-                    LeadingAlternativeStart::InputStart => hint.includes_input_start = true,
-                    LeadingAlternativeStart::LiteralCodeUnit(ch) => {
-                        if !hint.literal_code_units.contains(&ch) {
-                            hint.literal_code_units.push(ch);
-                        }
-                    }
-                }
+                add_start(leading_alternative_start_at(program, pc)?);
                 break;
             }
         }
     }
 
     // Limit the set to two literals so each candidate needs at most two comparisons.
-    if (1..=2).contains(&hint.literal_code_units.len()) {
-        Some(hint)
-    } else {
-        None
-    }
+    literals.sort_unstable_by_key(|literal| literal.start);
+    literals.dedup();
+    (1..=2).contains(&literals.len()).then(|| StartPositionHint {
+        includes_input_start,
+        literals: CharRanges::new(literals),
+    })
 }
 
 #[inline(always)]
@@ -1548,17 +1754,11 @@ fn next_literal_start_from_hint<I: Input>(input: I, start: usize, hint: &StartPo
         return Some(0);
     }
 
-    match hint.literal_code_units.as_slice() {
-        [literal] => input.next_literal_start(start, *literal),
-        [first, second] => {
-            // Scan once for either literal. Searching the remaining suffix separately
-            // for each literal would repeatedly rescan it when one literal is absent.
-            (start..input.len()).find(|&pos| {
-                let code_unit = input.code_unit(pos);
-                code_unit == *first || code_unit == *second
-            })
-        }
-        _ => None,
+    // Scan once for any of the literals. Searching the remaining suffix separately
+    // for each literal would repeatedly rescan it when one literal is absent.
+    match &hint.literals[..] {
+        [literal] => input.next_literal_start(start, literal.start as u16),
+        _ => input.find_in_class(start, input.len(), &hint.literals, false),
     }
 }
 
@@ -1669,33 +1869,36 @@ pub(crate) fn analyze_pattern(
     );
 
     // Detect simple patterns: Save(0) + single_matcher + Save(1) + Match
-    let simple_scan = if !program.ignore_case
-        && program.instructions.len() == 4
-        && matches!(program.instructions.first(), Some(Instruction::Save(0)))
-        && matches!(program.instructions.get(2), Some(Instruction::Save(1)))
-        && matches!(program.instructions.get(3), Some(Instruction::Match))
-    {
-        match &program.instructions[1] {
-            Instruction::CharClass { class, negated } => Some(SimpleScan::CharClass {
-                ranges: program.class(*class).clone(),
-                negated: *negated,
-            }),
-            Instruction::BuiltinClass(class) => Some(SimpleScan::BuiltinClass(*class)),
-            Instruction::Char(c) => Some(SimpleScan::Char(*c)),
-            // GreedyLoop of a simple matcher: e.g., \s+, \d+, .+
-            // Only when min >= 1 (min=0 means every position matches, complicating the scan).
-            Instruction::GreedyLoop { index, .. } if program.simple_loop(*index).min >= 1 => {
-                let simple_loop = program.simple_loop(*index);
-                Some(SimpleScan::GreedyQuantifier {
-                    matcher: simple_loop.matcher.clone(),
-                    min: simple_loop.min,
-                    max: simple_loop.max,
-                })
+    let simple_scan = match program.instructions.as_slice() {
+        [
+            Instruction::Save(0),
+            instruction,
+            Instruction::Save(1),
+            Instruction::Match,
+        ] if !program.ignore_case => {
+            let single = |matcher| Some(SimpleScan::new(program, matcher, 1, Some(1)));
+            match instruction {
+                Instruction::CharClass { class, negated } => single(SimpleMatch::CharClass {
+                    ranges: program.class(*class).clone(),
+                    negated: *negated,
+                }),
+                Instruction::BuiltinClass(class) => single(SimpleMatch::BuiltinClass(*class)),
+                Instruction::Char(c) => single(SimpleMatch::Char(*c)),
+                // GreedyLoop of a simple matcher: e.g., \s+, \d+, .+
+                // Only when min >= 1 (min=0 means every position matches, complicating the scan).
+                Instruction::GreedyLoop { index, .. } if program.simple_loop(*index).min >= 1 => {
+                    let simple_loop = program.simple_loop(*index);
+                    Some(SimpleScan::new(
+                        program,
+                        simple_loop.matcher.clone(),
+                        simple_loop.min,
+                        simple_loop.max,
+                    ))
+                }
+                _ => None,
             }
-            _ => None,
         }
-    } else {
-        None
+        _ => None,
     };
 
     PatternHints {
@@ -1707,6 +1910,8 @@ pub(crate) fn analyze_pattern(
         starts_with_anchor,
         anchor_multiline,
         trailing_literal,
+        trailing_characters: None,
+        loop_to_end: LoopToEnd::from_program(program),
         required_literal,
         simple_scan,
     }
@@ -2140,7 +2345,7 @@ impl<'a, I: Input> Vm<'a, I> {
                     //               take the other path without saving a backtrack state.
                     if FAST
                         && !self.modifiers.ignore_case
-                        && Self::fails_at_first_code_unit(program, *prefer, self.input, self.pos)
+                        && Self::fails_at_first_code_unit(program, &self.modifiers, *prefer, self.input, self.pos)
                     {
                         self.pc = *other;
                     } else {
@@ -2718,10 +2923,16 @@ impl<'a, I: Input> Vm<'a, I> {
     }
 
     /// Whether the path at `pc` starts with matches of single code units, outside of ignore-case and Unicode mode, one
-    /// of which fails on the input from `pos` on. Saves and clears of registers in between change nothing a failure
-    /// would not undo.
+    /// of which fails on the input from `pos` on, or with an assertion of the start of the input that fails. Saves and
+    /// clears of registers in between change nothing a failure would not undo.
     #[inline(always)]
-    fn fails_at_first_code_unit(program: &Program, mut pc: u32, input: I, mut pos: usize) -> bool {
+    fn fails_at_first_code_unit(
+        program: &Program,
+        modifiers: &ActiveModifiers,
+        mut pc: u32,
+        input: I,
+        mut pos: usize,
+    ) -> bool {
         const MAX_CODE_UNITS_CHECKED: usize = 4;
         let mut checked = 0;
         while checked < MAX_CODE_UNITS_CHECKED {
@@ -2756,6 +2967,20 @@ impl<'a, I: Input> Vm<'a, I> {
                 Some(Instruction::CharClass { class, negated }) => {
                     let ranges = program.class(*class);
                     code_unit.is_some_and(|code_unit| ranges.contains(code_unit) != *negated)
+                }
+                Some(Instruction::GreedyLoop { index, .. } | Instruction::LazyLoop(index)) => {
+                    let simple_loop = program.simple_loop(*index);
+                    return simple_loop.min != 0
+                        && !code_unit.is_some_and(|code_unit| {
+                            match_simple_in_program(program, modifiers, code_unit, &simple_loop.matcher)
+                        });
+                }
+                Some(Instruction::AssertStart { multiline }) if !(*multiline || modifiers.multiline) => {
+                    if pos != 0 {
+                        return true;
+                    }
+                    pc += 1;
+                    continue;
                 }
                 Some(Instruction::Save(_) | Instruction::ClearRegisters { .. }) => {
                     pc += 1;
@@ -3796,6 +4021,6 @@ mod tests {
             Instruction::Match,
         ];
         let hints = analyze_pattern(&program, None, None);
-        assert!(!fails_required_literal_hint(TemplateText, 0, &hints));
+        assert!(!fails_hints_from(TemplateText, 0, &hints));
     }
 }

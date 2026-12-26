@@ -1079,8 +1079,26 @@ impl Shape {
         new_shape
     }
 
+    /// The shape that this one was made from by adding the property, if that made it.
+    fn shape_before_adding(&self, property_key: &PropertyKey) -> Option<Gc<Shape>> {
+        let previous = self.previous.get()?;
+        // NB: Only adding a property makes a shape with one more, which is its last one. The shape of a prototype
+        //     belongs to that object alone.
+        (previous.property_count() + 1 == self.property_count()
+            && !previous.is_dictionary()
+            && !self.is_prototype_shape()
+            && !previous.is_prototype_shape()
+            && self.lookup(property_key)?.offset == previous.property_count())
+        .then_some(previous)
+    }
+
     pub fn create_delete_transition(&self, vm: &Vm, property_key: &PropertyKey) -> Gc<Shape> {
         self.mark_unstable(vm);
+        // OPTIMIZATION: Without the property that was added last, the object has the shape it had before that. An object
+        //               that gets and loses a property again and again then needs no more shapes.
+        if let Some(previous) = self.shape_before_adding(property_key) {
+            return previous;
+        }
         if let Some(existing_shape) = self.get_or_prune_cached_delete_transition(vm, property_key) {
             return existing_shape;
         }
@@ -1229,11 +1247,10 @@ impl Shape {
         assert!(self.is_dictionary());
         let removed = self.with_property_table(vm, |property_table| {
             let removed = property_table.shift_remove(property_key).is_some();
-            for metadata in property_table.values_mut() {
-                assert!(metadata.offset != offset);
-                if metadata.offset > offset {
-                    metadata.offset -= 1;
-                }
+            // NB: The table has the properties in the order of their offsets.
+            for metadata in property_table[offset as usize..].values_mut() {
+                assert!(metadata.offset > offset);
+                metadata.offset -= 1;
             }
             removed
         });

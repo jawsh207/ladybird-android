@@ -11,6 +11,7 @@
 //! asking the page to show pickers stay in C++, which the steps here reach through hooks::input_step().
 
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
@@ -152,7 +153,7 @@ fn run_input_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRe
             };
 
             // 2. If the element's node document is not fully active, then return.
-            if !hooks::is_fully_active(main_thread, input.document()) {
+            if !is_fully_active(input.document()) {
                 return;
             }
 
@@ -171,7 +172,7 @@ fn run_input_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRe
             };
 
             // 2. If the element's node document is not fully active, then return.
-            if !hooks::is_fully_active(main_thread, input.document()) {
+            if !is_fully_active(input.document()) {
                 return;
             }
 
@@ -205,7 +206,7 @@ fn run_input_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRe
             };
 
             // 2. If the element's node document is not fully active, then return.
-            if !hooks::is_fully_active(main_thread, input.document()) {
+            if !is_fully_active(input.document()) {
                 return;
             }
 
@@ -224,7 +225,7 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
     // To show the picker, if applicable for an input element element:
 
     // 1. If element's relevant global object does not have transient activation, then return.
-    if !hooks::select_step(main_thread, input, SelectStep::HasTransientActivation, None) {
+    if !hooks::select_step(main_thread, input, SelectStep::HasTransientActivation) {
         return;
     }
 
@@ -235,7 +236,7 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
     }
 
     // 3. Consume user activation given element's relevant global object.
-    hooks::select_step(main_thread, input, SelectStep::ConsumeUserActivation, None);
+    hooks::select_step(main_thread, input, SelectStep::ConsumeUserActivation);
 
     // 4. If element does not support a picker, then return.
     if !supports_a_picker(main_thread, input) {
@@ -310,7 +311,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef) -> R
     //       also shows their pickers, and has never been guarded by an origin check.
     if type_state != INPUT_TYPE_STATE_FILE_UPLOAD
         && type_state != INPUT_TYPE_STATE_COLOR
-        && !hooks::select_step(main_thread, input, SelectStep::IsSameOriginWithTopLevelOrigin, None)
+        && !hooks::select_step(main_thread, input, SelectStep::IsSameOriginWithTopLevelOrigin)
     {
         return Err(ShowPickerException {
             name: "SecurityError",
@@ -320,7 +321,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef) -> R
 
     // 3. If this's relevant global object does not have transient activation, then throw a "NotAllowedError"
     //    DOMException.
-    if !hooks::select_step(main_thread, input, SelectStep::HasTransientActivation, None) {
+    if !hooks::select_step(main_thread, input, SelectStep::HasTransientActivation) {
         return Err(ShowPickerException {
             name: "NotAllowedError",
             message: "Too long since user activation to show picker",

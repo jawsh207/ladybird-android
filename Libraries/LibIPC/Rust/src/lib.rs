@@ -28,6 +28,7 @@ mod rust_panic;
 mod anonymous_buffer;
 pub mod attachment;
 mod buffer_copied_on_receipt;
+mod cancellable_wait;
 mod channel_end;
 pub mod connection;
 pub mod cpp_connection;
@@ -38,6 +39,7 @@ pub mod cpp_transport;
 mod dispatcher_slot;
 #[cfg(windows)]
 mod handle_broker;
+pub mod hosted_connection;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod poller;
 mod receive_queue;
@@ -85,6 +87,7 @@ pub mod mach_bootstrap;
 
 pub use attachment::Attachment;
 pub use buffer_copied_on_receipt::BufferCopiedOnReceipt;
+pub use cancellable_wait::{CancellableWait, CancellableWaitStart};
 pub use channel_end::ChannelEnd;
 pub use connection::{
     Arrival, CallError, CallId, Connection, ConnectionClosed, DispatchStatus, Dispatcher, PostError,

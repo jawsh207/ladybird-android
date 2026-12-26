@@ -15,7 +15,9 @@ use crate::display_list::chunks::ChunkId;
 use crate::display_list::commands::{CanvasId, CompositorContextId, ImageFrameResourceId, UniqueNodeId};
 use crate::display_list::storage::PackedChunkSize;
 use crate::visual_context::VisualContextTree;
-use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};
+use ak::time::MonotonicTime;
+use libipc_rust::Attachment;
+use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, File};
 use std::sync::Arc;
 
 pub type Web_CompositorContextId = CompositorContextId;
@@ -38,6 +40,97 @@ pub type Compositing_ScrollStateSnapshot = crate::scrolling::ScrollStateSnapshot
 pub type Compositing_DisplayList = SharedDisplayList;
 pub type Compositing_VideoFramePresentationPage = crate::video_frame_presentation_page::VideoFramePresentationPage;
 pub type Media_VideoSinkHandle = crate::display_list::commands::VideoSinkHandle;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+pub struct Compositing_ScreenshotRequestId(pub u64);
+
+pub type Gfx_Typeface = libgfx_rust::typeface_source::TypefaceSource;
+pub type Compositing_FontDescription = crate::font_description::FontDescription;
+
+/// The pixels, which `ImageFrameHandle::receive()` maps.
+pub type Gfx_DecodedImageFrame = libimagedecoderclient_rust::frame::DecodedImageFrame;
+
+#[derive(Debug, Encode, Decode)]
+pub struct Compositing_DisplayListImageFrameResource {
+    pub id: ImageFrameResourceId,
+    pub frame: Gfx_DecodedImageFrame,
+}
+
+/// How an animated image moves through its frames.
+#[derive(Clone, Debug, Encode, Decode)]
+pub struct Compositing_ImageAnimation {
+    pub frame_durations_in_milliseconds: Vec<u32>,
+    /// How often it moves through all of them, or 0 for one that goes on forever.
+    pub loop_count: u32,
+    /// Without it, the image stays on the frame it shows.
+    pub start_time: Option<MonotonicTime>,
+}
+
+/// An image that the compositor has decoded while its display lists draw it.
+#[derive(Debug, Encode, Decode)]
+pub struct Compositing_EncodedImageResource {
+    pub id: ImageFrameResourceId,
+    /// The size of the image in its own pixels, of which the pixels it has at the time may be a reduction.
+    pub natural_size: Gfx_IntSize,
+    pub can_decode_at_reduced_sizes: bool,
+    /// The bytes of the image file, which only the image decoder reads.
+    pub encoded_data: Core_AnonymousBuffer,
+    /// The image decoded already, if it is, or the first frame of an animated image, which always has it.
+    pub pixels: Option<Gfx_DecodedImageFrame>,
+    /// Only for an animated image.
+    pub animation: Option<Compositing_ImageAnimation>,
+}
+
+/// Goes as whether it is valid, and as a bitmap if it is.
+pub type Gfx_ShareableBitmap = Option<SharedBitmap>;
+
+#[derive(Debug, Encode, Decode)]
+pub struct SharedBitmap {
+    pub pixels: File,
+    pub size: Gfx_IntSize,
+    /// The number of a `Gfx::BitmapFormat`.
+    pub format: u32,
+    /// The number of a `Gfx::AlphaType`.
+    pub alpha_type: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct Gfx_GpuDeviceIdentity {
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+pub struct Gfx_DrmRenderNode {
+    pub major: u32,
+    pub minor: u32,
+}
+
+/// `Gfx::SharedImage` as C++ encoded it, which Rust hands on once.
+#[derive(Debug, Default)]
+pub struct Gfx_SharedImage {
+    pub bytes: Vec<u8>,
+    pub attachments: Vec<Attachment>,
+}
+
+impl Encode for Gfx_SharedImage {
+    fn encode(&self, _: &mut Encoder) -> Result<(), EncodeError> {
+        Err(EncodeError::InvalidValue("a shared image that is not handed over"))
+    }
+
+    fn encode_owned(self, encoder: &mut Encoder) -> Result<(), EncodeError> {
+        encoder.append_bytes(&self.bytes);
+        for attachment in self.attachments {
+            encoder.append_attachment(attachment);
+        }
+        Ok(())
+    }
+}
+
+impl Decode for Gfx_SharedImage {
+    fn decode(_: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Err(DecodeError::InvalidValue("a shared image, which only C++ decodes"))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct Web_DevicePixelPoint {
@@ -119,6 +212,7 @@ include!(concat!(env!("OUT_DIR"), "/TextEditingCommand.rs"));
 include!(concat!(env!("OUT_DIR"), "/Types.rs"));
 include!(concat!(env!("OUT_DIR"), "/UIOverlays.rs"));
 
+include!(concat!(env!("OUT_DIR"), "/CompositorControlClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/CompositorControlServerEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/CompositorPresentationClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/CompositorPresentationServerEndpoint.rs"));

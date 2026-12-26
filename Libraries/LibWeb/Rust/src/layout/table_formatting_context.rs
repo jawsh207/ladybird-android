@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::css::style::bridge::element_adjustment_fact;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 pub(crate) const LINE_STYLE_NONE: u8 = 0;
@@ -961,8 +962,8 @@ pub(crate) fn calculate_table_grid<T: TableTree>(tree: &T, table: Node, missing_
             let column_span = tree.table_column_span(cell_box);
             let mut row_span = tree.table_row_span(cell_box);
             if row_span == 0 {
-                // Downward-growing cells remain deliberately unimplemented.
-                row_span = 1;
+                // The cell grows downward, until finish_row_group() ends it.
+                row_span = usize::MAX - current_row;
             }
             *column_count = (*column_count).max(current_column + column_span);
             occupancy.cover_cell(current_column..current_column + column_span, current_row, row_span);
@@ -1181,6 +1182,12 @@ impl TableFormattingContext<'_> {
     fn visible_spanned_columns(&self, cell: TableCell) -> usize {
         (cell.column_index..cell.column_index + cell.column_span)
             .filter(|&index| !self.columns[index].is_collapsed)
+            .count()
+    }
+
+    fn visible_spanned_rows(&self, cell: TableCell) -> usize {
+        (cell.row_index..cell.row_index + cell.row_span)
+            .filter(|&index| !self.rows[index].is_collapsed)
             .count()
     }
 
@@ -1915,14 +1922,36 @@ impl<'pass> TableFormattingContext<'pass> {
         }
     }
 
+    /// The cells of `caption` as its style alone sizes it, since the table's width is computed ahead of its layout.
+    fn cells_of_caption_before_sizing(&self, caption: Node) -> used_values::RootInputCells {
+        let mut cells = used_values::cells_before_sizing(&self.run.pass, caption, self.participant_constraints);
+        let style = self.style(caption);
+        let basis = self.participant_constraints.inline_basis();
+        cells.padding_top = style.padding_top().to_px(basis);
+        cells.padding_bottom = style.padding_bottom().to_px(basis);
+        cells.padding_left = style.padding_left().to_px(basis);
+        cells.padding_right = style.padding_right().to_px(basis);
+        cells.border_top = style.border_top_width();
+        cells.border_bottom = style.border_bottom_width();
+        cells.border_left = style.border_left_width();
+        cells.border_right = style.border_right_width();
+        cells
+    }
+
     fn calculate_min_content_inline_size_of_caption(&self, caption: Node) -> CssPixels {
-        self.sizing()
-            .calculate_min_content_inline_size(sizing_context::SizedBox::unheld(caption), self.participant_constraints)
+        let cells = self.cells_of_caption_before_sizing(caption);
+        self.sizing().calculate_min_content_inline_size(
+            sizing_context::SizedBox::new(caption, &cells),
+            self.participant_constraints,
+        )
     }
 
     fn calculate_max_content_inline_size_of_caption(&self, caption: Node) -> CssPixels {
-        self.sizing()
-            .calculate_max_content_inline_size(sizing_context::SizedBox::unheld(caption), self.participant_constraints)
+        let cells = self.cells_of_caption_before_sizing(caption);
+        self.sizing().calculate_max_content_inline_size(
+            sizing_context::SizedBox::new(caption, &cells),
+            self.participant_constraints,
+        )
     }
 
     /// The box of the cell at `cell_index`, sized in the cells this table keeps of it.
@@ -1962,20 +1991,17 @@ impl<'pass> TableFormattingContext<'pass> {
     }
 
     /// Measure cells and collect the column contributions needed before processing spanning cells.
-    /// Return the largest column span.
-    fn compute_cell_measures(&mut self) -> usize {
+    fn compute_cell_measures(&mut self) {
         // Implements https://www.w3.org/TR/css-tables-3/#computing-cell-measures.
         let inline_basis = self.table_constraints.inline_basis();
         self.compute_constrainedness();
         self.initialize_track_percentages(TrackAxis::Column);
-        let mut max_span = 1;
         let collapsed = self.style(self.run.box_).border_collapse() != BORDER_COLLAPSE_SEPARATE;
 
         for cell_index in 0..self.cells.len() {
             let cell = self.cells[cell_index];
             let style = self.style(cell.box_);
             self.columns[cell.column_index].has_originating_cells = true;
-            max_span = max_span.max(cell.column_span);
             let cell_box = self.cell_box_with_resolved_sides(cell_index, collapsed, CssPixels::default());
             let inline_offsets = cell_box.border_box_left(collapsed) + cell_box.border_box_right(collapsed);
             let width = style.width();
@@ -2067,7 +2093,6 @@ impl<'pass> TableFormattingContext<'pass> {
             };
             self.include_cell_in_column_measures(cell_index, width, max_width);
         }
-        max_span
     }
 
     fn include_cell_in_column_measures(&mut self, cell_index: usize, width: &ComputedSize, max_width: &ComputedSize) {
@@ -2315,20 +2340,17 @@ impl<'pass> TableFormattingContext<'pass> {
         }
     }
 
-    fn compute_intrinsic_percentage(&mut self, axis: TrackAxis, max_span: usize) {
+    fn compute_intrinsic_percentage(&mut self, axis: TrackAxis, cells_by_span: &BTreeMap<usize, Vec<usize>>) {
         // https://www.w3.org/TR/css-tables-3/#intrinsic-percentage-width-of-a-column-based-on-cells-of-span-up-to-1
         let count = self.track_count(axis);
         // Stores intermediate values for intrinsic percentage based on cells of span up to N for the iterative algorithm, to store them back at the end of the step.
         let mut contributions = (0..count)
             .map(|index| self.track_percentage(axis, index))
             .collect::<Vec<_>>();
-        for current_span in 2..=max_span {
+        for (&current_span, cell_indices) in cells_by_span {
             // https://www.w3.org/TR/css-tables-3/#intrinsic-percentage-width-of-a-column-based-on-cells-of-span-up-to-n-n--1
-            for cell_index in 0..self.cells.len() {
+            for &cell_index in cell_indices {
                 let cell = self.cells[cell_index];
-                if Self::cell_span(cell, axis) != current_span || !self.cell_is_measured(cell, axis) {
-                    continue;
-                }
                 let style = self.style(cell.box_);
                 let start = Self::cell_index(cell, axis);
                 let end = start + current_span;
@@ -2400,13 +2422,11 @@ impl<'pass> TableFormattingContext<'pass> {
         }
     }
 
-    /// Initialize row sizes and percentages and return the largest row span.
-    fn initialize_row_measures(&mut self) -> usize {
+    /// Initialize row sizes and percentages.
+    fn initialize_row_measures(&mut self) {
         self.initialize_track_percentages(TrackAxis::Row);
-        let mut max_span = 1;
         for cell_index in 0..self.cells.len() {
             let cell = self.cells[cell_index];
-            max_span = max_span.max(cell.row_span);
             let style = self.style(cell.box_);
             self.include_cell_percentage(cell, TrackAxis::Row, style.height(), style.max_height());
             if cell.row_span == 1 {
@@ -2421,15 +2441,23 @@ impl<'pass> TableFormattingContext<'pass> {
                 row.max_size = row.max_size.max(cell.outer_max_block_size);
             }
         }
-        max_span
     }
 
-    fn compute_table_measures(&mut self, axis: TrackAxis, max_span: usize) {
+    fn compute_table_measures(&mut self, axis: TrackAxis) {
+        // A span with no contributing cells leaves the measures from the previous span unchanged.
+        let mut cells_by_span = BTreeMap::<usize, Vec<usize>>::new();
+        for (index, &cell) in self.cells.iter().enumerate() {
+            let span = Self::cell_span(cell, axis);
+            if span > 1 && self.cell_is_measured(cell, axis) {
+                cells_by_span.entry(span).or_default().push(index);
+            }
+        }
+
         // Since the intrinsic percentage specification uses non-spanning max-content size for the iterative algorithm,
         // run it before we compute the spanning max-content size with its own iterative algorithm for span up to N.
-        self.compute_intrinsic_percentage(axis, max_span);
+        self.compute_intrinsic_percentage(axis, &cells_by_span);
         let track_count = self.track_count(axis);
-        for current_span in 2..=max_span {
+        for (current_span, cell_indices) in cells_by_span {
             // https://www.w3.org/TR/css-tables-3/#min-content-width-of-a-column-based-on-cells-of-span-up-to-n-n--1
             let mut min_contributions = (0..track_count)
                 .map(|index| self.track_min(axis, index))
@@ -2442,10 +2470,8 @@ impl<'pass> TableFormattingContext<'pass> {
                 TrackAxis::Row => self.border_spacing_block(),
                 TrackAxis::Column => self.border_spacing_inline(),
             };
-            for &cell in &self.cells {
-                if Self::cell_span(cell, axis) != current_span || !self.cell_is_measured(cell, axis) {
-                    continue;
-                }
+            for cell_index in cell_indices {
+                let cell = self.cells[cell_index];
                 let start = Self::cell_index(cell, axis);
                 let end = start + current_span;
                 // Define the baseline max-content size as the sum of the max-content sizes based on cells of span up to N-1 of all columns that the cell spans.
@@ -3043,8 +3069,8 @@ impl<'pass> TableFormattingContext<'pass> {
         self.needs_row_measurement = !skip_row_measurement && !self.can_skip_row_intrinsic_measurement();
         // Compute the minimum width of each column.
         self.compute_outer_content_sizes();
-        let max_column_span = self.compute_cell_measures();
-        self.compute_table_measures(TrackAxis::Column, max_column_span);
+        self.compute_cell_measures();
+        self.compute_table_measures(TrackAxis::Column);
     }
 
     /// Lays out the contents of the cell at `cell_index` with `sizing`, in the cells and with the input this table
@@ -3259,8 +3285,8 @@ impl<'pass> TableFormattingContext<'pass> {
 
         if self.needs_row_measurement {
             self.initialize_row_content_sizes();
-            let max_row_span = self.initialize_row_measures();
-            self.compute_table_measures(TrackAxis::Row, max_row_span);
+            self.initialize_row_measures();
+            self.compute_table_measures(TrackAxis::Row);
             for row in &mut self.rows {
                 if !row.is_collapsed {
                     row.base_block_size = row.base_block_size.max(row.min_size);
@@ -3704,22 +3730,24 @@ impl<'pass> TableFormattingContext<'pass> {
         let mut row_ranges_of_row_groups = self.row_ranges_of_row_groups().into_iter().peekable();
         for (group, group_box) in &self.row_group_boxes {
             let group = *group;
-            let mut block_start = group_block_offset;
-            let mut block_end = group_block_offset;
-            let mut inline_size = CssPixels::default();
-            let mut has_rows = false;
             let rows_of_group = row_ranges_of_row_groups
                 .next_if(|(group_of_rows, _)| *group_of_rows == group)
                 .map_or(0..0, |(_, rows)| rows);
-            for row_box in &self.row_boxes[rows_of_group] {
+            let block_start = self.row_boxes[rows_of_group.clone()]
+                .first()
+                .map_or(group_block_offset, |row| row.content_offset.get().y);
+            let mut block_end = block_start;
+            let mut inline_size = CssPixels::default();
+            group_block_offset = block_start;
+            for row_index in rows_of_group {
+                let row_box = &self.row_boxes[row_index];
                 let used = &row_box.cells;
-                let row_block_offset = row_box.content_offset.get().y;
-                if !has_rows {
-                    block_start = row_block_offset;
-                    has_rows = true;
-                }
-                block_end = row_block_offset + used.border_box_block_size(false);
                 inline_size = inline_size.max(used.border_box_inline_size(false));
+                if self.rows[row_index].is_collapsed {
+                    continue;
+                }
+                block_end = row_box.content_offset.get().y + used.border_box_block_size(false);
+                group_block_offset = block_end + block_spacing;
             }
             let used = &group_box.cells;
             used.set_content_block_size(block_end - block_start);
@@ -3731,7 +3759,6 @@ impl<'pass> TableFormattingContext<'pass> {
                 inline_offset,
                 block_start,
             );
-            group_block_offset = block_end + if has_rows { block_spacing } else { CssPixels::default() };
         }
         debug_assert!(
             row_ranges_of_row_groups.next().is_none(),
@@ -3885,8 +3912,7 @@ impl<'pass> TableFormattingContext<'pass> {
         // The logical size is the sum of:
         // - the inline/block sizes of all spanned visible columns/rows
         // - the inline/block border spacing times the amount of spanned visible columns/rows minus one
-        // FIXME: Account for visibility.
-        span + self.border_spacing_block() * (cell.row_span - 1)
+        span + self.border_spacing_block() * self.visible_spanned_rows(cell).saturating_sub(1)
     }
 
     fn anonymous_cell_wraps_flex_or_grid(&self, cell: TableCell) -> bool {

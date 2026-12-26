@@ -7,9 +7,7 @@
 //! Installed JIT code and the JIT state of an executable.
 
 use core::cell::{Cell, OnceCell, RefCell};
-use core::ffi::c_void;
 use core::ops::ControlFlow;
-use std::collections::HashMap;
 
 use ak::Zone;
 use libgc_api::Trace;
@@ -24,8 +22,10 @@ use super::data_memory::DataMemory;
 use super::entry_table::{JIT_ENTRY_SLOT_MASK, JitEntryTable, NO_JIT_ENTRY_SLOT};
 use super::executable_memory::ExecutableMemory;
 use crate::bytecode::executable::{Executable, PropertyLookupCache, PropertyLookupCacheTier};
+use crate::fast_hash::HashMap;
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
+use crate::gc::owned::{OwnedRefCell, borrow_owned_mut};
 use crate::gc::sweep::Sweep;
 use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
@@ -271,9 +271,9 @@ impl JitCode {
         defer_gc: &DeferGc<'_>,
     ) -> Self {
         let entry = entry_at(&memory, 0);
-        let addresses: Vec<u64> = embedded_cells.iter().map(|cell| cell.as_ptr() as u64).collect();
-        let mut slots = addresses.iter().map(|&address| (address, None)).collect();
-        let (embedded_cells, function_cells) = split_function_cells(embedded_cells, &mut slots, defer_gc);
+        let mut slots: CellSlots = embedded_cells.iter().map(|cell| (cell.as_ptr() as u64, None)).collect();
+        let (embedded_cells, function_cells, relocated_cells) =
+            split_function_cells(embedded_cells, &mut slots, defer_gc);
         // NB: Inlining a particular function embeds it. For calls guarded by shared
         //     code, exits recover the actual closure from the frame. Drop samples
         //     that no call needs so the snapshot does not retain their environments.
@@ -284,19 +284,9 @@ impl JitCode {
                 snapshot.function = None;
             }
         }
-        let relocated_cells = addresses
-            .into_iter()
-            .map(|address| {
-                let slot = slots[&address].expect("the code keeps every cell it embeds");
-                RelocatedCell {
-                    held: Cell::new(address),
-                    slot,
-                }
-            })
-            .collect();
         Self {
             exit_count: Cell::new(0),
-            interpreted_frames: RefCell::new(HashMap::new()),
+            interpreted_frames: RefCell::new(HashMap::default()),
             interpreted_frame_count_to_forget_at: Cell::new(MIN_INTERPRETED_FRAME_COUNT_TO_FORGET_AT),
             memory,
             entry,
@@ -368,6 +358,8 @@ impl JitCode {
             allocation,
             object,
         });
+        // NB: The first executable is the one the code is attached to.
+        self.snapshot_executable(0).executable.record_jit_code_change();
     }
 
     /// Forgets the objects created for `frame`, which no longer runs the code.
@@ -584,7 +576,7 @@ impl JitCode {
         if frames.len() < self.interpreted_frame_count_to_forget_at.get() {
             return;
         }
-        let mut live_frames = HashMap::new();
+        let mut live_frames = HashMap::default();
         vm.for_each_live_execution_context(|frame| {
             if let Some(checks) = frames.remove(&frame.frame_id.get()) {
                 live_frames.insert(frame.frame_id.get(), checks);
@@ -613,16 +605,20 @@ impl JitCode {
     }
 }
 
+/// Where code keeps each cell it embeds, by the address of the cell, or none for a cell without a place yet.
+type CellSlots = HashMap<u64, Option<CellSlot>>;
+
 /// Cells that belong to ECMAScript functions, each with its function (see `JitCode::function_cells`).
 type FunctionCells = Vec<(Gc<CellHeader>, Gc<CellHeader>)>;
 
 /// Splits the cells that belong to an ECMAScript function among `embedded_cells` off them (see
-/// `JitCode::function_cells`), returning the other embedded cells and those cells, with their functions.
+/// `JitCode::function_cells`), returning the other embedded cells, those cells with their functions, and where the code
+/// keeps each cell that it embeds, in the order of `embedded_cells`.
 fn split_function_cells(
     mut embedded_cells: Vec<Gc<CellHeader>>,
-    slots: &mut HashMap<u64, Option<CellSlot>>,
+    slots: &mut CellSlots,
     _defer_gc: &DeferGc<'_>,
-) -> (Vec<Gc<CellHeader>>, FunctionCells) {
+) -> (Vec<Gc<CellHeader>>, FunctionCells, Vec<RelocatedCell>) {
     // The relocation table initially names exactly the embedded cells, with no slots assigned.
     // Finish testing membership before adding environments that the code does not embed directly.
     let mut function_cells = Vec::new();
@@ -653,18 +649,22 @@ fn split_function_cells(
             .get_or_insert(CellSlot::Function(index(position)));
     }
     let mut retained = 0;
+    let mut relocated_cells = Vec::with_capacity(embedded_cells.len());
     embedded_cells.retain(|cell| {
-        let slot = slots
-            .get_mut(&(cell.as_ptr() as u64))
-            .expect("every embedded cell has an entry");
-        if matches!(slot, Some(CellSlot::Function(_))) {
-            return false;
-        }
-        slot.get_or_insert(CellSlot::Embedded(index(retained)));
-        retained += 1;
-        true
+        let address = cell.as_ptr() as u64;
+        let slot = *slots
+            .get_mut(&address)
+            .expect("every embedded cell has an entry")
+            .get_or_insert(CellSlot::Embedded(index(retained)));
+        relocated_cells.push(RelocatedCell {
+            held: Cell::new(address),
+            slot,
+        });
+        let is_retained = matches!(slot, CellSlot::Embedded(_));
+        retained += usize::from(is_retained);
+        is_retained
     });
-    (embedded_cells, function_cells)
+    (embedded_cells, function_cells, relocated_cells)
 }
 
 /// The realm of a realm, a shape or an object, which code that embeds the cell keeps alive only while the realm is
@@ -782,7 +782,7 @@ pub struct ExecutableJitState {
     /// Places in builtins written in JavaScript where the executable's JIT code exited while running them inlined,
     /// by the builtin's executable. Builtins are inlined into all their callers, so these are kept per caller: what
     /// failed in one caller says nothing about the others.
-    builtin_exit_sites: RefCell<Vec<(Gc<Executable>, u32, ExitKind)>>,
+    builtin_exit_sites: OwnedRefCell<Vec<BuiltinExitSite>>,
     /// How often the executable's code was discarded.
     discard_count: Cell<u32>,
     /// How often in a row the executable's code was discarded without its exits having been at a site the code did not
@@ -806,16 +806,19 @@ pub struct ExecutableJitState {
 }
 
 // SAFETY: The executables of the builtins are the only cells the state keeps.
-unsafe impl Trace for ExecutableJitState {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // NB: The executables of the builtins are visited as owned slots, so that a collection that moves one rewrites
-        //     it where it is.
-        // SAFETY: Only exits add to the sites, which never run in a collection, and only the executable's destructor
-        //         frees them.
-        for (executable, _, _) in unsafe { &*self.builtin_exit_sites.as_ptr() } {
-            unsafe { visitor.visit_owned(executable) };
-        }
-    }
+libgc_api::trace_fields!(unsafe ExecutableJitState {
+    builtin_exit_sites;
+    untraced: exit_sites, shape_exit_cache_sizes, discard_count, fruitless_discard_count, learned_exit_site,
+    refused_once_detached, uncounted_discard, captured_binding_loads, import_loads, hint
+});
+
+/// A place in a builtin where JIT code that inlined it exited.
+#[derive(Clone, Copy, PartialEq, Trace)]
+pub struct BuiltinExitSite {
+    pub builtin: Gc<Executable>,
+    pub pc: u32,
+    #[gc(untraced)]
+    pub kind: ExitKind,
 }
 
 /// The imports that an executable reads, each once.
@@ -924,6 +927,17 @@ impl Executable {
         drop(code);
     }
 
+    /// Where new frames of the executable enter its installed JIT code, or if it has none, what has the interpreter run
+    /// them. `vm` is the VM whose heap the executable lives in.
+    ///
+    /// OPTIMIZATION: Calls in JIT code go through the same entry, so it is likely in the CPU caches, unlike the JitCode.
+    pub fn jit_entry(&self, vm: &Vm) -> JitEntry {
+        let (table, slot) = self
+            .jit_entry_table_slot(vm)
+            .expect("the executable has a JIT entry slot");
+        table.entry(slot)
+    }
+
     /// The executable's attached JIT code, if any. `vm` is the VM whose heap the executable lives in.
     pub fn jit_code<'vm>(&self, vm: &'vm Vm) -> Option<&'vm JitCode> {
         let (table, slot) = self.jit_entry_table_slot(vm)?;
@@ -934,9 +948,6 @@ impl Executable {
     pub fn trace_jit_code<'c>(&'c self, visitor: &mut Visitor<'c>) {
         if let Some(code) = self.jit_code(Vm::of_cell(self)) {
             code.trace(visitor);
-        }
-        if let Some(state) = self.jit_state_if_created() {
-            state.trace(visitor);
         }
     }
 
@@ -1051,10 +1062,7 @@ impl Executable {
     /// which must not run code or allocate.
     pub fn map_jit_builtin_exit_sites<T>(&self, mut map: impl FnMut(Gc<Executable>, u32, ExitKind) -> T) -> Vec<T> {
         let sites = self.jit_state().builtin_exit_sites.borrow();
-        sites
-            .iter()
-            .map(|&(builtin, pc, kind)| map(builtin, pc, kind))
-            .collect()
+        sites.iter().map(|site| map(site.builtin, site.pc, site.kind)).collect()
     }
 
     pub fn jit_builtin_exit_site_count(&self) -> usize {
@@ -1062,11 +1070,17 @@ impl Executable {
     }
 
     /// Records a site where JIT code exited in an inlined builtin, and returns its index among those sites.
-    pub fn add_jit_builtin_exit_site(&self, site: (Gc<Executable>, u32, ExitKind)) -> usize {
-        let mut sites = self.jit_state().builtin_exit_sites.borrow_mut();
-        if let Some(index) = sites.iter().position(|recorded| *recorded == site) {
+    pub fn add_jit_builtin_exit_site(&self, vm: &Vm, site: BuiltinExitSite) -> usize {
+        let state = self.jit_state();
+        if let Some(index) = state
+            .builtin_exit_sites
+            .borrow()
+            .iter()
+            .position(|recorded| *recorded == site)
+        {
             return index;
         }
+        let mut sites = borrow_owned_mut!(vm, self.jit => builtin_exit_sites);
         sites.push(site);
         sites.len() - 1
     }
@@ -1081,6 +1095,13 @@ impl Executable {
         self.jit_state().learned_exit_site.set(true);
     }
 
+    /// Has the next minor collection visit the executable, which holds the cells of its attached JIT code, for code that
+    /// changes which cells these are.
+    pub(super) fn record_jit_code_change(&self) {
+        // SAFETY: The executable is a live cell of the heap of this thread, as it is borrowed.
+        unsafe { libgc_api::member::remember(self) };
+    }
+
     /// Makes new frames of the executable run in its JIT code. Frames of it that run in the interpreter count down
     /// `tier_up_budget` from here, and continue in the code at an on-stack replacement entry once it runs out.
     pub fn install_jit_code(&self, vm: &Vm, code: JitCode, tier_up_budget: i32, defer_gc: &DeferGc<'_>) {
@@ -1088,7 +1109,7 @@ impl Executable {
             .jit_entry_table_slot(vm)
             .expect("only executables with a JIT entry slot are compiled");
         self.measure_hinted_shape_exits(&code.snapshot_executable(0).property_cache_sizes);
-        table.set_entry(slot, Some(code.entry() as *const c_void));
+        table.set_entry(slot, Some(code.entry()));
         table.attach_code(slot, code, defer_gc);
         self.set_jit_compile_state(CompileState::Installed);
         self.head.tier_up_budget.set(tier_up_budget);

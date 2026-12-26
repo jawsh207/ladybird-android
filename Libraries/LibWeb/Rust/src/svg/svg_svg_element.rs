@@ -8,7 +8,6 @@
 //! https://svgwg.org/svg2-draft/struct.html#SVGElement
 
 use crate::css::css_pixels::CssPixels;
-use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
 use crate::css::style_compute::absolutize_length;
 use crate::css::style_value::StyleValueData;
@@ -25,13 +24,13 @@ use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute, in_quirks_mode};
-use crate::html::speculative_html_parser::document_url;
 use crate::layout::svg_formatting_context::{
     FfiSvgLengthValue, FfiSvgViewBox, SVG_LENGTH_KIND_LENGTH, SvgAttributeFacts,
 };
 use crate::stage::{MainThread, OnMainThread};
 use crate::svg::attribute_parser::parse_view_specification;
 use crate::svg::geometry::republish_attribute_facts;
+use crate::svg::svg_element::shared_presentation_attribute_value;
 use crate::svg::use_element::{decode_fragment_identifier, ensure_svg_svg_state, svg_svg_state};
 use crate::svg::view_box::view_box_attribute;
 use ak::Utf16StringUnits;
@@ -68,7 +67,7 @@ fn length_attribute(element: Element<'_>, name: usize, property: u16) -> Option<
     //     spec is unclear); a percentage never contributes here either way, so nothing distinguishes it from any other
     //     non-<length> value.
     let value = attribute(element, name)?;
-    match &*parse_attribute_as_css_value(in_quirks_mode(element), true, property, &code_units(value.units()))? {
+    match &*shared_presentation_attribute_value(in_quirks_mode(element), property, &code_units(value.units()))? {
         StyleValueData::Length { value, unit } => Some((*value, *unit)),
         _ => None,
     }
@@ -296,7 +295,7 @@ pub(crate) fn children_changed_steps(
     // FIXME: Add support for the other types of SVG fragment identifier, and for the preserveAspectRatio, transform
     //        and zoomAndPan of a view specification.
     //        See: https://svgwg.org/svg2-draft/linking.html#LinksIntoSVG
-    let url = document_url(svg.document().cell());
+    let url = svg.document().document_core().url.get();
     let Some(fragment) = url.fragment() else {
         return;
     };

@@ -447,6 +447,7 @@ pub enum Requests_NetworkError {
     SSLCertificateNameMismatch,
     SSLCertificateInvalid,
     SSLRootCertificatesUnavailable,
+    ProxyCertificateInvalid,
     MalformedUrl,
     IncompleteContent,
     InvalidContentEncoding,

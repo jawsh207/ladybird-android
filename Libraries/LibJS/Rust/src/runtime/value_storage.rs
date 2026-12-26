@@ -123,6 +123,9 @@ const SIZE_CLASS_INDICES: [u8; MAX_CELL_CAPACITY as usize + 1] = {
     indices
 };
 
+/// Compiled code reads the capacity of any storage as an int32.
+pub const MAX_CAPACITY: u32 = i32::MAX as u32;
+
 /// Where a ValueStorage cell keeps its capacity.
 pub const CAPACITY_OFFSET: usize = core::mem::offset_of!(ValueStorage, capacity);
 
@@ -149,8 +152,8 @@ pub fn cell_header_template() -> [u64; VALUES_OFFSET / 8] {
 
 /// The size classes of ValueStorage cells in `heap`, in the order of SIZE_CLASS_CAPACITIES, for JIT code that
 /// allocates storage itself.
-pub fn size_classes(heap: &Heap) -> &[SizeClassAllocator] {
-    heap.size_classes(ValueStorage::CLASS, &SIZE_CLASS_CELL_SIZES)
+pub fn size_classes(heap: &Heap) -> &[SizeClassAllocator<ValueStorage>] {
+    heap.size_classes(&SIZE_CLASS_CELL_SIZES)
 }
 
 /// Allocates storage for at least `capacity` values (rounded up to its size class), all set to `fill`, and returns the
@@ -184,6 +187,7 @@ pub fn allocate(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
 ///     checking that they stay dense as long as the storage has room, so more room would change what stays dense.
 #[cold]
 fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
+    assert!(capacity <= MAX_CAPACITY);
     let size = libgc_api::capi::gc_large_cell_capacity(VALUES_OFFSET + capacity as usize * size_of::<Value>());
     let storage = heap.allocate_large_storage(
         size,
@@ -210,7 +214,7 @@ fn allocate_large(heap: &Heap, capacity: u32, fill: Value) -> *mut Value {
 ///
 /// `values` must be large indexed storage, exclusively held by the caller.
 pub unsafe fn try_resize_indexed(heap: &Heap, values: *mut Value, new_capacity: u32) -> bool {
-    assert!(new_capacity > MAX_CELL_CAPACITY);
+    assert!((MAX_CELL_CAPACITY + 1..=MAX_CAPACITY).contains(&new_capacity));
     // SAFETY: The caller owns the storage.
     let old_capacity = unsafe { capacity(values) };
     assert!(old_capacity > MAX_CELL_CAPACITY);
@@ -289,9 +293,12 @@ pub unsafe fn remember_range(slots: *const Value, count: usize) {
     let last = (offset + count * size_of::<Value>() - 1) >> CARD_SHIFT;
     // SAFETY: Only this thread touches the cards of the cell, and all the slots are within it.
     unsafe {
-        libgc_api::capi::gc_card_table
-            .add(first)
-            .write_bytes(1, last - first + 1);
+        let cards = libgc_api::capi::gc_card_table.add(first);
+        // OPTIMIZATION: Most ranges are the values of a small object or array on one card, which need no call to memset.
+        cards.write(1);
+        if last != first {
+            cards.add(1).write_bytes(1, last - first);
+        }
     };
 }
 

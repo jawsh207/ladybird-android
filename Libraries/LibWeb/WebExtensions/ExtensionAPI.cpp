@@ -21,12 +21,14 @@
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
+#include <LibWeb/HTML/NavigationParams.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
 #include <LibWeb/Page/Page.h>
+#include <LibWeb/WebExtensions/ContentScripts.h>
 #include <LibWeb/WebExtensions/ExtensionAPI.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 #include <LibWeb/XHR/XMLHttpRequest.h>
@@ -548,12 +550,16 @@ void hosted_extension_did_unload()
     }
 }
 
-bool process_hosts_extension_pages()
+// Called by Bindings/Rust/src/html/environments.rs.
+extern "C" bool web_extensions_process_hosts_extension_pages();
+
+bool web_extensions_process_hosts_extension_pages()
 {
     return hosted_extension().has_value();
 }
 
-void document_was_created(DOM::Document& document)
+// The document has its Window and its ID, and no script of it ran yet.
+static void document_was_created(DOM::Document& document)
 {
     auto const& extension = hosted_extension();
     if (!extension.has_value())
@@ -598,6 +604,23 @@ void document_was_created(DOM::Document& document)
     HTML::TemporaryExecutionContext execution_context { settings };
     auto script = HTML::ClassicScript::create("ladybird-extension-api.js", Utf16String::from_utf8(extension_api_surface_script_source), settings, settings.api_base_url());
     web_extensions_run_surface_script(script, context, Utf16String::from_utf8(extension->bootstrap_json).into_raw(), false);
+}
+
+// Called by Bindings/Rust/src/dom/document.rs.
+extern "C" {
+void web_extensions_document_was_created(DOM::Document&, HTML::NavigationParams const&);
+void web_extensions_initial_document_was_created(DOM::Document&);
+}
+
+void web_extensions_document_was_created(DOM::Document& document, HTML::NavigationParams const& navigation_params)
+{
+    document_was_created(document);
+    document_has_content_scripts(document, navigation_params.initialization.content_scripts);
+}
+
+void web_extensions_initial_document_was_created(DOM::Document& document)
+{
+    document_was_created(document);
 }
 
 void load_reached_document(DOM::Document& document, String const& extension_uuid, u64 extension_load_serial)

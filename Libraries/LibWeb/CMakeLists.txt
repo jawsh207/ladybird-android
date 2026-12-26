@@ -4,13 +4,10 @@ set(SOURCES
     Animations/Animatable.cpp
     Animations/AnimationEffect.cpp
     Animations/RecordHandles.cpp
-    Bindings/HostDefined.cpp
     Bindings/MainThreadVM.cpp
-    Bindings/PlatformObject.cpp
     Bindings/RustBindingsServices.cpp
     Bindings/RustEventTarget.cpp
     Bindings/Testing.cpp
-    Bindings/PrincipalHostDefined.cpp
     Bindings/Wrappable.cpp
     Bindings/WrapperWorld.cpp
     Clipboard/Clipboard.cpp
@@ -100,7 +97,6 @@ set(SOURCES
     DOM/NodeList.cpp
     DOM/NodeObjects.cpp
     DOM/Position.cpp
-    DOM/PseudoElement.cpp
     DOM/QualifiedName.cpp
     DOM/Range.cpp
     DOM/RootedNodeList.cpp
@@ -141,7 +137,6 @@ set(SOURCES
     HighResolutionTime/TimeOrigin.cpp
     HTML/AudioTrackList.cpp
     HTML/AutoplaySettings.cpp
-    HTML/BarProp.cpp
     HTML/BeforeUnloadEvent.cpp
     HTML/BroadcastChannel.cpp
     HTML/BrowsingContext.cpp
@@ -158,9 +153,9 @@ set(SOURCES
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/DecodedImageData.cpp
     HTML/DedicatedWorkerGlobalScope.cpp
+    HTML/DirectiveState.cpp
     HTML/DocumentState.cpp
     HTML/DOMParser.cpp
-    HTML/DOMStringList.cpp
     HTML/DragDataStore.cpp
     HTML/DragEvent.cpp
     HTML/ErrorEvent.cpp
@@ -175,7 +170,6 @@ set(SOURCES
     HTML/FormControlInfrastructure.cpp
     HTML/FormDataEvent.cpp
     HTML/GlobalScopeBindingsExports.cpp
-    HTML/HashChangeEvent.cpp
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
     HTML/HTMLCanvasElement.cpp
@@ -214,14 +208,12 @@ set(SOURCES
     HTML/NavigatorBeacon.cpp
     HTML/Numbers.cpp
     HTML/OffscreenCanvas.cpp
-    HTML/PageTransitionEvent.cpp
     HTML/Parser/HTMLEncodingDetection.cpp
     HTML/Parser/HTMLParser.cpp
     HTML/Parser/IncrementalDocumentParser.cpp
     HTML/Parser/TokenDump.cpp
     HTML/PolicyContainerFromFetchResponse.cpp
     HTML/PreparedNavigationDescriptor.cpp
-    HTML/PopStateEvent.cpp
     HTML/RemoteNavigable.cpp
     HTML/RemoteWindow.cpp
     HTML/SanitizerConfiguration.cpp
@@ -242,7 +234,6 @@ set(SOURCES
     HTML/Scripting/SimilarOriginWindowAgent.cpp
     HTML/Scripting/TemporaryExecutionContext.cpp
     HTML/Scripting/WindowEnvironmentSettingsObject.cpp
-    HTML/Scripting/WindowRealm.cpp
     HTML/Scripting/WorkerAgent.cpp
     HTML/Scripting/WorkerEnvironmentSettingsObject.cpp
     HTML/Scripting/WorkletEnvironmentSettingsObject.cpp
@@ -310,7 +301,6 @@ set(SOURCES
     MediaSession/MediaSession.cpp
     MediaSourceExtensions/MediaSource.cpp
     MixedContent/SettingsObject.cpp
-    NavigationTiming/PerformanceNavigationTiming.cpp
     NotificationsAPI/Notification.cpp
     Page/EventHandler.cpp
     Page/Page.cpp
@@ -527,7 +517,7 @@ generate_rust_ffi_headers(
         StyleEngineRustFFI.h
         Layout/TreeBuilderRustFFI.h
         Layout/LayoutRustFFI.h
-        Compositor/RenderClockRustFFI.h
+        Compositor/CompositorRustFFI.h
         Animations/RustFFI.h
         DOM/RustFFI.h
         DOM/Attr.h

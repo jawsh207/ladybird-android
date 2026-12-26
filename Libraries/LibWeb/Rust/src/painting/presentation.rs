@@ -22,6 +22,7 @@ use crate::painting::record::order_tree::RecordedChunk;
 use crate::painting::vector_image_records::{VectorImageRecords, chunk_holding_vector_image_records};
 use crate::painting::visual_context::VisualContextTree;
 use libcompositing_rust::display_list::window::RecordedWindow;
+use libcompositing_rust::font_description::FontDescription;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     ApplyScrollRequests, PresentFrame, UpdateDisplayList, UpdateScrollState, UpdateVisualContextTree,
 };
@@ -594,16 +595,6 @@ impl Presentation {
     }
 }
 
-/// What a display list or a visual context tree draws goes ahead of it, in messages the C++ of the compositor takes,
-/// which C++ encodes. Answers whether the compositor could still be reached.
-fn post_resources_ahead(
-    poster: &crate::paint_stage::CompositorPoster,
-    context_id: CompositorContextId,
-    resources: &DrawnResources,
-) -> bool {
-    poster.post_fonts_and_images(context_id, &resources.fonts, &resources.images)
-}
-
 impl Presenting<'_> {
     /// Hands `frame` to the compositor, or drops it while the compositor cannot be reached or where its context was
     /// destroyed.
@@ -680,7 +671,7 @@ fn post_frame_through(
     } = frame;
     let sent = sent_display_list_chunks.entry(context_id).or_default();
     if let Some(update) = display_list_update {
-        if !post_resources_ahead(poster, context_id, &update.resources) {
+        if !poster.register_fonts_and_images(&update.resources.fonts, &update.resources.images) {
             return false;
         }
         // The compositor replays chunks with the records of the SVG images they draw in them.
@@ -702,6 +693,7 @@ fn post_frame_through(
             Some(display_list) => {
                 let message = UpdateDisplayList {
                     context_id,
+                    fonts: update.resources.fonts.iter().map(FontDescription::of).collect(),
                     display_list,
                     visual_context_tree: update.visual_context_tree,
                     scroll_state: update.scroll_state,
@@ -721,7 +713,7 @@ fn post_frame_through(
         }
     }
     if let Some(update) = visual_context_tree_update {
-        if !post_resources_ahead(poster, context_id, &update.resources) {
+        if !poster.register_fonts_and_images(&update.resources.fonts, &update.resources.images) {
             return false;
         }
         let message = UpdateVisualContextTree {

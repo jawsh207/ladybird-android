@@ -24,6 +24,7 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::flat_tree_parent;
+use crate::dom::strings::StringField;
 use crate::dom::top_layer::rendered_in_top_layer;
 use crate::html::constraint_validation::{is_candidate_for_constraint_validation, satisfies_its_constraints};
 use crate::html::dialog;
@@ -54,8 +55,16 @@ unsafe extern "C" {
     /// Whether `element` is in the state `fact`, one of those whose input C++ keeps: `:hover`, `:local-link`, `:target`,
     /// `:picture-in-picture` and the states of a media element.
     fn web_css_element_matches_state_fact(element: &NodeCell, fact: u8) -> bool;
+    /// Notes that the style engine did not hear which links of `document` are local links.
+    fn web_css_note_local_link_state_withheld(document: &NodeCell);
     /// Publishes the hints of `element`, a link, again where its document has an active link color.
     fn web_css_republish_active_link_color_hint(element: &NodeCell);
+}
+
+/// Has the links of `document` publish whether they are local links once a selector tests `:local-link`.
+pub(crate) fn note_local_link_state_withheld(_main_thread: &mut MainThread<'_>, document: NodeRef) {
+    // SAFETY: The document is live, and the main thread token proves the call runs on the main thread.
+    unsafe { web_css_note_local_link_state_withheld(document.cell()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,7 +226,14 @@ fn matches_placeholder_shown(main_thread: &mut MainThread<'_>, element: NodeRef)
 fn matches_link(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     // All a elements that have an href attribute, and all area elements that have an href attribute, must match one of
     // :link and :visited.
-    is_link_kind(element) && href_value(main_thread, element).is_some()
+    link_href(main_thread, element).is_some()
+}
+
+/// The href of the link that `element` is, or none if it is no link.
+pub(crate) fn link_href<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<&'a StringField> {
+    is_link_kind(element)
+        .then(|| href_value(main_thread, element))
+        .flatten()
 }
 
 #[inline(always)]

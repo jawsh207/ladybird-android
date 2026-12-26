@@ -5,7 +5,7 @@
  */
 
 use core::cell::Cell;
-use core::ops::ControlFlow;
+use core::ops::{ControlFlow, Range};
 use std::collections::HashSet;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -265,6 +265,7 @@ pub type InternalGet = fn(
     PropertyLookupPhase,
 ) -> ThrowCompletionOr<Value>;
 
+pub type IndexOfObject = fn(&Object, Gc<Object>, Range<u32>) -> Value;
 pub type GetOwnIndex = fn(&Object, u32) -> ThrowCompletionOr<Value>;
 
 pub type InternalSet = fn(
@@ -332,14 +333,12 @@ pub struct ObjectMethods {
     pub name_for_call_stack: fn(&Object) -> Utf16String,
     /// The virtual methods of NativeFunction, which only native functions have.
     pub native_function: Option<&'static NativeFunctionMethods>,
-    /// Whether the absence of a property from the shape of an object of this class may be cached: false for classes
-    /// whose objects have other properties than those of their shape. JIT code reads it (see RuntimeLayout).
-    pub is_cacheable_for_property_absence: bool,
     /// Whether the absence of a property from objects of this object's shape may be cached, for objects that answer
     /// for a few names whatever their shape holds.
     pub is_cacheable_for_absence_of: fn(&Object, &Vm, &PropertyKey) -> bool,
-    pub is_cacheable_for_inherited_property: fn(&Object) -> bool,
-    pub is_cacheable_across_realms: fn(&Object) -> bool,
+    /// None when a property that an object of this class inherits may always be cached.
+    pub is_cacheable_for_inherited_property: Option<fn(&Object) -> bool>,
+    pub is_cacheable_across_realms: bool,
     /// None when the class always supports enumerating its own properties directly.
     pub eligible_for_own_property_enumeration_fast_path: Option<fn(&Object) -> bool>,
     /// The step of a built-in iterator whose next method is the original one, which IteratorStep takes without calling
@@ -356,6 +355,10 @@ pub struct ObjectMethods {
     /// An exotic own data property whose presence and value the object can answer together
     /// without running code. The empty value leaves the lookup to indexed storage and prototypes.
     pub get_own_index: Option<GetOwnIndex>,
+    /// The first of the array indices in the range whose own property is the given object, or -1 if there is none, for
+    /// objects with get_own_index that can tell without reading each property. The empty value if they cannot, or if
+    /// they do not have all of the indices, as the prototypes may have the others.
+    pub index_of_object: Option<IndexOfObject>,
 }
 
 /// [[GetPrototypeOf]].
@@ -385,16 +388,16 @@ pub static ORDINARY_OBJECT_METHODS: ObjectMethods = ObjectMethods {
     function_realm: |_| None,
     name_for_call_stack: |_| unreachable!("FunctionObject::name_for_call_stack is pure virtual"),
     native_function: None,
-    is_cacheable_for_property_absence: true,
     is_cacheable_for_absence_of: |object, _, _| object.is_cacheable_for_property_absence(),
-    is_cacheable_for_inherited_property: |_| true,
-    is_cacheable_across_realms: |_| true,
+    is_cacheable_for_inherited_property: None,
+    is_cacheable_across_realms: true,
     eligible_for_own_property_enumeration_fast_path: None,
     as_builtin_iterator_if_next_is_not_redefined: |_, _| None,
     error_data: error_data_of_error,
     has_internal_slots: None,
     preserve_identity: None,
     get_own_index: None,
+    index_of_object: None,
 };
 
 /// The this value to call an accessor function with, for a Get or a Set whose receiver is receiver.
@@ -592,8 +595,8 @@ pub fn plain_object_size_class(property_count: u32) -> usize {
 }
 
 /// The allocators of the plain object size classes, for JIT code that allocates plain objects itself.
-pub fn plain_object_size_classes(heap: &Heap) -> &[SizeClassAllocator] {
-    heap.size_classes(Object::CLASS, &PLAIN_OBJECT_SIZE_CLASS_CELL_SIZES)
+pub fn plain_object_size_classes(heap: &Heap) -> &[SizeClassAllocator<Object>] {
+    heap.size_classes(&PLAIN_OBJECT_SIZE_CLASS_CELL_SIZES)
 }
 
 const SPARSE_ARRAY_HOLE_THRESHOLD: u32 = 200;
@@ -958,6 +961,13 @@ impl Object {
             None,
             PropertyLookupPhase::OwnProperty,
         )
+    }
+
+    /// The first of the array indices in the range whose own property is `value`, or -1 if there is none, for an object
+    /// that can tell without reading each property (see ObjectMethods::index_of_object).
+    pub fn index_of_object_without_reading(&self, value: Gc<Object>, indices: Range<u32>) -> Option<Value> {
+        let index = (self.methods().index_of_object?)(self, value, indices);
+        (!index.is_empty()).then_some(index)
     }
 
     /// HasProperty(O, P) followed by Get(O, P) if present, distinguishing an absent property from
@@ -2220,13 +2230,9 @@ impl Object {
         &self,
         vm: &Vm,
         source: Value,
-        excluded_keys: &MarkedVec<'_, PropertyKey>,
-        excluded_values: &MarkedVec<'_, Value>,
+        excluded_keys: &[PropertyKey],
+        excluded_values: &[Value],
     ) -> ThrowCompletionOr<()> {
-        let is_excluded_key = |property_key: &PropertyKey| {
-            (0..excluded_keys.len()).any(|index| excluded_keys.get(index).as_ref() == Some(property_key))
-        };
-
         // 1. If source is either undefined or null, return unused.
         if source.is_nullish() {
             return Ok(());
@@ -2254,14 +2260,14 @@ impl Object {
             let available_elements = from.indexed_packed_element_count();
             for index in 0..available_elements {
                 let property_key = PropertyKey::from(index);
-                if !excluded_keys.is_empty() && is_excluded_key(&property_key) {
+                if excluded_keys.contains(&property_key) {
                     continue;
                 }
                 self.create_data_property_or_throw(vm, &property_key, from.indexed_element(index))
                     .must();
             }
             return self.copy_named_properties_of(vm, &from, CopyPropertiesWith::CreateDataProperty, |property_key| {
-                !excluded_keys.is_empty() && is_excluded_key(property_key)
+                excluded_keys.contains(property_key)
             });
         }
 
@@ -2277,7 +2283,7 @@ impl Object {
             // b. For each element e of excludedKeys, do
             //    i. If SameValue(e, nextKey) is true, then
             //        1. Set excluded to true.
-            if is_excluded_key(&next_key) {
+            if excluded_keys.contains(&next_key) {
                 continue;
             }
 
@@ -2298,12 +2304,9 @@ impl Object {
                 //         i. If SameValue(e, propValue) is true, then
                 //             i. Set excluded to true.
                 // 3. If excluded is false, Perform ! CreateDataPropertyOrThrow(target, nextKey, propValue).
-                let is_excluded_value = (0..excluded_values.len()).any(|index| {
-                    same_value(
-                        excluded_values.get(index).expect("the index is in bounds"),
-                        property_value,
-                    )
-                });
+                let is_excluded_value = excluded_values
+                    .iter()
+                    .any(|excluded_value| same_value(*excluded_value, property_value));
                 if !is_excluded_value {
                     self.create_data_property_or_throw(vm, &next_key, property_value).must();
                 }
@@ -2726,7 +2729,11 @@ impl Object {
     }
 
     pub fn is_cacheable_for_property_absence(&self) -> bool {
-        self.methods().is_cacheable_for_property_absence
+        !self.has_flag(object_flag::HAS_PROPERTIES_BEYOND_SHAPE)
+    }
+
+    pub fn set_has_properties_beyond_shape(&self) {
+        self.set_flag(object_flag::HAS_PROPERTIES_BEYOND_SHAPE);
     }
 
     pub fn is_cacheable_for_absence_of(&self, vm: &Vm, property_key: &PropertyKey) -> bool {
@@ -2734,11 +2741,13 @@ impl Object {
     }
 
     pub fn is_cacheable_for_inherited_property(&self) -> bool {
-        (self.methods().is_cacheable_for_inherited_property)(self)
+        self.methods()
+            .is_cacheable_for_inherited_property
+            .is_none_or(|check| check(self))
     }
 
     pub fn is_cacheable_across_realms(&self) -> bool {
-        (self.methods().is_cacheable_across_realms)(self)
+        self.methods().is_cacheable_across_realms
     }
 
     pub(crate) fn own_property_enumeration_check(&self) -> Option<fn(&Object) -> bool> {
@@ -2797,7 +2806,13 @@ impl Object {
         (self.methods().get_stack_frame_info)(self, vm, info)
     }
 
+    #[inline]
     pub fn function_realm(&self) -> Option<Gc<Realm>> {
+        // OPTIMIZATION: Calls ask for the realm of ECMAScript functions all the time, which does not need the call
+        //               through the method table (see ECMASCRIPT_FUNCTION_OBJECT_METHODS).
+        if self.is_ecmascript_function_object() {
+            return Some(self.shape().realm());
+        }
         (self.methods().function_realm)(self)
     }
 
@@ -3809,8 +3824,6 @@ impl Object {
     }
 
     pub fn storage_delete(&self, vm: &Vm, property_key: &PropertyKey) {
-        assert!(self.storage_has(property_key));
-
         // NB: Functions with lazy properties have shapes of their own, which no deletion leads to.
         self.reify_lazy_function_properties(vm);
 
@@ -4468,20 +4481,12 @@ impl Object {
         self.has_flag(object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY)
     }
 
-    pub fn set_requires_slow_add_own_property(&self) {
-        self.set_flag(object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY);
-    }
-
     pub fn clear_requires_slow_add_own_property(&self) {
         self.clear_flag(object_flag::REQUIRES_SLOW_ADD_OWN_PROPERTY);
     }
 
     pub fn is_platform_object(&self) -> bool {
         self.has_flag(object_flag::IS_PLATFORM_OBJECT)
-    }
-
-    pub fn set_is_platform_object(&self) {
-        self.set_flag(object_flag::IS_PLATFORM_OBJECT);
     }
 
     pub fn is_function(&self) -> bool {
@@ -4707,11 +4712,20 @@ impl Object {
             .cast_mut()
     }
 
+    /// Gives a new object without named properties the ones of `shape`, which other objects may have too.
+    pub fn initialize_named_properties(&self, shape: Gc<Shape>, values: &[Value]) {
+        assert!(self.shape().property_count() == 0 && !self.shape().is_prototype_shape());
+        // NB: Dictionary shapes and prototype shapes belong to one object each.
+        assert!(!shape.is_dictionary() && !shape.is_prototype_shape());
+        self.insert_named_properties(shape, 0, values);
+    }
+
     /// Puts the property values in front of the existing one in slot `index`, as `shape` has them.
     pub(crate) fn insert_named_properties(&self, shape: Gc<Shape>, index: u32, values: &[Value]) {
         let existing_count = self.shape().property_count();
         assert!(index <= existing_count);
-        self.ensure_named_storage_capacity(existing_count + values.len() as u32);
+        assert_eq!(shape.property_count() as usize, existing_count as usize + values.len());
+        self.ensure_named_storage_capacity(shape.property_count());
         // SAFETY: The named storage has room for the existing and the new values, and `index` is at most the number of
         //         existing values.
         unsafe {
@@ -4969,6 +4983,20 @@ impl Object {
         }
     }
 
+    /// Makes room for `capacity` packed elements in an object without elements, for a caller that appends them next.
+    pub(crate) fn reserve_packed_elements(&self, capacity: u32) {
+        assert!(self.indexed_array_like_size() == 0);
+        assert!(matches!(
+            self.indexed_storage_kind(),
+            IndexedStorageKind::None | IndexedStorageKind::Packed
+        ));
+        if capacity == 0 {
+            return;
+        }
+        self.ensure_indexed_elements(capacity);
+        self.indexed_storage_kind.set(IndexedStorageKind::Packed);
+    }
+
     fn ensure_indexed_elements(&self, needed_capacity: u32) {
         assert!(!self.is_ecmascript_function_object());
         self.make_room_for_indexed_storage();
@@ -4979,13 +5007,20 @@ impl Object {
     }
 
     fn resize_indexed_elements(&self, needed_capacity: u32) {
+        let heap = self.vm().heap();
         let old_capacity = self.indexed_elements_capacity();
         let old_elements = self.indexed_elements.get();
-        // Grow by at least 50% when moving the storage, to limit the cost of copying its values.
+        // Grow by at least 50% when moving the storage, to limit the cost of copying its values. Double small storage,
+        // as an array that grows one element at a time would otherwise move for almost every element at first.
+        const MAX_CAPACITY_TO_DOUBLE: u32 = 16;
         let new_capacity = if needed_capacity >= old_capacity {
-            needed_capacity
-                .max(old_capacity.saturating_add(old_capacity.div_ceil(2)))
-                .max(2)
+            let growth = if old_capacity <= MAX_CAPACITY_TO_DOUBLE {
+                old_capacity
+            } else {
+                old_capacity.div_ceil(2)
+            };
+            let roomy_capacity = old_capacity.saturating_add(growth).min(value_storage::MAX_CAPACITY);
+            needed_capacity.max(roomy_capacity).max(2)
         } else {
             needed_capacity
         };
@@ -4999,12 +5034,12 @@ impl Object {
                 new_capacity
             };
             // SAFETY: Only this object holds the storage, and a borrower cannot resize it.
-            if unsafe { value_storage::try_resize_indexed(self.vm().heap(), old_elements, in_place_capacity) } {
+            if unsafe { value_storage::try_resize_indexed(heap, old_elements, in_place_capacity) } {
                 return;
             }
         }
 
-        let new_elements = self.allocate_indexed_elements(new_capacity);
+        let new_elements = value_storage::allocate(heap, new_capacity, Value::EMPTY);
         if !old_elements.is_null() {
             let copy_count = old_capacity.min(new_capacity);
             // SAFETY: Both buffers hold at least copy_count elements, and they do not overlap.
@@ -5013,7 +5048,7 @@ impl Object {
 
         value_storage::install(&self.indexed_elements, new_elements);
         // SAFETY: The object was the only owner of the previous elements. Borrowers cannot grow the storage.
-        unsafe { value_storage::release_indexed(self.vm().heap(), old_elements) };
+        unsafe { value_storage::release_indexed(heap, old_elements) };
     }
 
     fn transition_to_dictionary(&self) {
@@ -5226,7 +5261,11 @@ impl Object {
 
         // Packed or Holey
         if index >= materialized_elements {
-            self.ensure_indexed_elements(index + 1);
+            // OPTIMIZATION: An array that got its length first, like Array(n), mostly gets all of its elements next.
+            //               Make room for them at once, instead of moving them each time that the storage is full.
+            //               Storage beyond that of a size class can grow in place.
+            let expected_size = self.indexed_array_like_size().min(value_storage::MAX_CELL_CAPACITY);
+            self.ensure_indexed_elements(expected_size.max(index + 1));
         }
 
         if index >= self.indexed_array_like_size() {
@@ -5370,7 +5409,9 @@ impl Object {
                 self.make_room_for_indexed_storage();
                 self.indexed_storage_kind.set(IndexedStorageKind::Packed);
             }
-            self.resize_indexed_elements(new_size);
+            // OPTIMIZATION: Most arrays that start by appending one element get more than two of them.
+            const FIRST_CAPACITY: u32 = 4;
+            self.resize_indexed_elements(if index == 0 { FIRST_CAPACITY } else { new_size });
         }
         self.set_indexed_element(index, value);
         self.set_indexed_array_like_size_field(new_size);
@@ -5669,9 +5710,19 @@ impl Object {
         //         code that could write it.
         let elements = unsafe { ak::slice_from_raw_parts(self.indexed_elements.get(), count as usize) };
         let elements = &elements[start as usize..];
-        // OPTIMIZATION: IsStrictlyEqual and SameValueZero compare undefined, null, Booleans, Symbols and Objects by
-        //               their bits.
-        let offset = if value.is_number() || value.is_string() || value.is_bigint() {
+        // OPTIMIZATION: IsStrictlyEqual and SameValueZero only differ in whether NaN equals itself. They compare
+        //               undefined, null, Booleans, Symbols and Objects by their bits.
+        let offset = if value.is_string() {
+            let string = value.as_string();
+            elements
+                .iter()
+                .position(|element| element.is_string() && *element.as_string() == *string)
+        } else if value.is_number() && !value.is_nan() {
+            let number = value.as_f64();
+            elements
+                .iter()
+                .position(|element| element.is_number() && element.as_f64() == number)
+        } else if value.is_number() || value.is_bigint() {
             elements.iter().position(|element| equal(value, *element))
         } else {
             elements.iter().position(|element| element.0 == value.0)
@@ -5750,15 +5801,23 @@ fn create_data_property_for_set(
     value: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
 ) -> ThrowCompletionOr<SetResult> {
-    let no_existing_descriptor = None;
     let mut new_property_offset = None;
-    let succeeded = receiver.create_data_property(
-        vm,
-        property_key,
-        value,
-        Some(&mut new_property_offset),
-        Some(&no_existing_descriptor),
-    )?;
+    let succeeded = if receiver.has_ordinary_property_methods() && receiver.extensible() {
+        // OPTIMIZATION: With the ordinary internal methods, CreateDataProperty of a property that an extensible object
+        //               does not have adds it.
+        new_property_offset =
+            receiver.storage_add(vm, property_key, ValueAndAttributes::new(value, DEFAULT_ATTRIBUTES));
+        true
+    } else {
+        let no_existing_descriptor = None;
+        receiver.create_data_property(
+            vm,
+            property_key,
+            value,
+            Some(&mut new_property_offset),
+            Some(&no_existing_descriptor),
+        )?
+    };
     if let Some(cacheable_metadata) = cacheable_metadata
         && let Some(new_property_offset) = new_property_offset
         && !receiver.shape().is_dictionary()

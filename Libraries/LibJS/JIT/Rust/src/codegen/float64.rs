@@ -16,6 +16,7 @@ use crate::asm::Gpr;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::StoreAddress;
+use crate::codegen::CodeAnnotation;
 use crate::codegen::Codegen;
 use crate::codegen::InputValue;
 use crate::ir::BinaryOp;
@@ -39,19 +40,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(in crate::codegen) fn emit_check_number(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
         let (input, output, scratch) = (self.input(node, 0), self.float_output(node), self.pinned.scratch);
-        let (int32, double, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.extract_and_branch_on_tag(Condition::Equal, input, value::INT32_TAG, scratch, int32);
-        // NB: Reuse the tag in the scratch register for the same double test as emit_double_test().
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), double);
-        self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), exit);
-        self.masm.bind(double);
+        let (not_int32, done) = (self.masm.new_label(), self.masm.new_label());
+        // NB: Every value but the doubles is a NaN as a double, and only one NaN is a value itself. Doubles come first,
+        //     with a single taken branch, since most numbers that are not known to be int32 are doubles.
         self.masm.move_gpr_to_double(output, input);
-        self.masm.jump(done);
-        self.masm.bind(int32);
+        self.masm.branch_double(DoubleCondition::Ordered, output, output, done);
+        self.branch_on_tag(Condition::NotEqual, input, value::INT32_TAG, scratch, not_int32);
         self.masm.convert_int32_to_double(output, input);
+        self.masm.jump(done);
+        self.masm.bind(not_int32);
+        self.branch_on_tag(Condition::NotEqual, input, value::BASE_TAG, scratch, exit);
         self.masm.bind(done);
     }
 
@@ -246,31 +244,36 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// `Float64ToInt32`: ToInt32 of a double. Doubles in the int64 range
-    /// truncate to an int64 whose low half it is. For the others, x - floor(x
-    /// / 2^32) * 2^32 is exact (they are integers, and every step is), and in
-    /// that range; it is NaN for NaN and the infinities, whose truncation has
-    /// a zero low half.
+    /// truncate to an int64 whose low half it is.
     pub(in crate::codegen) fn emit_float64_to_int32(&mut self, node: NodeId) {
         let (input, output) = (self.float_input(node, 0), self.output(node));
-        let (large, done) = (self.masm.new_label(), self.masm.new_label());
-        // NB: Truncations out of range result in the smallest or (on some
-        //     targets) the largest int64.
-        self.masm.truncate_double_to_int64(output, input);
-        self.masm.branch64_imm(Condition::Equal, output, i64::MIN, large);
-        self.masm.branch64_imm(Condition::Equal, output, i64::MAX, large);
-        self.masm.move32(output, output);
-        self.masm.jump(done);
-        self.masm.bind(large);
-        let (multiple, constant) = (Self::lowering_fpr(0), Self::lowering_fpr(1));
-        self.masm.move_double_imm(constant, 2f64.powi(-32));
-        self.masm.mul_double(multiple, input, constant);
-        self.masm.floor_double(multiple, multiple);
-        self.masm.move_double_imm(constant, 2f64.powi(32));
-        self.masm.mul_double(multiple, multiple, constant);
-        self.masm.sub_double(multiple, input, multiple);
-        self.masm.truncate_double_to_int64(output, multiple);
-        self.masm.move32(output, output);
-        self.masm.bind(done);
+        let large = self.masm.new_label();
+        if self.masm.branch_double_to_int32_modular(output, input, large) {
+            let done = self.masm.new_label();
+            self.masm.bind(done);
+            self.deferred_large_conversions.push((node, large, done));
+        }
+    }
+
+    /// The conversions of doubles out of the int64 range, for which x - floor(x
+    /// / 2^32) * 2^32 is exact (they are integers, and every step is), and in
+    /// [0, 2^32). NaN and infinities truncate to a number whose low half is 0.
+    pub(in crate::codegen) fn emit_deferred_large_conversions(&mut self) {
+        for (node, large, done) in self.deferred_large_conversions.take() {
+            self.annotate(CodeAnnotation::Deferred(node));
+            self.masm.bind(large);
+            let (input, output) = (self.float_input(node, 0), self.output(node));
+            let (multiple, constant) = (Self::lowering_fpr(0), Self::lowering_fpr(1));
+            self.masm.move_double_imm(constant, 2f64.powi(-32));
+            self.masm.mul_double(multiple, input, constant);
+            self.masm.floor_double(multiple, multiple);
+            self.masm.move_double_imm(constant, 2f64.powi(32));
+            self.masm.mul_double(multiple, multiple, constant);
+            self.masm.sub_double(multiple, input, multiple);
+            self.masm.truncate_double_to_int64(output, multiple);
+            self.masm.move32(output, output);
+            self.masm.jump(done);
+        }
     }
 
     /// ToUint8Clamp ( argument ), https://tc39.es/ecma262/#sec-touint8clamp

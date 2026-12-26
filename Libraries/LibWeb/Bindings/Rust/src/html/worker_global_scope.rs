@@ -15,9 +15,13 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, RecordedCell, Trace, Value, Vm};
 use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::{FfiOrigin, RustUrl, Url};
+use libweb_rust::dom::event_target::{
+    EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE, EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE,
+};
+use libweb_rust::html::worker_global_scope::WorkerGlobalScopeCore;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
@@ -55,19 +59,16 @@ use crate::html::worker::WorkerType;
 use crate::html::worker_location::WorkerLocation;
 use crate::html::worker_navigator::WorkerNavigator;
 use crate::page::page::CppPage;
-
-unsafe extern "C" {
-    fn web_html_worker_global_scope_state(global_scope: *mut c_void) -> NonNull<c_void>;
-    /// The perform the fetch hook that importScripts() runs in the worker, or null.
-    fn web_html_worker_global_scope_import_scripts_perform_the_fetch_hook(global_scope: *mut c_void) -> *mut c_void;
-}
+use crate::service_worker::service_worker_global_scope::{
+    create_import_scripts_perform_the_fetch_hook, service_worker_global_scope,
+};
 
 // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
 #[derive(Trace)]
 pub(crate) struct WorkerGlobalScope {
     event_target: CppEventTarget,
     page: CppPage,
-    internal_port: Cell<Option<Ref<MessagePort>>>,
+    internal_port: RecordedCell<Option<Ref<MessagePort>>>,
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-WorkerGlobalScope-owner-set
     // A WorkerGlobalScope object has an associated owner set (a set of Document and WorkerGlobalScope objects). It is initially empty and populated when the worker is created or obtained.
@@ -152,7 +153,7 @@ impl Owner {
         }
     }
 
-    fn relevant_settings_object_is_secure_context(&self) -> bool {
+    pub(crate) fn relevant_settings_object_is_secure_context(&self) -> bool {
         match self {
             Self::Document(document) => document.relevant_settings_object_is_secure_context,
             Self::WorkerGlobalScope(worker) => worker.relevant_settings_object_is_secure_context,
@@ -174,8 +175,11 @@ impl WorkerGlobalScope {
     ///
     /// `global_scope` must be the start of the cell of a live WorkerGlobalScope.
     pub(crate) unsafe fn of(global_scope: *mut c_void) -> WorkerGlobalScopeRef {
-        // SAFETY: Guaranteed by the caller, and LibWeb returns the live cell that it holds.
-        unsafe { Gc::from_non_null(web_html_worker_global_scope_state(global_scope).cast()) }
+        // SAFETY: Guaranteed by the caller, and a WorkerGlobalScope keeps its state alive.
+        unsafe {
+            let core = WorkerGlobalScopeCore::of(NonNull::new_unchecked(global_scope));
+            Gc::from_non_null(core.state().cast())
+        }
     }
 
     pub(crate) fn event_target(&self) -> &CppEventTarget {
@@ -204,6 +208,11 @@ impl WorkerGlobalScope {
 
     pub(crate) fn url(&self) -> Url {
         self.url.borrow().clone().expect("a worker has a URL")
+    }
+
+    /// https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-cross-origin-isolated-capability
+    pub(crate) fn cross_origin_isolated_capability(&self) -> bool {
+        self.cross_origin_isolated_capability.get()
     }
 
     pub(crate) fn name(&self) -> Utf16String {
@@ -392,7 +401,8 @@ impl WorkerGlobalScope {
 
 /// The WorkerGlobalScope that the event target is.
 pub(crate) fn worker_global_scope(this: &DomEventTarget) -> WorkerGlobalScopeRef {
-    // SAFETY: The bindings run the members of a WorkerGlobalScope on a live one.
+    assert!(this.has_flag(EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE));
+    // SAFETY: The event target is a live WorkerGlobalScope.
     unsafe { WorkerGlobalScope::of(global_scope_cell(this)) }
 }
 
@@ -438,13 +448,9 @@ pub(crate) fn import_scripts(
     //              this's relevant global object, url, "WorkerGlobalScope importScripts", and "script" to urlStrings.
 
     // 3. Import scripts into worker global scope given this and urlStrings.
-    // SAFETY: The global scope is live, and LibWeb returns null or a live hook.
-    let perform_fetch = unsafe {
-        NonNull::new(web_html_worker_global_scope_import_scripts_perform_the_fetch_hook(
-            global_scope_cell(this),
-        ))
-        .map(|perform_fetch| CppCell::from_raw(perform_fetch.as_ptr()))
-    };
+    let perform_fetch = this
+        .has_flag(EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE)
+        .then(|| create_import_scripts_perform_the_fetch_hook(service_worker_global_scope(this)));
     worker_global_scope(this).import_scripts(cx.vm(), &urls, perform_fetch.as_ref())
 }
 
@@ -467,7 +473,7 @@ pub unsafe extern "C" fn web_html_worker_global_scope_create(
     WORKER_GLOBAL_SCOPE_CLASS.allocate(global_scope.vm(), |_| WorkerGlobalScope {
         event_target: CppEventTarget::from_lent(global_scope),
         page: CppPage::from_lent(page),
-        internal_port: Cell::new(None),
+        internal_port: RecordedCell::new(None),
         owner_set: RefCell::new(Vec::new()),
         r#type: Cell::new(WorkerType::Classic),
         url: RefCell::new(None),
@@ -525,13 +531,6 @@ pub unsafe extern "C" fn web_html_worker_global_scope_set_url(global_scope: Work
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_worker_global_scope_set_name(global_scope: WorkerGlobalScopeRef, name: LentUtf16String<'_>) {
     *global_scope.name.borrow_mut() = name.to_utf16_string();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_worker_global_scope_cross_origin_isolated_capability(
-    global_scope: WorkerGlobalScopeRef,
-) -> bool {
-    global_scope.cross_origin_isolated_capability.get()
 }
 
 #[unsafe(no_mangle)]
@@ -636,15 +635,6 @@ pub unsafe extern "C" fn web_html_worker_global_scope_append_worker_global_scope
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_worker_global_scope_clear_owner_set(global_scope: WorkerGlobalScopeRef) {
     global_scope.owner_set.borrow_mut().clear();
-}
-
-/// Whether the relevant settings object of the owner at the index of the owner set is a secure context.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_worker_global_scope_owner_is_secure_context(
-    global_scope: WorkerGlobalScopeRef,
-    index: usize,
-) -> bool {
-    global_scope.owner_set.borrow()[index].relevant_settings_object_is_secure_context()
 }
 
 /// Calls `on_origin` with the site for cookies of the worker, which it lends for the call.

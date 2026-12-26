@@ -9,24 +9,21 @@
 
 use super::bridge::{
     FfiDemandedPseudoElement, FfiPseudoElementRecordDemand, FfiStyleRecordView, host_record_identity,
-    retain_host_record, style_engine_record_custom_property_environment,
-    style_engine_view_display_is_none_ignoring_animations,
+    retain_host_record, style_engine_view_display_is_none_ignoring_animations,
 };
 use super::computed::{IN_DISPLAY_NONE_SUBTREE, ViewLonghands};
-use super::engine_calls::{
-    style_engine_answer_pseudo_element_record_demand, style_engine_element_custom_property_data,
-    style_engine_pseudo_element_custom_property_data,
-};
+use super::engine_calls::style_engine_answer_pseudo_element_record_demand;
 use super::pipeline::{Record, are_displayed};
 use super::publication::pseudo_kind;
 use super::reaction_application::FfiStyleUpdateMode;
-use crate::animations::timeline_source::{referenced_element, row_of};
+use super::style_computer::custom_property_registry;
+use crate::animations::timeline_source::row_of;
 use crate::css::computed_color;
 use crate::css::computed_value_types::ComputedStyleValueHandle;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::{keyword, positioning};
 use crate::css::css_pixels::{MAX_INTEGER_VALUE, MIN_INTEGER_VALUE};
-use crate::css::custom_properties::{CustomPropertyRegistry, CustomPropertyStore, retain_custom_property_registry};
+use crate::css::custom_properties::{CustomPropertyRegistry, CustomPropertyStore};
 use crate::css::property_metadata::{
     FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, longhand_is_logical_alias, longhands_for_shorthand,
     property_id, property_is_shorthand, property_name,
@@ -39,25 +36,22 @@ use crate::css::serialize::{shorthand_value, shorthand_value_of_longhands};
 use crate::css::style_compute::map_logical_alias_to_physical;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 use crate::css::style_value_arc::StyleValueArc;
+use crate::dom::abstract_element::{AbstractElement, NO_PSEUDO_ELEMENT};
 use crate::dom::bindings::{self, OnMainThread};
 use crate::dom::cssom_view::{forced_read, host_of};
+use crate::dom::document::{UpdateLayoutReason, layout_is_up_to_date, update_layout_if_needed_for_node};
 use crate::dom::element::as_element;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks::{self, GeometryRead};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::BorrowedString;
 use crate::fast_hash::FastSet;
-use crate::layout::node_data::{GENERATED_FOR_LAST_SYNTHETIC, NodeSlotId};
+use crate::layout::node_data::NodeSlotId;
 use crate::stage::MainThread;
 use ak::{Utf16FlyString, Utf16String};
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::sync::Arc;
-
-/// The pseudo-element that names none, for the host.
-const NO_PSEUDO_ELEMENT: u8 = u8::MAX;
 
 unsafe extern "C" {
     /// Brings the style of `element`, or of its pseudo-element `pseudo_element`, up to date for a read of it.
@@ -70,16 +64,12 @@ unsafe extern "C" {
         count: usize,
         pseudo_element: u8,
     );
-    /// The style `element` holds for its pseudo-element `pseudo_element`, or null.
-    fn web_css_installed_pseudo_element_style(element: &NodeCell, pseudo_element: u8) -> *const c_void;
-    fn web_css_layout_is_up_to_date(document: &NodeCell) -> bool;
     fn web_css_prepare_to_take_frame_in(element: &NodeCell);
     fn web_css_prepare_to_disconnect(node: &NodeCell);
     fn web_css_update_view_transition_pseudo_element_styles(document: &NodeCell);
     /// Whether the style of the element or pseudo-element, or one it inherits from, depends on the size of a query
     /// container that layout or a style update has yet to settle.
     fn web_css_container_query_style_awaits_layout(element: &NodeCell, pseudo_element: u8) -> bool;
-    fn web_css_custom_property_registry(document: &NodeCell) -> *const c_void;
     /// Moves whenever the style of anything in `document` may have.
     fn web_css_style_change_generation(document: &NodeCell) -> u64;
 }
@@ -161,12 +151,21 @@ fn unscaled_by_zoom(property: u16, value: StyleValueArc, zoom: f32) -> RetainedS
 
 /// Whether the record is one of an element that display: none, but for what its animations make of it, keeps out of the
 /// box tree.
-fn display_is_none_ignoring_animations(record: &Record) -> bool {
+pub(crate) fn display_is_none_ignoring_animations(record: &Record) -> bool {
     // SAFETY: The record outlives the view.
     unsafe { style_engine_view_display_is_none_ignoring_animations(&FfiStyleRecordView::of_record(record)) }
 }
 
-fn is_in_display_none_subtree(record: &Record) -> bool {
+pub(crate) fn display_is_none(record: &Record) -> bool {
+    let base = record.sample_of_animations().map_or(record, |sample| &sample.base);
+    base.computed_values().display().is_none()
+}
+
+pub(crate) fn has_animated_overlay(record: &Record) -> bool {
+    record.sample_of_animations().is_some()
+}
+
+pub(super) fn is_in_display_none_subtree(record: &Record) -> bool {
     FfiStyleRecordView::of_record(record).dependency_flags & IN_DISPLAY_NONE_SUBTREE != 0
 }
 
@@ -233,53 +232,9 @@ impl From<Option<NodeSlotId>> for BoxOfRead {
     }
 }
 
-/// An element, or one of its pseudo-elements.
-#[derive(Clone, Copy)]
-struct AbstractElement {
-    element: NodeRef,
-    pseudo_element: Option<u8>,
-}
-
 impl AbstractElement {
-    fn pseudo_element_for_host(self) -> u8 {
-        self.pseudo_element.unwrap_or(NO_PSEUDO_ELEMENT)
-    }
-
-    /// Whether the pseudo-element is one no element of a shadow tree stands for.
-    fn is_synthetic_pseudo_element(self) -> bool {
-        self.pseudo_element
-            .is_some_and(|pseudo_element| pseudo_element < GENERATED_FOR_LAST_SYNTHETIC)
-    }
-
     fn is_before_or_after(self) -> bool {
         matches!(self.pseudo_element, Some(pseudo_kind::BEFORE | pseudo_kind::AFTER))
-    }
-
-    fn element_to_inherit_style_from(self, main_thread: &MainThread<'_>) -> Option<Self> {
-        if self.pseudo_element.is_some() {
-            return Some(Self {
-                pseudo_element: None,
-                ..self
-            });
-        }
-        let element = as_element(main_thread, self.element).element_to_inherit_style_from()?;
-        Some(Self {
-            element: element.node().into(),
-            pseudo_element: None,
-        })
-    }
-
-    fn installed_style<'a>(self, main_thread: &'a MainThread<'_>) -> Option<&'a Record> {
-        match self.pseudo_element {
-            None => as_element(main_thread, self.element).installed_style(),
-            // SAFETY: The element is live, and holds the record while nothing installs another, which takes the main
-            //         thread mutably.
-            Some(pseudo_element) => unsafe {
-                web_css_installed_pseudo_element_style(self.element.cell(), pseudo_element)
-                    .cast::<Record>()
-                    .as_ref()
-            },
-        }
     }
 
     // https://drafts.csswg.org/cssom/#dom-window-getcomputedstyle
@@ -304,9 +259,7 @@ impl AbstractElement {
         if box_of_read != BoxOfRead::Present && is_in_display_none_subtree(style) {
             return true;
         }
-        // SAFETY: The document is live.
-        let layout_is_up_to_date = || unsafe { web_css_layout_is_up_to_date(self.element.document().cell()) };
-        (box_of_read == BoxOfRead::Absent || !layout_is_up_to_date())
+        (box_of_read == BoxOfRead::Absent || !layout_is_up_to_date(self.element.document()))
             && has_inclusive_ancestor_hidden_by_display_none(main_thread, self.element)
     }
 
@@ -392,6 +345,24 @@ impl AbstractElement {
         }
         self.installed_style(main_thread)
             .is_some_and(is_in_display_none_subtree)
+    }
+
+    fn is_flex_or_grid_item(self, main_thread: &MainThread<'_>, style: ComputedValuesView<'_>) -> bool {
+        if matches!(style.position(), positioning::ABSOLUTE | positioning::FIXED) {
+            return false;
+        }
+        let mut ancestor = self.element_to_inherit_style_from(main_thread);
+        while let Some(parent) = ancestor {
+            let Some(parent_style) = parent.installed_style(main_thread) else {
+                return false;
+            };
+            let display = parent_style.computed_values().display();
+            if !display.is_contents() {
+                return display.is_flex_inside() || display.is_grid_inside();
+            }
+            ancestor = parent.element_to_inherit_style_from(main_thread);
+        }
+        false
     }
 
     // https://svgwg.org/svg2-draft/geometry.html#Sizing
@@ -503,36 +474,6 @@ impl AbstractElement {
         }
     }
 
-    /// The custom properties the element or pseudo-element holds.
-    fn custom_property_data(self, main_thread: &MainThread<'_>) -> Option<Arc<CustomPropertyStore>> {
-        if let Some(pseudo_element) = self.pseudo_element
-            && !self.is_synthetic_pseudo_element()
-        {
-            return Self {
-                element: referenced_element(self.element, pseudo_element)?,
-                pseudo_element: None,
-            }
-            .custom_property_data(main_thread);
-        }
-        let style_node = self.element.style_node_id()?.raw();
-        let host = host_of(main_thread, self.element)?;
-        let mut store = match self.pseudo_element {
-            None => style_engine_element_custom_property_data(host, style_node),
-            Some(pseudo_element) => style_engine_pseudo_element_custom_property_data(host, style_node, pseudo_element),
-        }
-        .cast::<CustomPropertyStore>();
-        if store.is_null() {
-            // NB: The identity of an environment is the address of its store, which the record holds a reference to.
-            let environment = style_engine_record_custom_property_environment(self.installed_style(main_thread)?);
-            store = std::ptr::with_exposed_provenance(usize::try_from(environment).expect("an address fits in usize"));
-        }
-        // SAFETY: The engine, or the record, holds a reference to the store, which lives in an Arc.
-        (!store.is_null()).then(|| unsafe {
-            Arc::increment_strong_count(store);
-            Arc::from_raw(store)
-        })
-    }
-
     fn custom_property(self, main_thread: &MainThread<'_>, name: &Utf16FlyString) -> Option<RetainedStyleValueData> {
         let store = self.custom_property_data(main_thread)?;
         Some(store.get(name.raw_identity())?.value.clone())
@@ -565,7 +506,11 @@ impl AbstractElement {
 
         let mut needs_layout = self.property_needs_layout_for_resolved_value(main_thread, property);
         if needs_layout {
-            hooks::prepare_geometry_read(main_thread, self.element, GeometryRead::ComputedStyleProperty);
+            update_layout_if_needed_for_node(
+                main_thread,
+                self.element,
+                UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty,
+            );
             row = self.row(main_thread);
             let mode = if self.needs_display_none_style_update(main_thread, row.into()) {
                 FfiStyleUpdateMode::Normal
@@ -580,7 +525,11 @@ impl AbstractElement {
         // getComputedStyle() call; only elements that actually depend on a query container need the post-layout style.
         // SAFETY: The element is live.
         if unsafe { web_css_container_query_style_awaits_layout(self.element.cell(), self.pseudo_element_for_host()) } {
-            hooks::prepare_geometry_read(main_thread, self.element, GeometryRead::ComputedStyleProperty);
+            update_layout_if_needed_for_node(
+                main_thread,
+                self.element,
+                UpdateLayoutReason::ResolvedCSSStyleDeclarationProperty,
+            );
             row = self.row(main_thread);
             // NB: The style update of the layout skips display:none subtrees, so a style read below one is answered
             //     again against the container sizes the layout settled.
@@ -616,12 +565,6 @@ fn style_value_is_absolute_length_in_range(value: &StyleValueData) -> bool {
     };
     crate::css::style_compute::absolute_length_to_px(*value, *unit).is_some()
         && (f64::from(MIN_INTEGER_VALUE)..=f64::from(MAX_INTEGER_VALUE)).contains(value)
-}
-
-fn custom_property_registry(document: NodeRef) -> Arc<CustomPropertyRegistry> {
-    // SAFETY: The document is live, and holds its registry.
-    unsafe { retain_custom_property_registry(web_css_custom_property_registry(document.cell())) }
-        .expect("a document has a registry")
 }
 
 fn insert_names_of_held_values(names: &mut FastSet<Utf16FlyString>, store: Option<&Arc<CustomPropertyStore>>) {
@@ -900,6 +843,7 @@ impl ComputedStyleDeclarations {
         let style = record.computed_values();
         let boxless = BoxlessStyle {
             generates_no_box: owner.generates_no_box(main_thread, style),
+            is_flex_or_grid_item: owner.is_flex_or_grid_item(main_thread, style),
             is_before_or_after: owner.is_before_or_after(),
         };
         let value = resolved_value_of_style(record, boxless, property);
@@ -1274,22 +1218,10 @@ mod ffi_test_stubs {
     #[unsafe(no_mangle)]
     extern "C" fn web_css_install_pseudo_element_styles_for_cssom(_: *const *const NodeCell, _: usize, _: u8) {}
     #[unsafe(no_mangle)]
-    extern "C" fn web_css_installed_pseudo_element_style(_: &NodeCell, _: u8) -> *const c_void {
-        std::ptr::null()
-    }
-    #[unsafe(no_mangle)]
     extern "C" fn web_css_prepare_to_take_frame_in(_: &NodeCell) {}
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_layout_is_up_to_date(_: &NodeCell) -> bool {
-        true
-    }
     #[unsafe(no_mangle)]
     extern "C" fn web_css_container_query_style_awaits_layout(_: &NodeCell, _: u8) -> bool {
         false
-    }
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_custom_property_registry(_: &NodeCell) -> *const c_void {
-        std::ptr::null()
     }
     #[unsafe(no_mangle)]
     extern "C" fn web_css_style_change_generation(_: &NodeCell) -> u64 {

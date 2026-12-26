@@ -77,7 +77,7 @@ fn sort_typed_array(
     source: &TypedArrayBase,
     target: &TypedArrayBase,
     length: usize,
-    compare: &dyn Fn(Value, Value) -> ThrowCompletionOr<f64>,
+    comparefn: Option<Gc<FunctionObject>>,
 ) -> ThrowCompletionOr<()> {
     // All integer indices below length are own elements. Reading them cannot run script or
     // shrink the buffer. Keep the snapshot rooted while the comparator runs.
@@ -87,7 +87,21 @@ fn sort_typed_array(
     for index in 0..length {
         items.push(source.get_value_from_buffer(vm, offset + index * stride, Order::Unordered));
     }
-    array_merge_sort(vm, compare, &items)?;
+    if comparefn.is_none() && source.content_type() == ContentType::Number {
+        // OPTIMIZATION: Without comparefn, CompareTypedArrayElements orders numbers like total_cmp() does: -0 comes
+        //               before +0, and NaN, which only ever is the positive one here, comes last. Numbers that compare
+        //               equal are the same, so the sort need not be stable.
+        items
+            .values_mut()
+            .sort_unstable_by(|x, y| x.as_f64().total_cmp(&y.as_f64()));
+    } else {
+        // NB: This is the SortCompare that sort and toSorted make.
+        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
+            // a. Return ? CompareTypedArrayElements(x, y, comparefn).
+            compare_typed_array_elements(vm, x, y, comparefn)
+        };
+        array_merge_sort(vm, &sort_compare, &items)?;
+    }
 
     // The comparator may have detached or resized the buffer. Stores outside the new view
     // have no effect. All the values came from this kind of typed array, so conversion cannot
@@ -134,9 +148,7 @@ fn element_index(index: usize) -> CanonicalIndex {
 // 23.2.4.1 TypedArraySpeciesCreate ( exemplar, argumentList ), https://tc39.es/ecma262/#typedarray-species-create
 //
 // OPTIMIZATION: When the resolved species constructor is the default intrinsic (the common case), `default_construct`
-// is invoked to build the result directly, bypassing the user-observable Construct(...) call. This avoids the
-// throwaway ArrayBuffer that the public TypedArray constructor allocates in its `is_object()` branch before
-// overwriting it via InitializeTypedArrayFromArrayBuffer/TypedArray/etc.
+// is invoked to build the result directly, bypassing the user-observable Construct(...) call.
 fn typed_array_species_create(
     vm: &Vm,
     exemplar: &TypedArrayBase,
@@ -153,7 +165,7 @@ fn typed_array_species_create(
 
     let result = if constructor == default_constructor {
         // OPTIMIZATION: Same outcome as `Construct(defaultConstructor, argumentList)` would produce, but without the
-        //               throwaway buffer or the constructor invocation overhead.
+        //               constructor invocation overhead.
         default_construct()?
     } else {
         // 3. Let result be ? TypedArrayCreate(constructor, argumentList).
@@ -295,7 +307,7 @@ pub(crate) fn fill_typed_array(
         if k < final_ {
             let element_type = typed_array.kind().element_type();
             let size = element_type.size();
-            let bits = u64::from_le_bytes(numeric_to_raw_bytes(vm, element_type, value, true));
+            let bits = numeric_to_raw_bytes(vm, element_type, value, true);
             buffer.fill_elements(typed_array.byte_offset() + k * size, size, bits, final_ - k);
         }
         return true;
@@ -2567,14 +2579,10 @@ impl TypedArrayPrototype {
         // 5. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.30.
         // 6. Let SortCompare be a new Abstract Closure with parameters (x, y) that captures comparefn and performs the following steps when called:
         let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareTypedArrayElements(x, y, comparefn).
-            compare_typed_array_elements(vm, x, y, comparefn)
-        };
 
         // 7. Let sortedList be ? SortIndexedProperties(obj, len, SortCompare, read-through-holes).
-        // NB: The helper also writes the sorted elements back to the original view.
-        sort_typed_array(vm, &typed_array, &typed_array, length, &sort_compare)?;
+        // NB: The helper makes SortCompare, and also writes the sorted elements back to the original view.
+        sort_typed_array(vm, &typed_array, &typed_array, length, comparefn)?;
 
         // 10. Return obj.
         Ok(Value::from_object(typed_array))
@@ -2754,14 +2762,10 @@ impl TypedArrayPrototype {
 
         // 6. NOTE: The following closure performs a numeric comparison rather than the string comparison used in 23.1.3.34.
         let comparefn = (!compare_function.is_undefined()).then(|| compare_function.as_function());
-        let sort_compare = |x: Value, y: Value| -> ThrowCompletionOr<f64> {
-            // a. Return ? CompareTypedArrayElements(x, y, comparefn).
-            compare_typed_array_elements(vm, x, y, comparefn)
-        };
 
         // 8. Let sortedList be ? SortIndexedProperties(O, len, SortCompare, read-through-holes).
-        // NB: The helper also writes the sorted elements to the new view.
-        sort_typed_array(vm, &typed_array, &array, length, &sort_compare)?;
+        // NB: The helper makes SortCompare, and also writes the sorted elements to the new view.
+        sort_typed_array(vm, &typed_array, &array, length, comparefn)?;
 
         // 11. Return A.
         Ok(Value::from_object(array))

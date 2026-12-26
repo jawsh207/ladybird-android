@@ -19,19 +19,19 @@ use core::ptr::NonNull;
 use std::collections::HashSet;
 
 use crate::css::css_pixels::CssPixelSize;
-use crate::css::css_pixels::CssPixels;
 use crate::css::css_pixels::FfiCssPixelSize;
 use crate::css::property_metadata::property_id;
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::element_facts::ELEMENT_FACTS_BOX_KIND;
 use crate::css::style::element_facts::record_element_facts;
+use crate::dom::cssom_view::{viewport_and_page_facts, viewport_rect};
+use crate::dom::document::is_fully_active;
 use crate::dom::element::Element;
 use crate::dom::element::as_element;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
-use crate::dom::hooks::GeometryRead;
 use crate::dom::hooks::IMAGE_REQUEST_STATE_BROKEN;
 use crate::dom::hooks::IMAGE_REQUEST_STATE_UNAVAILABLE;
 use crate::dom::hooks::ImageStep;
@@ -144,9 +144,9 @@ pub(super) fn update_dimension_attribute_source(main_thread: &mut MainThread<'_>
     set_dimension_attribute_source(main_thread, img, source);
 }
 
-/// Has style map the width and height attributes of the dimension attribute source of `img` again.
-pub(super) fn republish_presentational_hints(main_thread: &mut MainThread<'_>, img: NodeRef) {
-    hooks::image_step(main_thread, img, ImageStep::RepublishPresentationalHints, 0, None);
+/// Has style map the presentational hints of `element` again.
+pub(crate) fn republish_presentational_hints(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    hooks::image_step(main_thread, element, ImageStep::RepublishPresentationalHints, 0, None);
 }
 
 /// https://html.spec.whatwg.org/multipage/embedded-content.html#concept-img-dimension-attribute-source
@@ -377,16 +377,13 @@ pub extern "C" fn rust_html_image_create_alt_text_shadow_tree_if_needed(img: Ent
     }
 }
 
-fn viewport_size(main_thread: &mut MainThread<'_>, img: NodeRef) -> CssPixelSize {
-    let facts = hooks::prepare_geometry_read(main_thread, img, GeometryRead::DocumentState);
-    CssPixelSize::new(
-        CssPixels::from_raw(facts.viewport_width),
-        CssPixels::from_raw(facts.viewport_height),
-    )
+fn viewport_size(document: NodeRef) -> CssPixelSize {
+    let viewport = viewport_rect(document);
+    CssPixelSize::new(viewport.width, viewport.height)
 }
 
-pub(super) fn note_viewport_size(main_thread: &mut MainThread<'_>, img: NodeRef) {
-    let size = viewport_size(main_thread, img);
+pub(super) fn note_viewport_size(img: NodeRef) {
+    let size = viewport_size(img.document());
     image_core(&img).last_seen_viewport_size.set(size.into());
 }
 
@@ -402,7 +399,7 @@ fn image_document_zoom_factor(main_thread: &mut MainThread<'_>, img: NodeRef) ->
         return 1.0;
     }
 
-    let viewport = viewport_size(main_thread, img);
+    let viewport = viewport_size(img.document());
     let (viewport_width, viewport_height) = (viewport.width.to_double(), viewport.height.to_double());
     if viewport_width <= 0.0 || viewport_height <= 0.0 {
         return 1.0;
@@ -421,7 +418,7 @@ pub extern "C" fn rust_html_image_toggle_image_document_zoom(img: EntryNode<'_>,
     let (mut main_thread, img) = img.enter();
     let main_thread = &mut main_thread;
     let factor = image_document_zoom_factor(main_thread, img);
-    if factor <= 1.0 || !hooks::is_fully_active(main_thread, img.document()) {
+    if factor <= 1.0 || !is_fully_active(img.document()) {
         return;
     }
 
@@ -430,7 +427,7 @@ pub extern "C" fn rust_html_image_toggle_image_document_zoom(img: EntryNode<'_>,
     core.set(IMAGE_SHOWS_AT_NATURAL_SIZE, show_at_natural_size);
     update_image_document_zoom(main_thread, img);
 
-    let viewport = viewport_size(main_thread, img);
+    let viewport = viewport_size(img.document());
     let window = img.document().window().expect("a fully active document has a Window");
     let (x, y) = if show_at_natural_size {
         (
@@ -445,7 +442,7 @@ pub extern "C" fn rust_html_image_toggle_image_document_zoom(img: EntryNode<'_>,
 
 fn update_image_document_zoom(main_thread: &mut MainThread<'_>, img: NodeRef) {
     let core = image_core(&img);
-    let zoom_level = hooks::prepare_geometry_read(main_thread, img, GeometryRead::DocumentState).zoom_level;
+    let zoom_level = viewport_and_page_facts(img.document()).zoom_level;
     core.image_document_zoom_level.set(zoom_level);
 
     // Fit against the viewport at 100% page zoom. Viewport units keep the fit responsive to window resizing.
@@ -499,16 +496,13 @@ pub unsafe extern "C" fn rust_html_image_set_resource_from_navigation_response(
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_images_did_set_viewport_rect(document: EntryNode<'_>) {
     let (mut main_thread, document) = document.enter();
-    let facts = hooks::prepare_geometry_read(&mut main_thread, document, GeometryRead::DocumentState);
-    let size = FfiCssPixelSize {
-        width: CssPixels::from_raw(facts.viewport_width),
-        height: CssPixels::from_raw(facts.viewport_height),
-    };
+    let document_zoom_level = viewport_and_page_facts(document).zoom_level;
+    let size = FfiCssPixelSize::from(viewport_size(document));
     for_each_image_element_of(&mut main_thread, document, |main_thread, img| {
         let core = image_core(&img);
         let size_changed = size != core.last_seen_viewport_size.get();
         let zoom_level = core.image_document_zoom_level.get();
-        if zoom_level != 0.0 && (size_changed || zoom_level != facts.zoom_level) {
+        if zoom_level != 0.0 && (size_changed || zoom_level != document_zoom_level) {
             update_image_document_zoom(main_thread, img);
         }
 

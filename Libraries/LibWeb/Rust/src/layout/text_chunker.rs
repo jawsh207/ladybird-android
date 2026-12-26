@@ -909,6 +909,14 @@ impl<'text> LineSegmenter<'text> {
             debug_assert_eq!(is_boundary, self.handle().next_boundary(index, true) == Some(index));
             return is_boundary;
         }
+        // OPTIMIZATION: Asking ICU for one break makes it read all the text up to there.
+        // NB: The loose rules for Japanese and Chinese break around curly quotes.
+        if !matches!(self.mode, LineBreakMode::LooseJapanese | LineBreakMode::LooseChinese)
+            && let Some(is_boundary) = latin_line_break_at(self.text, index)
+        {
+            debug_assert_eq!(is_boundary, self.handle().next_boundary(index, true) == Some(index));
+            return is_boundary;
+        }
         // The chunker visits the text in order. Walk the breaks in order too, even
         // when an ASCII fast path answers some of the queries in between. Asking ICU
         // to seek to each new offset can make it rescan the start of the paragraph.
@@ -1001,16 +1009,19 @@ fn is_interword_space(code_point: u32) -> bool {
     code_point == 0x0020 || code_point == 0x00a0
 }
 
+fn is_latin_letter(unit: u16) -> bool {
+    matches!(unit, 0x41..=0x5a | 0x61..=0x7a | 0xc0..=0xd6 | 0xd8..=0xf6 | 0xf8..=0x17f)
+}
+
 // https://unicode.org/reports/tr14/#LB28
 // Latin letters (AL) stay together. LB19 and LB19a also keep an apostrophe
 // (U+2019, QU) between two such letters with the word on both sides.
 fn inside_latin_word(text: &[u16], index: usize) -> bool {
-    let is_letter = |unit| matches!(unit, 0x41..=0x5a | 0x61..=0x7a | 0xc0..=0xd6 | 0xd8..=0xf6 | 0xf8..=0x17f);
     let Some((before, after)) = text.split_at_checked(index) else {
         return false;
     };
     match (before, after) {
-        ([.., a, 0x2019], [b, ..]) | ([.., a], [0x2019, b, ..] | [b, ..]) => is_letter(*a) && is_letter(*b),
+        ([.., a, 0x2019], [b, ..]) | ([.., a], [0x2019, b, ..] | [b, ..]) => is_latin_letter(*a) && is_latin_letter(*b),
         _ => false,
     }
 }
@@ -1048,6 +1059,47 @@ fn ascii_line_break_at(text: &[u16], index: usize) -> Option<bool> {
         return Some(false);
     }
     Some(matches!(after, b'(' | b'<' | b'[' | b'{') || matches!(before, b'-' | b'?'))
+}
+
+/// Whether the line breaks between two characters of ordinary Latin text, such as accented words, curly quotes and em
+/// dashes, where these characters alone tell. None where they don't, such as next to a space.
+// https://unicode.org/reports/tr14/#Algorithm
+fn latin_line_break_at(text: &[u16], index: usize) -> Option<bool> {
+    #[derive(PartialEq)]
+    enum Class {
+        Word,
+        Quote,
+        Closing,
+        Hyphen,
+        EmDash,
+    }
+    let class_of = |unit: u16| match unit {
+        0x30..=0x39 => Some(Class::Word),
+        _ if is_latin_letter(unit) => Some(Class::Word),
+        0xab | 0xbb | 0x2018 | 0x2019 | 0x201c | 0x201d => Some(Class::Quote),
+        0x21 | 0x29 | 0x2c | 0x2e | 0x2f | 0x3a | 0x3b | 0x3f | 0x5d | 0x7d => Some(Class::Closing),
+        0x2d => Some(Class::Hyphen),
+        0x2014 => Some(Class::EmDash),
+        _ => None,
+    };
+    let before = class_of(*text.get(index.checked_sub(1)?)?)?;
+    let after = class_of(*text.get(index)?)?;
+    match (before, after) {
+        // LB20a: A hyphen that starts a word stays with it, so only one after a letter is known to end one.
+        (Class::Hyphen, Class::Word) => {
+            (index >= 2 && is_latin_letter(text[index - 2]) && is_latin_letter(text[index])).then_some(true)
+        }
+        (Class::Hyphen, _) => None,
+        // LB13, LB15d and LB21: × CL, × CP, × EX, × SY, × IS, × HY
+        (_, Class::Closing | Class::Hyphen) => Some(false),
+        // LB19 and LB19a: × QU, QU ×
+        (Class::Quote, _) | (_, Class::Quote) => Some(false),
+        // LB23, LB25 and LB28: (AL | NU) × (AL | NU)
+        (Class::Word, Class::Word) => Some(false),
+        // LB17 and LB31: B2 × B2, ÷ B2, B2 ÷
+        (before, after) if before == Class::EmDash || after == Class::EmDash => Some(before != after),
+        _ => None,
+    }
 }
 
 /// Mirrors LibUnicode's compute_ascii_line_boundaries() at the edges of a text of printable ASCII and ASCII whitespace,
@@ -1385,14 +1437,10 @@ impl<'text> LineBreaker<'text> {
         };
 
         let is_at_line_segmenter_boundary = || {
-            if self.word_break != word_break::BREAK_ALL {
-                if let Some(is_boundary) = ascii_line_break_at(self.text, index) {
-                    return is_boundary;
-                }
-                if inside_latin_word(self.text, index) {
-                    debug_assert!(!self.line_segmenter.is_boundary(index));
-                    return false;
-                }
+            if self.word_break != word_break::BREAK_ALL
+                && let Some(is_boundary) = ascii_line_break_at(self.text, index)
+            {
+                return is_boundary;
             }
             self.line_segmenter.is_boundary(index)
         };
@@ -1443,6 +1491,83 @@ impl<'text> LineBreaker<'text> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ChunkBoundary {
+    end: usize,
+    grapheme_end: usize,
+}
+
+pub fn for_each_font_run(
+    fonts: &FrozenFontList,
+    text: &[u16],
+    bidi: Option<&bidi::BidiLine>,
+    resolve: Option<&dyn Fn(u64) -> Option<libgfx_rust::font::PendingFontState>>,
+    mut run: impl FnMut(usize, usize, &FontHandle),
+) {
+    let segmenter = std::cell::OnceCell::new();
+    let level = |index| bidi.map_or(0, |line| line.level_at(index));
+    let mut start = 0;
+    let mut last_font: Option<Cow<'_, FontHandle>> = None;
+    let mut index = 0;
+    let mut grapheme_end = 0;
+    while index < text.len() {
+        let cp = code_point_at(text, index);
+        let next = index + code_unit_length_for_code_point(cp);
+        let second = (next < text.len()).then(|| code_point_at(text, next));
+        let third = second.and_then(|second| {
+            let after = next + code_unit_length_for_code_point(second);
+            (after < text.len()).then(|| code_point_at(text, after))
+        });
+        let presentation = emoji_presentation_for_code_point(cp, second, third);
+        let mut end = next;
+        if index >= grapheme_end {
+            grapheme_end = if next == text.len() || (cp < 0x300 && text[next] < 0x300) {
+                next
+            } else {
+                segmenter
+                    .get_or_init(|| GraphemeSegmenter::new(text))
+                    .next_boundary(index, false)
+                    .unwrap_or(text.len())
+            };
+            if next < grapheme_end {
+                end = level_run_end(next, grapheme_end, level(index), level);
+            }
+        }
+        let font = if end > next {
+            let (font, length) = fonts.font_for_cluster(
+                &text[index..end],
+                presentation,
+                libgfx_rust::font::CaseLanguage::Default,
+                resolve,
+            );
+            end = index + length;
+            font
+        } else if let Some(resolve) = resolve {
+            fonts.live_font_for_code_point(cp, presentation, resolve)
+        } else {
+            fonts.font_for_code_point_borrowed(cp, presentation)
+        };
+        if let Some(previous) = &last_font
+            && (level(start) != level(index) || *previous != font)
+        {
+            run(start, index, previous);
+            start = index;
+        }
+        last_font = Some(font);
+        index = end;
+    }
+    if let Some(font) = last_font {
+        run(start, text.len(), &font);
+    }
+}
+
+// UAX #9 limits shaping to a single level run, even inside a grapheme cluster.
+fn level_run_end(next: usize, end: usize, level: u8, level_at: impl Fn(usize) -> u8) -> usize {
+    (next..end).find(|&index| level_at(index) != level).unwrap_or(end)
+}
+
+type ClusterFont<'text> = (Cow<'text, FontHandle>, usize);
+
 struct TextChunker<'text> {
     text: &'text [u16],
     frozen_font_list: &'text FrozenFontList,
@@ -1462,6 +1587,7 @@ struct TextChunker<'text> {
     /// The fonts of the chunks, each once, which the chunks name by index.
     fonts: &'text mut smallvec::SmallVec<[FontHandle; 1]>,
     first_font_and_ascii_code_points_it_resolves: Option<(&'text FontHandle, u128)>,
+    cluster_fallbacks: HashMap<(&'text [u16], EmojiPresentation), ClusterFont<'text>>,
     first_font_covers_text: std::cell::OnceCell<bool>,
     /// ASCII letters and digits we can take together in the first font.
     word_characters: u128,
@@ -1514,6 +1640,7 @@ impl<'text> TextChunker<'text> {
             grapheme_end: 0,
             fonts,
             first_font_and_ascii_code_points_it_resolves,
+            cluster_fallbacks: HashMap::default(),
             first_font_covers_text: std::cell::OnceCell::new(),
             word_characters,
         }
@@ -1545,37 +1672,65 @@ impl<'text> TextChunker<'text> {
         self.splits_at_orientation_changes && code_point_is_upright_in_mixed_orientation(self.current_code_point())
     }
 
-    fn advance_to_next_chunk_boundary(&mut self, font_index: u16) {
-        // A preserved tab run can already have advanced to the end of the text.
-        if self.current_index >= self.text.len() {
-            return;
+    fn cluster_font(&mut self, end: usize, code_point: u32) -> ClusterFont<'text> {
+        let cluster = &self.text[self.current_index..end];
+        let presentation = self.emoji_presentation_at(self.current_index, code_point);
+        let key = (cluster, presentation);
+        if let Some(answer) = self.cluster_fallbacks.get(&key) {
+            return answer.clone();
         }
-        if self.current_index >= self.grapheme_end {
+        let answer = self
+            .frozen_font_list
+            .font_for_cluster(cluster, presentation, self.case_language, None);
+        // OPTIMIZATION: Repeated clusters that need fallback would walk the whole cascade and normalize the same
+        //               prefixes each time. Keep the answers for one text, without allocating for the first font.
+        if self.cluster_fallbacks.len() < 64
+            && (answer.1 < cluster.len()
+                || self
+                    .first_font_and_ascii_code_points_it_resolves
+                    .is_some_and(|(first, _)| *first != *answer.0))
+        {
+            self.cluster_fallbacks.insert(key, answer.clone());
+        }
+        answer
+    }
+
+    fn font_and_boundary(&mut self, code_point: u32) -> (Cow<'text, FontHandle>, ChunkBoundary) {
+        let start = self.current_index;
+        let next = start + code_unit_length_for_code_point(code_point);
+        let mut end = next;
+        let mut grapheme_end = self.grapheme_end;
+        if start >= grapheme_end {
             // CRLF is one grapheme, but the line feed must start its own chunk when CSS preserves line breaks.
-            self.grapheme_end =
-                if self.should_respect_linebreaks && self.text.get(self.current_index) == Some(&u16::from(b'\r')) {
-                    self.current_index + 1
-                } else {
-                    self.line_breaker.next_grapheme_boundary(self.current_index)
-                };
-        }
-        let current_level = bidi::resolved_level(self.current_bidi_level());
-        let mut next = self.current_index + 1;
-        while next < self.grapheme_end {
-            // UAX #9 limits shaping to a single level run, even inside a grapheme cluster.
-            // A change in the line-end tag alone does not split the cluster (for example, at a ZWJ).
-            if let Some(levels) = self.bidi_levels
-                && bidi::resolved_level(levels[next]) != current_level
-            {
-                break;
+            grapheme_end = if self.should_respect_linebreaks && code_point == 0x0d {
+                next
+            } else {
+                self.line_breaker.next_grapheme_boundary(start)
+            };
+            if next < grapheme_end && code_point != 0x0d {
+                end = self.bidi_levels.map_or(grapheme_end, |levels| {
+                    level_run_end(next, grapheme_end, bidi::resolved_level(levels[start]), |index| {
+                        bidi::resolved_level(levels[index])
+                    })
+                });
             }
-            let unit = self.text[next];
-            if matches!(unit, 0xff9e | 0xff9f) && !self.fonts[usize::from(font_index)].contains_glyph(u32::from(unit)) {
-                break;
-            }
-            next += 1;
         }
-        self.current_index = next;
+        if end > next {
+            let (font, length) = self.cluster_font(end, code_point);
+            return (
+                font,
+                ChunkBoundary {
+                    end: start + length,
+                    grapheme_end,
+                },
+            );
+        }
+        (self.expected_font_for(code_point), ChunkBoundary { end, grapheme_end })
+    }
+
+    fn advance(&mut self, boundary: ChunkBoundary) {
+        self.grapheme_end = boundary.grapheme_end;
+        self.current_index = boundary.end;
     }
 
     fn is_collapsible(&self, code_point: u32) -> bool {
@@ -1742,7 +1897,28 @@ impl<'text> TextChunker<'text> {
     fn collect_chunks(&mut self, chunks: &mut smallvec::SmallVec<[TextChunk; 8]>) {
         'restart: while self.current_index < self.text.len() {
             let first_code_point = self.current_code_point();
-            let expected_font = self.expected_font_for(first_code_point);
+            let breaks_between_letters = self.line_breaker.line_break == line_break::ANYWHERE
+                || self.line_breaker.word_break == word_break::BREAK_ALL;
+            let word_end = if first_code_point == 0x20 {
+                self.current_index
+            } else {
+                self.current_index + self.word_prefix_length(self.current_index, breaks_between_letters)
+            };
+            let (expected_font, mut boundary) = if word_end > self.current_index {
+                let font = self
+                    .first_font_and_ascii_code_points_it_resolves
+                    .expect("the word uses the first font")
+                    .0;
+                (
+                    Cow::Borrowed(font),
+                    ChunkBoundary {
+                        end: word_end,
+                        grapheme_end: word_end,
+                    },
+                )
+            } else {
+                self.font_and_boundary(first_code_point)
+            };
             let mut pending = PendingChunk {
                 start: self.current_index,
                 font_index: index_of_font(self.fonts, expected_font),
@@ -1758,7 +1934,7 @@ impl<'text> TextChunker<'text> {
                 && (self.should_wrap_lines || self.should_collapse_whitespace)
                 && !self.collapses_with_previous(first_code_point)
             {
-                self.advance_to_next_chunk_boundary(pending.font_index);
+                self.advance(boundary);
                 chunks.push(
                     self.try_commit_chunk_at_cursor(&pending, false)
                         .expect("a space is not empty"),
@@ -1768,9 +1944,6 @@ impl<'text> TextChunker<'text> {
 
             // ASCII letters and digits are AL and NU. With break-all or anywhere they break at every
             // interior boundary, otherwise at none. Leave the break after the word to the usual checks.
-            let breaks_between_letters = self.line_breaker.line_break == line_break::ANYWHERE
-                || self.line_breaker.word_break == word_break::BREAK_ALL;
-            let word_end = self.current_index + self.word_prefix_length(self.current_index, breaks_between_letters);
             if self.should_wrap_lines && self.current_index + 1 < word_end && breaks_between_letters {
                 // Keep the interior breaks together. The iterator only needs individual letters
                 // for upright text or if it decides to measure the chunks separately.
@@ -1811,12 +1984,7 @@ impl<'text> TextChunker<'text> {
                     self.word_prefix_length(self.current_index + 1, false)
                 };
                 if next_prefix_length == 0 {
-                    // A combining character may follow the space.
-                    self.advance_to_next_chunk_boundary(pending.font_index);
-                    chunks.push(
-                        self.try_commit_chunk_at_cursor(&pending, false)
-                            .expect("a space is not empty"),
-                    );
+                    // A combining character may give the space a different font.
                     continue 'restart;
                 }
                 self.current_index += 1;
@@ -1836,15 +2004,20 @@ impl<'text> TextChunker<'text> {
                     }
 
                     pending.broken_on_tab = true;
-                    self.current_index = tab_chunk_end(self.text, self.current_index, self.break_after_preserved_tabs);
+                    let end = tab_chunk_end(self.text, self.current_index, self.break_after_preserved_tabs);
+                    boundary = ChunkBoundary { end, grapheme_end: end };
                 }
 
-                if self.current_index != pending.start
-                    && !self.is_font_at_index(&self.expected_font_for(code_point), pending.font_index)
-                    && let Some(chunk) = self.try_commit_chunk_at_cursor(&pending, self.is_at_line_break_opportunity())
-                {
-                    chunks.push(chunk);
-                    continue 'restart;
+                if self.current_index != pending.start {
+                    let (font, next) = self.font_and_boundary(code_point);
+                    if !self.is_font_at_index(&font, pending.font_index)
+                        && let Some(chunk) =
+                            self.try_commit_chunk_at_cursor(&pending, self.is_at_line_break_opportunity())
+                    {
+                        chunks.push(chunk);
+                        continue 'restart;
+                    }
+                    boundary = next;
                 }
 
                 if self.current_index == self.next_forced_break && self.current_index < self.text.len() {
@@ -1857,7 +2030,7 @@ impl<'text> TextChunker<'text> {
                     }
 
                     // Otherwise, commit the newline!
-                    self.advance_to_next_chunk_boundary(pending.font_index);
+                    self.advance(boundary);
                     self.next_forced_break = self.current_index
                         + next_forced_line_break(&self.text[self.current_index..], self.should_respect_linebreaks);
                     let chunk = self.try_commit_chunk(
@@ -1881,7 +2054,8 @@ impl<'text> TextChunker<'text> {
 
                     while self.current_index < self.next_forced_break && self.is_collapsible(self.current_code_point())
                     {
-                        self.advance_to_next_chunk_boundary(pending.font_index);
+                        self.current_index = self.line_breaker.next_grapheme_boundary(self.current_index);
+                        self.grapheme_end = self.current_index;
                     }
 
                     if let Some(chunk) = chunk {
@@ -1934,9 +2108,7 @@ impl<'text> TextChunker<'text> {
                         }
 
                         // Otherwise, commit the whitespace!
-                        self.advance_to_next_chunk_boundary(pending.font_index);
-                        let space_font = self.font_for_space(code_point);
-                        let space_font_index = index_of_font(self.fonts, space_font);
+                        self.advance(boundary);
                         if let Some(chunk) = self.try_commit_chunk(
                             &pending,
                             self.current_index,
@@ -1945,7 +2117,7 @@ impl<'text> TextChunker<'text> {
                                 has_breaking_tab: pending.broken_on_tab,
                                 can_break_after: false,
                             },
-                            space_font_index,
+                            pending.font_index,
                         ) {
                             chunks.push(chunk);
                             continue 'restart;
@@ -1964,7 +2136,7 @@ impl<'text> TextChunker<'text> {
                     }
                 }
 
-                self.advance_to_next_chunk_boundary(pending.font_index);
+                self.advance(boundary);
             }
 
             // Commit the rest of the text.
@@ -2099,6 +2271,15 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_ends_its_shaping_run_at_a_level_change_but_not_a_line_end_tag() {
+        let levels = [1, 0x81, 1, 2, 2];
+        assert_eq!(
+            super::level_run_end(1, levels.len(), 1, |i| super::bidi::resolved_level(levels[i])),
+            3
+        );
+    }
+
+    #[test]
     fn punctuation_and_symbols_preserve_grapheme_boundaries_around_line_breaks() {
         let text = "“a”\r\n—€→☀\rb\n".encode_utf16().collect::<Vec<_>>();
         let segmenter = super::GraphemeSegmenter::new(&text);
@@ -2228,6 +2409,27 @@ mod tests {
         assert!(!inside("a×b", 1));
         assert!(!inside("a÷b", 2));
         assert!(!inside("é\u{ad}e", 2));
+    }
+
+    #[test]
+    fn latin_line_breaks_need_no_more_than_the_characters_around_them() {
+        let breaks = |text: &str| {
+            let text = text.encode_utf16().collect::<Vec<_>>();
+            (0..=text.len())
+                .map(|index| super::latin_line_break_at(&text, index))
+                .collect::<Vec<_>>()
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(breaks("“é!”"), [None, no, no, no, None]);
+        assert_eq!(breaks("«à»,"), [None, no, no, no, None]);
+        assert_eq!(breaks("é—é"), [None, yes, yes, None]);
+        assert_eq!(breaks(",—”"), [None, yes, no, None]);
+        assert_eq!(breaks("——1"), [None, no, yes, None]);
+        assert_eq!(breaks("t-ê"), [None, no, yes, None]);
+        assert_eq!(breaks("-ê"), [None, None, None]);
+        assert_eq!(breaks(".-ê"), [None, no, None, None]);
+        assert_eq!(breaks("!é"), [None, None, None]);
+        assert_eq!(breaks("é é"), [None, None, None, None]);
     }
 
     #[test]

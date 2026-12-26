@@ -155,6 +155,7 @@ public:
 
     Optional<bool> hosted_environment_is_cross_origin_isolated(Web::HTML::EnvironmentId const& environment_id) const;
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&) const;
+    bool hosts_the_top_level_document_created_at(Utf16String const& url) const;
     void for_each_hosted_environment(Function<IterationDecision(CanonicalEnvironmentSettingsObject const&)> const&) const;
     Optional<CanonicalNavigable const&> navigable_of_hosted_environment(Web::HTML::EnvironmentId const&) const;
     void spoof_document_origin_for_testing(Web::HTML::EnvironmentId const& environment_id, URL::Origin);
@@ -207,6 +208,7 @@ public:
     // The extension with the UUID unloaded, so the messages of its documents and content scripts that wait for an answer
     // fail, and the documents they went to wait for nothing.
     static void extension_did_unload(String const& extension_uuid);
+    static void user_scripts_revoked(String const& context_id);
     // Whether a page of the origin asked for a prompt to unload, which tests ask.
     static bool has_requested_before_unload_prompt_for_testing(StringView origin);
     static String hold_before_unload_prompts_for_testing(String origin);

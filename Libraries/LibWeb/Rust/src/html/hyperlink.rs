@@ -36,6 +36,7 @@ use smallvec::SmallVec;
 
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::set_an_attribute_value;
+use crate::dom::document::is_fully_active;
 use crate::dom::element::Element;
 use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
@@ -45,7 +46,7 @@ use crate::dom::hooks;
 use crate::dom::hooks::TokenListAttribute;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_interface::string_replace_all;
-use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
+use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::queries::descendant_text_content;
 use crate::dom::rare_extras::ensure_rare_extras;
@@ -55,8 +56,7 @@ use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::trace::WrappableMember;
 use crate::dom::tree::for_each_shadow_including_descendant;
-use crate::html::focus::is_html_element_focusable;
-use crate::html::focus::meets_focusable_area_rendering_requirements;
+use crate::html::environments::EnvironmentSettingsObjectCore;
 use crate::html::hover_link::update_hover_link;
 use crate::html::image::referrer_policy_attribute_state;
 use crate::html::microsyntaxes::code_units;
@@ -67,6 +67,8 @@ use crate::html::navigable::{
 use crate::html::navigable_container::node_navigable;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::attribute_in_no_namespace;
+use crate::html::web_view_hints::WebViewHints;
+use crate::html::window::WindowCore;
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::row_reads::RowIdentities;
 use crate::painting::image_map_areas::{AreaCoverage, AreaShape, PublishedImageMapArea};
@@ -76,8 +78,6 @@ use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// The first base element with a target attribute in tree order, or null.
-    fn web_dom_document_first_base_element_with_target(document: RawNodeRef) -> RawNullableNodeRef;
     /// Calls `receive` with the origin of the environment of the blob URL entry of `url`, a URL::FFI::RustUrl, if it has
     /// one.
     fn web_dom_document_blob_url_entry_origin(
@@ -86,10 +86,6 @@ unsafe extern "C" {
         context: *mut c_void,
         receive: ReceiveLentValue,
     );
-    /// Calls `receive` with the top-level origin of the relevant settings object of `element`, if it has one.
-    fn web_dom_element_top_level_origin(element: RawNodeRef, context: *mut c_void, receive: ReceiveLentValue);
-    /// The bits of the active sandboxing flag set.
-    fn web_dom_document_active_sandboxing_flag_set(document: RawNodeRef) -> u32;
     /// Fires a download request navigate event at the navigation API of the relevant global object of `source_element`,
     /// and returns whether to continue. `url` is a URL::FFI::RustUrl, and `filename` the raw word of a string.
     fn web_html_fire_a_download_request_navigate_event(
@@ -243,6 +239,17 @@ fn hyperlink_core<'a>(element: NodeRef) -> &'a HyperlinkCore {
     unsafe { &*core }
 }
 
+/// https://html.spec.whatwg.org/multipage/links.html#hyperlink-element
+pub(crate) fn is_a_hyperlink_element(element: NodeRef) -> bool {
+    matches!(
+        element.class_id(),
+        NodeClassId::HTMLAnchorElement
+            | NodeClassId::HTMLAreaElement
+            | NodeClassId::MathMLAnchorElement
+            | NodeClassId::SVGAElement
+    )
+}
+
 /// The url state of `element`, an element that creates hyperlinks, if it has any yet.
 fn hyperlink_url<'a>(element: NodeRef) -> Option<&'a HyperlinkUrl> {
     match element.class_id() {
@@ -389,6 +396,16 @@ fn reinitialize_url(main_thread: &mut MainThread<'_>, element: NodeRef) {
 fn reinitialized_url<'a>(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<&'a Url> {
     reinitialize_url(main_thread, element);
     hyperlink_url(element)?.get()
+}
+
+/// https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
+pub(crate) fn extract_an_origin(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<Origin> {
+    // 1. If this's url is null, then return null.
+    // NB: The url is only set as it is read.
+    let url = reinitialized_url(main_thread, element)?;
+
+    // 2. Return this's url's origin.
+    Some(url.origin())
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#update-href
@@ -933,9 +950,10 @@ pub(super) fn get_an_elements_target(
         // 2. Otherwise, if element's node document contains a base element with a target attribute, set target to the
         //    value of the target attribute of the first such base element.
         target = target_attribute(element).or_else(|| {
-            // SAFETY: The document is live.
-            let base = unsafe { web_dom_document_first_base_element_with_target(element.document()) };
-            Option::<NodeRef>::from(base).and_then(target_attribute)
+            element
+                .document_core()
+                .first_base_element_with_target()
+                .and_then(target_attribute)
         });
     }
 
@@ -984,13 +1002,22 @@ pub(super) fn get_an_elements_noopener(
     });
     if let Some(blob_origin) = blob_origin {
         // 2. Let topLevelOrigin be element's relevant settings object's top-level origin.
-        // SAFETY: The element is live.
-        let top_level_origin: Origin =
-            receive_from(|context| unsafe { web_dom_element_top_level_origin(element, context, receive_origin) })
-                .expect("the settings object of a Window has a top-level origin");
+        let window = element
+            .document()
+            .window()
+            .expect("the document of a hyperlink has a Window");
+        // SAFETY: The document keeps its Window alive, which keeps its settings object alive.
+        let settings_object = unsafe {
+            let window = WindowCore::of(NonNull::from(window.cell()).cast());
+            EnvironmentSettingsObjectCore::of(window.relevant_settings_object())
+        };
+        let top_level_origin = settings_object.top_level_origin();
+        let top_level_origin = top_level_origin
+            .as_ref()
+            .expect("the settings object of a Window has a top-level origin");
 
         // 3. If blobOrigin is not same site with topLevelOrigin, then return true.
-        if !blob_origin.is_same_site(&top_level_origin) {
+        if !blob_origin.is_same_site(top_level_origin) {
             return true;
         }
     }
@@ -1000,11 +1027,11 @@ pub(super) fn get_an_elements_noopener(
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#cannot-navigate
-pub(super) fn cannot_navigate(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+pub(super) fn cannot_navigate(element: NodeRef) -> bool {
     // An element element cannot navigate if any of the following are true:
 
     // - element's node document is not fully active; or
-    if !hooks::is_fully_active(main_thread, element.document()) {
+    if !is_fully_active(element.document()) {
         return true;
     }
 
@@ -1033,7 +1060,7 @@ fn follow_the_hyperlink(
     in_new_top_level_traversable: InNewTopLevelTraversable,
 ) {
     // 1. If subject cannot navigate, then return.
-    if cannot_navigate(main_thread, subject) {
+    if cannot_navigate(subject) {
         return;
     }
 
@@ -1074,7 +1101,14 @@ fn follow_the_hyperlink(
     };
     let Some(target_navigable) = node_navigable(subject)
         .expect("a fully active document has a node navigable")
-        .choose_a_navigable(main_thread, &target_attribute_value, noopener, activate_tab)
+        .choose_a_navigable(
+            main_thread,
+            &target_attribute_value,
+            noopener,
+            activate_tab,
+            &WebViewHints::default(),
+        )
+        .0
     else {
         return;
     };
@@ -1121,15 +1155,18 @@ fn download_the_hyperlink(
     user_involvement: UserNavigationInvolvement,
 ) {
     // 1. If subject cannot navigate, then return.
-    if cannot_navigate(main_thread, subject) {
+    if cannot_navigate(subject) {
         return;
     }
 
     // 2. If subject's node document's active sandboxing flag set has the sandboxed downloads browsing context flag set,
     //    then return.
-    // SAFETY: The document is live.
-    let sandboxing_flags = unsafe { web_dom_document_active_sandboxing_flag_set(subject.document()) };
-    if SandboxingFlagSet::from_bits(sandboxing_flags).contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS) {
+    if subject
+        .document()
+        .document_core()
+        .active_sandboxing_flag_set()
+        .contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS)
+    {
         return;
     }
 
@@ -1206,13 +1243,6 @@ fn download_the_hyperlink(
             referrer_policy,
         );
     }
-}
-
-/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-a-element
-pub(crate) fn is_anchor_focusable(main_thread: &mut MainThread<'_>, anchor: NodeRef) -> bool {
-    // a elements that have an href attribute
-    is_html_element_focusable(main_thread, anchor)
-        || (has_href_attribute(main_thread, anchor) && meets_focusable_area_rendering_requirements(main_thread, anchor))
 }
 
 /// Whether `element`, an element that creates hyperlinks, has activation behavior: an a, area or MathML a element has
@@ -1487,25 +1517,4 @@ pub extern "C" fn rust_html_hyperlink_href(element: EntryNode<'_>) -> usize {
 pub extern "C" fn rust_html_hyperlink_referrer_policy(element: EntryNode<'_>) -> usize {
     let (main_thread, element) = element.enter();
     hyperlink_referrer_policy(&main_thread, element)
-}
-
-/// Lends the url of `element`, an element that creates hyperlinks, once it is reinitialized, to `on_url`, with `context`,
-/// unless it is null. C++ extracts the origin of the element from it.
-/// https://html.spec.whatwg.org/multipage/links.html#api-for-hyperlink-elements:extract-an-origin
-///
-/// # Safety
-///
-/// The element must be live, `on_url` must not change the element, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_hyperlink_lend_url(
-    element: EntryNode<'_>,
-    context: *mut c_void,
-    on_url: unsafe extern "C" fn(context: *mut c_void, url: *const c_void),
-) {
-    let (mut main_thread, element) = element.enter();
-    if let Some(url) = reinitialized_url(&mut main_thread, element) {
-        let url = liburl_rust::RustUrl::from_url(url);
-        // SAFETY: The URL lives for the call, and the callback leaves the element as it is.
-        unsafe { on_url(context, (&raw const url).cast()) };
-    }
 }
