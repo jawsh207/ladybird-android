@@ -194,7 +194,7 @@ pub(in crate::css::style) struct ProjectionPublication {
     pub(super) links_written: Vec<StyleNodeID>,
     pub(super) relations_written: Vec<StyleNodeID>,
     /// How many levels deeper the tree may be once it settles the links written.
-    levels_added: usize,
+    pub(super) levels_added: usize,
     /// What the writes counted.
     pub(in crate::css::style) counts: SmallVec<[(Counter, u64); 4]>,
 }
