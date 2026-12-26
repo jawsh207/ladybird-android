@@ -19,12 +19,6 @@
 #include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/PixelUnits.h>
 
-namespace Web::Platform {
-
-struct DecodedImage;
-
-}
-
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/images.html#img-req-data
@@ -38,7 +32,6 @@ public:
     bool is_vector() const { return kind() == Kind::Vector; }
 
     [[nodiscard]] bool is_cors_cross_origin() const { return facts().is_cors_cross_origin; }
-    void set_is_cors_cross_origin(bool);
 
     Optional<Painting::ImagePaint> image_paint(Painting::ImagePaintRequest const&) const;
 
@@ -54,6 +47,8 @@ public:
     bool has_clients() const { return facts().has_clients; }
     // The memory that the image data owns outside the heap.
     size_t external_memory_size() const;
+    // The id by which display lists name the image where the compositor decodes it, or 0.
+    u64 still_image_id() const;
 
     // What only an SVG image has: its document, which renders it, the root element of that document, and what tells its
     // renderings apart.
@@ -101,17 +96,5 @@ extern "C" void web_rust_image_client_unregister(DOM::Element const*, size_t* re
 // The request's natural size is that of the image data where that is not null, or else the one given. Defined in
 // Bindings/Rust/src/paint_timing/paint_timing.rs.
 extern "C" void web_rust_paint_timing_process_an_image_that_finished_loading(DOM::Element const&, FlatPtr url, DecodedImageData const*, bool has_natural_size, double natural_width, double natural_height);
-
-// Makes the image data of the first of frame_count frames that the decoder gave. With the encoded data the image was
-// decoded from, the decoded frame may be discarded while it is not in use and decoded again when it is needed. The frame
-// of an image that can be decoded at reduced sizes may be smaller than the image's natural size, and is then decoded
-// again at its full size when that is needed.
-GC::Ref<DecodedImageData> create_bitmap_decoded_image_data(DOM::Document&, Gfx::DecodedImageFrame const&, size_t frame_count, ByteBuffer encoded_data, Gfx::IntSize natural_size, bool can_decode_at_reduced_sizes);
-// Makes the image data of a multi-frame image that the decoder streams, which the compositor of the document's page moves
-// through by itself under the id of the first frame.
-GC::Ref<DecodedImageData> create_animated_bitmap_decoded_image_data(DOM::Document&, Platform::DecodedImage&, Gfx::DecodedImageFrame first_frame);
-
-// Has bitmap images wait as long before they decode themselves at a smaller size as they do outside of tests.
-WEB_API void reset_delay_before_decoding_images_smaller_for_testing();
 
 }

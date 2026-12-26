@@ -9,9 +9,13 @@
 #include <AK/CharacterTypes.h>
 #include <LibGC/Root.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/Autofill.h>
+#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
+#include <LibWeb/HTML/FormAssociatedTextControlElementInlines.h>
+#include <LibWeb/HTML/HTMLElementInlines.h>
 #include <LibWeb/HTML/HTMLFormElement.h>
 #include <LibWeb/HTML/HTMLFormElementInlines.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
@@ -22,8 +26,8 @@ namespace Web::HTML {
 
 static bool is_autofill_field(HTMLInputElement const& input)
 {
-    using enum HTMLInputElement::TypeAttributeState;
-    return first_is_one_of(input.type_state(), Text, Telephone, URL, Email, Password, Number);
+    using enum InputTypeState;
+    return first_is_one_of(input_type_state(input), Text, Telephone, URL, Email, Password, Number);
 }
 
 static Utf16String limited(Utf16String text)
@@ -36,7 +40,7 @@ static Utf16String limited(Utf16String text)
 static Optional<AutofillField> autofill_field_for(HTMLInputElement& input)
 {
     // A field that the user can't see is none that a password manager should fill, or they couldn't tell that it did.
-    if (!is_autofill_field(input) || !input.is_mutable() || !input.meets_focusable_area_rendering_requirements())
+    if (!is_autofill_field(input) || !DOM::RustFFI::rust_html_input_may_autofill(&input))
         return {};
     auto navigable = input.document().navigable();
     if (!navigable)
@@ -48,12 +52,12 @@ static Optional<AutofillField> autofill_field_for(HTMLInputElement& input)
 
     return AutofillField {
         .id = input.unique_id(),
-        .type = input.type().to_utf16_string(),
+        .type = input_type_keyword(input).to_utf16_string(),
         .name = limited(input.get_attribute_value(AttributeNames::name)),
         .html_id = limited(input.get_attribute_value(AttributeNames::id)),
         .autocomplete = limited(input.get_attribute_value(AttributeNames::autocomplete)),
         .placeholder = limited(input.get_attribute_value(AttributeNames::placeholder)),
-        .value = limited(input.value()),
+        .value = limited(text_control_relevant_value(input)),
         .is_focused = input.document().focused_area().ptr() == &input,
         .rect = input.document().page().enclosing_device_rect(navigable->to_page_rect(bounds)),
     };
@@ -63,7 +67,7 @@ static AutofillForm autofill_form_for(DOM::Document& document, HTMLFormElement* 
 {
     GC::RootVector<GC::Ref<HTMLInputElement>> inputs;
     auto add = [&](DOM::Node& node) {
-        if (auto* input = as_if<HTMLInputElement>(node); input && input->form() == form && is_autofill_field(*input))
+        if (auto* input = as_if<HTMLInputElement>(node); input && form_owner(*input) == form && is_autofill_field(*input))
             inputs.append(*input);
     };
 
@@ -92,7 +96,7 @@ Optional<AutofillForm> autofill_form_of_focused_element(DOM::Element& element)
     auto* input = as_if<HTMLInputElement>(element);
     if (!input || !is_autofill_field(*input) || !element.document().is_fully_active())
         return {};
-    auto form = autofill_form_for(element.document(), input->form());
+    auto form = autofill_form_for(element.document(), form_owner(*input));
     if (!any_of(form.fields, [](auto const& field) { return field.is_focused; }))
         return {};
     return form;
@@ -133,10 +137,10 @@ void autofill(DOM::Document& document, ReadonlySpan<AutofillValue> values)
         auto* input = as_if<HTMLInputElement>(DOM::Node::from_unique_id(value.field_id));
         if (!input || !input->is_connected() || &input->document() != &document)
             continue;
-        if (!is_autofill_field(*input) || !input->is_mutable() || !input->meets_focusable_area_rendering_requirements())
+        if (!is_autofill_field(*input) || !DOM::RustFFI::rust_html_input_may_autofill(input))
             continue;
         GC::Root<HTMLInputElement> root { *input };
-        input->autofill(value.value);
+        DOM::RustFFI::rust_html_input_autofill(input, value.value.raw_identity());
     }
 }
 

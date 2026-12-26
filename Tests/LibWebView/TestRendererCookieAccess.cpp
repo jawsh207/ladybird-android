@@ -50,6 +50,8 @@ public:
         browser_options.headless_mode = WebView::HeadlessMode::Test;
         browser_options.disable_sql_database = WebView::DisableSQLDatabase::Yes;
         web_content_options.is_test_mode = WebView::IsTestMode::No;
+        // Test results must not depend on the machine's GPU, which only test mode sees to by itself.
+        web_content_options.force_cpu_painting = WebView::ForceCPUPainting::Yes;
     }
 };
 
@@ -193,7 +195,11 @@ TEST_CASE(renderer_cookie_access)
         VERIFY(!stub.did_request_named_cookie(victim_url, "session"_string).cookie().has_value());
     });
     expect_rejected("deleting all cookies of a URL"sv, [&](auto& stub, auto page_id) {
-        stub.did_request_delete_all_cookies(page_id, 0, victim_url);
+        auto transport = MUST(IPC::Transport::create_paired());
+        auto request = make<Messages::WebContentClient::DidRequestDeleteAllCookies>(page_id, victim_url);
+        request->set_request_id(1);
+        request->set_reply_poster(IPC::ThreadSafeMessagePoster::create(*transport.local));
+        VERIFY(!MUST(stub.handle(move(request))));
     });
     expect_rejected("updating a cookie by its identity"sv, [&](auto& stub, auto) {
         auto cookie = cookie_jar.get_all_cookies_webdriver(victim_url).first();
@@ -203,7 +209,7 @@ TEST_CASE(renderer_cookie_access)
 
     auto victim_site = URL::Site::serialize_for_partitioning(victim_url.origin()).release_value();
     expect_rejected("creating a RequestServer client for an unauthorized site"sv, [&](auto& stub, auto) {
-        VERIFY(!stub.did_lose_request_server_connection(victim_site).handle().has_value());
+        VERIFY(!stub.did_lose_request_server_connection(victim_site).end().has_value());
     });
 
     // No renderer may create a RequestServer client of a navigation's destination site, not even the one running it.
@@ -227,12 +233,12 @@ TEST_CASE(renderer_cookie_access)
         .page = &navigation_view->page(),
     });
     expect_rejected("using another renderer's navigation to create a RequestServer client"sv, [&](auto& stub, auto) {
-        VERIFY(!stub.did_lose_request_server_connection(victim_site).handle().has_value());
+        VERIFY(!stub.did_lose_request_server_connection(victim_site).end().has_value());
     });
-    VERIFY(navigation_stub.did_lose_request_server_connection({}).handle().has_value());
+    VERIFY(navigation_stub.did_lose_request_server_connection({}).end().has_value());
     Optional<WebView::ViewImplementation::WebContentCrashReason> crash_reason;
     navigation_view->on_web_content_crashed = [&](auto reason) { crash_reason = reason; };
-    VERIFY(!navigation_stub.did_lose_request_server_connection(victim_site).handle().has_value());
+    VERIFY(!navigation_stub.did_lose_request_server_connection(victim_site).end().has_value());
     Core::EventLoop::current().spin_until([&]() { return crash_reason.has_value(); });
     VERIFY(crash_reason == WebView::ViewImplementation::WebContentCrashReason::RejectedIPC);
 

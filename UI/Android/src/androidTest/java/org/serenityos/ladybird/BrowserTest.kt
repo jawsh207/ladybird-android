@@ -119,13 +119,19 @@ internal abstract class BrowserTest {
      * whether there was one within [timeoutSeconds].
      */
     protected fun pressButton(text: String, timeoutSeconds: Long): Boolean {
+        return waitUntil(timeoutSeconds) {
+            nodesThatShow(text).any { node -> generateSequence(node) { it.parent }.firstOrNull { it.isClickable }?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true }
+        }
+    }
+
+    /** Whether the app itself, rather than a page, shows [text] in one of the windows. */
+    protected fun isOnScreen(text: String) = nodesThatShow(text).isNotEmpty()
+
+    private fun nodesThatShow(text: String): List<AccessibilityNodeInfo> {
         val automation = instrumentation.uiAutomation
         automation.serviceInfo = automation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
-        return waitUntil(timeoutSeconds) {
-            automation.windows.mapNotNull { it.root }.flatMap { it.findAccessibilityNodeInfosByText(text) }
-                .filter { it.text?.toString() == text || it.contentDescription?.toString() == text }
-                .any { node -> generateSequence(node) { it.parent }.firstOrNull { it.isClickable }?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true }
-        }
+        return automation.windows.mapNotNull { it.root }.flatMap { it.findAccessibilityNodeInfosByText(text) }
+            .filter { it.text?.toString() == text || it.contentDescription?.toString() == text }
     }
 
     /** Waits until the page area shows [color], and nearly nothing else. */

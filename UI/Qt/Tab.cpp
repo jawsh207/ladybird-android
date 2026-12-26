@@ -46,7 +46,6 @@
 #include <QClipboard>
 #include <QCursor>
 #include <QDynamicPropertyChangeEvent>
-#include <QFileDialog>
 #include <QFont>
 #include <QFontMetrics>
 #include <QHBoxLayout>
@@ -188,6 +187,10 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_page_dialogs = new PageDialogs(*m_view);
     m_page_dialogs->on_open = [this] { hide_hover_label(); };
     m_page_dialogs->on_before_unload_prompt = [this] { m_window->raise_for_close_prompt(); };
+    m_page_dialogs->on_before_unload_refused = [this] {
+        if (auto on_decision = AK::move(m_on_close_decision))
+            on_decision(*this, CloseDecision::Refused);
+    };
     m_page_dialogs->page_icon = [this] { return favicon_on_panel(); };
 
     m_page_prompts = make<PagePrompts>(*this, *m_view, [this](Popover& popover) {
@@ -291,7 +294,11 @@ void Tab::initialize(Optional<u64> hub_view_id)
             if (auto index_to_activate = m_window->tab_index(m_tab_to_activate_on_close); index_to_activate >= 0)
                 m_window->activate_tab(index_to_activate);
         }
-        if (!m_window_is_closing)
+        if (m_window_is_closing)
+            return;
+        if (auto on_decision = AK::move(m_on_close_decision))
+            on_decision(*this, CloseDecision::Approved);
+        else
             m_window->definitely_close_tab(index);
     };
 
@@ -337,17 +344,18 @@ void Tab::initialize(Optional<u64> hub_view_id)
         if (!m_single_word_search.has_value() || m_single_word_search->search_url != url)
             return;
         auto search = m_single_word_search.release_value();
-        HubConnection::the().async_view_check_single_word_search(view().view_id(), m_host_lookup.start(), search.input);
+        HubConnection::the().async_view_check_single_word_search(view().view_id(), search.input, [tab = QPointer { this }, lookup_id = m_host_lookup.start()](auto reply) {
+            if (!tab || reply.is_error())
+                return;
+            if (auto offer = tab->m_host_lookup.did_resolve(lookup_id, reply.release_value()); offer.has_value())
+                tab->show_host_suggestion(*offer);
+        });
     };
     search_listener.on_load_finish = [this](URL::URL const&) {
         if (m_host_lookup.awaiting_commit())
             dismiss_host_suggestion();
     };
     view().add_navigation_listener(AK::move(search_listener));
-    view().on_single_word_host_resolved = [this](u64 lookup_id, URL::URL url) {
-        if (auto offer = m_host_lookup.did_resolve(lookup_id, AK::move(url)); offer.has_value())
-            show_host_suggestion(*offer);
-    };
     view().on_load_start = [this] {
         m_window->on_tab_load_start(*this);
     };
@@ -405,6 +413,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
     view().on_web_content_crashed = [this](auto) {
         m_page_dialogs->did_crash();
         m_page_prompts->did_crash();
+        if (auto on_decision = AK::move(m_on_close_decision))
+            on_decision(*this, CloseDecision::Interrupted);
     };
 
     view().on_state_change = [this](Hub::ViewState const& previous_state) {
@@ -546,27 +556,12 @@ void Tab::create_tab_context_menu()
 
     auto* close_following_tabs_action = new QAction(this);
     QObject::connect(close_following_tabs_action, &QAction::triggered, this, [this]() {
-        // Closing the current tab selects a neighbor, which may be a tab about to close too, and selecting a tab that
-        // hasn't loaded loads it. So, this tab, which stays open, becomes the current tab first.
-        if (auto* current = m_window->current_tab(); current && m_window->tab_index(current) > tab_index() && !current->is_pinned())
-            m_window->activate_tab(tab_index());
-        for (auto i = m_window->tab_count() - 1; i > tab_index(); i--) {
-            if (!m_window->tab_at(i)->is_pinned())
-                m_window->request_to_close_tab(i);
-        }
+        m_window->request_to_close_tabs(*this, BrowserWindow::TabsToClose::Following);
     });
 
     auto* close_other_tabs_action = new QAction("Cl&ose Other Tabs", this);
     QObject::connect(close_other_tabs_action, &QAction::triggered, this, [this]() {
-        // As with closing the following tabs, activate this tab first if the current tab is among those closing.
-        if (auto* current = m_window->current_tab(); current && current != this && !current->is_pinned())
-            m_window->activate_tab(tab_index());
-        for (auto i = m_window->tab_count() - 1; i >= 0; i--) {
-            if (i == tab_index() || m_window->tab_at(i)->is_pinned())
-                continue;
-
-            m_window->request_to_close_tab(i);
-        }
+        m_window->request_to_close_tabs(*this, BrowserWindow::TabsToClose::Other);
     });
 
     m_context_menu = new QMenu("Context menu", this);
@@ -596,6 +591,7 @@ void Tab::create_tab_context_menu()
         reload_tab_action->setEnabled(is_loaded());
         mute_tab_action->setEnabled(is_loaded());
         mute_tab_action->setText(is_loaded() && view().page_mute_state() == Web::HTML::MuteState::Muted ? "Un&mute Tab" : "&Mute Tab");
+        m_pin_tab_action->setEnabled(m_is_pinned || can_be_pinned());
         move_to_new_window_action->setEnabled(m_window->tab_count() > 1);
 
         // The process hosting the tab exits only once every tab it hosts is unloaded, so those tabs go together. A
@@ -615,8 +611,6 @@ void Tab::create_tab_context_menu()
 // The window's toolbar can hold the address field while the tab goes away with the window.
 Tab::~Tab()
 {
-    if (m_view)
-        m_view->on_single_word_host_resolved = nullptr;
     if (m_deferred_tab.has_value() && m_deferred_tab->discarded_tab_state_id.has_value())
         WebContentView::forget_state_of_discarded_tab(*m_deferred_tab->discarded_tab_state_id);
     if (m_deferred_tab.has_value()) {
@@ -726,6 +720,8 @@ void Tab::set_window(BrowserWindow& window)
     if (&window == m_window)
         return;
 
+    if (auto on_decision = AK::move(m_on_close_decision))
+        on_decision(*this, CloseDecision::Interrupted);
     if (!is_loaded()) {
         m_window = &window;
         return;
@@ -737,6 +733,11 @@ void Tab::set_window(BrowserWindow& window)
     // The tab's pages hold the geometry of the window that hosted them until now.
     m_view->set_window_position({ window.x(), window.y() });
     m_view->set_window_size({ window.width(), window.height() });
+}
+
+bool Tab::can_be_pinned() const
+{
+    return !has_pending_close_request();
 }
 
 void Tab::set_pinned(bool pinned)
@@ -955,8 +956,7 @@ void Tab::update_tab_icon()
 
 void Tab::open_file()
 {
-    auto filename = QFileDialog::getOpenFileUrl(this, "Open file", QDir::homePath(), "All Files (*.*)");
-    if (auto url = ak_url_from_qurl(filename); url.has_value())
+    if (auto url = Application::choose_file_to_open(this, view().is_private()); url.has_value())
         navigate(url.release_value());
 }
 
@@ -1395,17 +1395,42 @@ void Tab::find_next()
     ensure_find_in_page().find_next();
 }
 
-void Tab::request_close()
+bool Tab::has_pending_close_request() const
 {
+    return is_loaded() && m_page_dialogs->has_pending_close_request();
+}
+
+void Tab::request_close(Function<void(Tab&, CloseDecision)> on_decision)
+{
+    // A retry can force an unresponsive page closed, but must not bypass a visible prompt or resume the batch.
+    if (m_on_close_decision && m_page_dialogs->is_asking_user_to_leave())
+        return;
+    clear_close_decision_callback();
+
     m_window->cancel_window_close_preflight();
 
-    // A tab that hasn't loaded has no page to ask, so it closes at once.
-    if (!is_loaded()) {
-        m_window->definitely_close_tab(tab_index());
-        return;
+    // Ask the Hub directly so an unresponsive page cannot stall the batch.
+    Function<void(bool)> on_preflight;
+    if (on_decision) {
+        on_preflight = [tab = QPointer { this }, generation = m_close_generation](bool approved) {
+            if (!tab || generation != tab->m_close_generation || !tab->has_pending_close_request())
+                return;
+            if (approved) {
+                tab->view().prepare_for_immediate_close();
+                tab->view().on_close();
+                return;
+            }
+            auto on_decision = AK::move(tab->m_on_close_decision);
+            tab->m_page_dialogs->cancel_close_preflight();
+            if (on_decision)
+                on_decision(*tab, CloseDecision::Interrupted);
+        };
     }
-
-    if (m_page_dialogs->request_close())
+    if (is_loaded() && !m_page_dialogs->request_close(AK::move(on_preflight)))
+        m_on_close_decision = AK::move(on_decision);
+    else if (on_decision)
+        on_decision(*this, CloseDecision::Approved);
+    else
         m_window->definitely_close_tab(tab_index());
 }
 
@@ -1421,6 +1446,8 @@ void Tab::request_window_close_preflight(Function<void(bool)> on_complete)
 
 void Tab::cancel_window_close_preflight()
 {
+    // Dismissing a prompt on behalf of the window must not resume a tab close.
+    m_on_close_decision = {};
     if (is_loaded())
         m_page_dialogs->cancel_close_preflight();
 }
@@ -1431,6 +1458,7 @@ Function<void()> Tab::prepare_for_window_close()
         return [] { };
 
     m_window_is_closing = true;
+    m_on_close_decision = {};
     return m_page_dialogs->prepare_for_close();
 }
 

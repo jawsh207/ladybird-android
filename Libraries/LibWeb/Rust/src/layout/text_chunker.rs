@@ -458,6 +458,12 @@ pub(crate) fn joining_context(text: &[u16], range: std::ops::Range<usize>) -> li
     if range.is_empty() {
         return Default::default();
     }
+    // A space blocks joining even when the word starts or ends with transparent marks.
+    let starts_after_space = range.start == 0 || text[range.start - 1] == 0x20;
+    let ends_before_space = range.end == text.len() || text[range.end] == 0x20;
+    if starts_after_space && ends_before_space {
+        return Default::default();
+    }
     let joins_following = |joining_type| matches!(joining_type, DUAL_JOINING | JOIN_CAUSING | LEFT_JOINING);
     let joins_preceding = |joining_type| matches!(joining_type, DUAL_JOINING | JOIN_CAUSING | RIGHT_JOINING);
     libgfx_rust::text_layout::JoiningContext {
@@ -751,6 +757,13 @@ fn is_latin_code_unit_outside_clusters(code_unit: u16) -> bool {
     code_unit < 0x300 && code_unit != 0x0d
 }
 
+// These code units have a boundary between them except for CR LF.
+// Leave out the join controls in General Punctuation and the combining marks for symbols.
+// https://unicode.org/reports/tr29/#Grapheme_Cluster_Boundary_Rules
+fn is_simple_grapheme_unit(unit: u16) -> bool {
+    unit < 0x300 || matches!(unit, 0x2000..=0x200b | 0x200e..=0x20cf | 0x2100..=0x2bff)
+}
+
 impl GraphemeSegmenter {
     pub(crate) fn new(text: &[u16]) -> Self {
         let first_cluster_candidate = text
@@ -762,14 +775,8 @@ impl GraphemeSegmenter {
                 length_in_code_units: text.len(),
             };
         };
-        // These punctuation and symbol ranges also have Grapheme_Cluster_Break Other, Control or LF.
-        // Leave out the join controls in General Punctuation and the combining marks for symbols.
-        // https://unicode.org/reports/tr29/#Grapheme_Cluster_Boundary_Rules
         let remaining = &text[first_cluster_candidate..];
-        if remaining
-            .iter()
-            .all(|&unit| unit < 0x300 || matches!(unit, 0x2000..=0x200b | 0x200e..=0x20cf | 0x2100..=0x2bff))
-        {
+        if remaining.iter().copied().all(is_simple_grapheme_unit) {
             if !remaining.contains(&0x0d) {
                 return Self::SingleCodeUnits {
                     length_in_code_units: text.len(),
@@ -947,12 +954,25 @@ const ASCII_ALPHANUMERIC: u128 = {
     (LETTERS << b'a') | (LETTERS << b'A') | (DIGITS << b'0')
 };
 
-/// Two ASCII letters or digits in the first font have no font change or grapheme continuation between
-/// them. An ASCII character after the word can't change its last character's font or join its grapheme.
-/// Otherwise leave that character to the chunker.
-fn ascii_word_prefix_to_skip(text: &[u16], word_characters: u128) -> usize {
+// Keep the font and boundary checks off the path for ASCII words.
+#[inline(never)]
+fn can_skip_latin_letter(text: &[u16], index: usize, uses_first_font: &impl Fn(usize, u16) -> bool) -> bool {
+    // Latin letters and a medial apostrophe have no line break or grapheme continuation within the word.
+    (index == 0 || inside_latin_word(text, index))
+        && (inside_latin_word(text, index + 1) || (index > 0 && matches!(text.get(index + 1), None | Some(0x20))))
+        && uses_first_font(index, text[index])
+}
+
+/// Skip letters and digits that use the first font and cannot join a grapheme
+/// with the next character. Leave the last character to the chunker whenever
+/// the following non-ASCII character may affect it.
+#[inline]
+fn word_prefix_to_skip(text: &[u16], word_characters: u128, uses_first_font: impl Fn(usize, u16) -> bool) -> usize {
     for (index, &unit) in text.iter().enumerate() {
         if unit >= 128 {
+            if word_characters != 0 && can_skip_latin_letter(text, index, &uses_first_font) {
+                continue;
+            }
             return index.saturating_sub(1);
         }
         // Select the word before testing the bit, so a letter needs only a single-word shift.
@@ -962,6 +982,15 @@ fn ascii_word_prefix_to_skip(text: &[u16], word_characters: u128) -> usize {
             (word_characters >> 64) as u64
         };
         if word & (1 << (unit % 64)) == 0 {
+            // A word often ends with punctuation and a space. Keep scanning words
+            // in the first font if the ASCII line breaker keeps the mark with it.
+            if text.get(index + 1) == Some(&0x20)
+                && (unit as u8).is_ascii_punctuation()
+                && ascii_line_break_at(text, index) == Some(false)
+                && uses_first_font(index, unit)
+            {
+                return index + 1;
+            }
             return index;
         }
     }
@@ -1081,7 +1110,38 @@ struct PendingChunk {
     grapheme_end_at_start: usize,
 }
 
-#[derive(Clone, Copy)]
+impl PendingChunk {
+    #[inline]
+    fn finish(&self, end: usize, break_flags: ChunkBreakFlags, font_index: u16, is_all_whitespace: bool) -> TextChunk {
+        let start = self.start;
+        debug_assert!(start < end);
+        let length_in_code_units = end - start;
+        let grapheme_continuation = if start >= self.grapheme_end_at_start {
+            GraphemeContinuation::None
+        } else if end <= self.grapheme_end_at_start {
+            GraphemeContinuation::EntireChunk
+        } else {
+            GraphemeContinuation::StartsInside
+        };
+        TextChunk {
+            start: TextChunk::code_units(start),
+            length: TextChunk::code_units(length_in_code_units),
+            font_index,
+            has_breaking_newline: break_flags.has_breaking_newline,
+            has_breaking_tab: break_flags.has_breaking_tab,
+            is_all_whitespace,
+            wraps: if break_flags.can_break_after {
+                SoftWraps::After
+            } else {
+                SoftWraps::None
+            },
+            grapheme_continuation,
+            bidi_level: self.bidi_level,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 struct ChunkBreakFlags {
     has_breaking_newline: bool,
     has_breaking_tab: bool,
@@ -1254,7 +1314,7 @@ fn break_all_adds_soft_wrap_opportunity(before: u32, after: u32, line_break: u8)
 struct LineBreaker<'text> {
     text: &'text [u16],
     line_segmenter: LineSegmenter<'text>,
-    /// The grapheme clusters of the text, which `line-break: anywhere` breaks between.
+    /// The grapheme clusters used for chunking and for `line-break: anywhere`.
     grapheme_segmenter: std::cell::OnceCell<GraphemeSegmenter>,
     word_break: u8,
     line_break: u8,
@@ -1279,6 +1339,25 @@ impl<'text> LineBreaker<'text> {
         }
     }
 
+    fn graphemes(&self) -> &GraphemeSegmenter {
+        self.grapheme_segmenter
+            .get_or_init(|| GraphemeSegmenter::new(self.text))
+    }
+
+    fn next_grapheme_boundary(&self, index: usize) -> usize {
+        // Word scanning can skip most code units. Don't scan the entire text to answer
+        // a boundary between two simple code units. Leave CR LF to the segmenter.
+        let next = index + 1;
+        if next == self.text.len()
+            || (self.text[index] != 0x0d
+                && is_simple_grapheme_unit(self.text[index])
+                && is_simple_grapheme_unit(self.text[next]))
+        {
+            return next;
+        }
+        self.graphemes().next_boundary(index, false).unwrap_or(self.text.len())
+    }
+
     fn is_at_line_break_opportunity(&self, index: usize) -> bool {
         // https://drafts.csswg.org/css-text-3/#valdef-line-break-anywhere
         // "There is a soft wrap opportunity around every typographic character unit, including around any punctuation
@@ -1286,13 +1365,7 @@ impl<'text> LineBreaker<'text> {
         // breaks, even those introduced by characters with the GL, WJ, or ZWJ line breaking classes or mandated by the
         // 'word-break' property."
         if self.line_break == line_break::ANYWHERE {
-            return index > 0
-                && index < self.text.len()
-                && self
-                    .grapheme_segmenter
-                    .get_or_init(|| GraphemeSegmenter::new(self.text))
-                    .next_boundary(index, true)
-                    == Some(index);
+            return index > 0 && index < self.text.len() && self.graphemes().next_boundary(index, true) == Some(index);
         }
         // https://drafts.csswg.org/css-text-3/#valdef-hyphens-none
         // Words are not hyphenated, even if characters inside the word explicitly define hyphenation opportunities.
@@ -1373,7 +1446,6 @@ impl<'text> LineBreaker<'text> {
 struct TextChunker<'text> {
     text: &'text [u16],
     frozen_font_list: &'text FrozenFontList,
-    grapheme_segmenter: GraphemeSegmenter,
     line_breaker: LineBreaker<'text>,
     font_variant_emoji: u8,
     case_language: libgfx_rust::font::CaseLanguage,
@@ -1417,7 +1489,6 @@ impl<'text> TextChunker<'text> {
         Self {
             text,
             frozen_font_list,
-            grapheme_segmenter: GraphemeSegmenter::new(text),
             line_breaker: LineBreaker::new(
                 text,
                 inputs.word_break,
@@ -1452,6 +1523,20 @@ impl<'text> TextChunker<'text> {
         code_point_at(self.text, self.current_index)
     }
 
+    #[inline]
+    fn word_prefix_length(&self, start: usize, breaks_between_letters: bool) -> usize {
+        word_prefix_to_skip(&self.text[start..], self.word_characters, |offset, unit| {
+            // With break-all or anywhere only skip the ASCII characters whose
+            // breaks we know how to represent together.
+            !breaks_between_letters
+                && self
+                    .first_font_and_ascii_code_points_it_resolves
+                    .is_some_and(|(first_font, _)| {
+                        *self.font_for_code_point_at(start + offset, u32::from(unit)) == *first_font
+                    })
+        })
+    }
+
     fn current_bidi_level(&self) -> u8 {
         self.bidi_levels.map_or(0, |levels| levels[self.current_index])
     }
@@ -1471,9 +1556,7 @@ impl<'text> TextChunker<'text> {
                 if self.should_respect_linebreaks && self.text.get(self.current_index) == Some(&u16::from(b'\r')) {
                     self.current_index + 1
                 } else {
-                    self.grapheme_segmenter
-                        .next_boundary(self.current_index, false)
-                        .unwrap_or(self.text.len())
+                    self.line_breaker.next_grapheme_boundary(self.current_index)
                 };
         }
         let current_level = bidi::resolved_level(self.current_bidi_level());
@@ -1653,28 +1736,7 @@ impl<'text> TextChunker<'text> {
         let is_all_whitespace = self.text[start..end]
             .iter()
             .all(|unit| *unit <= 0x7f && is_ascii_space(*unit));
-        let grapheme_continuation = if start >= pending.grapheme_end_at_start {
-            GraphemeContinuation::None
-        } else if end <= pending.grapheme_end_at_start {
-            GraphemeContinuation::EntireChunk
-        } else {
-            GraphemeContinuation::StartsInside
-        };
-        Some(TextChunk {
-            start: TextChunk::code_units(start),
-            length: TextChunk::code_units(length_in_code_units),
-            font_index,
-            has_breaking_newline: break_flags.has_breaking_newline,
-            has_breaking_tab: break_flags.has_breaking_tab,
-            is_all_whitespace,
-            wraps: if break_flags.can_break_after {
-                SoftWraps::After
-            } else {
-                SoftWraps::None
-            },
-            grapheme_continuation,
-            bidi_level: pending.bidi_level,
-        })
+        Some(pending.finish(end, break_flags, font_index, is_all_whitespace))
     }
 
     fn collect_chunks(&mut self, chunks: &mut smallvec::SmallVec<[TextChunk; 8]>) {
@@ -1704,15 +1766,12 @@ impl<'text> TextChunker<'text> {
                 continue;
             }
 
-            let word_end =
-                self.current_index + ascii_word_prefix_to_skip(&self.text[self.current_index..], self.word_characters);
             // ASCII letters and digits are AL and NU. With break-all or anywhere they break at every
             // interior boundary, otherwise at none. Leave the break after the word to the usual checks.
-            if self.should_wrap_lines
-                && self.current_index + 1 < word_end
-                && (self.line_breaker.line_break == line_break::ANYWHERE
-                    || self.line_breaker.word_break == word_break::BREAK_ALL)
-            {
+            let breaks_between_letters = self.line_breaker.line_break == line_break::ANYWHERE
+                || self.line_breaker.word_break == word_break::BREAK_ALL;
+            let word_end = self.current_index + self.word_prefix_length(self.current_index, breaks_between_letters);
+            if self.should_wrap_lines && self.current_index + 1 < word_end && breaks_between_letters {
                 // Keep the interior breaks together. The iterator only needs individual letters
                 // for upright text or if it decides to measure the chunks separately.
                 debug_assert!(self.grapheme_end <= self.current_index + 1);
@@ -1727,29 +1786,45 @@ impl<'text> TextChunker<'text> {
             self.current_index = word_end;
             // The skipped word uses the first font with a single orientation and no bidi
             // levels. A space in that font ends the word without a change of run.
-            if self.current_index != pending.start
+            while self.current_index != pending.start
                 && self.should_wrap_lines
                 && self.text.get(self.current_index) == Some(&0x20)
                 && self
                     .first_font_and_ascii_code_points_it_resolves
                     .is_some_and(|(_, covered)| covered & (1 << b' ') != 0)
             {
-                chunks.push(
-                    self.try_commit_chunk_at_cursor(&pending, false)
-                        .expect("the word is not empty"),
-                );
+                // The word scan already distinguished the word from its following space.
+                chunks.push(pending.finish(
+                    self.current_index,
+                    ChunkBreakFlags::default(),
+                    pending.font_index,
+                    false,
+                ));
 
-                // The following space is a chunk of its own. It uses the same first font
-                // and level as the word. Still take the full grapheme, as a combining
-                // character may follow the space.
+                // If another word starts in the same font, the space is a single grapheme.
+                // Keep the font and level for that word instead of looking them up again.
                 pending.start = self.current_index;
                 pending.grapheme_end_at_start = self.grapheme_end;
-                self.advance_to_next_chunk_boundary(pending.font_index);
-                chunks.push(
-                    self.try_commit_chunk_at_cursor(&pending, false)
-                        .expect("a space is not empty"),
-                );
-                continue;
+                let next_prefix_length = if breaks_between_letters {
+                    0
+                } else {
+                    self.word_prefix_length(self.current_index + 1, false)
+                };
+                if next_prefix_length == 0 {
+                    // A combining character may follow the space.
+                    self.advance_to_next_chunk_boundary(pending.font_index);
+                    chunks.push(
+                        self.try_commit_chunk_at_cursor(&pending, false)
+                            .expect("a space is not empty"),
+                    );
+                    continue 'restart;
+                }
+                self.current_index += 1;
+                self.grapheme_end = self.current_index;
+                chunks.push(pending.finish(self.current_index, ChunkBreakFlags::default(), pending.font_index, true));
+                pending.start = self.current_index;
+                pending.grapheme_end_at_start = self.grapheme_end;
+                self.current_index += next_prefix_length;
             }
             while self.current_index < self.text.len() {
                 let code_point = self.current_code_point();
@@ -2017,7 +2092,7 @@ fn tab_chunk_end(text: &[u16], start: usize, break_after_each_tab: bool) -> usiz
 #[cfg(test)]
 mod tests {
     use super::cjk_script_class::{CJK, NEUTRAL, OTHER};
-    use super::{ASCII_ALPHANUMERIC, ascii_word_prefix_to_skip, resolve_cjk_script_runs, tab_chunk_end};
+    use super::{ASCII_ALPHANUMERIC, resolve_cjk_script_runs, tab_chunk_end, word_prefix_to_skip};
 
     fn classes(classes: &[u8]) -> Vec<(u8, i32)> {
         classes.iter().map(|class| (*class, 0)).collect()
@@ -2027,9 +2102,18 @@ mod tests {
     fn punctuation_and_symbols_preserve_grapheme_boundaries_around_line_breaks() {
         let text = "“a”\r\n—€→☀\rb\n".encode_utf16().collect::<Vec<_>>();
         let segmenter = super::GraphemeSegmenter::new(&text);
+        let breaker = super::LineBreaker::new(
+            &text,
+            super::word_break::NORMAL,
+            super::line_break::ANYWHERE,
+            super::LineBreakLanguage::Other,
+            true,
+        );
         for index in 0..text.len() {
             let expected = if index == 3 { 5 } else { index + 1 };
             assert_eq!(segmenter.next_boundary(index, false), Some(expected));
+            assert_eq!(breaker.next_grapheme_boundary(index), expected);
+            assert_eq!(breaker.is_at_line_break_opportunity(index), index != 0 && index != 4);
             let expected = if index == 4 { 5 } else { index };
             assert_eq!(segmenter.next_boundary(index, true), Some(expected));
         }
@@ -2075,8 +2159,8 @@ mod tests {
     }
 
     #[test]
-    fn skip_whole_ascii_words_unless_a_non_ascii_character_follows() {
-        let skip = |text: &str, mask| ascii_word_prefix_to_skip(&text.encode_utf16().collect::<Vec<_>>(), mask);
+    fn skip_ascii_words_without_skipping_possible_grapheme_boundaries() {
+        let skip = |text: &str, mask| word_prefix_to_skip(&text.encode_utf16().collect::<Vec<_>>(), mask, |_, _| false);
         assert_eq!(skip("Ab12 def", ASCII_ALPHANUMERIC), 4);
         assert_eq!(skip("abc-def", ASCII_ALPHANUMERIC), 3);
         assert_eq!(skip("abc\u{0301}d", ASCII_ALPHANUMERIC), 2);
@@ -2085,6 +2169,51 @@ mod tests {
         assert_eq!(skip("abcde", ASCII_ALPHANUMERIC), 5);
         assert_eq!(skip("abcde", 0), 0);
         assert_eq!(skip("école", ASCII_ALPHANUMERIC), 0);
+    }
+
+    #[test]
+    fn skip_latin_words_only_with_known_boundaries_and_matching_fonts() {
+        let skip = |text: &str| {
+            word_prefix_to_skip(
+                &text.encode_utf16().collect::<Vec<_>>(),
+                ASCII_ALPHANUMERIC,
+                |_, unit| unit != 0xf6,
+            )
+        };
+        assert_eq!(skip("était là"), 5);
+        assert_eq!(skip("l’œil"), 5);
+        assert_eq!(skip("été "), 3);
+        assert_eq!(skip("l’ "), 0);
+        assert_eq!(skip("a×b"), 0);
+        assert_eq!(skip("numéro\u{301}"), 5);
+        assert_eq!(skip("é\u{301}"), 0);
+        assert_eq!(skip("öfter"), 0);
+        assert_eq!(skip("aböc"), 1);
+        assert_eq!(skip("café\u{301}"), 2);
+
+        let word = "l’œil".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(
+            word_prefix_to_skip(&word, ASCII_ALPHANUMERIC, |_, unit| unit != 0x2019),
+            0
+        );
+        let accented = "été".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(word_prefix_to_skip(&accented, 0, |_, _| true), 0);
+    }
+
+    #[test]
+    fn take_trailing_ascii_punctuation_only_with_a_known_boundary() {
+        let skip = |text: &str, extend| {
+            word_prefix_to_skip(&text.encode_utf16().collect::<Vec<_>>(), ASCII_ALPHANUMERIC, |_, _| {
+                extend
+            })
+        };
+        assert_eq!(skip("word, more", true), 5);
+        assert_eq!(skip("word. more", true), 5);
+        assert_eq!(skip("word! more", false), 4);
+        assert_eq!(skip("a.b", true), 1);
+        assert_eq!(skip("a.\u{301} ", true), 1);
+        assert_eq!(skip(". ", true), 0);
+        assert_eq!(skip("a\t ", true), 1);
     }
 
     #[test]

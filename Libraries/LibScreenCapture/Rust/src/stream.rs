@@ -8,11 +8,14 @@
 
 use crate::client::Client;
 use crate::event_loop::current_event_loop;
+use crate::ipc_types::ScreenCapture_OpenResult;
 use crate::ipc_types::{
     ScreenCapture_StreamConfiguration, ScreenCapture_StreamOpenFailure, ScreenCapture_SurfaceKind,
     screen_capture_server,
 };
-use libipc_rust::TransportHandle;
+use libcore_rust::event_loop_handle::ThreadBound;
+use libipc_rust::ChannelEnd;
+use libmedia_rust::ipc_types::picture_feed_server;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -122,11 +125,38 @@ impl CaptureStream {
             events: RefCell::new(Some(events)),
         });
         client.register_stream(&stream);
-        client.post(screen_capture_server::messages::OpenStream {
+        let request = screen_capture_server::messages::OpenStream {
             stream_id: id,
             session_id,
             configuration: configuration.clone(),
+        };
+        let opening = ThreadBound::new((Rc::downgrade(&client), Rc::downgrade(&stream)));
+        let result = client.connection.call(request, move |response| {
+            let (client, stream) = opening.into_inner();
+            let Some(client) = client.upgrade() else { return };
+            let Ok(response) = response else {
+                client.shutdown_from_event_loop();
+                return;
+            };
+            match response.result {
+                ScreenCapture_OpenResult::Opened(info) if !info.frame_rate.is_finite() || info.frame_rate <= 0.0 => {
+                    client.shutdown();
+                }
+                ScreenCapture_OpenResult::Opened(info) => {
+                    if let Some(stream) = stream.upgrade() {
+                        stream.server_opened(info.kind, info.frame_rate);
+                    }
+                }
+                ScreenCapture_OpenResult::Failed(failure) => {
+                    if let Some(stream) = stream.upgrade() {
+                        stream.server_failed_to_open(failure.into());
+                    }
+                }
+            }
         });
+        if let Err(unsent) = result {
+            unsent.fail();
+        }
         Ok(stream)
     }
 
@@ -139,7 +169,7 @@ impl CaptureStream {
     }
 
     // The reader, the end of a picture feed, replaces the one attached before; a stream that is over drops it.
-    pub fn attach_reader(&self, reader: TransportHandle) {
+    pub fn attach_reader(&self, reader: ChannelEnd<{ picture_feed_server::ENDPOINT_MAGIC }>) {
         if let Some(client) = self.client.borrow().as_ref() {
             client.post(screen_capture_server::messages::AttachStreamReader {
                 stream_id: self.id,

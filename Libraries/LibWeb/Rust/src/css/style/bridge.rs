@@ -27,15 +27,18 @@
 use super::engine_calls::with_engine;
 use super::rule_writes::RuleWrite;
 use crate::render_state::DocumentHost;
+pub use libweb_css_parser::css::style::input_types::{FfiStateFact, decode_state_fact};
 use std::ffi::c_void;
 
 use crate::abort_on_panic;
 use crate::css::animated_overlay::AnimatedOverlay;
 use crate::css::custom_properties::CustomPropertyRegistry;
+use crate::css::declaration_block::{DeclarationBlockBuilder, DeclaredProperty};
 use crate::css::host_shared::HostShared;
 use crate::css::selector::SelectorListRef;
 use crate::css::style_compute::FfiFontMetrics;
 use crate::css::style_value::RetainedStyleValueData;
+use crate::dom::entry_node::EntryNode;
 
 use super::compiler::ImplicitScopeRoot;
 use super::index::FeatureValue;
@@ -51,7 +54,6 @@ use super::input_types::ElementDeclarationKind;
 use super::input_types::InputKey;
 #[cfg(test)]
 use super::input_types::InputValue;
-use super::input_types::StateFact;
 use super::input_types::TreeRelations;
 use super::instrumentation::Counter;
 use super::pipeline::rule_store::RuleID;
@@ -464,10 +466,16 @@ pub struct ResolvedFont {
     pub x_height: f32,
     pub cap_height: f32,
     pub zero_advance: f32,
+    /// https://drafts.csswg.org/css-values-4/#ic
+    /// The advance of the CJK water ideograph in the first font of the cascade with a glyph for it, or NaN where no
+    /// font has one: read [`ResolvedFont::ideographic_advance`].
+    /// NB: An f32 rather than an Option keeps the resolution within its size.
+    pub ideographic_advance_or_nan: f32,
     /// For a request naming `from-font`, the number it computes to: the request's metric of the
     /// first available font, divided by that font's size. Zero for other requests, and where the
     /// font has no size to divide by.
-    pub font_size_adjust_from_font: f64,
+    /// NB: The number is an f32 ratio of the font's metrics, so an f32 holds it exactly.
+    pub font_size_adjust_from_font: f32,
 }
 
 impl ResolvedFont {
@@ -478,6 +486,12 @@ impl ResolvedFont {
             [self.x_height, self.cap_height, self.zero_advance],
             line_height,
         )
+        .with_ideographic_advance(self.ideographic_advance())
+    }
+
+    /// The advance of the CJK water ideograph in the first font of the cascade with a glyph for it, if any.
+    pub fn ideographic_advance(&self) -> Option<f32> {
+        (!self.ideographic_advance_or_nan.is_nan()).then_some(self.ideographic_advance_or_nan)
     }
 }
 
@@ -993,10 +1007,6 @@ pub struct FfiLocalFeatureDelta {
     pub new_atom: u32,
 }
 
-// An element or document state fact. Values mirror `StateFact` one for one, so the boundary can
-// publish every boolean pseudo-class the parser can produce.
-include!(concat!(env!("OUT_DIR"), "/ffi_state_fact_generated.rs"));
-
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct FfiStateDelta {
@@ -1365,7 +1375,7 @@ fn collect_native_custom_declarations(
         .iter()
         .map(|property| {
             let name = property.name.to_fly_string();
-            let atom = engine.atoms.intern_raw(name.raw());
+            let atom = engine.atoms.intern_retained(&name);
             // SAFETY: The fly string is live for the call, and the engine takes a reference of its own.
             unsafe { engine.note_custom_property_name(atom, name.raw()) };
             let declaration = &property.declaration;
@@ -1481,17 +1491,48 @@ pub unsafe extern "C" fn style_engine_set_element_presentational_hint_properties
     };
     // A hint may name a shorthand. Expanded as any declaration block is, it declares every longhand it decides, and so
     // do all declarations the engine is given.
-    let mut hints = crate::css::declaration_block::DeclarationBlockBuilder::default();
-    for property in properties {
+    let hints = DeclarationBlockBuilder::from_specified_properties(
         // SAFETY: Guaranteed by the caller.
-        hints.append_in_specified_order(unsafe { declaration_from_view(property) });
-    }
-    let has_transitions = declares_transitions(
-        hints
-            .properties
+        properties
             .iter()
-            .map(crate::css::declaration_block::DeclaredProperty::borrowed),
+            .map(|property| unsafe { declaration_from_view(property) }),
     );
+    queue_presentational_hints(host, node, kind, hints)
+}
+
+/// Publishes the presentation attributes of an SVG element whose hints all come from its own attributes.
+#[unsafe(no_mangle)]
+pub extern "C" fn style_engine_publish_svg_presentation_attributes(
+    host: &DocumentHost,
+    element: EntryNode<'_>,
+) -> bool {
+    let (main_thread, element) = element.enter();
+    let node = element
+        .style_node_id()
+        .expect("a published element has a style node identity");
+    let element = element
+        .read(&main_thread)
+        .as_element()
+        .expect("an SVG element is an element");
+    // NB: Each attribute maps to a distinct property on a given element. Only one of transform,
+    //     gradientTransform and patternTransform applies to any one class.
+    let hints = crate::svg::svg_element::with_presentation_attribute_style(element, |style| {
+        DeclarationBlockBuilder::from_specified_properties(style.iter().map(|(property_id, value)| DeclaredProperty {
+            property_id: *property_id,
+            important: false,
+            value: value.clone(),
+        }))
+    });
+    queue_presentational_hints(host, node, FfiElementDeclarationKind::SvgPresentationAttribute, hints)
+}
+
+fn queue_presentational_hints(
+    host: &DocumentHost,
+    node: StyleNodeID,
+    kind: FfiElementDeclarationKind,
+    hints: DeclarationBlockBuilder,
+) -> bool {
+    let has_transitions = declares_transitions(hints.properties.iter().map(DeclaredProperty::borrowed));
     super::engine_calls::queue(
         host,
         super::engine_calls::EngineWrite::PresentationalHints {
@@ -1646,7 +1687,7 @@ pub enum FfiNodeRecordReads {
 /// Interns the UTF-16 name `units` in `engine` as a native style atom.
 pub(crate) fn intern_native_text(engine: &mut StyleEngine, units: &[u16]) -> StyleAtomID {
     let name = ak::Utf16FlyString::from_utf16(units);
-    engine.atoms.intern_raw(name.raw_identity())
+    engine.atoms.intern(&name)
 }
 
 /// Takes the pending style update under `root` and answers its rows.
@@ -1714,6 +1755,7 @@ pub(crate) unsafe fn borrow<'a, T>(pointer: *const T, count: usize) -> &'a [T] {
 mod tests {
     use super::*;
     use crate::css::style::index::AttributeFact;
+    use crate::css::style::input_types::StateFact;
     use crate::css::style::instrumentation::Counter;
     use crate::css::style::pipeline::projection::ElementChange;
 

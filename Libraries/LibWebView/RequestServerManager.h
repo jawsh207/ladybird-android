@@ -17,7 +17,6 @@
 #include <AK/Weakable.h>
 #include <LibCore/Promise.h>
 #include <LibCore/Timer.h>
-#include <LibIPC/TransportHandle.h>
 #include <LibRequests/CacheSizes.h>
 #include <LibRequests/RequestClient.h>
 #include <LibRequests/RequestControlClient.h>
@@ -27,6 +26,12 @@
 #include <LibWebView/Forward.h>
 #include <RequestServer/HostLocation.h>
 #include <RequestServer/SiteBinding.h>
+
+namespace RequestServer {
+
+struct SiteGrant;
+
+}
 
 namespace WebView {
 
@@ -132,7 +137,7 @@ public:
     RefPtr<RequestServerInstance> instance_for_client(int client_id);
     void for_each_instance(Function<IterationDecision(RequestServerInstance&)> const&);
 
-    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {});
+    ErrorOr<RequestServerClientConnection> connect_new_client(RequestServerInstance&, BrowsingSession&, RequestServer::SiteBinding, Optional<Utf16String> const& top_level_site = {}, Vector<RequestServer::SiteGrant> const& sites = {});
 
     // Connects a client for the requests of a navigation the UI process fetches, bound to the given sites, or to none on
     // the session's RequestServer with no site.

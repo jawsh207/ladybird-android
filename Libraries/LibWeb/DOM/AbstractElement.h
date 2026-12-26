@@ -68,7 +68,7 @@ public:
             return nullptr;
         return &CSS::style_record_group<StyleGroup>(groups);
     }
-    GC::Ptr<CSS::CSSStyleProperties const> inline_style() const;
+    CSS::Parser::ValueParserFFI::DeclarationBlock const* inline_style_declarations() const;
 
     void set_custom_property_data(RefPtr<CSS::CustomPropertyData const>);
     void replace_custom_property_data(Badge<CSS::StyleComputer>, RefPtr<CSS::CustomPropertyData const>, CSS::IsAnimationOverlay);
@@ -78,8 +78,6 @@ public:
     // not an animation of the child's.
     [[nodiscard]] bool custom_property_data_is_animation_overlay() const;
     RefPtr<CSS::StyleValue const> get_custom_property(Utf16FlyString const& name) const;
-
-    void visit(GC::Cell::Visitor& visitor) const;
 
     Utf16String debug_description() const;
     bool operator==(AbstractElement const&) const = default;

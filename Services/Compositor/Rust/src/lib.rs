@@ -6,6 +6,10 @@
 
 //! The scroll and input logic of the Compositor's contexts, and the routing of input between them.
 
+// The unit tests link through it what the libraries that link the crate link it with.
+#[cfg(test)]
+use ladybird_test_links as _;
+
 #[cfg(feature = "allocator")]
 extern crate ladybird_allocator;
 
@@ -18,6 +22,7 @@ mod rust_panic;
 pub mod async_scroll_update_outbox;
 pub mod backing_stores;
 pub mod canvas_2d_contexts;
+mod canvas_2d_recordings;
 pub mod canvas_activity;
 mod canvas_capture;
 mod canvas_surfaces;

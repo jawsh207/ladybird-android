@@ -2734,7 +2734,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     }
     // NB: The document of a navigation is the one that started it, not the one that it navigates to.
     if (auto const& client = request->client_snapshot())
-        load_request.set_web_request_document_url(client->content_blocker_source_url);
+        load_request.set_web_request_document_url(client->web_request_document_url);
     load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
     if (auto const* entry = request->authentication().get_pointer<Infrastructure::Request::AuthenticationEntry>())
         load_request.set_authentication_entry_id(entry->id);
@@ -3281,7 +3281,11 @@ void set_sec_fetch_mode_header(Infrastructure::Request& request)
     // FIXME: This is handled below, as Serenity doesn't have APIs for RFC 8941.
 
     // 3. Set header’s value to r’s mode.
-    auto value = Infrastructure::request_mode_to_string(request.mode());
+    // INTEROP: Chrome and Firefox send "navigate" for a hyperlink's download, and servers reject "no-cors" ones as
+    //          hotlinking. See https://github.com/whatwg/html/issues/5548.
+    auto value = request.initiator() == Infrastructure::Request::Initiator::Download
+        ? Infrastructure::request_mode_to_string(Infrastructure::Request::Mode::Navigate)
+        : Infrastructure::request_mode_to_string(request.mode());
 
     // 4. Set a structured field value `Sec-Fetch-Mode`/header in r’s header list.
     request.header_list()->append({ "Sec-Fetch-Mode"sv, value });

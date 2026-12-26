@@ -67,7 +67,7 @@ Web::HTML::NavigationSourceSnapshot source_snapshot_of(WebView::CanonicalDocumen
         .agent_cluster_cross_origin_isolation_mode = Web::HTML::CrossOriginIsolationMode::None,
         .time_origin = 0,
         .global = Web::HTML::SerializedWindow {
-            .associated_document = { .url = URL::about_blank(), .site_for_cookies = document.origin(), .relevant_settings_object_is_secure_context = false, .relevant_settings_object_policy_container = {} },
+            .associated_document = { .url = URL::about_blank(), .fallback_base_url = URL::about_blank(), .site_for_cookies = document.origin(), .relevant_settings_object_is_secure_context = false, .relevant_settings_object_policy_container = {} },
             .navigable_is_top_level = true,
         },
     };
@@ -311,6 +311,59 @@ TEST_CASE(renderer_download_permission_claims)
     VERIFY(checking->start_request.source_snapshot_params.allows_downloading);
 
     outln("PASS: renderers cannot say whether a navigation's source allows downloading");
+}
+
+TEST_CASE(renderer_iframe_referrer_policy_claims)
+{
+    Test::HeadlessTestEnvironment environment { "TestRendererIframeReferrerPolicyClaims"sv };
+
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+
+    auto view = Test::create_view();
+    auto& embedder_page = view->page();
+    auto& traversable = view->traversable();
+
+    Web::HTML::ReplicatedContainerState container_state;
+    container_state.element.iframe_referrer_policy = Web::ReferrerPolicy::ReferrerPolicy::NoReferrer;
+    Web::HTML::PendingSessionHistoryEntryDescriptor initial_history_entry;
+    initial_history_entry.url = URL::about_blank();
+    initial_history_entry.document_state.id = new_renderer_id(*view);
+    initial_history_entry.directive_state_id = new_renderer_id(*view);
+    auto frame_id = new_renderer_id(*view);
+    auto frame_document_id = new_renderer_id(*view);
+    auto operation_id = new_renderer_id(*view);
+    static_cast<WebContentClientStub&>(embedder_page.client()).did_create_child_frame(embedder_page.id(), traversable.id(), traversable.active_document().id(), frame_id, move(container_state), {}, move(initial_history_entry), frame_document_id, operation_id);
+    auto frame = traversable.find(frame_id);
+    VERIFY(frame.has_value());
+
+    auto policy_of_navigation_claiming = [&](WebView::WebContentPage& page, Web::ReferrerPolicy::ReferrerPolicy claimed_policy) {
+        auto request = start_request_from(frame->active_document());
+        request.target_snapshot_params.iframe_element_referrer_policy = claimed_policy;
+        request.checked_if_unloading_is_canceled = false;
+        auto navigation_id = new_navigation_id();
+        auto url = URL::Parser::basic_parse("http://a.test/"sv).release_value();
+        static_cast<WebContentClientStub&>(page.client()).did_request_navigation_start(page.id(), frame_id, url, navigation_id, move(request));
+
+        auto navigation = frame->navigation_with_id(navigation_id);
+        VERIFY(navigation);
+        auto const* checking = navigation->state.get_pointer<WebView::CanonicalNavigation::CheckingIfUnloadingIsCanceled>();
+        VERIFY(checking);
+        return checking->start_request.target_snapshot_params.iframe_element_referrer_policy;
+    };
+
+    // The page holding the container keeps the policy it snapshotted, which the attribute can have changed from since.
+    EXPECT(policy_of_navigation_claiming(embedder_page, Web::ReferrerPolicy::ReferrerPolicy::Origin) == Web::ReferrerPolicy::ReferrerPolicy::Origin);
+
+    // A page in another process does not hold the container, so its claim is not taken.
+    auto other_view = Test::create_view();
+    auto& other_client = other_view->page().client();
+    auto other_page_id = app->allocate_page_id();
+    other_client.register_embedded_page(other_page_id, traversable);
+    NonnullRefPtr other_page = *other_client.page(other_page_id);
+    frame->active_document().set_host(other_page);
+    EXPECT(policy_of_navigation_claiming(*other_page, Web::ReferrerPolicy::ReferrerPolicy::EmptyString) == Web::ReferrerPolicy::ReferrerPolicy::NoReferrer);
+
+    outln("PASS: renderers cannot say which referrer policy a container in another process has");
 }
 
 TEST_CASE(renderer_javascript_url_initiator_origin_claims)
@@ -583,7 +636,7 @@ TEST_CASE(certificate_warning_is_for_the_current_entry)
     Test::HeadlessTestEnvironment environment { "TestCertificateWarningIsForTheCurrentEntry"sv };
 
     auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
-    WebView::Application::settings().set_config_variable(WebView::ConfigVariableID::OfferToTrustSelfSignedCertificates, JsonValue { true });
+    WebView::Application::settings().set_config_variable(WebView::ConfigVariableID::OfferToTrustSelfSignedCertificates, true);
 
     auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
     auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));

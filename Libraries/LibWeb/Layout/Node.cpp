@@ -36,14 +36,14 @@ u8 Node::dom_paint_facts_of(DOM::Node const* node)
     u8 facts = 0;
     if (node->is_inert())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::Inert);
-    if (node->may_be_editable_or_editing_host() && node->is_editable_or_editing_host())
+    if (node->is_editable_or_editing_host())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::EditableOrEditingHost);
     if (node->inside_blocking_wheel_event_handler())
         facts |= static_cast<u8>(RustFFI::DomPaintFact::InsideBlockingWheelEventHandler);
-    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(*node); navigable_container && navigable_container->content_navigable())
+    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(*node); navigable_container && HTML::content_navigable(*navigable_container))
         facts |= static_cast<u8>(RustFFI::DomPaintFact::NestedNavigableContainer);
     if (auto const* html_element = as_if<HTML::HTMLElement>(*node)) {
-        if (html_element->is_devolvable_widget())
+        if (HTML::is_devolvable_widget(*html_element))
             facts |= static_cast<u8>(RustFFI::DomPaintFact::DevolvableWidget);
         if (html_element->associated_shadow_host_pseudo_element() == CSS::PseudoElement::Placeholder)
             facts |= static_cast<u8>(RustFFI::DomPaintFact::Placeholder);
@@ -107,22 +107,10 @@ bool NodeWithStyle::is_positioned() const
     return position() != CSS::Positioning::Static;
 }
 
-bool NodeWithStyle::is_absolutely_positioned() const
-{
-    auto position = this->position();
-    return position == CSS::Positioning::Absolute || position == CSS::Positioning::Fixed;
-}
-
 bool NodeWithStyle::is_fixed_position() const
 {
     auto position = this->position();
     return position == CSS::Positioning::Fixed;
-}
-
-bool NodeWithStyle::is_sticky_position() const
-{
-    auto position = this->position();
-    return position == CSS::Positioning::Sticky;
 }
 
 // The build stamped the row with its style, which this layout node reads off the row, and told the document what that
@@ -226,13 +214,12 @@ void NodeWithStyle::apply_style(CSS::InstalledStyle style, StyleImages images)
         adopt_style_record_installed_by_render_state(style);
     else if (changes_published_record)
         publish_style_record_to_node_data(style);
-    else
-        did_update_style_record();
+    auto const* element = as_if<DOM::Element>(dom_node());
+    did_update_style_record(element);
     release_pinned_style_record();
     set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, false);
     // NB: The viewport propagation derives the new style of a source again first, so the relayout the reinherit
     //     below decides compares it with the derived style it replaces, and not with the record the source publishes.
-    auto const* element = as_if<DOM::Element>(dom_node());
     if (!installed_by_render_state && element && element->is_viewport_propagation_source())
         RustFFI::render_state_propagate_root_styles_to_viewport(document_host());
     // A style change can introduce the properties that make a node carry replaced-content facts,
@@ -281,7 +268,7 @@ void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::Com
     m_style_record = payloads;
     m_has_layout_derived_style = derived;
     clear_style_value_caches();
-    did_update_style_record();
+    did_update_style_record(as_if<DOM::Element>(dom_node()));
     if (should_attach_resources)
         attach_style_resources();
 }
@@ -299,23 +286,27 @@ void NodeWithStyle::set_computed_values(Layout::BegunRead const& read, NonnullRe
     m_has_layout_derived_style = true;
 }
 
-static bool uses_button_layout(Node const& node)
+static bool uses_button_layout(Node const& node, DOM::Element const* element)
 {
-    if (node.is_generated_for_pseudo_element())
-        return false;
-    auto const* html_element = as_if<HTML::HTMLElement>(node.dom_node());
-    return html_element && html_element->uses_button_layout();
+    auto const* html_element = as_if<HTML::HTMLElement>(element);
+    return html_element && HTML::uses_button_layout(*html_element) && !node.is_generated_for_pseudo_element();
 }
 
-void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
+void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style, DOM::Element const& originating_element)
 {
     auto const style_record_identity = style.record();
     // A detached or layout-derived record is independent of its DOM target's record. A
     // rendering consequence replaces and re-derives it explicitly through apply_style().
     if (m_has_layout_derived_style)
         return;
+
+    // Anonymous boxes have no DOM node even when they have an originating element.
+    auto const* element = is_anonymous() ? nullptr : &originating_element;
+    if constexpr (LIBWEB_CHECK_RENDER_STATE_INSTALLS)
+        VERIFY(element == as_if<DOM::Element>(dom_node()));
+
     if (m_style_record_identity == style_record_identity) {
-        did_update_style_record();
+        did_update_style_record(element);
         return;
     }
 
@@ -330,12 +321,13 @@ void NodeWithStyle::set_style_record_identity(CSS::InstalledStyle const& style)
         adopt_style_record_installed_by_render_state(style);
     else
         publish_style_record_to_node_data(style);
+    did_update_style_record(element);
     release_pinned_style_record();
     if (should_repin_style_record)
         pin_style_record_for_cxx_consumers();
 
     // The anonymous content box of a button or a fieldset also takes properties of this style that it does not inherit.
-    if (kind() == RustFFI::NodeKind::FieldSetBox || uses_button_layout(*this))
+    if (kind() == RustFFI::NodeKind::FieldSetBox || uses_button_layout(*this, element))
         RustFFI::render_state_reinherit_anonymous_descendants(document_host(), slot_id(this), false);
 }
 
@@ -378,7 +370,6 @@ void NodeWithStyle::publish_style_record_to_node_data(CSS::InstalledStyle const&
     m_style_record = style.groups();
     RustFFI::render_state_set_node_style(document_host(), slot_id(this), m_style_record_identity.value(), style.groups());
     m_has_layout_derived_style = false;
-    did_update_style_record();
 }
 
 void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledStyle const& style)
@@ -386,12 +377,10 @@ void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledS
     VERIFY(style);
     m_style_record = style.groups();
     m_has_layout_derived_style = false;
-    did_update_style_record();
 }
 
-void NodeWithStyle::did_update_style_record()
+void NodeWithStyle::did_update_style_record(DOM::Element const* element)
 {
-    auto const* element = as_if<DOM::Element>(dom_node());
     if (element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->custom_highlight_styles()))
         Painting::push_highlight_pseudo_styles(*element);
 

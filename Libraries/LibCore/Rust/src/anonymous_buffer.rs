@@ -19,6 +19,12 @@ pub type SharedMemoryHandle = std::os::fd::OwnedFd;
 #[cfg(windows)]
 pub type SharedMemoryHandle = std::os::windows::io::OwnedHandle;
 
+// The handle as C++ names it.
+#[cfg(unix)]
+pub type RawSharedMemoryHandle = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type RawSharedMemoryHandle = std::os::windows::io::RawHandle;
+
 // Shared memory as its size and a handle to it, or nothing for a buffer that holds nothing. The size of a buffer that
 // another process sent is that process's claim until the buffer is mapped.
 #[derive(Debug)]
@@ -52,11 +58,39 @@ impl AnonymousBuffer {
         Self { shared_memory: None }
     }
 
+    // As share(), for memory that C++ lends.
+    // The handle must be open.
+    #[allow(clippy::missing_safety_doc)]
+    pub unsafe fn share_lent(handle: RawSharedMemoryHandle, size: u64) -> Self {
+        #[cfg(unix)]
+        // SAFETY: The caller lends the handle.
+        let handle = unsafe { std::os::fd::BorrowedFd::borrow_raw(handle) };
+        #[cfg(windows)]
+        // SAFETY: The caller lends the handle.
+        let handle = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+        Self {
+            shared_memory: handle.try_clone_to_owned().ok().map(|handle| (size, handle)),
+        }
+    }
+
+    // Another buffer over the same memory, or one that holds nothing if the memory can no longer be shared.
+    pub fn share(&self) -> Self {
+        duplicate_anonymous_buffer(self).unwrap_or_else(|_| Self::empty())
+    }
+
     // The new memory holds zeros.
     pub fn create(size: usize) -> io::Result<Self> {
         Ok(Self {
             shared_memory: Some((size as u64, platform::create_shared_memory(size)?)),
         })
+    }
+
+    // Memory with a copy of the bytes, which C++ can map.
+    pub fn create_with_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let buffer = Self::create(bytes.len())?;
+        let copied = buffer.map_read_write()?.copy_from(0, bytes);
+        copied.expect("the mapping has room for the bytes");
+        Ok(buffer)
     }
 
     // Memory with these bytes that no process with a handle to it can change, except on Windows.
@@ -180,6 +214,14 @@ impl Deref for WritableSharedMemoryMapping {
     fn deref(&self) -> &SharedMemoryMapping {
         &self.0
     }
+}
+
+// Hands the handle over to C++.
+pub fn into_raw_shared_memory_handle(handle: SharedMemoryHandle) -> RawSharedMemoryHandle {
+    #[cfg(unix)]
+    return std::os::fd::IntoRawFd::into_raw_fd(handle);
+    #[cfg(windows)]
+    return std::os::windows::io::IntoRawHandle::into_raw_handle(handle);
 }
 
 pub fn duplicate_anonymous_buffer(buffer: &AnonymousBuffer) -> io::Result<AnonymousBuffer> {
@@ -382,11 +424,7 @@ mod platform {
     }
 
     pub fn create_immutable_shared_memory(bytes: &[u8]) -> io::Result<OwnedHandle> {
-        let buffer = super::AnonymousBuffer::create(bytes.len())?;
-        buffer
-            .map_read_write()?
-            .copy_from(0, bytes)
-            .expect("the mapping has room for the bytes");
+        let buffer = super::AnonymousBuffer::create_with_bytes(bytes)?;
         let (_, section) = buffer.shared_memory.expect("a created buffer has memory");
         Ok(section)
     }

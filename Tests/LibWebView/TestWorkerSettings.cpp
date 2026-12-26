@@ -6,6 +6,7 @@
 
 #include "HeadlessTest.h"
 #include "PageServer.h"
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Transport.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -97,6 +98,7 @@ NonnullOwnPtr<MessageType> receive_from_hub(IPC::Transport& transport)
             auto decoded = WebWorkerServerEndpoint::decode_message(message.bytes.bytes(), message.attachments);
             if (decoded.is_error() || decoded.value()->message_id() != MessageType::static_message_id())
                 return;
+            decoded.value()->set_request_id(IPC::MessageHeader::read(message.bytes.bytes())->request_id);
             received = adopt_own(static_cast<MessageType&>(*decoded.release_value().leak_ptr()));
         });
         return received != nullptr;
@@ -122,6 +124,7 @@ void expect_hub_records(Web::HTML::SerializedEnvironmentSettingsObject const& se
     VERIFY(window);
     EXPECT(window->associated_document.relevant_settings_object_policy_container.embedder_policy.value == document.embedder_policy().value);
     EXPECT(window->associated_document.url == document.creation_url());
+    EXPECT(window->associated_document.fallback_base_url == document.creation_url());
     EXPECT(window->associated_document.site_for_cookies == document.origin());
     EXPECT(window->associated_document.relevant_settings_object_is_secure_context);
     EXPECT(window->navigable_is_top_level);
@@ -179,16 +182,17 @@ TEST_CASE(worker_settings_are_the_hubs)
     VERIFY(document.relevant_global_object().relevant_settings_object().is_secure_context());
     auto worker_url = server.url("localhost"sv, "/worker.js"sv);
 
-    auto dedicated_transport = MUST(IPC::Transport::create_paired());
-    stub.register_dedicated_worker(page.id(), worker_start_request(worker_url, Web::HTML::AgentType::DedicatedWorker, forged_window_settings(environment_id), 1), move(dedicated_transport.remote_handle));
-    auto dedicated_start = receive_from_hub<Messages::WebWorkerServer::StartWorker>(*dedicated_transport.local);
+    auto dedicated_channel = MUST((IPC::create_channel<WebWorkerClientEndpoint, WebWorkerServerEndpoint>()));
+    stub.register_dedicated_worker(page.id(), worker_start_request(worker_url, Web::HTML::AgentType::DedicatedWorker, forged_window_settings(environment_id), 1), move(dedicated_channel.first));
+    auto dedicated_transport = MUST(dedicated_channel.second.handle().create_transport());
+    auto dedicated_start = receive_from_hub<Messages::WebWorkerServer::StartWorker>(*dedicated_transport);
     expect_hub_records(dedicated_start->outside_settings(), document);
 
     // A shared worker, and an owner that connects to it later.
     auto shared_start = stub.start_worker_agent(page.id(), worker_start_request(worker_url, Web::HTML::AgentType::SharedWorker, forged_window_settings(environment_id), 2));
     VERIFY(shared_start.agent_id() != 0);
-    VERIFY(shared_start.thread_transport().has_value());
-    auto shared_transport = MUST(shared_start.take_thread_transport().release_value().create_transport());
+    VERIFY(shared_start.worker_end().has_value());
+    auto shared_transport = MUST(shared_start.worker_end()->handle().create_transport());
     auto shared_worker_start = receive_from_hub<Messages::WebWorkerServer::StartWorker>(*shared_transport);
     expect_hub_records(shared_worker_start->outside_settings(), document);
 
@@ -198,9 +202,8 @@ TEST_CASE(worker_settings_are_the_hubs)
     expect_hub_records(shared_worker_connect->outside_settings(), document);
 
     // A service worker registration, whose job waits for the client's DOMContentLoaded.
-    stub.did_schedule_service_worker_job(page.id(),
+    auto job = make<Messages::WebContentClient::DidScheduleServiceWorkerJob>(page.id(),
         Web::ServiceWorker::ServiceWorkerJobRequest {
-            .request_id = 1,
             .job_type = Web::ServiceWorker::ServiceWorkerJobType::Register,
             .client = forged_window_settings(environment_id),
             .scope_url = server.url("localhost"sv, "/"sv),
@@ -210,6 +213,7 @@ TEST_CASE(worker_settings_are_the_hubs)
             .client_has_dispatched_dom_content_loaded = false,
             .registration_id = {},
         });
+    VERIFY(!MUST(stub.handle(move(job))));
     auto job_clients = page.client().session().service_worker_registry->settings_of_job_clients_for_testing();
     VERIFY(job_clients.size() == 1);
     expect_hub_records(job_clients.first(), document);
@@ -238,11 +242,12 @@ TEST_CASE(service_worker_client_has_the_url_of_the_redirected_worker)
     auto& page = view->page();
     auto& stub = static_cast<WebContentClientStub&>(page.client());
     auto environment_id = view->traversable().active_document().relevant_global_object().relevant_settings_object().id();
-    auto transport = MUST(IPC::Transport::create_paired());
-    stub.register_dedicated_worker(page.id(), worker_start_request(server.url("localhost"sv, "/worker.js"sv), Web::HTML::AgentType::DedicatedWorker, forged_window_settings(environment_id), 1), move(transport.remote_handle));
+    auto channel = MUST((IPC::create_channel<WebWorkerClientEndpoint, WebWorkerServerEndpoint>()));
+    stub.register_dedicated_worker(page.id(), worker_start_request(server.url("localhost"sv, "/worker.js"sv), Web::HTML::AgentType::DedicatedWorker, forged_window_settings(environment_id), 1), move(channel.first));
+    auto transport = MUST(channel.second.handle().create_transport());
 
     view->run_javascript("navigator.serviceWorker.ready.then(registration => registration.active.postMessage(null));"_string);
-    auto query = receive_from_hub<Messages::WebWorkerServer::RequestServiceWorkerClientSnapshots>(*transport.local);
+    auto query = receive_from_hub<Messages::WebWorkerServer::RequestServiceWorkerClientSnapshots>(*transport);
     VERIFY(query->client_ids().size() == 1);
 
     WebView::WebWorkerClient* worker = nullptr;
@@ -258,7 +263,9 @@ TEST_CASE(service_worker_client_has_the_url_of_the_redirected_worker)
     snapshot.id = query->client_ids().first();
     snapshot.url = URL::Parser::basic_parse("https://victim.example/"sv).release_value();
     snapshot.type = Web::Bindings::ClientType::Worker;
-    worker->did_provide_service_worker_client_snapshots(query->gather_id(), { move(snapshot) });
+    auto response = MUST(Messages::WebWorkerServer::RequestServiceWorkerClientSnapshotsResponse::static_encode({ &snapshot, 1 }));
+    response.set_request_id(query->request_id());
+    MUST(response.transfer_message(*transport));
 
     VERIFY(Test::spin_until([&] { return title != "ready"sv; }));
     EXPECT_EQ(title, Utf16String::from_utf8(redirected_url.serialize()));

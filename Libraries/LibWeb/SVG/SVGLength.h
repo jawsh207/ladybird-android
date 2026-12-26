@@ -6,8 +6,8 @@
 
 #pragma once
 
+#include <LibGfx/Size.h>
 #include <LibWeb/Bindings/RustInterface.h>
-#include <LibWeb/Bindings/SVGLength.h>
 #include <LibWeb/Forward.h>
 
 namespace Web::SVG {
@@ -17,5 +17,8 @@ namespace Web::SVG {
 class SVGLength final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(SVGLength, svg_length)
 };
+
+// The size of the SVG viewport that the percentages of the lengths of the element resolve against.
+Gfx::Size<double> viewport_size_for_percentage_resolution(Layout::BegunRead const&, SVGElement const&);
 
 }

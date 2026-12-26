@@ -9,8 +9,6 @@
 #include <AK/ScopeGuard.h>
 #include <LibCore/System.h>
 #include <LibIPC/Limits.h>
-#include <LibWeb/Bindings/ImageData.h>
-#include <LibWeb/Bindings/Module.h>
 #include <LibWeb/Crypto/CryptoKeySerializationTags.h>
 #include <LibWeb/FileAPI/File.h>
 #include <LibWeb/FileAPI/FileList.h>
@@ -21,6 +19,8 @@
 #include <LibWeb/HTML/ImageBitmap.h>
 #include <LibWeb/HTML/MessagePort.h>
 #include <LibWeb/WebIDL/DOMException.h>
+#include <LibWebCommon/Bindings/ImageData.h>
+#include <LibWebCommon/Bindings/Module.h>
 
 #if !defined(AK_OS_WINDOWS)
 #    include <fcntl.h>
@@ -869,7 +869,7 @@ TEST_CASE(webidl_serializables_encode_to_frozen_bytes)
 {
     (void)test_settings();
     {
-        auto exception = Web::WebIDL::DOMException::create("AbortError"_utf16_fly_string, "stop"_utf16);
+        auto exception = create_test_value(test_settings(), "new DOMException(\"stop\", \"AbortError\")"sv);
         Vector<u8> body;
         append_storage_string(body, "AbortError"sv);
         append_storage_string(body, "stop"sv);

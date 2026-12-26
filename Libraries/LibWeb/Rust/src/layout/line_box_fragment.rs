@@ -76,6 +76,16 @@ pub(crate) fn code_units_u32(length_in_code_units: usize) -> u32 {
     u32::try_from(length_in_code_units).expect("UTF-16 text lengths fit in a u32")
 }
 
+impl TrailingWhitespace {
+    pub(super) fn append_text(&mut self, length: usize, trailing: Self) {
+        if trailing.length_in_code_units as usize == length {
+            *self += trailing;
+        } else {
+            *self = trailing;
+        }
+    }
+}
+
 impl std::ops::AddAssign for TrailingWhitespace {
     fn add_assign(&mut self, other: Self) {
         self.length_in_code_units += other.length_in_code_units;
@@ -432,6 +442,31 @@ impl LineBoxFragmentData {
             GLYPH_TEXT_TYPE_RTL => direction::RTL,
             _ => panic!("invalid glyph text type"),
         }
+    }
+
+    pub(super) fn can_merge_text(&self, node: Node, start: usize, glyphs: &ItemGlyphRun<'_>) -> bool {
+        !self.has_soft_wrap_opportunity_after
+            && self.layout_node == node
+            && self.glyphs.as_ref().is_some_and(|previous| {
+                previous.font == *glyphs.font
+                    && previous.language == glyphs.language
+                    && previous.is_upright == glyphs.is_upright
+            })
+            && self.start() + self.length_in_code_units() == start
+    }
+
+    pub(super) fn merge_text(
+        &mut self,
+        length: usize,
+        glyphs: &ItemGlyphRun<'_>,
+        inline_size: CssPixels,
+        trailing_whitespace: TrailingWhitespace,
+    ) {
+        let text_offset = self.length_in_code_units();
+        let merged_length = text_offset + length;
+        self.set_length_in_code_units(merged_length);
+        self.append_glyph_run(glyphs, inline_size, text_offset);
+        self.trailing_whitespace.append_text(length, trailing_whitespace);
     }
 
     pub(crate) fn append_glyph_run(&mut self, run: &ItemGlyphRun<'_>, run_inline_size: CssPixels, text_offset: usize) {

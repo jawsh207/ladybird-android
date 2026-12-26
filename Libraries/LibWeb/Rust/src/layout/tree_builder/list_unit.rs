@@ -50,16 +50,20 @@ pub(super) fn update_child_list(
         );
     });
     // NB: The list is planned from the box's style, which a style change of the element left to the build.
+    let reasons = host.arena().layout_tree_update_reuse_reasons(element);
+    let restyled = reasons
+        & (layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE | layout_tree_update_reuse_reason::RESTYLE)
+        != 0;
     if is_element {
         let host_calls = host.host_calls();
-        host.arena_mut()
-            .install_published_style_in_kept_box(host_calls, element, root);
+        let arena = host.arena_mut();
+        // NB: The host may have installed the style in the list's box alone, and left the anonymous boxes to the build.
+        if !arena.install_published_style_in_kept_box(host_calls, element, root) && restyled {
+            arena.reinherit_anonymous_descendants(host_calls, root);
+        }
     }
-    let reasons = host.arena().layout_tree_update_reuse_reasons(element);
     let mut unit = UnitPlanning {
-        keeps_pseudo_element_boxes: reasons
-            & (layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE | layout_tree_update_reuse_reason::RESTYLE)
-            == 0,
+        keeps_pseudo_element_boxes: !restyled,
         fresh_from_entry: u32::MAX,
         verifies_kept_boxes: cfg!(debug_assertions) || kept_box_verification_is_enabled(),
         window: bounded_window(host, root, element, reasons, &place.marked_children),
@@ -141,9 +145,6 @@ pub(super) fn update_child_list(
         .collect();
     let changed_at_or_before = reconcile(host, state, root, plan, unit.window, &first_letters);
     // NB: A style change of the list's box, or of its pseudo-elements, may change the style the first letter derives.
-    let restyled = reasons
-        & (layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE | layout_tree_update_reuse_reason::RESTYLE)
-        != 0;
     for (owner, changed) in first_letter_owners.into_iter().zip(changed_at_or_before) {
         if restyled || changed {
             state.first_letter_owners_to_split_again.push(owner);
@@ -720,18 +721,72 @@ enum BoxSubtreeNumbering {
 }
 
 fn box_subtree_numbering(arena: &LayoutNodeArena, root: NodeSlotId) -> BoxSubtreeNumbering {
+    use crate::layout::counters::style_resets_forward_list_item_counter;
+
+    // A descendant's reset goes out of scope with the removed element. Require an element
+    // above the reset too, since the root may be an anonymous wrapper around that element.
+    let is_nested_element = |node| {
+        node != root
+            && arena.dom_node_style_node(node).is_some()
+            && arena.dom_node_style_node(arena.data(node).parent.get()).is_some()
+    };
     let mut numbering = BoxSubtreeNumbering::None;
-    arena.for_each_node_in_layout_subtree_in_pre_order(root, |row| {
-        let Some(style) = node_facts::node_style_view(arena.data(row)) else {
-            return;
+    let mut only_nested_lists = !arena.may_have_counters_without_boxes;
+    let rows = std::iter::successors(Some(root), |&row| {
+        arena.next_node_in_layout_subtree_in_pre_order(root, row)
+    });
+    for row in rows {
+        let data = arena.data(row);
+        let Some(style) = node_facts::node_style_view(data) else {
+            continue;
         };
         if style.affects_generated_content_state() {
             numbering = BoxSubtreeNumbering::CountersOrQuotes;
-        } else if style.display().is_list_item() && matches!(numbering, BoxSubtreeNumbering::None) {
-            numbering = BoxSubtreeNumbering::ListItems;
+            only_nested_lists = only_nested_lists
+                && is_nested_element(row)
+                && style.counter_set().is_empty()
+                && style.counter_increment().is_empty()
+                && !style.content_opens_or_closes_quotes()
+                && style.counter_reset().len() == 1
+                && style_resets_forward_list_item_counter(style);
         }
-    });
-    numbering
+        if style.display().is_list_item() {
+            if matches!(numbering, BoxSubtreeNumbering::None) {
+                numbering = BoxSubtreeNumbering::ListItems;
+            }
+            let parent = data.parent.get();
+            only_nested_lists = only_nested_lists
+                && row != root
+                && arena.dom_node_style_node(row).is_some()
+                && is_nested_element(parent)
+                && node_facts::node_style_view(arena.data(parent)).is_some_and(style_resets_forward_list_item_counter);
+        }
+        if !only_nested_lists && matches!(numbering, BoxSubtreeNumbering::CountersOrQuotes) {
+            return numbering;
+        }
+    }
+    if !only_nested_lists || matches!(numbering, BoxSubtreeNumbering::None) {
+        return numbering;
+    }
+
+    // A table wrapper also goes when its table gets a fresh box. Check the new table's counters too.
+    if arena.data(root).kind.get() == NodeKind::TableWrapper {
+        let Some(table) = arena.dom_node_style_node(arena.data(root).first_child.get()) else {
+            return numbering;
+        };
+        if arena.with_style_store(|engine| {
+            let effects = engine.subtree_generated_content_effects(table);
+            effects.resets_counters
+                || effects.increments_or_sets_counters
+                || effects.has_element_with_unbalanced_quotes
+                || engine
+                    .element_published_box_facts(table)
+                    .is_some_and(|facts| facts.display.is_list_item())
+        }) {
+            return numbering;
+        }
+    }
+    BoxSubtreeNumbering::None
 }
 
 /// The last entry of the list whose kept box shows the value of a counter, which the `list-item` counter value a list

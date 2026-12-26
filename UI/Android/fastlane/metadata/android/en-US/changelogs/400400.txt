@@ -1,0 +1,5 @@
+- The Ladybird engine as of 25 December 2026, with many crashes fixed. A site that answers with an error and no page shows
+  an error page now.
+- When a page goes away or asks something else, its open dialog, menu or date picker closes with it.
+
+- The app no longer stops when you clear a date or a time in its picker.

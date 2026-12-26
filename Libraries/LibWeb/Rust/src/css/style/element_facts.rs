@@ -20,19 +20,18 @@ use crate::dom::element_core::{
 };
 use crate::dom::element_kind_facts::{BOX_TYPE_ADJUSTMENT_FACTS, kind_facts};
 use crate::dom::element_steps::element_box_kind;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::top_layer;
+use crate::html::body;
 use crate::html::input_shadow_tree;
 use crate::html::input_state::{self, INPUT_FACT_HAS_SELECTABLE_TEXT, INPUT_FACT_IS_SINGLE_LINE};
-use crate::html::title;
 use crate::render_state::{ArenaChange, DocumentHost};
 use crate::stage::MainThread;
-
-crate::stage::main_thread_ffi_entries!(without_host);
 
 unsafe extern "C" {
     fn web_css_associated_pseudo_kind_plus_one(element: &NodeCell) -> u8;
@@ -250,18 +249,15 @@ pub(crate) fn open_construction_facts(main_thread: &mut MainThread<'_>, element:
         class.is_a(NodeClassId::HTMLSelectElement) && !crate::html::select::renders_as_list_box(main_thread, element),
         construction::IS_DROP_DOWN_SELECT_ELEMENT,
     );
-    let may_be_editable_or_editing_host = editability::is_in_editable_subtree(main_thread, element)
-        || element.parent().is_some_and(|parent| {
-            editability::is_in_editable_subtree(main_thread, parent) || parent.node_type() == NodeType::DOCUMENT_NODE
-        });
     set(
-        may_be_editable_or_editing_host && editability::is_editing_host(main_thread, element),
+        editability::may_be_editable_or_editing_host(main_thread, element)
+            && editability::is_editing_host(main_thread, element),
         construction::IS_EDITING_HOST,
     );
     // NB: The document's body is found by walking its html element's children, which only these elements need to do.
     set(
         (class.is_a(NodeClassId::HTMLBodyElement) || class.is_a(NodeClassId::HTMLFrameSetElement))
-            && title::body_element(element.document()) == Some(element),
+            && body::body_element(element.document()) == Some(element),
         construction::IS_BODY,
     );
     set(is_document_element(element), construction::IS_DOCUMENT_ELEMENT);
@@ -359,38 +355,23 @@ pub(crate) fn record_element_facts(main_thread: &mut MainThread<'_>, element: No
 }
 
 /// Publishes the facts of `element` that `which` names, as ELEMENT_FACTS_* bits, once it has taken its identity.
-///
-/// # Safety
-///
-/// `element` must be a live element, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_record_element_facts(element: &NodeCell, which: u8) {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn style_engine_record_element_facts(element: EntryNode<'_>, which: u8) {
+    let (mut main_thread, element) = element.enter();
     record_element_facts(&mut main_thread, element, which);
 }
 
 /// The box `element` asks layout for, as a CSS::ElementBoxKind.
-///
-/// # Safety
-///
-/// `element` must be a live element, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_element_box_kind(element: &NodeCell) -> u8 {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn style_engine_element_box_kind(element: EntryNode<'_>) -> u8 {
+    let (mut main_thread, element) = element.enter();
     box_kind_for_layout(&mut main_thread, element) as u8
 }
 
 /// The element style adjustment facts of `element` that the box type transformation reads.
-///
-/// # Safety
-///
-/// `element` must be a live element, on its document's thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_element_box_type_adjustment_facts(element: &NodeCell) -> u32 {
-    // SAFETY: Guaranteed by the caller.
-    let (mut main_thread, element) = unsafe { main_thread_and_node(element) };
+pub extern "C" fn style_engine_element_box_type_adjustment_facts(element: EntryNode<'_>) -> u32 {
+    let (mut main_thread, element) = element.enter();
     let read = element.read(&main_thread).as_element().expect("the node is an element");
     (kind_facts(read).adjustment & BOX_TYPE_ADJUSTMENT_FACTS)
         | open_box_type_adjustment_facts(&mut main_thread, element)

@@ -130,9 +130,13 @@ pub(crate) mod drag_event;
 #[cfg(not(test))]
 pub(crate) mod element_internals;
 #[cfg(not(test))]
+pub(crate) mod embedder_policy;
+#[cfg(not(test))]
 pub(crate) mod environments;
 #[cfg(not(test))]
 pub(crate) mod error_event;
+#[cfg(not(test))]
+pub(crate) mod event_loop;
 #[cfg(not(test))]
 pub(crate) mod event_source;
 #[cfg(not(test))]
@@ -145,6 +149,8 @@ pub(crate) mod external;
 pub(crate) mod fetch_client;
 #[cfg(not(test))]
 pub(crate) mod fetching;
+#[cfg(not(test))]
+pub(crate) mod file_input;
 #[cfg(not(test))]
 pub(crate) mod finalization_registry_cleanup;
 #[cfg(not(test))]
@@ -268,13 +274,13 @@ pub(crate) mod import_map;
 #[cfg(not(test))]
 pub(crate) mod import_meta;
 #[cfg(not(test))]
-pub(crate) mod javascript_tokens;
-#[cfg(not(test))]
 pub(crate) mod location;
 #[cfg(not(test))]
 pub(crate) mod location_internal_methods;
 #[cfg(not(test))]
 pub(crate) mod media_error;
+#[cfg(not(test))]
+pub(crate) mod media_stream_playback;
 #[cfg(not(test))]
 pub(crate) mod media_track;
 #[cfg(not(test))]

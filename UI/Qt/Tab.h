@@ -25,6 +25,7 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
 
@@ -48,7 +49,6 @@ class BrowserWindow;
 enum class ChromeIcon;
 class MessagePopover;
 class NotificationBar;
-class PageDialogs;
 class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
@@ -128,7 +128,19 @@ public:
     void find_previous();
     void find_next();
 
-    void request_close();
+    enum class CloseDecision {
+        Approved,
+        Refused,
+        Interrupted,
+    };
+    // With a callback, the caller receives the close decision and removes the tab on approval.
+    void request_close(Function<void(Tab&, CloseDecision)> on_decision = {});
+    void clear_close_decision_callback()
+    {
+        ++m_close_generation;
+        m_on_close_decision = {};
+    }
+    bool has_pending_close_request() const;
     void request_window_close_preflight(Function<void(bool)> on_complete);
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
@@ -163,11 +175,16 @@ public:
     bool is_in_report_review() const { return m_report_review_navigation_listener.has_value(); }
     // Whether the UI lets the tab be discarded, as a tab that reviews a report would lose the report, which only its page
     // holds, and one with an unfinished edit of its address would lose the edit.
-    bool may_be_discarded() const { return is_loaded() && !m_is_pinned && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value(); }
+    bool may_be_discarded() const
+    {
+        return is_loaded() && !m_is_pinned && !has_pending_close_request() && !m_page_dialogs->is_asking_user_to_leave()
+            && !is_in_report_review() && !location_edit_with_parked_editing() && m_session_tab_id.has_value();
+    }
     // Another tab stands in for one that was discarded, and takes its place wherever this tab refers to it.
     void did_replace_tab(Tab const& old_tab, Tab& new_tab);
 
     bool is_pinned() const { return m_is_pinned; }
+    bool can_be_pinned() const;
     // BrowserWindow pins and unpins tabs, since it keeps each window's pinned tabs at the start of its strip.
     void set_pinned(bool);
 
@@ -291,6 +308,8 @@ private:
     PageDialogs* m_page_dialogs { nullptr };
     OwnPtr<PagePrompts> m_page_prompts;
 
+    Function<void(Tab&, CloseDecision)> m_on_close_decision;
+    u64 m_close_generation { 0 };
     bool m_window_is_closing { false };
     bool m_is_pinned { false };
 

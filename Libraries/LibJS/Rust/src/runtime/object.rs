@@ -20,7 +20,7 @@ use crate::gc::class::{Class, Extends, GcCell, cast_ref, class_at, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::heap::{Heap, RuntimeClassAllocator, SizeClassAllocator};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::gc::weak::GcWeak;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::{CellKind, CellState, Gc};
@@ -106,6 +106,9 @@ pub struct CacheableGetPropertyMetadata {
     pub prototype: Option<Gc<Object>>,
     pub property_absence_is_cacheable: bool,
     pub allow_cached_accessors: bool,
+    /// Whether every access that uses the cache reads from the object its entries are for, which can then hold the
+    /// value an accessor of its prototype chain cached on it: a GetPropertyInPrototypeChain entry without a prototype.
+    pub receiver_values_are_cacheable: bool,
 }
 
 impl Default for CacheableGetPropertyMetadata {
@@ -116,6 +119,7 @@ impl Default for CacheableGetPropertyMetadata {
             prototype: None,
             property_absence_is_cacheable: true,
             allow_cached_accessors: true,
+            receiver_values_are_cacheable: false,
         }
     }
 }
@@ -144,6 +148,31 @@ impl Default for CacheableSetPropertyMetadata {
             prototype: None,
             writes_data_property: false,
         }
+    }
+}
+
+/// What [[Set]] returns: true for `Succeeded`, and false for the others, which tell errors why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SetResult {
+    // NB: The hooks of host objects may return a bool instead, so these two have the values of one.
+    Refused = 0,
+    Succeeded = 1,
+    RefusedByProxyTrap,
+    RefusedForGetterOnlyProperty,
+    RefusedForNonExtensibleObject,
+    RefusedForReadOnlyProperty,
+}
+
+impl SetResult {
+    pub fn succeeded(self) -> bool {
+        self == Self::Succeeded
+    }
+}
+
+impl From<bool> for SetResult {
+    fn from(succeeded: bool) -> Self {
+        if succeeded { Self::Succeeded } else { Self::Refused }
     }
 }
 
@@ -246,7 +275,7 @@ pub type InternalSet = fn(
     Value,
     Option<&mut CacheableSetPropertyMetadata>,
     PropertyLookupPhase,
-) -> ThrowCompletionOr<bool>;
+) -> ThrowCompletionOr<SetResult>;
 
 /// [[SetPrototypeOf]].
 pub type InternalSetPrototypeOf = fn(&Object, &Vm, Option<Gc<Object>>) -> ThrowCompletionOr<bool>;
@@ -440,6 +469,12 @@ unsafe impl Trace for Object {
             let storage = unsafe { value_storage::cell(indexed_elements) };
             visitor.visit_interior_pointer(&self.indexed_elements, storage);
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The shape is a member, and the barriers of the runtime, the interpreter and the JIT record the stores into
+        //         the storage of the properties and the changes of storage.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -827,7 +862,7 @@ impl Object {
         let size_class_allocator = plain_object_size_classes(vm.heap())[size_class];
         let cell = vm
             .heap()
-            .allocate_with_size_class(size_class_allocator, |_| object, Value::UNDEFINED);
+            .allocate_with_size_class(size_class_allocator, object, Value::UNDEFINED);
         cell.named_properties.set(cell.inline_named_storage_pointer());
         if property_count > 0 {
             cell.ensure_named_storage_capacity(property_count);
@@ -854,7 +889,7 @@ impl Object {
         let size_class_allocator = plain_object_size_classes(vm.heap())[size_class];
         let cell = vm
             .heap()
-            .allocate_with_size_class(size_class_allocator, |_| object, Value::UNDEFINED);
+            .allocate_with_size_class(size_class_allocator, object, Value::UNDEFINED);
         debug_assert!(cell.named_properties.get().is_null());
         cell.named_properties.set(cell.indexed_elements.as_ptr().cast());
         let property_count = cell.shape().property_count();
@@ -931,7 +966,11 @@ impl Object {
     pub(super) fn get_if_present(&self, vm: &Vm, property_key: &PropertyKey) -> ThrowCompletionOr<Option<Value>> {
         // A proxy, a string object or a typed array needs its own internal methods for indices.
         // Go straight to those methods without looking for an ordinary property in storage first.
-        if property_key.is_number() && self.may_interfere_with_indexed_property_access() {
+        // NB: The walk of the storage asks a host object that can combine them for its own index.
+        if property_key.is_number()
+            && self.may_interfere_with_indexed_property_access()
+            && self.methods().get_own_index.is_none()
+        {
             return self.get_with_presence_check(vm, property_key, self);
         }
         self.get_if_present_in_storage(vm, property_key)
@@ -1051,7 +1090,7 @@ impl Object {
     ) -> ThrowCompletionOr<Value> {
         // 1. Return ? O.[[Get]](P, O).
         let object = self.as_gc();
-        get_with_property_lookup_cache(vm, object, property_key, Value::from_object(object), cache, 0)
+        get_with_property_lookup_cache(vm, object, property_key, Value::from_object(object), cache, 0, true)
     }
 
     /// Get a property through the VM's shared cache of lookups by shape and name.
@@ -1083,7 +1122,7 @@ impl Object {
         )?;
 
         // 2. If success is false and Throw is true, throw a TypeError exception.
-        if !success && throw_exceptions == ShouldThrowExceptions::Yes {
+        if !success.succeeded() && throw_exceptions == ShouldThrowExceptions::Yes {
             // NB: Reporting the error must not invoke a proxy's getOwnPropertyDescriptor trap.
             if property_key.is_string()
                 && self.has_ordinary_named_property_lookup_and_set()
@@ -2663,7 +2702,7 @@ impl Object {
         receiver: Value,
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         (self.methods().internal_set.unwrap_or(Object::ordinary_set))(
             self,
             vm,
@@ -3136,7 +3175,12 @@ impl Object {
         let allow_cached_accessors = cacheable_metadata
             .as_ref()
             .is_some_and(|metadata| metadata.allow_cached_accessors);
-        let mut update_inline_cache = |property_offset: u32| {
+        let receiver_values_are_cacheable = cacheable_metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.receiver_values_are_cacheable);
+        // NB: With `in_receiver`, the property is one of the receiver, while the value was found in the prototype
+        //     chain.
+        let mut update_inline_cache = |property_offset: u32, in_receiver: bool| {
             // Non-standard: If the caller has requested cacheable metadata and the property is an own property, fill it in.
             let Some(cacheable_metadata) = cacheable_metadata.as_deref_mut() else {
                 return;
@@ -3162,7 +3206,7 @@ impl Object {
                     *cacheable_metadata = CacheableGetPropertyMetadata {
                         r#type: CacheableGetPropertyMetadataType::GetPropertyInPrototypeChain,
                         property_offset: Some(property_offset),
-                        prototype: Some(object),
+                        prototype: (!in_receiver).then_some(object),
                         ..Default::default()
                     };
                 }
@@ -3172,7 +3216,7 @@ impl Object {
         // 3. If IsDataDescriptor(desc) is true, return desc.[[Value]].
         if descriptor.is_data_descriptor() {
             if let Some(property_offset) = descriptor.property_offset {
-                update_inline_cache(property_offset);
+                update_inline_cache(property_offset, false);
             }
             return Ok(descriptor
                 .value
@@ -3214,23 +3258,33 @@ impl Object {
                     && let Some(cache_object) = cache_object
                     && let Some(cached_value) = cache_object.get_engine_private_property(cached_value_key)
                 {
-                    if !allow_cached_accessors {
-                        return Ok(cached_value.value);
+                    let cached_value_offset = cached_value
+                        .property_offset
+                        .expect("an engine private property is a named property");
+                    // NB: A value cached on the holder is a data property of the holder, which a cache entry can load.
+                    //     One cached on the receiver is a property of the receiver, which an entry for the shape of
+                    //     the receiver can load while the prototype chain keeps the accessor: a change of the chain
+                    //     invalidates its validity, and so does a replacement of the accessor, once something
+                    //     watches its slot.
+                    if allow_cached_accessors && cache_object == object {
+                        update_inline_cache(cached_value_offset, false);
+                    } else if receiver_values_are_cacheable
+                        && phase == PropertyLookupPhase::PrototypeChain
+                        && object
+                            .shape()
+                            .watch_slot_for_replacements(vm, property_offset)
+                            .is_some()
+                    {
+                        update_inline_cache(cached_value_offset, true);
                     }
-                    // NB: An inherited receiver cache keeps the accessor's offset in the prototype lookup cache.
-                    update_inline_cache(if cache_object == object {
-                        cached_value
-                            .property_offset
-                            .expect("an engine private property is a named property")
-                    } else {
-                        property_offset
-                    });
                     return Ok(cached_value.value);
                 }
             }
 
-            if allow_cached_accessors || accessor.is_none_or(|accessor| accessor.cached_value_key().is_none()) {
-                update_inline_cache(property_offset);
+            // NB: No cache entry may lead to the getter of an accessor with a cached value key, whose value a hit
+            //     would then neither use nor store.
+            if accessor.is_none_or(|accessor| accessor.cached_value_key().is_none()) {
+                update_inline_cache(property_offset, false);
             }
         }
 
@@ -3261,7 +3315,7 @@ impl Object {
         receiver: Value,
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         assert!(!value.is_empty());
         assert!(!receiver.is_empty());
 
@@ -3293,7 +3347,7 @@ impl Object {
         property_key: &PropertyKey,
         value: Value,
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         let this_value = Value::from_object(self.as_gc());
         let mut prototype = self.internal_get_prototype_of(vm)?;
         while let Some(current) = prototype {
@@ -3338,7 +3392,7 @@ impl Object {
         own_descriptor: Option<PropertyDescriptor>,
         cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         assert!(!value.is_empty());
         assert!(!receiver.is_empty());
 
@@ -3438,12 +3492,12 @@ impl Object {
                 .writable
                 .expect("a data descriptor of an own property is complete")
             {
-                return Ok(false);
+                return Ok(SetResult::RefusedForReadOnlyProperty);
             }
 
             // b. If Receiver is not an Object, return false.
             if !receiver.is_object() {
-                return Ok(false);
+                return Ok(SetResult::Refused);
             }
 
             let receiver_object = receiver.as_object();
@@ -3460,7 +3514,7 @@ impl Object {
             if let Some(existing) = existing_descriptor {
                 // i. If IsAccessorDescriptor(existingDescriptor) is true, return false.
                 if existing.is_accessor_descriptor() {
-                    return Ok(false);
+                    return Ok(SetResult::Refused);
                 }
 
                 // ii. If existingDescriptor.[[Writable]] is false, return false.
@@ -3468,7 +3522,7 @@ impl Object {
                     .writable
                     .expect("a data descriptor of an own property is complete")
                 {
-                    return Ok(false);
+                    return Ok(SetResult::RefusedForReadOnlyProperty);
                 }
 
                 // NOTE: We don't cache non-setter properties in the prototype chain, as that's a weird
@@ -3487,7 +3541,7 @@ impl Object {
                     && !value.is_accessor()
                 {
                     receiver_object.replace_direct(vm, offset, value);
-                    return Ok(true);
+                    return Ok(SetResult::Succeeded);
                 }
 
                 // iii. Let valueDesc be the PropertyDescriptor { [[Value]]: V }.
@@ -3497,12 +3551,9 @@ impl Object {
                 };
 
                 // iv. Return ? Receiver.[[DefineOwnProperty]](P, valueDesc).
-                return receiver_object.internal_define_own_property(
-                    vm,
-                    property_key,
-                    &mut value_descriptor,
-                    Some(&existing_descriptor),
-                );
+                return receiver_object
+                    .internal_define_own_property(vm, property_key, &mut value_descriptor, Some(&existing_descriptor))
+                    .map(SetResult::from);
             }
             // e. Else,
             else {
@@ -3524,7 +3575,7 @@ impl Object {
 
         // 5. If setter is undefined, return false.
         let Some(setter) = setter else {
-            return Ok(false);
+            return Ok(SetResult::RefusedForGetterOnlyProperty);
         };
 
         update_inline_cache_for_property_change(cacheable_metadata, false);
@@ -3533,7 +3584,7 @@ impl Object {
         call_function_object(vm, setter, accessor_this_value(&setter, receiver), &[value])?;
 
         // 7. Return true.
-        Ok(true)
+        Ok(SetResult::Succeeded)
     }
 
     // 10.1.10 [[Delete]] ( P ), https://tc39.es/ecma262/#sec-ordinary-object-internal-methods-and-internal-slots-delete-p
@@ -4133,7 +4184,7 @@ impl Object {
             if shape.has_watched_slots()
                 && let Some(metadata) = shape.lookup(property_key)
             {
-                shape.note_slot_replacement(vm, metadata.offset);
+                shape.note_slot_replacement(vm, metadata.offset, Value::from_accessor(accessor));
             }
         } else {
             let accessor = Accessor::create(vm, getter, setter, None);
@@ -4637,7 +4688,7 @@ impl Object {
     pub fn replace_direct(&self, vm: &Vm, index: u32, value: Value) {
         let shape = self.shape();
         if shape.has_watched_slots() && self.get_direct(index) != value {
-            shape.note_slot_replacement(vm, index);
+            shape.note_slot_replacement(vm, index, self.get_direct(index));
         }
         // NB: JIT code may take the values of global object properties that were never assigned as constants.
         if self.has_global_object_flag() {
@@ -5698,10 +5749,10 @@ fn create_data_property_for_set(
     property_key: &PropertyKey,
     value: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
-) -> ThrowCompletionOr<bool> {
+) -> ThrowCompletionOr<SetResult> {
     let no_existing_descriptor = None;
     let mut new_property_offset = None;
-    let result = receiver.create_data_property(
+    let succeeded = receiver.create_data_property(
         vm,
         property_key,
         value,
@@ -5721,7 +5772,10 @@ fn create_data_property_for_set(
             ..Default::default()
         };
     }
-    Ok(result)
+    if !succeeded && receiver.ordinary_extensibility() == Some(false) {
+        return Ok(SetResult::RefusedForNonExtensibleObject);
+    }
+    Ok(succeeded.into())
 }
 
 impl Object {

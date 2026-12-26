@@ -115,6 +115,19 @@ URL::URL const& CanonicalNavigable::active_document_url() const
     return m_active_session_history_entry->url;
 }
 
+// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
+URL::URL CanonicalNavigable::fallback_base_url_of_active_document(URL::URL const& document_url) const
+{
+    // 1. If document's URL matches about:blank or matches about:srcdoc, and document's about base URL is non-null,
+    //    then return document's about base URL.
+    auto const& about_base_url = active_session_history_entry()->document_state->about_base_url;
+    if ((Web::HTML::url_matches_about_blank(document_url) || Web::HTML::url_matches_about_srcdoc(document_url)) && about_base_url.has_value())
+        return *about_base_url;
+
+    // 2. Return document's URL.
+    return document_url;
+}
+
 CanonicalBrowsingContext& CanonicalNavigable::active_browsing_context() const
 {
     // A navigable's active browsing context is its active document's browsing context.
@@ -761,8 +774,10 @@ CanonicalNavigable::InitializedDocument CanonicalNavigable::create_and_initializ
 
     // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
     //     objects list creation steps given document and navigationParams's iframe element referrer policy.
-    // NB: The process hosting the document runs those steps. Other processes rebuild the list from this policy.
-    document->set_iframe_referrer_policy(navigation_params.iframe_element_referrer_policy);
+    if (auto const* container_document = this->container_document())
+        initialization.container_document_origins = container_document->origins_as_container_document();
+    document->set_internal_ancestor_origin_objects_list(Web::DOM::internal_ancestor_origin_objects_list_creation_steps(document->origin(), initialization.container_document_origins, navigation_params.iframe_element_referrer_policy));
+    initialization.internal_ancestor_origin_objects_list = document->internal_ancestor_origin_objects_list();
 
     // 22. Return document.
     return { move(document), move(initialization) };
@@ -1754,7 +1769,6 @@ Optional<Web::HTML::ReplicatedNavigableState> CanonicalNavigable::replicated_sta
         .active_document_url = active_document_url(),
         .active_document_origin = active_document().origin(),
         .active_document_sandboxing_flag_set = active_document().active_sandboxing_flag_set(),
-        .active_document_iframe_referrer_policy = active_document().iframe_referrer_policy(),
         .active_document_is_fully_active = hosted_state.active_document_is_fully_active,
         .active_window_has_sticky_activation = active_document().relevant_global_object().has_sticky_activation(),
         .top_level_creation_url = active_document().relevant_global_object().relevant_settings_object().top_level_creation_url().value(),

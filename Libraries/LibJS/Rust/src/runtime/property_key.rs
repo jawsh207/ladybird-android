@@ -14,7 +14,7 @@ use core::ptr::NonNull;
 use ak::{Utf16FlyString, Utf16String};
 
 use crate::gc::lint_markers::HoldsNoCells;
-use crate::gc::visitor::{Trace, Visitor};
+use crate::gc::visitor::{EdgeStores, Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::value::Value;
@@ -251,6 +251,11 @@ unsafe impl Trace for PropertyKey {
         if self.is_symbol() {
             visitor.visit(self.as_symbol());
         }
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: A key has no interior mutability.
+        unsafe { EdgeStores::assume_immutable() }
     }
 }
 

@@ -10,8 +10,9 @@
 use crate::cpp_object::{CppObject, FfiCppObject};
 use crate::overlays::{OverlayLabel, OverlayLabelShaper};
 use ak::time::Duration;
-use libcompositing_rust::scrolling::CompositorContextId;
+use libcompositing_rust::display_list::commands::CompositorContextId;
 use libgfx_rust::IntRect;
+use libgfx_rust::image_frame::ImageFrameHandle;
 use libipc_rust::cpp_connection::RawAttachment;
 use libipc_rust::wire::EndpointMessage;
 use std::cell::RefCell;
@@ -79,10 +80,8 @@ pub enum ContextTimer {
     CaretBlink,
     BackingStoreShrink,
     SurplusStoreRetirement,
-    HiddenStoreRetirement,
-    HiddenLastStoreRetirement,
-    HiddenTilePurge,
-    HiddenTileDrop,
+    HiddenSurfaceRelease,
+    HiddenPurgeableTileDrop,
     SpareTileEviction,
     TileRasterScratchSurfaceRelease,
     RasterScaleOfZoomSettles,
@@ -103,6 +102,10 @@ pub enum Timer {
     CanvasesComeToRest,
     CanvasFrameIsDueForCapture,
     UnpaintedVideoSinksAreDueForUpdate,
+    /// A still image is decoded that waited to be, or lets go of its pixels.
+    StillImagesAreDue,
+    /// An animated image moves on to another frame, or has other frames decoded.
+    AnimatedImagesAreDue,
 }
 
 // The host knows a timer by a number of its own, which stays the same for as long as the timer exists.
@@ -202,8 +205,20 @@ pub struct FfiCompositorCoreHost {
         *mut c_void,
         unsafe extern "C" fn(*mut c_void, *const FfiOverlayLabel<'_>),
     ),
-    /// Has the host look, on a later turn, for screenshots that no longer wait for the video sinks they draw.
-    pub video_sinks_may_have_caught_up: unsafe extern "C" fn(*mut c_void),
+    /// Has the host look, on a later turn, for screenshots that no longer wait for what they draw.
+    pub screenshots_may_be_ready: unsafe extern "C" fn(*mut c_void),
+    /// Arguments: the client, the id of an image it registered, the `Gfx::DecodedImageFrame` that the image now shows, or null
+    /// for none, whether to forget what was made from the pixels that it had, and what receives the ids of the contexts that
+    /// draw the image.
+    pub replace_pixels_of_image: unsafe extern "C" fn(
+        *mut c_void,
+        u64,
+        u64,
+        *const c_void,
+        bool,
+        *mut c_void,
+        unsafe extern "C" fn(*mut c_void, ak::Span<'_, u64>),
+    ),
 }
 
 type PostEncodedMessage = unsafe extern "C" fn(*mut c_void, u64, ak::Span<'_, u8>, ak::Span<'_, RawAttachment>);
@@ -338,9 +353,38 @@ impl Host {
         self.timer_numbers.borrow().timer_of_number.get(&number).copied()
     }
 
-    pub fn video_sinks_may_have_caught_up(&self) {
+    pub fn screenshots_may_be_ready(&self) {
         // SAFETY: The host outlives this.
-        unsafe { (self.ffi.video_sinks_may_have_caught_up)(self.ffi.host) };
+        unsafe { (self.ffi.screenshots_may_be_ready)(self.ffi.host) };
+    }
+
+    /// Answers which contexts draw the image.
+    pub fn replace_pixels_of_image(
+        &self,
+        client_id: WebContentClientId,
+        id: u64,
+        frame: Option<&ImageFrameHandle>,
+        forgets_images_of_old_pixels: bool,
+    ) -> Vec<CompositorContextId> {
+        unsafe extern "C" fn receive(receiver: *mut c_void, context_ids: ak::Span<'_, u64>) {
+            // SAFETY: The receiver is the list below.
+            let receiver = unsafe { &mut *receiver.cast::<Vec<CompositorContextId>>() };
+            receiver.extend(context_ids.as_slice().iter().copied().map(CompositorContextId));
+        }
+        let mut context_ids: Vec<CompositorContextId> = Vec::new();
+        // SAFETY: The host outlives this, copies the frame, and calls back during the call.
+        unsafe {
+            (self.ffi.replace_pixels_of_image)(
+                self.ffi.host,
+                client_id.0,
+                id,
+                frame.map_or(std::ptr::null(), ImageFrameHandle::as_raw),
+                forgets_images_of_old_pixels,
+                (&raw mut context_ids).cast(),
+                receive,
+            );
+        }
+        context_ids
     }
 
     pub fn overlay_label_shaper(&self, context_id: CompositorContextId) -> ContextOverlayLabelShaper<'_> {

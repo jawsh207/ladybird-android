@@ -14,7 +14,6 @@
 #include <UI/Qt/Theme.h>
 
 #include <QApplication>
-#include <QDir>
 #include <QEvent>
 #include <QFileDialog>
 #include <QFrame>
@@ -37,9 +36,11 @@ static QWidget* dialog_parent()
 
 void choose_extension_to_install()
 {
-    auto path = QFileDialog::getOpenFileName(dialog_parent(), "Install Extension", QDir::homePath(), "Extensions (*.xpi *.zip);;All Files (*)");
+    auto directory = qstring_from_ak_string(Application::settings().last_open_directory(WebView::IsPrivate::No));
+    auto path = QFileDialog::getOpenFileName(dialog_parent(), "Install Extension", directory, "Extensions (*.xpi *.zip);;All Files (*)");
     if (path.isEmpty())
         return;
+    Application::remember_open_file(path, WebView::IsPrivate::No);
     if (auto* hub = HubConnection::the_if_connected())
         hub->async_install_extension_from_file(ak_byte_string_from_qstring(path));
 }
@@ -201,10 +202,8 @@ private:
 
 // NB: Everything that the prompt shows comes from the Hub, which words it and names what the package asks for in it, so
 //     all of it is plain text, which is never read as markup.
-void show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
+void show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt, Function<void(bool)> on_accept)
 {
-    auto request_id = prompt.request_id;
-
     auto const* title_text = prompt.is_update ? "Update Extension" : "Add Extension";
     auto* dialog = new ExtensionDialog(prompt.is_reapproval ? "Review Extension" : title_text, qstring_from_ak_string(prompt.title));
     dialog->add_subtitle(qstring_from_ak_string(prompt.version_line));
@@ -227,40 +226,16 @@ void show_extension_install_prompt(Hub::ExtensionInstallPrompt const& prompt)
         QObject::connect(confirm, &QCheckBox::toggled, &accept_button, &QPushButton::setEnabled);
     }
 
-    QObject::connect(dialog, &QDialog::accepted, dialog, [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_answer_extension_install(request_id, true);
-    });
-    // NB: A prompt that goes away unanswered, as with the window it belongs to, declines. The Hub ignores the answer to
-    //     a request that was answered already, so this goes out after an acceptance too.
-    QObject::connect(dialog, &QObject::destroyed, [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_answer_extension_install(request_id, false);
-    });
+    QObject::connect(dialog, &QDialog::accepted, dialog, [on_accept = move(on_accept)] { on_accept(true); });
     dialog->present();
 }
 
-static QString permission_prompt_name(u64 request_id)
-{
-    return QString("extension-permission-prompt-%1").arg(request_id);
-}
-
-void close_extension_permission_prompt(u64 request_id)
-{
-    for (auto* widget : QApplication::topLevelWidgets()) {
-        if (widget->objectName() == permission_prompt_name(request_id))
-            widget->close();
-    }
-}
-
 // NB: As with the install prompt, all of it is plain text from the Hub.
-void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt)
+void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prompt, IPC::Reply<bool> reply)
 {
-    auto request_id = prompt.request_id;
-
     // FIXME: Words for the user.
     auto* dialog = new ExtensionDialog("Extension Permissions", qstring_from_ak_string(prompt.title));
-    dialog->setObjectName(permission_prompt_name(request_id));
+    reply.on_cancelled([dialog] { dialog->close(); });
     dialog->add_permission_list(qstring_from_ak_string(prompt.intro), prompt.groups);
 
     // FIXME: Words for the user.
@@ -268,15 +243,7 @@ void show_extension_permission_prompt(Hub::ExtensionPermissionPrompt const& prom
     // The user did not start this, unlike an install. The extension asks by itself, so the answers look equal.
     dialog->add_accept_button("Allow", ExtensionDialog::IsPrimary::No);
 
-    QObject::connect(dialog, &QDialog::accepted, dialog, [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_answer_extension_permission_prompt(request_id, true);
-    });
-    // NB: A prompt that goes away unanswered denies. The Hub ignores the answer to a prompt that was answered already.
-    QObject::connect(dialog, &QObject::destroyed, [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_answer_extension_permission_prompt(request_id, false);
-    });
+    QObject::connect(dialog, &QDialog::accepted, dialog, [reply = move(reply)] { reply(true); });
     dialog->present();
 }
 

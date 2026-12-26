@@ -207,6 +207,12 @@ public:
     BookmarksBar& bookmarks_bar() const { return m_tabs_container->bookmarks_bar(); }
     // Closes a tab that isn't worth reopening, such as an empty tab that other tabs took the place of.
     void close_tab_without_keeping_it(int index);
+
+    enum class TabsToClose {
+        Other,
+        Following,
+    };
+    void request_to_close_tabs(Tab& reference_tab, TabsToClose);
     void discard_tab(Tab&);
     // If the user may unload the tab, the views of the other tabs unloaded along with it.
     Optional<Vector<u64>> other_tabs_to_unload_with(Tab&);
@@ -338,6 +344,7 @@ public:
 private:
     void update_pointer_lock_toast();
     bool close_tab(int index, SessionStore::KeepForReopening);
+    class TabCloseOperation;
     virtual bool event(QEvent*) override;
     virtual bool eventFilter(QObject*, QEvent*) override;
     virtual void resizeEvent(QResizeEvent*) override;
@@ -368,7 +375,7 @@ private:
     Qt::Edges resize_edges_for_position(QPoint const&) const;
     Optional<Qt::CursorShape> resize_cursor_for_edges(Qt::Edges) const;
     void update_resize_cursor(QPoint const&);
-    void refresh_resize_cursor_at_current_position(bool force_reapply = false);
+    void refresh_resize_cursor(QPoint const&);
     void clear_resize_cursor();
     void set_client_side_decoration_flags(bool);
 #if defined(AK_OS_WINDOWS)
@@ -471,11 +478,10 @@ private:
     WindowCloseCoordinator m_window_close_coordinator;
     Function<void(bool approved)> m_window_close_preflight_on_complete;
     bool m_window_close_approved { false };
+    QPointer<TabCloseOperation> m_tab_close_operation;
 
     ExclusiveAccessToast* m_toast { nullptr };
     FullscreenMode* m_fullscreen_mode { nullptr };
-    // Determine if window should restore to maximized or normal, when exiting fullscreen.
-    bool m_resize_cursor_active { false };
     // The widget the last left button press in the window landed on, so a double click can tell whether its first
     // click landed on the same widget as its second.
     QPointer<QWidget> m_last_left_press_widget;

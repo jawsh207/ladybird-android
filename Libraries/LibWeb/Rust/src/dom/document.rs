@@ -11,9 +11,16 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The steps of the methods of Document that create elements and import nodes, https://dom.spec.whatwg.org/#interface-document.
+//! https://dom.spec.whatwg.org/#interface-document
 
+use crate::dom::entry_node::EntryNode;
+use core::ffi::c_void;
 use core::ptr::NonNull;
+
+use ak::Utf16View;
+use liburl_rust::url::{ExcludeFragment, UrlInput, UrlRef};
+use liburl_rust::{RustUrl, Url};
+use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
 
 use super::attributes::fly_string_of;
 use super::attributes::release_qualified_name;
@@ -27,6 +34,8 @@ use super::hooks::HookException;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
+use super::node_objects::DocumentObject;
+use super::node_objects::PayloadObject;
 use super::node_ref::NodeRef;
 use super::pre_insert::PreInsertValidity;
 use super::qualified_name::ValidationContext;
@@ -34,11 +43,22 @@ use super::qualified_name::is_valid_element_local_name;
 use super::qualified_name::validate_and_extract;
 use super::rooted_nodes::RootedNodes;
 use super::strings::BorrowedString;
+use super::strings::FlyStringField;
+use super::tree::shadow_including_inclusive_descendants;
+use crate::domurl;
+use crate::encoding_detection::standardized_encoding;
 use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::form_owner;
+use crate::html::parser::utf16_view_from_ffi;
 use crate::namespace;
 use crate::stage::MainThread;
+use crate::svg::referrers;
+use crate::svg::svg_element;
 
 unsafe extern "C" {
+    fn web_dom_document_encoding(document: &NodeCell) -> RustFfiHtmlUtf16View;
+    fn web_dom_document_base_url(document: &NodeCell) -> RustUrl;
+    fn web_dom_document_fallback_base_url(document: &NodeCell) -> RustUrl;
     /// Whether the content type of the document is "application/xhtml+xml".
     fn web_dom_document_content_type_is_xhtml(document: NonNull<NodeCell>) -> bool;
     fn web_dom_document_is_temporary_for_fragment_parsing(document: NonNull<NodeCell>) -> bool;
@@ -54,6 +74,75 @@ pub(crate) fn shared_element_data_cache(document: NodeRef) -> *mut core::ffi::c_
 pub(crate) fn is_temporary_document_for_fragment_parsing(document: NodeRef) -> bool {
     // SAFETY: The document is live.
     unsafe { web_dom_document_is_temporary_for_fragment_parsing(document.cell().into()) }
+}
+
+pub(super) fn element_id_changed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: NodeRef,
+    old_id: Option<ak::Utf16FlyString>,
+) {
+    form_owner::reset_form_owners_after_id_change(main_thread, document);
+
+    let new_id = id_of(element);
+    svg_element::note_paint_resources_changed(document);
+    if let Some(old_id) = old_id {
+        referrers::resource_id_changed(main_thread, document, &old_id);
+    }
+    if let Some(new_id) = new_id {
+        referrers::resource_id_changed(main_thread, document, &new_id);
+    }
+}
+
+pub(super) fn element_with_id_was_added_or_removed(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    element: NodeRef,
+) {
+    form_owner::reset_form_owners_after_id_change(main_thread, document);
+
+    if let Some(id) = id_of(element) {
+        svg_element::note_paint_resources_changed(document);
+        referrers::resource_id_changed(main_thread, document, &id);
+    }
+}
+
+pub(super) fn subtree_was_moved(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    subtree: NodeRef,
+    old_root: NodeRef,
+) {
+    if !subtree.is_connected() {
+        return;
+    }
+
+    // NB: move_node.rs has moved the elements between the maps of elements by ID, see id_map.rs, and among the
+    //     potentially named elements, see html/named_properties.rs.
+    let ids: Vec<_> = shadow_including_inclusive_descendants(subtree)
+        .filter_map(|node| node.element_core()?.id().map(FlyStringField::to_fly_string))
+        .collect();
+
+    // NB: Form owners and SVG references must observe all of the subtree's IDs in their final scopes and order.
+    let moved_ids = !ids.is_empty();
+    form_owner::reset_form_owners_after_subtree_move(
+        main_thread,
+        document,
+        subtree,
+        old_root != subtree.root(),
+        moved_ids,
+    );
+    if moved_ids {
+        svg_element::note_paint_resources_changed(document);
+        for id in &ids {
+            referrers::resource_id_changed(main_thread, document, id);
+        }
+    }
+}
+
+fn id_of(element: NodeRef) -> Option<ak::Utf16FlyString> {
+    let core = element.element_core().expect("only an element has an ID");
+    core.id().map(FlyStringField::to_fly_string)
 }
 
 /// https://dom.spec.whatwg.org/#dictdef-elementcreationoptions
@@ -267,4 +356,87 @@ pub(crate) fn import_node(
         CloneError::Append(validity) => ImportNodeError::Append(validity),
         CloneError::Threw => ImportNodeError::Threw,
     })
+}
+
+impl DocumentObject {
+    pub(crate) fn encoding(&self) -> Option<&'static str> {
+        // SAFETY: The document owns its encoding and cannot change it during lookup.
+        let encoding = unsafe { utf16_view_from_ffi(web_dom_document_encoding(self.node())) };
+        match encoding {
+            Utf16View::Latin1(bytes) => standardized_encoding(bytes),
+            Utf16View::Utf16(units) => standardized_encoding(String::from_utf16(units).ok()?.as_bytes()),
+        }
+    }
+
+    pub(crate) fn encoding_or_default(&self) -> &'static str {
+        self.encoding().unwrap_or("UTF-8")
+    }
+
+    pub(crate) fn fallback_base_url(&self) -> Url {
+        // SAFETY: The document owns the fallback base URL, which we copy immediately.
+        unsafe { web_dom_document_fallback_base_url(self.node()).to_url() }
+    }
+
+    pub(crate) fn base_url(&self) -> Url {
+        // SAFETY: The document owns the base URL, which we copy immediately.
+        unsafe { web_dom_document_base_url(self.node()).to_url() }
+    }
+
+    /// The base URL, which the document must not change while it is borrowed.
+    pub(crate) fn borrow_base_url(&self) -> UrlRef<'_> {
+        // SAFETY: The document owns the base URL.
+        unsafe { web_dom_document_base_url(self.node()).borrow() }
+    }
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-a-url
+    pub(crate) fn encoding_parse_url<'a>(&self, url: impl Into<UrlInput<'a>>) -> Option<Url> {
+        let url = url.into();
+
+        // 1. Let encoding be UTF-8.
+        // 2. If environment is a Document object, then set encoding to environment's character encoding.
+        let encoding = self.encoding_or_default();
+
+        // 3. Otherwise, if environment's relevant global object is a Window object, set encoding to environment's relevant global object's associated Document's character encoding.
+
+        // 4. Let baseURL be environment's base URL, if environment is a Document object; otherwise environment's API base URL.
+        // SAFETY: The document owns the base URL and cannot change it during parsing.
+        let base_url = unsafe { web_dom_document_base_url(self.node()).borrow() };
+
+        // 5. Return the result of applying the URL parser to url, with baseURL and encoding.
+        domurl::parse(url, Some(base_url), Some(encoding))
+    }
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#encoding-parsing-and-serializing-a-url
+    pub(crate) fn encoding_parse_and_serialize_url<'a>(&self, url: impl Into<UrlInput<'a>>) -> Option<ak::Utf16String> {
+        // 1. Let url be the result of encoding-parsing a URL given url, relative to environment.
+        let url = self.encoding_parse_url(url);
+
+        // 2. If url is failure, then return failure.
+        let url = url?;
+
+        // 3. Return the result of applying the URL serializer to url.
+        Some(ak::Utf16String::from_ascii(
+            url.serialize(ExcludeFragment::No).as_bytes(),
+        ))
+    }
+}
+
+/// # Safety
+/// The document and input must be live on the main thread and the callback must copy the URL before returning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rust_dom_document_encoding_parse_url(
+    document: EntryNode<'_>,
+    input: RustFfiHtmlUtf16View,
+    result: *mut c_void,
+    on_url: unsafe extern "C" fn(*mut c_void, *const RustUrl),
+) -> bool {
+    let (_, document) = document.enter();
+    // SAFETY: The input lives for the call.
+    let input = unsafe { utf16_view_from_ffi(input) };
+    let Some(url) = document.document_object().encoding_parse_url(input) else {
+        return false;
+    };
+    // SAFETY: The callback copies the URL before returning.
+    unsafe { on_url(result, &RustUrl::from_url(&url)) };
+    true
 }

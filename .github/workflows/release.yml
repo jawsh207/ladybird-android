@@ -109,6 +109,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y autoconf autoconf-archive automake ccache libtool nasm pkg-config
+          # The runner's own Make is older than the 4.4 that building vcpkg's packages needs.
+          sudo Meta/install-make.sh
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           # yes ends when the SDK manager stops reading, which pipefail would count as a failure.
           (yes || true) | "$sdkmanager" --licenses > /dev/null

@@ -7,6 +7,7 @@
 //! The entry points of the compositor's logic for the C++ of the Compositor around it, which calls them from its event
 //! loop only.
 
+use crate::core::animated_image::AnimatedImage;
 use crate::core::messages::{MessagesFromControl, MessagesFromPresentation, MessagesFromWebContent};
 use crate::core::presenting::PresentationCapabilities;
 use crate::core::video_sinks::VideoSinks;
@@ -15,17 +16,20 @@ use crate::host::{
     ClientWorkQueueHost, FfiClientWorkQueueHost, FfiCompositorCoreHost, Host, PresentationId, WebContentClientId,
 };
 use crate::prepared_web_content::PreparedWebContentMessage;
-use crate::raster_host::{FfiRasterHost, RasterHost};
+use crate::raster_host::{FfiRasterHost, NativeHandle, RasterHost};
 use crate::surfaces::painting_surface::PaintingSurface;
-use ak::time::MonotonicTime;
+use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::ipc_types::{
     Compositing_ContextVisibility as ContextVisibility, compositor_control_server, compositor_presentation_server,
     compositor_web_content_server, render_clock_server,
 };
+use libcore_rust::anonymous_buffer::AnonymousBuffer;
+use libgfx_rust::image_frame::ImageFrameHandle;
 use libgfx_rust::{FloatRect, IntPoint, IntSize};
 use libipc_rust::cpp_connection::{FfiReceivedMessageBytes, RawAttachment, RawMessage};
 use libipc_rust::transport_handle_ffi::{FfiTransportHandle, transport_from_ffi};
+use std::ffi::c_void;
 use std::rc::Rc;
 
 fn time(nanoseconds: i64) -> MonotonicTime {
@@ -93,11 +97,6 @@ pub extern "C" fn compositor_core_create_context(
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_core_destroy_context(core: &mut CompositorCore, context_id: u64, now_nanoseconds: i64) {
     core.destroy_context(CompositorContextId(context_id), time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_context_is_effectively_visible(core: &CompositorCore, context_id: u64) -> bool {
-    core.context_is_effectively_visible(CompositorContextId(context_id))
 }
 
 /// Answers whether the context is nested in another, which is written through `parent_context_id`.
@@ -195,15 +194,6 @@ pub extern "C" fn compositor_core_gpu_work_finished(core: &CompositorCore, token
 #[unsafe(no_mangle)]
 pub extern "C" fn compositor_core_frame_ready_for_hand_off(core: &CompositorCore, token: u64, now_nanoseconds: i64) {
     core.frame_ready_for_hand_off(token, time(now_nanoseconds));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_context_content_changed(
-    core: &CompositorCore,
-    context_id: u64,
-    now_nanoseconds: i64,
-) {
-    core.context_content_changed(CompositorContextId(context_id), time(now_nanoseconds));
 }
 
 /// Paints a screenshot of the context into the surface, answering false for a context with nothing to paint yet.
@@ -311,7 +301,7 @@ pub unsafe extern "C" fn compositor_core_commit_web_content_message(
     let now = time(now_nanoseconds);
     let mut stub = MessagesFromWebContent { core, client_id, now };
     // SAFETY: The caller provides the callbacks for the original message's outcome.
-    unsafe { outcome.hand_to(|_, _| stub.commit_prepared_message(prepared)) };
+    unsafe { outcome.hand_to(|_, _, _| stub.commit_prepared_message(prepared)) };
     core.finish_message(now);
 }
 
@@ -334,7 +324,9 @@ pub unsafe extern "C" fn compositor_core_handle_web_content_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| compositor_web_content_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            compositor_web_content_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -359,7 +351,9 @@ pub unsafe extern "C" fn compositor_core_handle_render_clock_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| render_clock_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            render_clock_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -383,7 +377,9 @@ pub unsafe extern "C" fn compositor_core_handle_presentation_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| compositor_presentation_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            compositor_presentation_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -405,7 +401,9 @@ pub unsafe extern "C" fn compositor_core_handle_control_message(
     };
     // SAFETY: The caller hands over a message of that endpoint.
     unsafe {
-        message.hand_to(|bytes, attachments| compositor_control_server::dispatch(&mut stub, bytes, attachments));
+        message.hand_to(|bytes, attachments, reply_to| {
+            compositor_control_server::dispatch(&mut stub, bytes, attachments, reply_to)
+        });
     };
     core.finish_message(time(now_nanoseconds));
 }
@@ -416,7 +414,7 @@ pub extern "C" fn compositor_core_set_visibility(
     context_id: u64,
     is_visible: bool,
     now_nanoseconds: i64,
-) -> bool {
+) {
     let visibility = if is_visible {
         ContextVisibility::Visible
     } else {
@@ -426,7 +424,7 @@ pub extern "C" fn compositor_core_set_visibility(
         CompositorContextId(context_id),
         visibility,
         MonotonicTime::from_nanoseconds(now_nanoseconds),
-    )
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -442,6 +440,7 @@ pub extern "C" fn compositor_core_forget_web_content_client(core: &CompositorCor
     core.canvas_2d_contexts().forget_client(client);
     core.canvas_captures.borrow_mut().forget_client(client);
     core.webgl_contexts().forget_client(client);
+    core.forget_images_of_client(client);
     core.forget_placeholder_canvases_of_client(client);
     core.raster().canvas_surfaces().forget_client(client);
     core.forget_canvases_of_client(client);
@@ -479,24 +478,52 @@ pub unsafe extern "C" fn compositor_core_connect_video_presentation(
     unsafe { &*core }.connect_video_presentation(client, transport, effect_receiver);
 }
 
-/// Has the video sinks that a screenshot of the context draws catch up to their clocks, and answers whether all of
-/// them have. The caller numbers its screenshots, and tells of the end of each.
+/// Takes over the end of a channel to the image decoder of the client.
+///
+/// # Safety
+///
+/// `core` must be the core from `compositor_core_create`, and the caller hands over the transport handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_catch_up_video_sinks_for_screenshot(
+pub unsafe extern "C" fn compositor_core_connect_image_decoder(
+    core: *const CompositorCore,
+    web_content_client_id: u64,
+    transport: FfiTransportHandle,
+) {
+    // SAFETY: The caller hands over the transport handle.
+    let transport = unsafe { transport_from_ffi(transport) };
+    let client = WebContentClientId(web_content_client_id);
+    let event_receiver = Rc::new(move |event| {
+        // SAFETY: The core owns the client of the decoder, which tells of its events on turns of the event loop of their own,
+        // and of none once the core is gone.
+        let core = unsafe { &*core };
+        core.apply_image_decoder_event(client, event, MonotonicTime::now());
+    });
+    // SAFETY: The caller passes the core, which is alive.
+    unsafe { &*core }.connect_image_decoder(client, transport, event_receiver);
+}
+
+/// How many nanoseconds longer a screenshot of the context, which has waited for the ones given, waits for what it draws to be
+/// ready, or 0 if it does not. The caller numbers its screenshots, and tells of the end of each.
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_time_left_to_wait_for_screenshot(
     core: &CompositorCore,
     screenshot_id: u64,
     context_id: u64,
+    waited_nanoseconds: i64,
     now_nanoseconds: i64,
-) -> bool {
-    core.catch_up_video_sinks_for_screenshot(screenshot_id, CompositorContextId(context_id), time(now_nanoseconds))
+) -> i64 {
+    core.time_left_to_wait_for_screenshot(
+        screenshot_id,
+        CompositorContextId(context_id),
+        Duration::from_nanoseconds(waited_nanoseconds),
+        time(now_nanoseconds),
+    )
+    .to_nanoseconds()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn compositor_core_forget_video_sinks_caught_up_for_screenshot(
-    core: &CompositorCore,
-    screenshot_id: u64,
-) {
-    core.forget_video_sinks_caught_up_for_screenshot(screenshot_id);
+pub extern "C" fn compositor_core_screenshot_no_longer_waits(core: &CompositorCore, screenshot_id: u64) {
+    core.screenshot_no_longer_waits(screenshot_id);
 }
 
 /// The rect of the drag image that the client shows over the outermost context that the context is nested in, and its
@@ -542,4 +569,93 @@ pub extern "C" fn compositor_core_check_context_owner(
         CompositorContextId(context_id),
         WebContentClientId(web_content_client_id),
     )
+}
+
+/// Shared memory that the caller lends.
+#[repr(C)]
+pub struct FfiSharedMemory {
+    descriptor: NativeHandle,
+    size: u64,
+}
+
+impl FfiSharedMemory {
+    /// # Safety
+    ///
+    /// The descriptor must be open.
+    unsafe fn share(&self) -> AnonymousBuffer {
+        // SAFETY: Guaranteed by the caller.
+        unsafe { AnonymousBuffer::share_lent(self.descriptor, self.size) }
+    }
+}
+
+/// Has the core decide when the still image that the client registered is decoded. The size of the pixels that it has is empty
+/// for one without any. Answers false for pixels that no reduction of the image has.
+///
+/// # Safety
+///
+/// The caller must lend the encoded data for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_register_still_image(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    image_id: u64,
+    encoded_data: FfiSharedMemory,
+    natural_size: IntSize,
+    can_decode_at_reduced_sizes: bool,
+    size_of_pixels: IntSize,
+) -> bool {
+    core.register_still_image(
+        WebContentClientId(web_content_client_id),
+        image_id,
+        // SAFETY: Guaranteed by the caller.
+        unsafe { encoded_data.share() },
+        natural_size,
+        can_decode_at_reduced_sizes,
+        (size_of_pixels != IntSize::default()).then_some(size_of_pixels),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn compositor_core_unregister_encoded_image(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    image_id: u64,
+) {
+    core.unregister_encoded_image(WebContentClientId(web_content_client_id), image_id);
+}
+
+/// Has the core move an animated image through its frames.
+///
+/// # Safety
+///
+/// The caller must lend the encoded data for the call. `first_frame` must point to a live `Gfx::DecodedImageFrame` of the size
+/// of the image, and `start_time_nanoseconds` must be null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn compositor_core_register_animated_image(
+    core: &CompositorCore,
+    web_content_client_id: u64,
+    image_id: u64,
+    encoded_data: FfiSharedMemory,
+    first_frame: *const c_void,
+    frame_durations_in_milliseconds: ak::Span<'_, u32>,
+    loop_count: u32,
+    start_time_nanoseconds: *const i64,
+) {
+    // SAFETY: Guaranteed by the caller.
+    let (encoded_data, first_frame, start_time) = unsafe {
+        (
+            encoded_data.share(),
+            ImageFrameHandle::retain(first_frame),
+            start_time_nanoseconds.as_ref().copied(),
+        )
+    };
+    let durations = frame_durations_in_milliseconds.as_slice().to_vec();
+    let start_time = start_time.map(MonotonicTime::from_nanoseconds);
+    core.register_animated_image(
+        WebContentClientId(web_content_client_id),
+        image_id,
+        encoded_data,
+        first_frame.size(),
+        AnimatedImage::new(first_frame, durations, loop_count, start_time),
+    );
 }

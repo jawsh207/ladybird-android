@@ -12,6 +12,7 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleSheetState.h>
+#include <LibWeb/CSS/StyleValues/StyleValue.h>
 
 namespace Web {
 
@@ -62,16 +63,6 @@ RefPtr<CSS::StyleValue const> parse_css_descriptor(CSS::Parser::ParsingParams co
 Optional<CSS::RustRule> parse_css_rule(CSS::Parser::ParsingParams const& context, Utf16View css_text)
 {
     return CSS::Parser::Parser { context }.parse_as_css_rule(css_text);
-}
-
-Optional<CSS::SelectorList> parse_selector(CSS::Parser::ParsingParams const& context, Utf16View selector_text)
-{
-    return CSS::Parser::Parser { context }.parse_as_selector(selector_text);
-}
-
-Optional<CSS::Selector::PseudoElementSelector> parse_pseudo_element_selector(CSS::Parser::ParsingParams const& context, Utf16View selector_text, CSS::Parser::PseudoElementParsingMode mode)
-{
-    return CSS::Parser::Parser { context }.parse_as_pseudo_element_selector(selector_text, mode);
 }
 
 // https://drafts.csswg.org/css-syntax/#css-decode-bytes

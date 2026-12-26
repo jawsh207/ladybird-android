@@ -960,6 +960,13 @@ pub(crate) fn kind_and_style_make_scroll_container(kind: NodeKind, style: Option
     if kind == NodeKind::Viewport {
         return true;
     }
+    // https://drafts.csswg.org/css-overflow-3/#overflow-control
+    // Applies to: block containers, flex containers, grid containers
+    // NB: A replaced box only clips its content where its overflow is not visible, as if it were clip. This matches
+    //     other engines. See https://github.com/w3c/csswg-drafts/issues/7435.
+    if kind_is_replaced_box(kind) {
+        return false;
+    }
     style.is_some_and(style_makes_scroll_container)
 }
 
@@ -1153,6 +1160,16 @@ impl<'pass> NodeFacts<'pass> {
     #[inline]
     fn may_have_replaced_content_facts(&self) -> bool {
         node_may_have_replaced_content_facts(self.data()) || self.pass.has_replaced_content_facts(self.node)
+    }
+
+    /// Replaced content facts cover natural sizes, size containment and compressible controls
+    /// other than selects. A select can also reserve room for its chevron. A preferred aspect
+    /// ratio can transfer a size or a limit from the block axis.
+    pub(crate) fn content_inline_sizes_follow_measurement(&self) -> bool {
+        !self.may_have_replaced_content_facts()
+            && !self.is_select_box()
+            && !self.is_drop_down_select_box()
+            && !self.style().box_values().aspect_ratio.has_preferred_ratio
     }
 
     #[inline]
@@ -1527,6 +1544,14 @@ impl<'pass> NodeFacts<'pass> {
 
     pub(crate) fn is_list_item_marker_box(&self) -> bool {
         self.data().kind.get() == NodeKind::ListItemMarkerBox
+    }
+
+    /// An outside marker doesn't contribute a character to its list item's
+    /// paragraph. An inline list item, however, keeps its marker on the line.
+    pub(super) fn is_outside_marker_for_bidi(&self) -> bool {
+        self.is_list_item_marker_box()
+            && !self.list_marker_is_inside()
+            && !Self::new(self.pass, self.pass.parent(self.node)).is_fragmented_inline()
     }
 
     pub(crate) fn is_list_item_box(&self) -> bool {
@@ -1919,8 +1944,15 @@ impl<'pass> NodeFacts<'pass> {
         self.is_scroll_container()
     }
 
+    /// Whether the overflow values of the box make it a scroll container, as layout sizes it: by its computed overflow,
+    /// which includes a replaced box that only clips its content.
+    /// NB: The automatic minimum size of a flex or grid item depends on the computed overflow, also for a replaced box.
+    ///     This matches other engines.
     pub(crate) fn is_scroll_container(&self) -> bool {
-        kind_and_style_make_scroll_container(self.data().kind.get(), self.computed_values_view_if_styled())
+        self.data().kind.get() == NodeKind::Viewport
+            || self
+                .computed_values_view_if_styled()
+                .is_some_and(style_makes_scroll_container)
     }
 
     pub(crate) fn display(&self) -> crate::layout::FfiDisplay {

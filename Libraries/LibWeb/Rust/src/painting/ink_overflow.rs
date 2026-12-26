@@ -11,7 +11,8 @@ use crate::layout::node_data::{NodeFlag, NodeKind, NodeSlotId};
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::corner_shape::CornerShapes;
 use crate::painting::fragment_ownership;
-use crate::painting::paint_order_plan::PaintScope;
+use crate::painting::paint_order;
+use crate::painting::paint_order_plan::{PaintScope, PaintScopeKind};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::published_frame::PublishedPaintState;
 use crate::painting::record::paint::text_emphasis::EmphasisMarkRun;
@@ -49,16 +50,60 @@ fn css_rect_is_saturated(rect: CssPixelRect) -> bool {
         .any(|value| value <= minimum || value >= maximum)
 }
 
-fn box_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: CssPixelRect) -> InkOverflow {
+// With a non-negative offset the outline extends equally on every
+// side, by its offset, its width and the two widths of extra reach.
+// The border also expands the same rect on all sides. Their union
+// is the larger expansion, provided none of the arithmetic saturates.
+fn border_and_outline_ink(
+    border_box: CssPixelRect,
+    border_reach: CssPixels,
+    outline_width: CssPixels,
+    outline_offset: CssPixels,
+) -> Option<CssPixelRect> {
+    let zero = CssPixels::default();
+    if border_box.width < zero || border_box.height < zero || outline_offset < zero {
+        return None;
+    }
+    let reach = border_reach.max(outline_offset + outline_width * 3);
+    let bounds = inflated(border_box, reach);
+    (!css_rect_is_saturated(bounds)).then_some(bounds)
+}
+
+fn box_decoration_ink(style: Option<ComputedValuesView<'_>>, border_box: CssPixelRect) -> InkOverflow {
     let mut ink = InkOverflow {
         rect: border_box,
-        unbounded: css_rect_is_saturated(border_box),
         ..Default::default()
     };
-    let Some(style) = source.node_style_if_live(node) else {
+    let Some(style) = style else {
+        ink.unbounded = css_rect_is_saturated(border_box);
         return ink;
     };
-    ink.unbounded |= border_shape::has_border_shape(style);
+    ink.unbounded = border_shape::has_border_shape(style);
+    let border_reach = [
+        (style.border_top_style(), style.border_top_width()),
+        (style.border_right_style(), style.border_right_width()),
+        (style.border_bottom_style(), style.border_bottom_width()),
+        (style.border_left_style(), style.border_left_width()),
+    ]
+    .into_iter()
+    .filter(|(style, _)| matches!(*style, line_style::DASHED | line_style::DOTTED))
+    .map(|(_, width)| width * 2)
+    .max()
+    .unwrap_or_default();
+    let outline_width = style_queries::outline_geometry(style)
+        .map_or(CssPixels::default(), |geometry| geometry.width)
+        .max(style_queries::auto_outline_width());
+    let outline_offset = style.misc_layout().outline_offset;
+    let has_border_image = border_image::paints_border_image(style);
+    if !has_border_image
+        && style.effects().box_shadows.as_slice().is_empty()
+        && let Some(rect) = border_and_outline_ink(border_box, border_reach, outline_width, outline_offset)
+    {
+        ink.rect = rect;
+        return ink;
+    }
+
+    ink.unbounded |= css_rect_is_saturated(border_box);
     for layer in style
         .effects()
         .box_shadows
@@ -78,19 +123,8 @@ fn box_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: Css
         ink.rect
             .unite(inflated(geometry.content_rect, reach).translated(geometry.offset_x, geometry.offset_y));
     }
-    let border_reach = [
-        (style.border_top_style(), style.border_top_width()),
-        (style.border_right_style(), style.border_right_width()),
-        (style.border_bottom_style(), style.border_bottom_width()),
-        (style.border_left_style(), style.border_left_width()),
-    ]
-    .into_iter()
-    .filter(|(style, _)| matches!(*style, line_style::DASHED | line_style::DOTTED))
-    .map(|(_, width)| width * 2)
-    .max()
-    .unwrap_or_default();
     ink.rect.unite(inflated(border_box, border_reach));
-    if border_image::paints_border_image(style) {
+    if has_border_image {
         let [top, right, bottom, left] = border_image::border_image_outsets(
             style,
             [
@@ -103,15 +137,8 @@ fn box_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: Css
         );
         ink.rect.unite(border_box.inflated(top, right, bottom, left));
     }
-    let outline_width = style_queries::outline_geometry(style)
-        .map_or(CssPixels::default(), |geometry| geometry.width)
-        .max(style_queries::auto_outline_width());
-    let (outline_rect, _) = outline::outline_border_geometry(
-        outline_width,
-        style_queries::outline_offset(source, node),
-        border_box,
-        BorderRadii::default(),
-    );
+    let (outline_rect, _) =
+        outline::outline_border_geometry(outline_width, outline_offset, border_box, BorderRadii::default());
     ink.rect.unite(inflated(outline_rect, outline_width * 2));
     ink.unbounded |= css_rect_is_saturated(ink.rect);
     ink
@@ -124,8 +151,9 @@ pub(crate) fn own_ink_overflow(
     owner: NodeSlotId,
 ) -> InkOverflow {
     let mut ink = InkOverflow::default();
+    let owner_style = source.node_style_if_live(owner);
     for border_box in paintable_geometry::absolute_border_box_rects_of_fragments(source, owner) {
-        let fragment_ink = box_decoration_ink(source, owner, border_box);
+        let fragment_ink = box_decoration_ink(owner_style, border_box);
         ink.rect.unite(fragment_ink.rect);
         ink.unbounded |= fragment_ink.unbounded;
     }
@@ -134,8 +162,7 @@ pub(crate) fn own_ink_overflow(
         paintable_geometry::committed_svg_path(source, owner).is_some_and(|path| !path.marker_placements.is_empty());
     ink.unbounded |= style_queries::node_is_root_element(source, owner);
     if source.node_kind_if_live(owner) == Some(NodeKind::SVGSVGBox) {
-        ink.unbounded |= source
-            .node_style_if_live(owner)
+        ink.unbounded |= owner_style
             .is_some_and(|style| style.overflow_x() == overflow::VISIBLE || style.overflow_y() == overflow::VISIBLE);
         return ink;
     }
@@ -148,7 +175,7 @@ pub(crate) fn own_ink_overflow(
     if let Some((bounds, _, _)) = table_borders::collapsed_table_borders_bounds_and_grid_lines(source, owner) {
         ink.rect.unite(bounds);
     }
-    if let Some(style) = source.node_style_if_live(owner) {
+    if let Some(style) = owner_style {
         if column_rule::has_visible_column_rule(style) {
             for rule in column_rule::column_rule_rects(source, owner, style) {
                 ink.rect.unite(inflated(rule, style.column_rule_width() * 2));
@@ -171,7 +198,7 @@ pub(crate) fn own_ink_overflow(
         for rect in &math.rules {
             ink.rect.unite(rect.translated_by(origin));
         }
-        let glyph_stroke_reach = match source.node_style_if_live(owner) {
+        let glyph_stroke_reach = match owner_style {
             Some(style) if math.replaces_text => text_stroke_reach(style),
             _ => CssPixels::default(),
         };
@@ -194,22 +221,21 @@ pub(crate) fn own_ink_overflow(
             if !source.paintable_row_is_populated(piece.node) {
                 return;
             }
-            let piece_owner = if fragment_ownership::is_self_painting_inline(source, piece.node) {
-                piece.node
-            } else {
-                fragment_ownership::nearest_self_painting_inline_box(source, piece.node).unwrap_or(root)
-            };
-            if piece.node != owner && piece_owner != owner {
-                return;
+            // Each box includes its own pieces even when an ancestor
+            // paints them. Only look up the owner of other boxes' pieces.
+            if piece.node != owner {
+                if fragment_ownership::is_self_painting_inline(source, piece.node) {
+                    return;
+                }
+                let ancestor = fragment_ownership::nearest_self_painting_inline_box(source, piece.node);
+                if ancestor.unwrap_or(root) != owner {
+                    return;
+                }
             }
             let border_box = CssPixelRect::from(piece.border_box_rect)
                 .translated_by(positions.of_line(side.lines(), piece.line_index as usize));
-            let piece_ink = box_decoration_ink(source, piece.node, border_box);
+            let piece_ink = inline_decoration_ink(source, piece.node, border_box);
             ink.rect.unite(piece_ink.rect);
-            if paints_backdrop_filter(source, piece.node) {
-                ink.rect
-                    .unite(paintable_geometry::absolute_border_box_rect(source, piece.node));
-            }
             ink.unbounded |= piece_ink.unbounded;
         };
         if owner == root || fragment_ownership::is_self_painting_inline(source, owner) {
@@ -333,19 +359,19 @@ pub(crate) fn inline_piece_ink(
     let piece = &side.inline_box_pieces()[index as usize];
     let border_box = CssPixelRect::from(piece.border_box_rect)
         .translated_by(positions.of_line(side.lines(), piece.line_index as usize));
-    let mut ink = box_decoration_ink(source, piece.node, border_box);
-    if paints_backdrop_filter(source, piece.node) {
-        ink.rect
-            .unite(paintable_geometry::absolute_border_box_rect(source, piece.node));
-    }
-    ink
+    inline_decoration_ink(source, piece.node, border_box)
 }
 
-/// Whether each piece of the inline box `node` records a backdrop filter region covering the whole inline.
-fn paints_backdrop_filter(source: &impl PaintRead, node: NodeSlotId) -> bool {
-    source
-        .node_style_if_live(node)
-        .is_some_and(|style| style.effects().backdrop_filter.operations.length != 0)
+fn inline_decoration_ink(source: &impl PaintRead, node: NodeSlotId, border_box: CssPixelRect) -> InkOverflow {
+    let style = source.node_style_if_live(node);
+    let mut ink = box_decoration_ink(style, border_box);
+    // Each piece records a backdrop filter region covering the whole inline.
+    if style.is_some_and(|style| style.effects().backdrop_filter.operations.length != 0) {
+        ink.rect
+            .unite(paintable_geometry::absolute_border_box_rect(source, node));
+        ink.unbounded |= css_rect_is_saturated(ink.rect);
+    }
+    ink
 }
 
 fn include_text_fragment(
@@ -594,21 +620,58 @@ pub(crate) enum ScopeInkBound {
     NotCovering,
 }
 
-pub(crate) fn scope_ink_bound(source: &impl PaintRead, scope: PaintScope) -> ScopeInkBound {
-    if !source.paintable_row_is_populated(scope.owner) || !scope.paints_only_what_its_owner_contains(source) {
-        return ScopeInkBound::NotCovering;
-    }
-    let ink = source.stored_ink_overflow(scope.owner);
+fn bounded_box_ink(source: &impl PaintRead, owner: NodeSlotId) -> Option<CssPixelRect> {
+    let ink = source.stored_ink_overflow(owner);
     // What makes a box's contribution to its containing block unbounded also moves or spreads what the box's own
     // scope paints away from the rect: a sticky or animated offset, a filter, later fragments. The viewport's
     // content is cut to it by the window rather than by a clip of the tree.
-    if ink.unbounded || ink.contribution_unbounded || source.node_kind_if_live(scope.owner) == Some(NodeKind::Viewport)
+    if ink.unbounded || ink.contribution_unbounded || source.node_kind_if_live(owner) == Some(NodeKind::Viewport) {
+        return None;
+    }
+    source.absolute_ink_overflow_rect(owner)
+}
+
+pub(crate) fn scope_ink_bound(source: &impl PaintRead, scope: PaintScope) -> ScopeInkBound {
+    if !source.paintable_row_is_populated(scope.owner) {
+        return ScopeInkBound::NotCovering;
+    }
+    if scope.paints_only_what_its_owner_contains(source) {
+        return bounded_box_ink(source, scope.owner).map_or(ScopeInkBound::Unbounded, ScopeInkBound::Rect);
+    }
+
+    // A row isn't the containing block of its cells, so its ink can miss what they paint.
+    // Only the descendant phases let us account for that ink by visiting the paint children
+    // alone. A stacking context may also paint boxes hoisted to it.
+    if !matches!(scope.kind, PaintScopeKind::Descendants(_))
+        || !style_queries::display(source, scope.owner).is_table_row()
     {
+        return ScopeInkBound::NotCovering;
+    }
+    let Some(mut bound) = bounded_box_ink(source, scope.owner) else {
+        return ScopeInkBound::Unbounded;
+    };
+    let space = source.paintable_data(scope.owner).accumulated_visual_context.spatial;
+    let children = std::iter::successors(paint_order::first_paint_child(source, scope.owner), |&child| {
+        paint_order::next_paint_sibling_of_paint_child(source, child)
+    });
+    for cell in children {
+        let cell_scope = PaintScope { owner: cell, ..scope };
+        if !style_queries::display(source, cell).is_table_cell()
+            || !cell_scope.paints_only_what_its_owner_contains(source)
+            || source.paintable_data(cell).accumulated_visual_context.spatial != space
+            || source.stored_ink_overflow(cell).holds_what_a_transform_moves
+        {
+            return ScopeInkBound::NotCovering;
+        }
+        let Some(ink) = bounded_box_ink(source, cell) else {
+            return ScopeInkBound::Unbounded;
+        };
+        bound.unite(ink);
+    }
+    if css_rect_is_saturated(bound) {
         return ScopeInkBound::Unbounded;
     }
-    source
-        .absolute_ink_overflow_rect(scope.owner)
-        .map_or(ScopeInkBound::Unbounded, ScopeInkBound::Rect)
+    ScopeInkBound::Rect(bound)
 }
 
 fn include_child(ink: &mut InkOverflow, child: InkOverflow) {
@@ -961,6 +1024,31 @@ mod tests {
     }
 
     #[test]
+    fn combining_border_and_outline_reach_preserves_the_union() {
+        let px = CssPixels::from_integer;
+        let width = px(2);
+        for border_box in [rect(-10, -5, 80, 60), rect(5, 6, 0, 0), rect(32, 0, 0, 10)] {
+            for reach in [px(0), px(6), px(12)] {
+                for offset in [px(0), px(1), px(10)] {
+                    let mut expected = border_box;
+                    expected.unite(inflated(border_box, reach));
+                    let (outline, _) =
+                        outline::outline_border_geometry(width, offset, border_box, BorderRadii::default());
+                    expected.unite(inflated(outline, width * 2));
+                    assert_eq!(border_and_outline_ink(border_box, reach, width, offset), Some(expected));
+                }
+            }
+        }
+        let max = CssPixels::from_raw(i32::MAX);
+        let at_edge = CssPixelRect::new(max - px(8), px(1), px(4), px(4));
+        assert!(border_and_outline_ink(at_edge, px(0), width, px(0)).is_none());
+        assert!(border_and_outline_ink(rect(0, 0, -1, 5), px(0), width, px(0)).is_none());
+        let ordinary = rect(0, 0, 10, 10);
+        assert!(border_and_outline_ink(ordinary, px(0), max, px(0)).is_none());
+        assert!(border_and_outline_ink(ordinary, px(0), width, px(-10)).is_none());
+    }
+
+    #[test]
     fn negative_children_and_unbounded_contributions_reach_the_container() {
         let mut ink = InkOverflow {
             rect: rect(0, 0, 100, 100),
@@ -1154,7 +1242,7 @@ mod tests {
         arena.insert_child(middle, child, NodeSlotId::INVALID);
         box_link(&mut arena, root, NodeSlotId::INVALID, rect(0, 0, 100, 100));
         box_link(&mut arena, middle, root, rect(0, 0, 10, 10));
-        box_link(&mut arena, child, root, rect(-500, -600, 20, 20));
+        let mut child_link = box_link(&mut arena, child, root, rect(-500, -600, 20, 20));
         arena.note_whether_link_is_held_apart_from_its_containing_block(child, root, true);
         arena.settle_ink_overflow();
         assert!(
@@ -1169,6 +1257,23 @@ mod tests {
                 .rect
                 .contains_rect(rect(-500, -600, 20, 20))
         );
+
+        // Moving the child changes the ink of its containing block, but stamps both paint ancestors.
+        let as_of = arena.take_paint_generation();
+        child_link.offset.x = CssPixels::from_integer(-700);
+        arena.set_committed_fragment_link(child, child_link, None);
+        arena.clear_absolute_rect_memo();
+        let hit_test_stamp = arena.paintable_rows().hit_test_items_stamp();
+        arena.note_reused_box_moved(child, root);
+        assert_eq!(arena.paintable_rows().hit_test_items_stamp(), hit_test_stamp);
+        let changes = arena.paint_change_stamps(child).changes_since(as_of);
+        assert!(changes.inputs && changes.scroll_metadata && !changes.order);
+        assert!(arena.paint_change_stamps(middle).changes_since(as_of).below);
+        assert!(arena.paint_change_stamps(root).changes_since(as_of).below);
+        arena.settle_ink_overflow();
+        let moved = rect(-700, -600, 20, 20);
+        assert!(arena.stored_ink_overflow(root).rect.contains_rect(moved));
+        assert!(!arena.stored_ink_overflow(middle).rect.contains_rect(moved));
         arena
             .free_subtree(root)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());

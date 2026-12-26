@@ -9,6 +9,7 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/HTML/DocumentState.h>
+#include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/HistoryExecutor.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Navigation.h>
@@ -25,7 +26,6 @@ namespace Web::HTML {
 
 extern "C" {
 // Defined in Bindings/Rust/src/html/navigation.rs.
-void* web_rust_navigation_create(Window* window);
 void web_rust_navigation_for_each_entry(void* navigation, void* context, void (*callback)(void*, SessionHistoryEntry*));
 bool web_rust_navigation_has_entries_and_events_disabled(void* navigation);
 bool web_rust_navigation_has_ongoing_navigate_event(void* navigation);
@@ -57,7 +57,6 @@ bool web_html_session_history_entry_request_referrer_policy_hides_url(SessionHis
 bool web_html_session_history_entry_origin_is_same_origin_with(SessionHistoryEntry*, DOM::Document*);
 
 // Called by Bindings/Rust/src/html/navigation.rs and Bindings/Rust/src/html/navigate_event.rs.
-void* web_html_window_navigation(Window*);
 bool web_html_navigation_must_be_a_replace(DOM::Document*, URL::FFI::RustUrl const*);
 bool web_html_navigation_can_have_its_url_rewritten(DOM::Document*, URL::FFI::RustUrl const*);
 bool web_html_navigation_navigate(DOM::RustFFI::HookException*, DOM::Document*, URL::FFI::RustUrl const*, u8 history_handling, ReadonlyBytes navigation_api_state, NavigationAPIMethodTracker*);
@@ -65,16 +64,13 @@ void web_html_navigation_reload(DOM::Document*, ReadonlyBytes navigation_api_sta
 void web_html_navigation_request_traversal(void* navigation, DOM::Document*, FlatPtr key, NavigationAPIMethodTracker*);
 void web_html_navigation_revoke_history_operation(Window*, u64 namespace_id, u64 local_id);
 void web_html_navigation_resume_traverse(Window*, u64 check_namespace_id, u64 check_local_id, u64* namespace_id, u64* local_id);
-void web_html_navigation_perform_url_and_history_update_steps(DOM::Document*, URL::FFI::RustUrl const*, bool has_serialized_data, ReadonlyBytes serialized_data, bool is_push);
+void web_html_navigation_perform_url_and_history_update_steps(DOM::Document*, URL::FFI::RustUrl const*, bool has_serialized_data, ReadonlyBytes serialized_data, bool is_push, SameDocumentNavigationKind kind);
 SessionHistoryEntry* web_html_navigation_active_session_history_entry(Window*);
 bool web_html_navigation_navigable_is_top_level_traversable(Window*);
-bool web_html_navigation_has_history_action_activation(Window*);
-void web_html_navigation_consume_history_action_user_activation(Window*);
 bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document*, DOM::Element*);
 void web_html_navigation_report_navigation_api_state_update(DOM::Document*, SessionHistoryEntry*);
 void web_html_navigation_inform_the_navigation_api_about_aborting_navigation(DOM::Document*);
 void web_html_navigation_restore_scroll_position_data(Window*);
-void web_html_navigation_scroll_to_the_fragment(Window*);
 void web_html_navigation_reset_the_focus(Window*);
 }
 
@@ -93,11 +89,6 @@ static URL::URL url_from_rust(URL::FFI::RustUrl const* rust_url)
 static StorageSerializationRecord storage_serialization_record_from(ReadonlyBytes bytes)
 {
     return StorageSerializationRecord { MUST(ByteBuffer::copy(bytes)) };
-}
-
-GC::Ref<Navigation> Navigation::create(Window& window)
-{
-    return *static_cast<Navigation*>(web_rust_navigation_create(&window));
 }
 
 void Navigation::for_each_entry(Function<void(SessionHistoryEntry&)> const& callback) const
@@ -281,11 +272,6 @@ bool web_html_session_history_entry_origin_is_same_origin_with(SessionHistoryEnt
     return origin.has_value() && origin->is_same_origin(document->origin());
 }
 
-void* web_html_window_navigation(Window* window)
-{
-    return window->navigation().ptr();
-}
-
 bool web_html_navigation_must_be_a_replace(DOM::Document* document, URL::FFI::RustUrl const* url)
 {
     return navigation_must_be_a_replace(url_from_rust(url), *document);
@@ -363,12 +349,12 @@ void web_html_navigation_resume_traverse(Window* window, u64 check_namespace_id,
     *local_id = operation_id.local_id;
 }
 
-void web_html_navigation_perform_url_and_history_update_steps(DOM::Document* document, URL::FFI::RustUrl const* url, bool has_serialized_data, ReadonlyBytes serialized_data, bool is_push)
+void web_html_navigation_perform_url_and_history_update_steps(DOM::Document* document, URL::FFI::RustUrl const* url, bool has_serialized_data, ReadonlyBytes serialized_data, bool is_push, SameDocumentNavigationKind kind)
 {
     Optional<StorageSerializationRecord> serialized;
     if (has_serialized_data)
         serialized = storage_serialization_record_from(serialized_data);
-    perform_url_and_history_update_steps(*document, url_from_rust(url), move(serialized), is_push ? HistoryHandlingBehavior::Push : HistoryHandlingBehavior::Replace);
+    perform_url_and_history_update_steps(*document, url_from_rust(url), move(serialized), is_push ? HistoryHandlingBehavior::Push : HistoryHandlingBehavior::Replace, kind);
 }
 
 SessionHistoryEntry* web_html_navigation_active_session_history_entry(Window* window)
@@ -379,16 +365,6 @@ SessionHistoryEntry* web_html_navigation_active_session_history_entry(Window* wi
 bool web_html_navigation_navigable_is_top_level_traversable(Window* window)
 {
     return window->navigable()->is_top_level_traversable();
-}
-
-bool web_html_navigation_has_history_action_activation(Window* window)
-{
-    return window->has_history_action_activation();
-}
-
-void web_html_navigation_consume_history_action_user_activation(Window* window)
-{
-    window->consume_history_action_user_activation();
 }
 
 bool web_html_navigation_is_same_origin_domain_with_element_document(DOM::Document* document, DOM::Element* element)
@@ -418,28 +394,6 @@ void web_html_navigation_restore_scroll_position_data(Window* window)
     if (auto navigable = window->navigable()) {
         if (auto entry = navigable->active_session_history_entry())
             navigable->restore_scroll_position_data(*entry);
-    }
-}
-
-// https://html.spec.whatwg.org/multipage/nav-history-apis.html#process-scroll-behavior
-void web_html_navigation_scroll_to_the_fragment(Window* window)
-{
-    // 4. Otherwise:
-    // 1. Let document be event's relevant global object's associated Document.
-    auto& document = window->associated_document();
-
-    // 2. If document's indicated part is null, then scroll to the beginning of the document given document. [CSSOMVIEW]
-    auto indicated_part = document.determine_the_indicated_part();
-    if (indicated_part.has<DOM::Element*>() && indicated_part.get<DOM::Element*>() == nullptr) {
-        // INTEROP: Other browsers also clear the document's target element here, as scrolling to the fragment
-        //          does when the indicated part is null.
-        document.set_target_element(nullptr);
-        document.scroll_to_the_beginning_of_the_document();
-    }
-
-    // 3. Otherwise, scroll to the fragment given document.
-    else {
-        document.scroll_to_the_fragment(indicated_part);
     }
 }
 

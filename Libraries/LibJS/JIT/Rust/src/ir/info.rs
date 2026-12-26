@@ -16,6 +16,8 @@ use super::Locations;
 use super::Op;
 use crate::code::ExitKind;
 use crate::code::Repr;
+use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
 use crate::snapshot::HelperResult;
 use crate::snapshot::Intrinsic;
 
@@ -129,8 +131,6 @@ impl Inputs {
     const INT32_2: Self = Self::Exactly(&[Repr::Int32, Repr::Int32]);
     const FLOAT64: Self = Self::Exactly(&[Repr::Float64]);
     const FLOAT64_2: Self = Self::Exactly(&[Repr::Float64, Repr::Float64]);
-    const FLOAT64_3: Self = Self::Exactly(&[Repr::Float64, Repr::Float64, Repr::Float64]);
-    const FLOAT64_4: Self = Self::Exactly(&[Repr::Float64, Repr::Float64, Repr::Float64, Repr::Float64]);
     const BOOL: Self = Self::Exactly(&[Repr::Bool]);
     const POINTER: Self = Self::Exactly(&[Repr::Pointer]);
     const POINTER_2: Self = Self::Exactly(&[Repr::Pointer, Repr::Pointer]);
@@ -186,12 +186,9 @@ impl Inputs {
             Inputs::HelperCall(intrinsic) => {
                 let call = intrinsic.helper_call().expect("the intrinsic has a helper call");
                 match index {
-                    0 => call.receiver.repr(),
+                    0 => Repr::from(call.receiver),
                     // NB: Inputs past the operands are those of a last `HelperOperand::Values`.
-                    _ => call
-                        .arguments
-                        .get(index - 1)
-                        .map_or(Repr::Tagged, |operand| operand.repr()),
+                    _ => call.arguments.get(index - 1).copied().map_or(Repr::Tagged, Repr::from),
                 }
             }
             Inputs::Unchecked => unreachable!("unchecked inputs have no representations"),
@@ -609,11 +606,7 @@ impl Op<'_> {
             Op::CallFloat64Function { function } => {
                 let inputs = match function {
                     Float64Function::Random => I::POINTER,
-                    Float64Function::DateNow => I::NONE,
-                    Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => I::FLOAT64_2,
-                    Float64Function::Hypot3 => I::FLOAT64_3,
-                    Float64Function::Hypot4 => I::FLOAT64_4,
-                    _ => I::FLOAT64,
+                    _ => I::Exactly(&[Repr::Float64; 4][..function.argument_count()]),
                 };
                 let properties = match function {
                     Float64Function::Random => P {
@@ -704,16 +697,24 @@ impl Op<'_> {
             //     them, so it stays right after the call (which the verifier
             //     checks). Its input, the call, ties it there.
             Op::SlowPathOutput { .. } => OpInfo::pure(I::TAGGED),
-            Op::ProbePropertyCache { direct_getters, .. } => {
-                let mut reads = Locations::NAMED;
-                if !direct_getters.is_empty() {
-                    reads = reads.union(Locations::HOST_FIELDS);
-                }
-                OpInfo::pure(I::TAGGED).with_properties(P::reading(reads))
+            Op::ProbePropertyCache { native_getters, .. } => {
+                OpInfo::pure(I::TAGGED).with_properties(P::reading(probe_reads(native_getters)))
             }
-            Op::ProbeKeyedCache { .. } => OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(Locations::NAMED)),
-            Op::ProbeDirectIndexedGetter => OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32]))
-                .with_properties(P::reading(Locations::HOST_FIELDS)),
+            Op::ProbeKeyedCache { native_getters, .. } => {
+                OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(probe_reads(native_getters)))
+            }
+            // NB: A read past the end looks at the prototype chain: which
+            //     prototypes there are, and whether they have indexed properties.
+            Op::ProbeDirectIndexedGetter { reads_past_end } => {
+                let reads = if *reads_past_end {
+                    Locations::HOST_FIELDS
+                        .union(Locations::SHAPES)
+                        .union(Locations::ELEMENT_COUNTS)
+                } else {
+                    Locations::HOST_FIELDS
+                };
+                OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32])).with_properties(P::reading(reads))
+            }
             // NB: Additions may grow the object's storage.
             Op::ProbePropertyStore { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::STORE_PROBE),
             Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => {
@@ -781,6 +782,16 @@ impl Op<'_> {
     }
 }
 
+/// What a property probe reads: named properties, and the fields of host
+/// objects where it reads them for direct getters among `native_getters`.
+fn probe_reads(native_getters: &[(CellId, Option<&DirectGetter>)]) -> Locations {
+    if native_getters.iter().any(|(_, descriptor)| descriptor.is_some()) {
+        Locations::NAMED.union(Locations::HOST_FIELDS)
+    } else {
+        Locations::NAMED
+    }
+}
+
 impl BranchCondition {
     /// The representations of the inputs a branch on the condition (and a `Refine` of it) takes.
     pub fn input_reprs(self) -> &'static [Repr] {
@@ -796,7 +807,8 @@ impl BranchCondition {
             | BranchCondition::Double
             | BranchCondition::String
             | BranchCondition::Date
-            | BranchCondition::Builtin(_) => &[Repr::Tagged],
+            | BranchCondition::Builtin(_)
+            | BranchCondition::Accessor { .. } => &[Repr::Tagged],
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible

@@ -1276,6 +1276,12 @@ struct ScopedAnchorName {
     name: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StyleGroupChange {
+    Possible,
+    Unchanged,
+}
+
 /// Why the arena holds a pin on the style record a row names.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ArenaStylePin {
@@ -1459,6 +1465,10 @@ pub(crate) struct LayoutNodeArena {
     /// One bit for each row, by slot index: whether such a change is a change of the row itself or of its child
     /// list.
     pub(crate) rows_with_changes_of_their_own: Vec<u64>,
+    /// The last box whose geometry the committed layout proves while the same changes are pending.
+    pub(super) last_proven_geometry: Option<(NodeSlotId, super::committed_layout_reads::GeometryNeeded)>,
+    #[cfg(test)]
+    pub(super) geometry_proof_walks: u64,
     /// What the marks tell of the pending layout tree build, kept between the reads that leave the build pending.
     pub(crate) pending_build_child_lists: super::tree_builder::PendingBuildChildLists,
     /// Whether a layout tree build changed the tree since a layout round last left layout up to date.
@@ -1518,6 +1528,9 @@ pub(crate) struct LayoutNodeArena {
     /// Whether a child entered or left the child list of a box since the last layout tree build, whose change of the
     /// list invalidates the layout it reaches.
     pub(crate) child_list_changes_await_build: bool,
+    /// A display: contents element has affected counters since the last full build.
+    /// Its old style cannot be read from a box when dropping its containing subtree.
+    pub(super) may_have_counters_without_boxes: bool,
     /// The position option each box with position options was last laid out with.
     /// https://drafts.csswg.org/css-anchor-position-1/#fallback-apply
     position_options_in_use: CowMap<NodeSlotId, super::abspos_inputs::PositionOptionChoice>,
@@ -1550,10 +1563,14 @@ pub(crate) struct LayoutNodeArena {
     owned_image_providers: CowMap<NodeSlotId, OwnedImageProvider>,
     /// The text node that each text wrapper box wraps, and the kind of wrapper it is.
     text_wrappers: CowMap<NodeSlotId, (StyleNodeID, super::tree_plan::TextWrapperKind)>,
+    /// Removing the last blend or backdrop filter can also change an ancestor's isolation.
+    may_have_blending_or_backdrop_filters: bool,
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     may_have_auto_content_visibility: bool,
     /// Whether a row has ever been given a style with a scroll snap type.
     may_have_scroll_snap_areas: bool,
+    /// Whether this arena has ever held an SVG mask, clip path, marker or pattern.
+    may_have_svg_resource_boxes: bool,
     /// Boxes that may trim different lines since the last layout.
     pending_text_box_trim: CowSet<NodeSlotId>,
     /// Only the boxes reached by text-box-trim have an entry.
@@ -1690,6 +1707,9 @@ impl LayoutNodeArena {
             rows_marked_for_layout_themselves: Vec::new(),
             rows_with_rows_marked_for_layout_inside: Vec::new(),
             rows_with_changes_of_their_own: Vec::new(),
+            last_proven_geometry: None,
+            #[cfg(test)]
+            geometry_proof_walks: 0,
             pending_build_child_lists: Default::default(),
             tree_was_built_ahead_of_layout: false,
             settled_viewport_size: None,
@@ -1723,6 +1743,7 @@ impl LayoutNodeArena {
             layout_update_flag_node_indices: Default::default(),
             confined_abspos_layout_inputs: Default::default(),
             child_list_changes_await_build: false,
+            may_have_counters_without_boxes: false,
             position_options_in_use: (Default::default()),
             last_successful_position_options: (Default::default()),
             first_letter_parent_styles: Default::default(),
@@ -1736,8 +1757,10 @@ impl LayoutNodeArena {
             image_resources_owed_to_host: Default::default(),
             owned_image_providers: Default::default(),
             text_wrappers: Default::default(),
+            may_have_blending_or_backdrop_filters: false,
             may_have_auto_content_visibility: false,
             may_have_scroll_snap_areas: false,
+            may_have_svg_resource_boxes: false,
             pending_text_box_trim: CowSet::default(),
             text_box_trim: CowMap::default(),
             nodes_enrolled_for_replaced_content_facts_sync: Vec::new(),
@@ -1790,6 +1813,7 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn note_layout_commit(&mut self) {
+        self.last_proven_geometry = None;
         self.layout_commit_count += 1;
     }
 
@@ -1841,6 +1865,7 @@ impl LayoutNodeArena {
             self.slot_is_live(slot),
             "layout node arena bound a shell to a dead slot"
         );
+        self.may_have_svg_resource_boxes |= super::node_facts::kind_is_svg_resource_box(construction_facts.kind);
         let mut data = self.write_shape(slot);
         data.set_kind(construction_facts.kind);
         let construction_fact_word = super::node_facts::construction_fact_word(&construction_facts);
@@ -3040,12 +3065,34 @@ impl LayoutNodeArena {
         style_record: u64,
         payloads: Option<LayoutStyleRef>,
     ) -> bool {
+        self.replace_node_style(id, style_record, payloads, StyleGroupChange::Possible)
+    }
+
+    fn replace_node_style(
+        &mut self,
+        id: NodeSlotId,
+        style_record: u64,
+        payloads: Option<LayoutStyleRef>,
+        groups: StyleGroupChange,
+    ) -> bool {
         let mut shape = self.write_shape(id);
         let previous_payloads = shape.style.get();
         shape.install_style_record(payloads);
         self.note_row_style(id);
         self.set_node_flag(id, NodeFlag::FollowsPrincipalStyle, false);
-        self.invalidate_overflow_after_style_change(id, previous_payloads);
+        if groups == StyleGroupChange::Possible {
+            self.invalidate_overflow_after_style_change(id, previous_payloads);
+            if !self.data(id).first_child.get().is_invalid()
+                && previous_payloads
+                    .zip(self.node_style_if_live(id))
+                    .is_none_or(|(previous, style)| {
+                        // SAFETY: The previous style record stays pinned until we replace it below.
+                        !super::rendered_text::same_text_rendering_inputs(unsafe { previous.view() }, style)
+                    })
+            {
+                self.enroll_text_children_for_content_sync(id);
+            }
+        }
         let previous = self.replace_style_record(id.slot_index() as usize, style_record);
         if std::mem::replace(
             &mut self.style_record_pins[id.slot_index() as usize],
@@ -3054,7 +3101,6 @@ impl LayoutNodeArena {
         {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(previous));
         }
-        self.enroll_text_children_for_content_sync(id);
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(id);
         previous != style_record
     }
@@ -3960,6 +4006,7 @@ impl LayoutNodeArena {
     }
 
     pub(crate) fn note_boxes_removed_ahead_of_layout(&mut self) {
+        self.last_proven_geometry = None;
         self.boxes_removed_ahead_of_layout = true;
     }
 
@@ -5039,10 +5086,17 @@ impl LayoutNodeArena {
             NodeFlag::HasPreserve3dTransformStyle,
             has_preserve_3d_transform_style,
         );
+        self.refresh_containing_block_and_ancestor_flags(
+            slot,
+            had_preserve_3d_transform_style || has_preserve_3d_transform_style,
+        );
+    }
+
+    fn refresh_containing_block_and_ancestor_flags(&mut self, slot: NodeSlotId, check_children: bool) {
         if !self.data(slot).parent.get().is_invalid() || self.data(slot).kind.get() == NodeKind::Viewport {
             self.derive_containing_block_establishment_flags(slot);
         }
-        if had_preserve_3d_transform_style || has_preserve_3d_transform_style {
+        if check_children {
             self.derive_containing_block_establishment_flags_of_children(slot);
         }
         self.refresh_ancestor_facts_of_anonymous_children(slot);
@@ -5082,6 +5136,8 @@ impl LayoutNodeArena {
         let construction_facts = style_node.map_or(0, |style_node| {
             self.with_style_store(|engine| engine.element_construction_facts(style_node))
         });
+        // The builder also stamps SVG resource boxes here for planned subtrees.
+        self.may_have_svg_resource_boxes |= super::node_facts::kind_is_svg_resource_box(kind);
         let mut data = self.write_shape(slot);
         data.set_kind(kind);
         data.set_flags(super::node_facts::construction_flags(kind, false, construction_facts));
@@ -6237,20 +6293,6 @@ impl LayoutNodeArena {
         data.set_flags(data.flags.get() | NodeFlag::HasCommittedFragmentLink as u32);
     }
 
-    /// Whether `id` committed `link` already, placed the same way, in a layout its geometry is still current for.
-    pub(crate) fn holds_current_committed_fragment_link(
-        &self,
-        id: NodeSlotId,
-        link: &super::fragment_tree::FragmentLink,
-    ) -> bool {
-        self.paintable_rows.holds_current_committed_fragment_link(
-            id.slot_index(),
-            id.generation(),
-            self.data(id).fragment_cache_epoch,
-            link,
-        )
-    }
-
     pub(crate) fn with_current_committed_fragment<R>(
         &self,
         node: NodeSlotId,
@@ -6276,6 +6318,7 @@ impl LayoutNodeArena {
         &mut self,
         id: NodeSlotId,
     ) -> Option<super::fragment_tree::FragmentLink> {
+        self.last_proven_geometry = None;
         let link = self
             .paintable_rows
             .take_committed_fragment_link(id.slot_index(), id.generation());
@@ -6825,6 +6868,7 @@ impl LayoutNodeArena {
     /// boxes that start trimming lines and those that may have stopped.
     fn note_row_style(&mut self, slot: NodeSlotId) {
         let style = self.style_view(slot);
+        let may_isolate_ancestors = style.is_some_and(crate::painting::style_queries::may_isolate_ancestors);
         let has_auto_content_visibility =
             style.is_some_and(|style| style.content_visibility() == crate::css::css_enums::content_visibility::AUTO);
         let has_scroll_snap_area = style.is_some_and(|style| {
@@ -6837,6 +6881,7 @@ impl LayoutNodeArena {
         {
             self.pending_text_box_trim.insert(slot);
         }
+        self.may_have_blending_or_backdrop_filters |= may_isolate_ancestors;
         self.may_have_auto_content_visibility |= has_auto_content_visibility;
         self.may_have_scroll_snap_areas |= has_scroll_snap_area;
         if remembers_its_size != self.rows_remembering_their_size.contains(&slot) {
@@ -7000,9 +7045,17 @@ impl LayoutNodeArena {
         self.style_node_tables.last_remembered_sizes = sizes;
     }
 
+    pub(crate) fn may_have_blending_or_backdrop_filters(&self) -> bool {
+        self.may_have_blending_or_backdrop_filters
+    }
+
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     pub(crate) fn may_have_auto_content_visibility(&self) -> bool {
         self.may_have_auto_content_visibility
+    }
+
+    pub(crate) fn may_have_svg_resource_boxes(&self) -> bool {
+        self.may_have_svg_resource_boxes
     }
 
     pub(crate) fn may_have_scroll_snap_areas(&self) -> bool {
@@ -7681,28 +7734,6 @@ pub(crate) fn prepare_subtree_for_detach(host_calls: HostCalls<'_>, arena: &mut 
     for row in rows {
         prepare_row_for_detach(host_calls, arena, row);
     }
-}
-
-/// Pins, for the host, the style record of the box the element or text node `style_node` names is
-/// bound to, or of the box of its pseudo-element `generated_for`, so that the box keeps its style
-/// readable once the node has left the document. The row is found by identity, so this makes no
-/// shell.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_pin_bound_box_style_record_for_detachment(
-    host: &DocumentHost,
-    style_node: u32,
-    generated_for: u8,
-) {
-    let Some(style_node) = StyleNodeID::from_raw(style_node) else {
-        return;
-    };
-    queue(
-        host,
-        LayoutChange::PinBoundBoxStyleRecordForDetachment {
-            style_node,
-            generated_for,
-        },
-    );
 }
 
 /// Pins the style record `record` for the host's readers of the row `slot`, until the host
@@ -8495,6 +8526,22 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_svg_resource_keeps_the_arena_marked() {
+        let mut arena = LayoutNodeArena::new();
+        let row = arena.allocate_unbound();
+        arena.stamp_dom_row(row, NodeKind::BlockContainer, None);
+        assert!(!arena.may_have_svg_resource_boxes());
+
+        let mask = arena.allocate_unbound();
+        arena.stamp_dom_row(mask, NodeKind::SVGMaskBox, None);
+        assert!(arena.may_have_svg_resource_boxes());
+        arena
+            .free_subtree(mask)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        assert!(arena.may_have_svg_resource_boxes());
+    }
+
+    #[test]
     fn a_restamped_row_takes_the_paint_facts_its_node_published_since() {
         use crate::css::style::StyleEngine;
         use crate::css::style::tree::StyleNodeID;
@@ -9226,12 +9273,21 @@ mod tests {
         let second = arena.allocate_for_test();
         assert!(arena.node_data_if_live(first.slot).is_none());
         assert!(arena.node_data_if_live(second.slot).is_some());
-
-        let stale_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arena.data(first.slot)));
-        assert!(stale_read.is_err());
         arena
             .free_subtree(second.slot)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+    }
+
+    #[test]
+    #[should_panic(expected = "layout node arena read a stale or unused slot")]
+    fn a_stale_slot_id_does_not_read_the_new_occupant() {
+        let mut arena = LayoutNodeArena::new();
+        let first = arena.allocate_for_test();
+        arena
+            .free_subtree(first.slot)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        let _second = arena.allocate_for_test();
+        arena.data(first.slot);
     }
 
     fn test_abspos_layout_inputs() -> AbsposLayoutInputs {

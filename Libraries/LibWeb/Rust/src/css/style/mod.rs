@@ -41,7 +41,7 @@ macro_rules! define_id {
 }
 
 pub(crate) mod animations;
-pub(crate) mod atoms;
+pub(crate) use libweb_css_parser::css::style::atoms;
 pub(crate) mod boundary;
 pub mod bridge;
 pub mod cascade;
@@ -49,8 +49,9 @@ mod column;
 pub mod compiler;
 pub(crate) mod component_matching;
 mod computed;
+pub mod computed_style_read;
 mod container_queries;
-pub(in crate::css) mod kept_past_release;
+pub(in crate::css) use libweb_css_parser::css::style::kept_past_release;
 pub(crate) mod selector_analysis;
 pub(crate) use container_queries::ContainerUnitBases;
 mod custom_property_cascade;
@@ -86,11 +87,12 @@ pub(crate) use font_resolution::FontRequest;
 pub use font_resolution::PublishedFontFaces;
 pub(crate) mod hover_lane;
 pub mod identities;
-pub mod index;
+pub(crate) use libweb_css_parser::css::style::index;
 mod inputs;
 mod installed_records;
 pub(crate) use inputs::next_declaration_block_version;
 pub(crate) use inputs::{LayoutInputsPrefetch, LayoutPseudoElements};
+pub mod applied_rules;
 pub(crate) mod arrival_walk;
 pub(crate) mod arrivals;
 pub(crate) mod departure_walk;
@@ -108,6 +110,8 @@ mod projection_writes;
 mod publication;
 pub(crate) mod random_bases;
 pub mod reaction_application;
+pub(crate) mod records_dump;
+pub(crate) mod redundant_inline_style;
 mod resource_contexts;
 pub(crate) mod rule_cache;
 pub(crate) mod rule_writes;
@@ -135,11 +139,6 @@ pub mod selector_evaluation;
 mod size_container_invalidation;
 pub(crate) mod slot_assignment;
 mod specified_value;
-
-/// Whether the host has to note what `value` reads of its element's attributes.
-pub(crate) fn value_reads_attributes(value: &crate::css::style_value::StyleValueData) -> bool {
-    custom_property_cascade::unresolved_reading_attributes(value).is_some()
-}
 
 pub mod tree;
 mod weak_pool;

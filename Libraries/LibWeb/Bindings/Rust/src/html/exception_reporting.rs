@@ -14,7 +14,7 @@ use ak::Utf16String;
 use libjs_rust::api::NAMES;
 use libjs_rust::api::{
     CompactTraceback, Error, ErrorKind, Gc, Object, Realm, ScriptOrModule, Utf16View, Value, Vm, escape_for_terminal,
-    utf16_formatted, wrappable_of,
+    utf16_formatted,
 };
 
 use crate::bindings::conversions::UsvString;
@@ -41,20 +41,6 @@ unsafe extern "C" {
 
     /// The filename of the HTML::Script, as a string that the caller owns.
     fn web_html_script_filename(script: *mut c_void) -> usize;
-
-    /// Sets the in error reporting mode of the global, the wrappable of a global object or null, if it is a Window or a
-    /// WorkerGlobalScope. When entering the mode, returns its EventTarget if it was not in the mode already, and null
-    /// otherwise.
-
-    /// Reports the exception of the DedicatedWorkerGlobalScope to its page, which tells the Worker object of the
-    /// worker. Lends the strings for the call.
-    fn web_html_dedicated_worker_report_exception_to_page(
-        global_scope: *mut c_void,
-        message: usize,
-        filename: usize,
-        lineno: u32,
-        colno: u32,
-    );
 }
 
 /// The filename of the HTML::Script, which is live.
@@ -436,7 +422,7 @@ pub(crate) fn report_an_exception(
     //     reporting mode and only Window and WorkerGlobalScope keep one.
     let global_scope = match window_from_global_object(global) {
         Some(window) => Some(window.as_event_target()),
-        None => worker_global_scope_from_global_object(global).map(|global_scope| global_scope.as_event_target()),
+        None => worker_global_scope_from_global_object(global).map(|global_scope| global_scope.event_target().clone()),
     };
     let objects = global_scope
         .as_ref()
@@ -474,17 +460,14 @@ pub(crate) fn report_an_exception(
         // 2. If global implements DedicatedWorkerGlobalScope, queue a global task on the DOM manipulation
         //    task source with the global's associated Worker's relevant global object to run these steps:
         if is_dedicated_worker_global_scope(global) {
-            let global_scope = wrappable_of(&global).expect("a DedicatedWorkerGlobalScope has its object");
-            // SAFETY: The global scope is live, and the call borrows the strings.
-            unsafe {
-                web_html_dedicated_worker_report_exception_to_page(
-                    global_scope.as_ptr(),
-                    error_info.message.raw_identity(),
-                    error_info.filename.raw_identity(),
-                    error_info.lineno,
-                    error_info.colno,
-                );
-            }
+            let global_scope =
+                worker_global_scope_from_global_object(global).expect("a DedicatedWorkerGlobalScope is a worker");
+            global_scope.page().client().page_did_report_worker_exception(
+                &error_info.message,
+                &error_info.filename,
+                error_info.lineno,
+                error_info.colno,
+            );
         }
         // 3. Otherwise, the user agent may report exception to a developer console.
         else if has_precomputed_error_info {
@@ -597,17 +580,4 @@ pub unsafe extern "C" fn web_html_fire_worker_error_event(
             None,
         );
     }
-}
-
-/// The file name, line number and column number of the innermost stack frame of the running script that has a source
-/// location, for C++, which takes over the file name. Returns false if no script with a source location runs.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_innermost_source_location(filename: &mut usize, line: &mut u32, column: &mut u32) -> bool {
-    let Some(source_range) = Vm::of_this_thread().innermost_source_range() else {
-        return false;
-    };
-    *filename = source_range.filename().clone().into_raw();
-    *line = source_range.start.line;
-    *column = source_range.start.column;
-    true
 }

@@ -14,7 +14,7 @@ if (ANDROID)
     #     copies call into each other and mix up their state, which breaks OpenSSL's providers. Keep this one private.
     target_link_options(LibDNS PRIVATE "LINKER:--exclude-libs,libcrypto.a")
 endif()
-test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libdns_rust)
+test_rust_crate(MANIFEST_PATH Rust/Cargo.toml CRATE_NAME libdns_rust LINKS_AK)
 
 get_target_property(_libdns_rust_lib libdns_rust IMPORTED_LOCATION)
 set_property(SOURCE Resolver.cpp APPEND PROPERTY OBJECT_DEPENDS ${_libdns_rust_lib})

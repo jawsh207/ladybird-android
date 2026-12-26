@@ -116,11 +116,6 @@ void Extension::read_permission_state()
     }
 }
 
-bool Extension::has_selection_menu_items() const
-{
-    return m_extension && FFI::web_extensions_extension_has_selection_menu_items(m_extension);
-}
-
 String Extension::menu_items_json(StringView context_json) const
 {
     String items = "[]"_string;
@@ -825,7 +820,6 @@ ErrorOr<ExtensionHistorySearch, String> Extension::history_search(StringView arg
         m_extension, bytes_of(arguments_json), now, &context,
         [](void* context, FFI::FfiBytes text, i64 start_time, i64 end_time, u32 max_results) {
             static_cast<Context*>(context)->search = ExtensionHistorySearch {
-                .id = 0,
                 .text = string_of(text),
                 .visited_since = UnixDateTime::from_milliseconds_since_epoch(start_time),
                 .visited_until = UnixDateTime::from_milliseconds_since_epoch(end_time),
@@ -1019,11 +1013,11 @@ void Extension::retain_documents(ReadonlySpan<Web::HTML::CrossProcessId> documen
     FFI::web_extensions_extension_retain_documents(m_extension, document_ids.data(), documents.size());
 }
 
-void Extension::for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const& request, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const& callback)
+bool Extension::for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const& request, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const& callback)
 {
     // NB: An extension that is unloaded has no listeners.
     if (!m_extension)
-        return;
+        return false;
     Vector<u64> document_ids;
     document_ids.ensure_capacity(documents.size() * 2);
     for (auto const& document : documents) {
@@ -1087,7 +1081,7 @@ void Extension::for_each_web_request_recipient(StringView event_name, ExtensionW
         .request_body_error = bytes_of(request_body_error),
         .incognito = request.is_private,
     };
-    FFI::web_extensions_extension_web_request_recipients(m_extension, bytes_of(event_name), &ffi_request, document_ids.data(), documents.size(), const_cast<void*>(static_cast<void const*>(&callback)), [](void* context, u64 namespace_id, u64 local_id, bool blocking, FFI::FfiBytes arguments_json) {
+    return FFI::web_extensions_extension_web_request_recipients(m_extension, bytes_of(event_name), &ffi_request, document_ids.data(), documents.size(), const_cast<void*>(static_cast<void const*>(&callback)), [](void* context, u64 namespace_id, u64 local_id, bool blocking, FFI::FfiBytes arguments_json) {
         auto const& callback = *static_cast<Function<void(Web::HTML::CrossProcessId, bool, String)> const*>(context);
         callback({ .namespace_id = namespace_id, .local_id = local_id }, blocking, string_of(arguments_json));
     });

@@ -27,7 +27,7 @@ use crate::embedding::hooks::lend_property_key_to_abi;
 use crate::embedding::host::class_table::{
     bool_completion_from_hook, completion_without_result_from_hook, copy_host_class_flags_into_object,
     get_cache_metadata_into_abi, host_class_from_abi, lend_object_to_hook, lookup_phase_into_abi,
-    optional_object_completion_from_hook, set_cache_metadata_into_abi,
+    optional_object_completion_from_hook, set_cache_metadata_into_abi, set_result_completion_from_hook,
 };
 use crate::embedding::host::host_array::{HostArray, as_host_array};
 use crate::embedding::host::host_function::{HostFunction, as_host_function};
@@ -38,7 +38,6 @@ use crate::gc::class_id::ClassId;
 use crate::gc::foreign::ForeignCellSlot;
 use crate::gc::heap::RuntimeClassAllocator;
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::host_class::{
@@ -54,7 +53,8 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error_data::ErrorData;
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, allocate_object_in_allocator_of_subclass,
+    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, SetResult,
+    allocate_object_in_allocator_of_subclass,
 };
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
@@ -65,14 +65,8 @@ use crate::runtime::shape::Shape;
 // and no object has it as its class.
 define_cell!(HostObject, Object, extends: [Object], methods: ORDINARY_OBJECT_METHODS);
 
-// SAFETY: Visits the object and the embedder's two cells, which are all the cells a host object reaches.
-unsafe impl Trace for HostObject {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.wrappable.trace(visitor);
-        self.host_data.trace(visitor);
-    }
-}
+// SAFETY: The object and the embedder's two cells are all the cells a host object reaches.
+libgc_api::trace_fields!(unsafe HostObject { base, wrappable, host_data; untraced: host_class });
 
 impl Deref for HostObject {
     type Target = Object;
@@ -80,6 +74,26 @@ impl Deref for HostObject {
     fn deref(&self) -> &Object {
         &self.base
     }
+}
+
+/// Whether the own lookup of the objects of a host class table can answer for a name itself, before their prototype
+/// chain does: the table has a hook for their own properties or for [[Get]].
+fn host_objects_answer_for_names(table: &'static JSHostClass) -> bool {
+    let hooks = table.host_object_hooks();
+    hooks.get_own_property.is_some() || hooks.get.is_some()
+}
+
+/// Whether the lookups of an array index on the objects of a host class table may find what their indexed storage does
+/// not say: the table has a hook for their own properties, [[HasProperty]], [[Get]], their indexed values or their
+/// prototype. Like the objects of the engine's exotic classes that do, they are created with the flag that tells the
+/// fast paths of indexed property access to use their internal methods.
+fn host_objects_answer_for_indices(table: &'static JSHostClass) -> bool {
+    let hooks = table.host_object_hooks();
+    hooks.get_own_property.is_some()
+        || hooks.has_property.is_some()
+        || hooks.get.is_some()
+        || hooks.get_indexed_value.is_some()
+        || hooks.get_prototype_of.is_some()
 }
 
 /// The internal methods of the objects of a host class table: those of an ordinary object, with each method that the
@@ -386,10 +400,10 @@ fn set_through_hook(
     receiver: Value,
     cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
     phase: PropertyLookupPhase,
-) -> ThrowCompletionOr<bool> {
+) -> ThrowCompletionOr<SetResult> {
     let hook = hooks_of(object).set.expect("the class has a [[Set]] hook");
     // SAFETY: As for [[Get]].
-    bool_completion_from_hook(unsafe {
+    set_result_completion_from_hook(unsafe {
         hook(
             lend_object_to_hook(object),
             lend_property_key_to_abi(key),
@@ -493,6 +507,18 @@ impl HostObject {
         if table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS) {
             return None;
         }
+        assert!(
+            table.kind == JS_HOST_CLASS_OBJECT,
+            "the host class {} is not a class of host objects",
+            table.class_name()
+        );
+        if host_objects_answer_for_names(table) {
+            return Some(
+                realm
+                    .intrinsics()
+                    .shape_for_new_host_object_answering_for_names(vm, table, prototype),
+            );
+        }
         Some(Object::shape_for_new_object_with_prototype(vm, realm, prototype))
     }
 
@@ -582,13 +608,27 @@ impl HostObject {
         wrappable: Option<NonNull<c_void>>,
         host_data: Option<NonNull<c_void>>,
     ) -> Gc<HostObject> {
+        // NB: An embedder that keeps the shared shape of a class passes it to the callers of this, so check that it is the one the
+        //     lineage of the class gives for the prototype. The objects of a class that is not cacheable across realms
+        //     each get a new shape, which no other object has.
+        debug_assert!(
+            table.has_flag(JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS)
+                || Self::shared_shape_for_new_object(vm, shape.realm(), table, shape.prototype()) == Some(shape),
+            "a new host object of the class {} gets a shape of another lineage",
+            table.class_name()
+        );
         // OPTIMIZATION: The class of a host class table of this kind extends HostObject and has cells of its size, which
         //               was asserted once, when the allocator of the table was created (see
         //               runtime_class_and_allocator_of_host_class()), so neither the object nor its allocation walks the
         //               chain of the class's parents again.
+        let may_interfere_with_indexed_property_access = if host_objects_answer_for_indices(table) {
+            MayInterfereWithIndexedPropertyAccess::Yes
+        } else {
+            MayInterfereWithIndexedPropertyAccess::No
+        };
         // SAFETY: The class extends HostObject, which extends Object.
         let base =
-            unsafe { Object::new_with_shape_of_object_class(class, shape, MayInterfereWithIndexedPropertyAccess::No) };
+            unsafe { Object::new_with_shape_of_object_class(class, shape, may_interfere_with_indexed_property_access) };
         copy_host_class_flags_into_object(vm, table, &base);
         let host_object = HostObject {
             base,

@@ -23,6 +23,12 @@
 //! - `array_species`: %Array.prototype%.constructor is %Array%, whose @@species is the intrinsic getter, so that
 //!   ArraySpeciesCreate makes a plain array for an array of the realm that has no own constructor. It depends on the
 //!   sets that fire when either object changes, and when the values of those properties change.
+//! - `promise_species`: %Promise.prototype%.constructor is %Promise%, whose @@species is the intrinsic getter, so that
+//!   SpeciesConstructor(promise, %Promise%) gives %Promise% for a promise of the realm that has no own constructor. It
+//!   depends on the sets that fire when either object changes, and when the values of those properties change.
+//! - `promise_then`: %Promise.prototype%.then is the builtin then of the realm, so that Invoke(promise, "then") calls it
+//!   for a promise of the realm that has no own then. It depends on the sets that fire when %Promise.prototype%
+//!   changes, and when the value of that property changes.
 //! - `array_prototypes_without_is_concat_spreadable`: %Array.prototype% and %Object.prototype% have no
 //!   @@isConcatSpreadable, and %Array.prototype% inherits from %Object.prototype%, so that IsConcatSpreadable of an
 //!   array of the realm without an own one is true. It depends on the sets that fire when either object changes.
@@ -58,16 +64,20 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use libgc_api::Trace;
+
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::{Trace, Visitor};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
+use crate::runtime::abstract_operations::SYMBOL_SPECIES_GETTER;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::iterator_prototype::IteratorPrototype;
 use crate::runtime::map_prototype::MapPrototype;
+use crate::runtime::promise_prototype::PromisePrototype;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::regexp_prototype::RegExpPrototype;
@@ -145,7 +155,17 @@ fn watch_array_iterator_next(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<WatchpointS
         .watch_slot_for_replacements(vm, property.property_offset?)?;
     let set = WatchpointSet::create(vm);
     replacement_watchpoint_set.add_dependent_set(vm, set);
+    realm.storage.array_iterator_builtin_next.set(Some(next));
     Some(set)
+}
+
+/// The builtin `next` method that array iterators of the realm have, as array_iterators_have_builtin_next() told.
+pub fn array_iterator_builtin_next(realm: Gc<Realm>) -> Gc<FunctionObject> {
+    realm
+        .storage
+        .array_iterator_builtin_next
+        .get()
+        .expect("array_iterators_have_builtin_next() was true")
 }
 
 /// The set that stays valid while array iterators of the realm have no `return` method, if they have none.
@@ -179,21 +199,12 @@ fn watch_array_iterator_return(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<Watchpoin
 }
 
 /// What a realm knows of a condition on its intrinsics that it watches from when a fast path first asks about it.
-#[derive(Default)]
+#[derive(Default, Trace)]
 pub struct WatchedCondition {
     /// The set that stays valid while the condition holds, since the realm last found it to hold.
-    set: Cell<Option<Gc<WatchpointSet>>>,
+    set: RecordedCell<Option<Gc<WatchpointSet>>>,
     /// Whether the condition stopped holding, after which the realm does not watch it anymore.
     stopped_holding: Cell<bool>,
-}
-
-// SAFETY: Visits the one cell a watched condition holds.
-unsafe impl Trace for WatchedCondition {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // NB: The set is visited in place, in the storage of its realm's cell, so that a collection that moves it
-        //     rewrites it here rather than keeping it where it is.
-        self.set.trace(visitor);
-    }
 }
 
 impl WatchedCondition {
@@ -338,6 +349,66 @@ fn watch_array_species(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<WatchpointSet>> {
             (array_constructor, PropertyKey::from(vm.well_known_symbols().species)),
         ],
     )
+}
+
+/// Whether SpeciesConstructor(promise, %Promise%) gives %Promise% for a promise of the realm that has no own
+/// constructor: %Promise.prototype%.constructor is %Promise%, whose @@species is the intrinsic getter.
+pub fn promise_species_is_unchanged(vm: &Vm, realm: Gc<Realm>) -> bool {
+    realm.storage.promise_species.holds(vm, realm, watch_promise_species)
+}
+
+/// promise_species_is_unchanged() without watching anew, which may change the shapes of %Promise.prototype% and
+/// %Promise%, so JIT helpers ask this.
+pub fn promise_species_is_known_unchanged(realm: Gc<Realm>) -> bool {
+    realm.storage.promise_species.is_known_to_hold()
+}
+
+/// The set that stays valid while SpeciesConstructor(promise, %Promise%) gives %Promise% for a promise of the realm that
+/// has no own constructor, if it does.
+fn watch_promise_species(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<WatchpointSet>> {
+    let promise_prototype = realm.intrinsics().promise_prototype(vm);
+    let promise_constructor: Gc<Object> = realm.intrinsics().promise_constructor(vm).upcast();
+    let species_key = PropertyKey::from(vm.well_known_symbols().species);
+    let constructor = promise_prototype.storage_get(vm, &NAMES.constructor)?.value;
+    let species = promise_constructor.storage_get(vm, &species_key)?.value;
+    if constructor != Value::from_object(promise_constructor)
+        || !species.is_accessor()
+        || !species
+            .as_accessor()
+            .getter_is_raw_native_function(vm, SYMBOL_SPECIES_GETTER)
+    {
+        return None;
+    }
+    watch_intrinsics(
+        vm,
+        &[promise_prototype, promise_constructor],
+        &[
+            (promise_prototype, NAMES.constructor.clone()),
+            (promise_constructor, species_key),
+        ],
+    )
+}
+
+/// Whether %Promise.prototype%.then is the builtin then of the realm, which Invoke(promise, "then") calls for a promise
+/// of the realm that has no own then.
+pub fn promise_then_is_unchanged(vm: &Vm, realm: Gc<Realm>) -> bool {
+    realm.storage.promise_then.holds(vm, realm, watch_promise_then)
+}
+
+/// promise_then_is_unchanged() without watching anew, which may change the shape of %Promise.prototype%, so JIT helpers
+/// ask this.
+pub fn promise_then_is_known_unchanged(realm: Gc<Realm>) -> bool {
+    realm.storage.promise_then.is_known_to_hold()
+}
+
+/// The set that stays valid while %Promise.prototype%.then is the builtin then of the realm, if it is.
+fn watch_promise_then(vm: &Vm, realm: Gc<Realm>) -> Option<Gc<WatchpointSet>> {
+    let promise_prototype = realm.intrinsics().promise_prototype(vm);
+    let then = promise_prototype.storage_get(vm, &NAMES.then)?.value;
+    if !PromisePrototype::is_original_then_function(vm, then) || then.as_function().realm() != Some(realm) {
+        return None;
+    }
+    watch_intrinsics(vm, &[promise_prototype], &[(promise_prototype, NAMES.then.clone())])
 }
 
 /// Whether %Array.prototype%[@@iterator] of the realm is its %Array.prototype.values%.
@@ -641,21 +712,12 @@ pub fn note_first_indexed_property_of_prototype() {
 
 /// What a realm knows of whether its %Array.prototype% and %Object.prototype% have no indexed properties (see
 /// `default_array_prototype_chain_has_no_indexed_properties()`).
-#[derive(Default)]
+#[derive(Default, Trace)]
 pub struct DefaultArrayPrototypeChain {
     /// The validity of the prototype chain of %Array.prototype% when the realm last found that the condition holds.
-    validity: Cell<Option<Gc<WatchpointSet>>>,
+    validity: RecordedCell<Option<Gc<WatchpointSet>>>,
     /// `PROTOTYPE_FIRST_INDEXED_PROPERTY_COUNT` when the realm last found that the condition holds.
     first_indexed_property_count: Cell<u64>,
-}
-
-// SAFETY: Visits the one cell the state holds.
-unsafe impl Trace for DefaultArrayPrototypeChain {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // NB: The set is visited in place, in the storage of its realm's cell, so that a collection that moves it
-        //     rewrites it here rather than keeping it where it is.
-        self.validity.trace(visitor);
-    }
 }
 
 /// Whether %Array.prototype% of the realm inherits from its %Object.prototype%, which has no prototype, and neither has
