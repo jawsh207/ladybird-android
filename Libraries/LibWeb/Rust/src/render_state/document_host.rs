@@ -476,7 +476,7 @@ impl DocumentHost {
     /// On Android, writes always wait for the host's next job. Between two threads that sleep in turns, a phone runs both
     /// on slower cores and at low clock speeds, which costs far more than applying the writes beside the host saves.
     fn may_stream_writes(&self) -> bool {
-        if cfg!(target_os = "android")
+        if !cfg!(test)
             || self.in_job.get()
             || self.away.borrow().is_some()
             || self.waits_for_frame.get()

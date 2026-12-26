@@ -12,7 +12,7 @@ name: Engine tests
 
 on:
   push:
-    branches: [android, upstream-merge]
+    branches: [android, engine-tests-nostream]
   # Only for what the desktop build has a part in, as this takes about 50 minutes. The app has tests of its own
   # (android-test.yml).
   pull_request:
@@ -36,11 +36,6 @@ permissions:
 
 jobs:
   test:
-    # A push to upstream-merge already has a run, so its pull request needs none.
-    if: >-
-      (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
-      && (github.event_name != 'pull_request' || github.head_ref != 'upstream-merge'
-          || github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     container:
