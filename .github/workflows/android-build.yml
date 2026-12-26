@@ -1,6 +1,6 @@
 name: Android build
 
-# Builds the app for arm64-v8a when the daily upstream merge (upstream-merge.yml) pushes the upstream-merge branch, so a
+# Builds the app for arm64-v8a when the upstream merge (upstream-merge.yml) pushes the upstream-merge branch, so a
 # merge that breaks the port's build shows as a failed check on its pull request. It only checks that the app builds:
 # whether it works is for someone to try. The debug APK it builds is kept for a week, as the run's artifact.
 #

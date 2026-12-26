@@ -208,8 +208,8 @@ A pull request doesn't have to be up to date with `android`. The tests run again
 rebased. A merge's pull request says what the port had to change for it, such as an API that upstream changed. The
 engine changes are commits of their own, which keeps conflicts small.
 
-The workflow [upstream-merge.yml](../.github/workflows/upstream-merge.yml) does this once a day, and can be run by hand
-from the Actions tab:
+The workflow [upstream-merge.yml](../.github/workflows/upstream-merge.yml) does this on Sundays, Tuesdays and Thursdays,
+and can be run by hand from the Actions tab:
 
 - It moves `master` to upstream's `master`, only ever as a fast-forward.
 - It merges `master` into `android` on the `upstream-merge` branch, and opens a pull request for it. While the pull
@@ -219,6 +219,10 @@ from the Actions tab:
 - It never pushes to `android`: a merge without conflicts can still break the build. Once the checks pass, try the debug
   APK that they built, say in the pull request what the port had to change, and merge it with "Create a merge commit".
   Squashing or rebasing it would lose upstream's commits, and with them the point that the next merge starts from.
+
+On the days after it, Claude's scheduled task [upstream.md](../.claude/automation/upstream.md) goes on from there: it
+resolves conflicts, fixes what broke, waits for the tests, and prepares the next version on the same branch. It can't
+merge the pull request.
 
 Each push to `upstream-merge` runs [android-build.yml](../.github/workflows/android-build.yml), which builds the app for
 arm64-v8a, so a merge that breaks the build shows as a failed check on the pull request. It keeps the debug APK for a
