@@ -6,6 +6,7 @@
 
 #include <AK/Array.h>
 #include <AK/Atomic.h>
+#include <AK/NumericLimits.h>
 #include <AK/OwnPtr.h>
 #include <AK/StringBuilder.h>
 #include <AK/Time.h>
@@ -27,6 +28,7 @@
 #include <netinet/udp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -491,6 +493,44 @@ TEST_CASE(sandbox_debugging_logs_refused_syscalls)
         EXPECT(log.contains("for syscall socket ("sv));
         EXPECT(log.contains("for syscall clone ("sv));
         EXPECT(log.contains("for syscall chmod ("sv) || log.contains("for syscall fchmodat ("sv) || log.contains("for syscall fchmodat2 ("sv));
+    }
+}
+
+// Bionic's pthread_create() blocks every signal like this until the new thread has started.
+static void* block_signals_as_bionic_does(void*)
+{
+    u64 const every_signal = NumericLimits<u64>::max();
+    for (;;) {
+        u64 old_mask = 0;
+        syscall(__NR_rt_sigprocmask, SIG_SETMASK, &every_signal, &old_mask, sizeof(old_mask));
+        for (int i = 0; i < 20; ++i)
+            sched_yield();
+        syscall(__NR_rt_sigprocmask, SIG_SETMASK, &old_mask, nullptr, sizeof(old_mask));
+        usleep(1000);
+    }
+    return nullptr;
+}
+
+TEST_CASE(a_thread_that_starts_another_survives_the_policy_being_installed)
+{
+    // Whether a thread has its signals blocked as the policy is installed is up to chance.
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        auto status = run_with_policy(
+            [](auto& policy) {
+                // This has the policy keep SIGSYS unblocked, as the file broker's filter does.
+                VERIFY(setenv("LADYBIRD_SANDBOX_DEBUG", "1", 1) == 0);
+                policy.allow_threads();
+                for (int i = 0; i < 2; ++i) {
+                    pthread_t thread;
+                    VERIFY(pthread_create(&thread, nullptr, block_signals_as_bionic_does, nullptr) == 0);
+                }
+                usleep(2000);
+            },
+            [] { usleep(3000); });
+        EXPECT(WIFEXITED(status));
+        if (!WIFEXITED(status))
+            break;
+        EXPECT_EQ(WEXITSTATUS(status), 0);
     }
 }
 
