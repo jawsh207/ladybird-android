@@ -189,7 +189,7 @@ if (ANDROID)
 endif()
 
 if ((APPLE AND NOT IOS) OR LINUX OR ANDROID)
-    target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerPOSIX.cpp)
+    target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerPOSIX.cpp SampleProfiler.cpp)
 elseif (WIN32)
     target_sources(LibCore PRIVATE CrashHandler.cpp CrashHandlerWindows.cpp CrashReportDataWindows.cpp)
 else()
