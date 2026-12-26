@@ -92,6 +92,7 @@ class MainBenchmarkClient {
     }
 
     didRunSuites(measuredValues) {
+        window.vedaliaScores?.push(measuredValues.score);
         this._measuredValuesList.push(measuredValues);
     }
 
