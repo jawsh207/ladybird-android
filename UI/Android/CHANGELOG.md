@@ -9,6 +9,7 @@ explains how releases are made.
 
 ### Fixed
 - A page that opens with a playing video could stay blank until something else on it changed.
+- The process that draws the pages no longer crashes now and then as the app starts it.
 
 ## 0.4.4 (2026-12-26)
 
