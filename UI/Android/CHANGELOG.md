@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
+
 ### Fixed
 - A page that opens with a playing video could stay blank until something else on it changed.
 
