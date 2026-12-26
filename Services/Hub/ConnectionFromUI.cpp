@@ -6,6 +6,7 @@
 
 #include <Hub/Application.h>
 #include <Hub/ConnectionFromUI.h>
+#include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
 #include <LibWebView/ExtensionPlaces.h>
@@ -24,23 +25,28 @@ ConnectionFromUI::ConnectionFromUI(FFI::Service const& service)
 {
     s_the = this;
 
-    WebView::ExtensionTabs::set_ui_window_request_handler([this](WebView::WindowRequest const& request) {
-        send<Messages::HubClient::WindowRequest>(request);
+    WebView::ExtensionTabs::set_ui_window_request_handler([this](auto const& request, auto on_done) {
+        FFI::async_window_request(m_service, request, m_extension_requests.track([on_done = move(on_done)](IPC::ReplyOr<Messages::HubClient::WindowRequestResponse> reply) {
+            if (reply.is_error())
+                return on_done("The browser window is gone"_string, {});
+            on_done(reply.value().take_error(), reply.value().window_key());
+        }));
     });
-    WebView::ExtensionPlaces::set_ui_history_search_handler([this](WebView::ExtensionHistorySearch const& search) {
-        send<Messages::HubClient::ExtensionHistorySearch>(search);
-    });
-    WebView::ExtensionPlaces::set_ui_bookmarks_handler([this](u64 request_id) {
-        send<Messages::HubClient::ExtensionBookmarksRead>(request_id);
-    });
-    WebView::ExtensionPlaces::set_ui_sessions_handler([this](u64 request_id, bool restore, Optional<u64> closed_tab_id) {
-        send<Messages::HubClient::ExtensionSessionsRequest>(request_id, restore, closed_tab_id);
+    WebView::ExtensionPlaces::set_ui({
+        .search_history = [this](auto const& search, auto on_done) { FFI::async_extension_history_search(m_service, search, m_extension_requests.track(move(on_done))); },
+        .read_bookmarks = [this](auto on_done) { FFI::async_extension_bookmarks_read(m_service, m_extension_requests.track(move(on_done))); },
+        .read_closed_tabs = [this](auto on_done) { FFI::async_extension_read_closed_tabs(m_service, m_extension_requests.track(move(on_done))); },
+        .restore_closed_tab = [this](auto closed_tab_id, auto on_done) { FFI::async_extension_restore_closed_tab(m_service, closed_tab_id, m_extension_requests.track([on_done = move(on_done)](IPC::ReplyOr<Messages::HubClient::ExtensionRestoreClosedTabResponse> reply) {
+                                                                             if (reply.is_error())
+                                                                                 return on_done("The closed tabs are not available"_string, 0);
+                                                                             on_done(reply.value().take_error(), reply.value().tab_id());
+                                                                         })); },
     });
 
     // NB: The UI reads the gamepads.
     WebView::GamepadManager::the().set_source(make<GamepadSourceInUI>());
-    Application::settings().on_persist = [this](JsonValue const& settings) {
-        auto json = settings.serialized();
+    Application::settings().on_persist = [this] {
+        auto json = Application::settings().serialized();
         FFI::hub_settings_changed(&m_service, json.bytes());
     };
     Application::settings().on_private_host_settings_forgotten = [this] {
@@ -67,9 +73,8 @@ ConnectionFromUI::~ConnectionFromUI()
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
     WebView::ExtensionTabs::set_ui_window_request_handler({});
-    WebView::ExtensionPlaces::set_ui_history_search_handler({});
-    WebView::ExtensionPlaces::set_ui_bookmarks_handler({});
-    WebView::ExtensionPlaces::set_ui_sessions_handler({});
+    WebView::ExtensionPlaces::set_ui({});
+    m_extension_requests.cancel_all();
     s_the = nullptr;
 }
 
@@ -82,6 +87,17 @@ void ConnectionFromUI::post(IPC::MessageBuffer message)
 {
     auto attachments = IPC::release_raw_attachments(message.take_attachments());
     FFI::hub_post_event(&m_service, message.data().span(), attachments);
+}
+
+void ConnectionFromUI::did_send_request(FFI::Service const& service, u64 call_id, IPC::RequestTerms const& terms)
+{
+    VERIFY(!terms.time_limit.has_value());
+    if (!terms.cancellable_request)
+        return;
+    terms.cancellable_request->did_send([&service, call_id] {
+        if (s_the && &s_the->m_service == &service)
+            FFI::hub_cancel_call(&service, call_id);
+    });
 }
 
 static DownloadState state_of_download(WebView::FileDownloader::Download const& download)

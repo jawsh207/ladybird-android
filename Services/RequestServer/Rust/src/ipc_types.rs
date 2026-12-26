@@ -17,7 +17,6 @@ use libipc_rust::wire::{
 };
 
 pub use libcore_rust::anonymous_buffer::AnonymousBuffer as Core_AnonymousBuffer;
-pub use libipc_rust::TransportHandle as IPC_TransportHandle;
 
 include!(concat!(env!("OUT_DIR"), "/RequestClientEndpoint.rs"));
 include!(concat!(env!("OUT_DIR"), "/RequestServerEndpoint.rs"));
@@ -322,17 +321,6 @@ pub struct HTTP_ProxyConfiguration {
     pub http_proxy: Option<HTTP_Proxy>,
     pub https_proxy: Option<HTTP_Proxy>,
     pub no_proxy: Vec<ByteString>,
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-pub enum RequestServer_RequestType {
-    Fetch,
-    Connect,
-    BackgroundRevalidation,
-    WebSocket,
-    /// A response another RequestServer is streaming to this one.
-    Imported,
 }
 
 /// Whether a client may make requests with any network isolation key, or only with the keys of the sites that the UI

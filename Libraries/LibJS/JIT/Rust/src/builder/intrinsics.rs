@@ -102,33 +102,6 @@ const MATH_UNARY_OPS: [(Builtin, Float64UnaryOp); 9] = [
     (Builtin::MathSqrt, Float64UnaryOp::Sqrt),
 ];
 
-/// The functions of `Math` that compiled code calls the runtime's function of
-/// doubles for, as a `CallFloat64Function`.
-const MATH_FUNCTIONS: [(Builtin, Float64Function); 22] = [
-    (Builtin::MathExp, Float64Function::Exp),
-    (Builtin::MathLog, Float64Function::Log),
-    (Builtin::MathSin, Float64Function::Sin),
-    (Builtin::MathCos, Float64Function::Cos),
-    (Builtin::MathTan, Float64Function::Tan),
-    (Builtin::MathPow, Float64Function::Pow),
-    (Builtin::MathAcos, Float64Function::Acos),
-    (Builtin::MathAcosh, Float64Function::Acosh),
-    (Builtin::MathAsin, Float64Function::Asin),
-    (Builtin::MathAsinh, Float64Function::Asinh),
-    (Builtin::MathAtan, Float64Function::Atan),
-    (Builtin::MathAtanh, Float64Function::Atanh),
-    (Builtin::MathAtan2, Float64Function::Atan2),
-    (Builtin::MathCbrt, Float64Function::Cbrt),
-    (Builtin::MathCosh, Float64Function::Cosh),
-    (Builtin::MathExpm1, Float64Function::Expm1),
-    (Builtin::MathLog1p, Float64Function::Log1p),
-    (Builtin::MathLog10, Float64Function::Log10),
-    (Builtin::MathLog2, Float64Function::Log2),
-    (Builtin::MathSinh, Float64Function::Sinh),
-    (Builtin::MathTanh, Float64Function::Tanh),
-    (Builtin::MathRandom, Float64Function::Random),
-];
-
 /// What the functions of `String.prototype` that read a character return.
 const STRING_CHARACTERS: [StringCharacter; 4] = [
     StringCharacter::CodeUnit,
@@ -242,7 +215,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let Some(builtin) = feedback.target_builtin else {
             return Ok(None);
         };
-        if let Some(&(_, function)) = MATH_FUNCTIONS.iter().find(|(id, _)| *id == builtin) {
+        if let Some(function) = Float64Function::of_math_builtin(builtin) {
             if arguments.len() != function.argument_count() {
                 return Ok(None);
             }
@@ -2462,7 +2435,8 @@ impl<'a> GraphBuilder<'a, '_> {
             self.end_hot_path(&mut slow_paths, &[string]);
             self.block = other;
             let primitive = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[value], false);
-            self.emit(Op::PrimitiveToString, &[primitive], Some(Repr::Tagged))
+            let string = self.emit(Op::PrimitiveToString, &[primitive], Some(Repr::Tagged));
+            self.branch_if_empty(&mut slow_paths, string)
         } else {
             // 20.1.1.1 Object ( [ value ] ), https://tc39.es/ecma262/#sec-object-value
             let (object, other) = self.branch_both_ways(BranchCondition::Object, &[value]);
@@ -2574,21 +2548,7 @@ impl<'a> GraphBuilder<'a, '_> {
             0,
             "{intrinsic:?} has a HelperCall but no runtime helper"
         );
-        // The helpers concatenate two arrays, create objects without
-        // defining properties, assign at most one source, unshift one item,
-        // and compare strings and map their case without locales and
-        // options. Extra arguments are observable.
-        if matches!(
-            intrinsic,
-            Intrinsic::ArrayPrototypeConcat
-                | Intrinsic::ObjectCreate
-                | Intrinsic::ObjectAssign
-                | Intrinsic::ArrayPrototypeUnshift
-                | Intrinsic::StringPrototypeLocaleCompare
-                | Intrinsic::StringPrototypeToLocaleLowerCase
-                | Intrinsic::StringPrototypeToLocaleUpperCase
-        ) && arguments.len() > call.arguments.len()
-        {
+        if call.extra_arguments_are_observable && arguments.len() > call.arguments.len() {
             return Ok(None);
         }
         // NB: Calls without a required argument pass undefined, which the
@@ -2613,17 +2573,18 @@ impl<'a> GraphBuilder<'a, '_> {
         {
             return Ok(None);
         }
-        // NB: These helpers decline for whole kinds of arguments, a proxy, a
-        //     source with an accessor, a target with a setter or an array of a
-        //     subclass, for which their slow path costs more than a native
-        //     call. Their declines exit, and the call stays native once one
-        //     did. The exit of a site in an inlined builtin is kept for the
-        //     function it was inlined into.
-        let exits_where_declined = matches!(
-            intrinsic,
-            Intrinsic::ObjectAssign | Intrinsic::ObjectGetOwnPropertyDescriptor | Intrinsic::ArraySpeciesCreate
-        );
+        // NB: The declines of helpers that decline for whole kinds of
+        //     arguments exit, and the call stays native once one did. The exit
+        //     of a site in an inlined builtin is kept for the function it was
+        //     inlined into.
+        let exits_where_declined = call.declines_for_whole_kinds;
         if exits_where_declined && !self.may_speculate(ExitKind::SlowPath) {
+            return Ok(None);
+        }
+        if call.reads_stack_frames
+            && self.function.inline.is_some()
+            && !self.inlined_frames_run_in_compiled_function_script()
+        {
             return Ok(None);
         }
         match callee_check {
@@ -2699,7 +2660,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let result = if intrinsic == Intrinsic::ObjectIs {
             self.emit(Op::SameValue, &inputs[1..], Some(Repr::Bool))
         } else {
-            self.emit(Op::CallIntrinsic { intrinsic }, &inputs, Some(call.result.repr()))
+            self.emit(Op::CallIntrinsic { intrinsic }, &inputs, Some(Repr::from(call.result)))
         };
         self.release_node_list(inputs);
         let result = match call.result {

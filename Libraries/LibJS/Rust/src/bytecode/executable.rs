@@ -28,7 +28,7 @@ use crate::gc::class::{ExternalMemorySize, Finalize, GcCell, define_cell};
 use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::MarkedVec;
 use crate::gc::sweep::Sweep;
-use crate::gc::visitor::Visitor;
+use crate::gc::visitor::{EdgeStores, Visitor};
 use crate::gc::weak::SweptAfterCollection;
 use crate::interpreter::vm::Vm;
 use crate::jit::InterpreterTier;
@@ -41,7 +41,7 @@ use crate::layout::executable::{
 };
 use crate::layout::feedback::ExecutableFeedbackHead;
 use crate::layout::function_object::FunctionObject;
-use crate::layout::member::NullableMember;
+use crate::layout::member::{NullableMember, RecordedCell};
 use crate::layout::object::Object;
 use crate::layout::property_lookup_cache::KeyedPropertyLookupCacheEntryLayout;
 pub use crate::layout::property_lookup_cache::{
@@ -330,6 +330,7 @@ fn megamorphic_secondary_index(shape: Gc<Shape>, key: u64) -> usize {
 }
 
 /// The slot of a megamorphic cache's hash tables that holds the entry for `shape` and `key`, if one does.
+#[inline]
 fn megamorphic_slot_for_shape(data: &MegamorphicData, shape: Gc<Shape>, key: u64) -> Option<&PropertyLookupCacheEntry> {
     let is_for_shape = |slot: &&PropertyLookupCacheEntry| {
         let entry = slot.get();
@@ -464,6 +465,7 @@ impl PropertyLookupCache {
 
     /// The entries the interpreter looks through: every entry of a polymorphic cache, and the most recently used one
     /// of the others.
+    #[inline]
     pub fn entries(&self) -> &[PropertyLookupCacheEntry] {
         if let Some(data) = self.monomorphic_data() {
             return core::slice::from_ref(&data.entry);
@@ -1177,26 +1179,19 @@ impl Default for KeyedPropertyLookupCache {
 // https://tc39.es/ecma262/#sec-gettemplateobject
 // Template objects are cached at the call site.
 #[repr(C)]
+#[derive(Trace)]
 pub struct TemplateObjectCache {
     header: CellHeader,
-    cached_template_object: Cell<Option<Gc<Array>>>,
+    cached_template_object: RecordedCell<Option<Gc<Array>>>,
 }
 
 define_cell!(TemplateObjectCache, Other);
-
-// SAFETY: Visits the template object, the only cell a cache reaches.
-unsafe impl Trace for TemplateObjectCache {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        // NB: The template object is visited in place, so that a collection that moves it rewrites it here.
-        self.cached_template_object.trace(visitor);
-    }
-}
 
 impl TemplateObjectCache {
     pub fn create(vm: &Vm) -> Gc<TemplateObjectCache> {
         vm.heap().allocate(|_| TemplateObjectCache {
             header: CellHeader::for_class(Self::CLASS),
-            cached_template_object: Cell::new(None),
+            cached_template_object: RecordedCell::new(None),
         })
     }
 
@@ -1227,6 +1222,11 @@ unsafe impl Trace for ObjectPropertyIteratorCacheData {
         // SAFETY: The values are written once, when the cell is made, and only its finalizer frees them.
         unsafe { self.property_values.trace_owned(visitor) };
         self.storage.trace(visitor);
+    }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The keys never change, and create_with_fast_path() records the values it materializes.
+        unsafe { EdgeStores::assume_recorded() }
     }
 }
 
@@ -1274,13 +1274,19 @@ impl ObjectPropertyIteratorCacheData {
         cache_data
             .property_values
             .ensure_capacity(indexed_property_count as usize + properties.len());
+        let append = |value: Value| {
+            // NB: Making a value can collect garbage, which leaves the cell old, and the values are outside the heap.
+            // SAFETY: The cell is live and of the heap of this thread.
+            unsafe { libgc_api::member::remember(cache_data.as_ptr()) };
+            cache_data.property_values.append(value);
+        };
         for index in 0..indexed_property_count {
             let value = PropertyKey::from(index).to_value(vm);
-            cache_data.property_values.append(value);
+            append(value);
         }
         for index in 0..properties.len() {
             let value = properties.get(index).expect("the index is in bounds").to_value(vm);
-            cache_data.property_values.append(value);
+            append(value);
         }
         cache_data
     }
@@ -1845,7 +1851,7 @@ impl Executable {
         let (line, column) = if entry.source_offset == SourceOffset::NONE {
             (0, 0)
         } else {
-            let position = self.code.position_source.lines.position(entry.source_offset.0);
+            let position = self.code.position_source.position(entry.source_offset.0);
             (position.line, position.column)
         };
         Some(SourceRange {
@@ -1954,7 +1960,7 @@ impl Executable {
             return None;
         }
         let position = |offset: SourceOffset| {
-            let position = self.code.position_source.lines.position(offset.0);
+            let position = self.code.position_source.position(offset.0);
             Position {
                 line: position.line,
                 column: position.column,

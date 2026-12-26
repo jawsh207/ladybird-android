@@ -9,10 +9,13 @@
 #include <AK/DistinctNumeric.h>
 #include <AK/Platform.h>
 #include <AK/Traits.h>
+#include <LibIPC/Forward.h>
 #include <LibWebCommon/Forward.h>
 #include <LibWebView/Export.h>
 
 namespace WebView {
+
+using ExtensionAPIReply = IPC::Reply<Optional<String>, Optional<String>>;
 
 class Application;
 class ApplyHistoryStep;
@@ -101,7 +104,6 @@ class WebDriverBrowserConnection;
 class WebWorkerClient;
 class WebUI;
 
-struct DownloadRecord;
 struct BrowserOptions;
 struct NavigationFrame;
 struct NavigationParams;

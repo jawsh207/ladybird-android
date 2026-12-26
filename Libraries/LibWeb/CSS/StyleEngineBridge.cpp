@@ -92,8 +92,7 @@ StyleNodeID StyleEngine::mint_style_node()
 
 void StyleEngine::note_element_awaiting_preparation_for_style_computation(DOM::Element& element)
 {
-    if (element.needs_preparation_for_style_computation())
-        StyleEngineFFI::style_engine_note_element_awaiting_preparation(host(), element.style_node_id().value());
+    StyleEngineFFI::style_engine_note_element_awaiting_preparation(host(), element.style_node_id().value());
 }
 
 Vector<StyleNodeID> StyleEngine::take_elements_awaiting_preparation_for_style_computation()
@@ -201,7 +200,7 @@ bool StyleEngine::has_starting_style_rules()
         };
         check_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            check_scope(shadow_root.style_scope());
+            check_scope(StyleScope { shadow_root });
         });
     }
     return m_document_has_starting_style_rules;
@@ -321,8 +320,6 @@ bool StyleEngineFFI::web_css_element_matches_state_fact(DOM::Node const* node, u
         return element.is_target();
     case FfiStateFact::PictureInPicture:
         return element.is_picture_in_picture_element();
-    case FfiStateFact::FocusVisible:
-        return element.should_indicate_focus();
     default:
         break;
     }
@@ -331,19 +328,19 @@ bool StyleEngineFFI::web_css_element_matches_state_fact(DOM::Node const* node, u
         return false;
     switch (static_cast<FfiStateFact>(fact)) {
     case FfiStateFact::Buffering:
-        return media->blocked();
+        return HTML::is_media_blocked(*media);
     case FfiStateFact::Muted:
-        return media->muted();
+        return HTML::is_media_muted(*media);
     case FfiStateFact::Paused:
-        return media->paused();
+        return HTML::is_media_paused(*media);
     // :playing tracks the paused attribute alone: it flips synchronously on play() and load(), and does not require a
     // playable media resource.
     case FfiStateFact::Playing:
-        return !media->paused();
+        return !HTML::is_media_paused(*media);
     case FfiStateFact::Seeking:
-        return media->seeking();
+        return HTML::is_media_seeking(*media);
     case FfiStateFact::Stalled:
-        return media->stalled();
+        return HTML::is_media_stalled(*media);
     default:
         VERIFY_NOT_REACHED();
     }
@@ -367,13 +364,6 @@ void StyleEngine::note_staged_first_input()
     request_frame_for_staged_first_input(*this, m_style_computer, true);
 }
 
-void StyleEngine::record_hover(Optional<StyleNodeID> target)
-{
-    if (!StyleEngineFFI::style_engine_request_hover(host(), target.value_or(StyleNodeID {}).value()))
-        return;
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-}
-
 void StyleEngine::record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const& delta)
 {
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
@@ -388,21 +378,6 @@ void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_no
         request_frame_for_first_recorded_input(*this, m_style_computer);
         StyleEngineFFI::style_engine_record_derived_element_style_input(host(), style_node, reaction, inherited_style_groups);
     }
-}
-
-void StyleEngine::set_highlight_observing_elements(PseudoElement pseudo_element, ReadonlySpan<StyleNodeID> style_nodes)
-{
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_highlight_observing_elements(host(), to_underlying(pseudo_element), style_nodes);
-}
-
-void StyleEngine::set_custom_highlight_observing_elements(ReadonlySpan<StyleNodeID> style_nodes, ReadonlySpan<StyleAtomID> names)
-{
-    VERIFY(style_nodes.size() == names.size());
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_custom_highlight_observing_elements(host(), style_nodes, names);
 }
 
 void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
@@ -474,7 +449,7 @@ void StyleEngine::record_deferred_validity_states()
 void StyleEngine::submit_recorded_input()
 {
     if (m_style_computer) {
-        m_style_computer->document().assign_slottables_if_needed();
+        DOM::RustFFI::rust_dom_document_assign_slottables_if_needed(&m_style_computer->document());
         record_deferred_validity_states();
     }
     Layout::ForcedReadScope read { render_document() };
@@ -564,7 +539,7 @@ Vector<CollectedStyleSheetResourceContext> collect_style_sheet_resource_contexts
     for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User, CascadeOrigin::Author })
         document.style_scope().for_each_stylesheet(origin, collect);
     document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-        shadow_root.style_scope().for_each_stylesheet(CascadeOrigin::Author, collect);
+        StyleScope { shadow_root }.for_each_stylesheet(CascadeOrigin::Author, collect);
     });
     return move(collection.contexts);
 }
@@ -586,7 +561,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
     if (!m_style_computer)
         return;
     auto& document = m_style_computer->document();
-    document.publish_animation_keyframes_for_style_update();
+    StyleEngineFFI::rust_style_scope_publish_rule_caches_of_document(&document);
     lent.document_base_url = document.serialized_base_url();
     auto document_api_base_url = HTML::relevant_settings_object(document).api_base_url();
     if (!m_style_sheet_resource_contexts.has_value()
@@ -624,7 +599,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         auto has_function_rules = [](StyleScope const& scope) { return StyleEngineFFI::style_engine_rule_cache_has_functions(scope.rule_cache()); };
         m_document_has_function_rules = has_function_rules(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            m_document_has_function_rules = m_document_has_function_rules || has_function_rules(shadow_root.style_scope());
+            m_document_has_function_rules = m_document_has_function_rules || has_function_rules(StyleScope { shadow_root });
         });
     }
     if (m_document_has_function_rules) {
@@ -636,8 +611,9 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
                 bit_cast<FlatPtr>(parent), scope.style_engine_tree_scope().value());
         };
         publish_scope(document.style_scope());
-        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(shadow_root.style_scope()); });
+        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(StyleScope { shadow_root }); });
     }
+    m_last_style_update_has_starting_style_rules = has_starting_style_rules();
     lent.inputs = {
         .in_quirks_mode = m_style_computer->document().in_quirks_mode(),
         .viewport_width = viewport_rect.width().to_double(),
@@ -660,7 +636,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .media_features = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.features),
         .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
         .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,
-        .has_starting_style_rules = has_starting_style_rules(),
+        .has_starting_style_rules = m_last_style_update_has_starting_style_rules,
     };
     if (auto supported = m_style_computer->document().supported_color_schemes(); supported.has_value()) {
         lent.inputs.has_document_supported_schemes = true;
@@ -809,40 +785,6 @@ bool StyleEngine::begin_deferred_geometry_transaction_flush(Layout::BegunRead co
 {
     submit_recorded_input();
     return StyleEngineFFI::style_engine_begin_deferred_geometry_transaction_flush(m_render_document->host(), &read);
-}
-
-bool StyleEngine::matched_rules(Layout::BegunRead const& read, StyleNodeID node, Vector<MatchedRule>& matches)
-{
-    // A synchronous match is an observation boundary. Most matching follows a published style
-    // transaction, but detached-document style reads can arrive directly while mutation facts are
-    // still staged. Settle those facts before asking the committed arrangement.
-    if (has_pending_transaction(read))
-        flush();
-    auto raw_node = node.value();
-    matches.resize(64);
-    auto match = [&] {
-        return StyleEngineFFI::style_engine_matched_rules(host(), &read, { &raw_node, 1 }, matches.span(), true);
-    };
-    auto count = match();
-    if (count > matches.size()) {
-        // Nothing was written, so grow and ask again rather than reporting a truncated answer.
-        matches.resize(count);
-        count = match();
-        VERIFY(count <= matches.size());
-    }
-    matches.shrink(count);
-    // An element that could not be matched is reported with a rule of zero.
-    return !(count == 1 && matches[0].rule == 0);
-}
-
-bool StyleEngine::counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const
-{
-    size_t name_length = 0;
-    auto const* name = StyleEngineFFI::style_engine_counter(m_render_document->host(), &read, index, &out_value, &name_length);
-    if (!name)
-        return false;
-    out_name = StringView { name, name_length };
-    return true;
 }
 
 // Resolves the children's environments over what the element hands down, and substitutes the element's own values under

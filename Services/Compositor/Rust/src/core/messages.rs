@@ -31,10 +31,11 @@ use libcompositing_rust::display_list::replay::{
     OpaqueSurface, OpaqueVideoFrame, ReplayCanvas, ReplayFrame, ReplayPainter, ReplaySelection, replay_display_list,
 };
 use libcompositing_rust::ipc_types::compositor_control_server::messages::{
-    AwaitSynchronizedResizeFrame, BeginSynchronizedResize, BindPresentation, BindPresentationResponse,
-    CommitSynchronizedResize, CreateRemoteLayer, CreateRemoteLayerResponse, DestroyRemoteLayer,
-    SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit, SetDisplayMetadata, SetRemoteLayerFit,
-    SetRemoteLayerOfContext, SetUiOverlays, SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer,
+    AwaitSynchronizedResizeFrame, AwaitSynchronizedResizeFrameResponse, BeginSynchronizedResize, BindPresentation,
+    BindPresentationResponse, CommitSynchronizedResize, CommitSynchronizedResizeResponse, CreateRemoteLayer,
+    CreateRemoteLayerResponse, DestroyRemoteLayer, SetContextPresentsFromCpuMemory, SetContextScalesFramesToFit,
+    SetDisplayMetadata, SetRemoteLayerFit, SetRemoteLayerOfContext, SetUiOverlays,
+    SetWindowServerMayShowHighDynamicRange, ShowContextInRemoteLayer,
 };
 use libcompositing_rust::ipc_types::compositor_presentation_client::messages::DidNotDispatchInputEvent;
 use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
@@ -42,17 +43,22 @@ use libcompositing_rust::ipc_types::compositor_presentation_server::messages::{
     SetReducesMotion, SetScrollbarTrackPressJumps, SetScrollbarsAlwaysShown,
 };
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
-    AddVideoSink, AllocatePlaceholderCanvas, AllocatePlaceholderCanvasResponse, ApplyScrollRequests,
-    AttachCanvasCaptureReader, BeginInputTraceForTesting, BeginInputTraceForTestingResponse, BringVideoSinkUpToDate,
-    CaptureCanvas, CaptureImageFrame, ClearPerTestInputStateForTesting, ClearPerTestInputStateForTestingResponse,
+    AddVideoSink, AllocatePlaceholderCanvas, AllocatePlaceholderCanvasResponse, AnimatedImageStateForTesting,
+    AnimatedImageStateForTestingResponse, ApplyScrollRequests, AttachCanvasCaptureReader, BeginInputTraceForTesting,
+    BeginInputTraceForTestingResponse, BringVideoSinkUpToDate, BringVideoSinkUpToDateResponse, CaptureCanvas,
+    CaptureImageFrame, ClearPerTestInputStateForTesting, ClearPerTestInputStateForTestingResponse,
     CommitPlaceholderCanvas, CreateCanvas2dContext, CreateSnapshot, CreateWebglContext, CreateWebglContextResponse,
-    DestroyCanvas2dContext, DestroyWebglContext, GetPlaceholderCanvasPixels, GetPlaceholderCanvasPixelsResponse,
-    HurryRenderingOpportunity, InvalidateKeyboardScrollState, InvalidateKeyboardScrollStateResponse,
-    InvalidateWheelEventListenerState, PresentFrame, RasterizeDisplayList, RasterizeDisplayListResponse,
-    RasterizeDisplayListWithoutReply, ReadBackCanvas2dPixels, ReadBackCanvas2dPixelsResponse, ReleasePlaceholderCanvas,
-    ReleaseSnapshot, ReleaseVideoFrameHold, RemoveVideoSink, RequestRenderingOpportunity, ReserveCanvasIds,
-    ReserveCanvasIdsResponse, RouteFirstWheelStepForTesting, RouteFirstWheelStepForTestingResponse,
-    ScrollStateForTesting, ScrollStateForTestingResponse, SetParentContext, ShowDragImage, StopCanvasCapture,
+    DecodeStillImage, DecodeStillImageResponse, DestroyCanvas2dContext, DestroyWebglContext,
+    DiscardPixelsOfStillImagesForTesting, DiscardPixelsOfStillImagesForTestingResponse, GetPlaceholderCanvasPixels,
+    GetPlaceholderCanvasPixelsResponse, HurryRenderingOpportunity, ImageDecoderIsInUse, ImageDecoderIsInUseResponse,
+    InvalidateKeyboardScrollState, InvalidateKeyboardScrollStateResponse, InvalidateWheelEventListenerState,
+    PresentFrame, RasterizeDisplayList, RasterizeDisplayListResponse, RasterizeDisplayListWithoutReply,
+    ReadBackCanvas2dPixels, ReadBackCanvas2dPixelsResponse, ReleasePlaceholderCanvas, ReleaseSnapshot,
+    ReleaseVideoFrameHold, RemoveVideoSink, RequestRenderingOpportunity, ReserveCanvasIds, ReserveCanvasIdsResponse,
+    RouteFirstWheelStepForTesting, RouteFirstWheelStepForTestingResponse, ScrollStateForTesting,
+    ScrollStateForTestingResponse, SetDelayBeforeDecodingStillImagesSmallerForTesting, SetImageAnimationStartTime,
+    SetParentContext, ShowDragImage, StillImagePixelsForTesting, StillImagePixelsForTestingResponse,
+    StillImagesAwaitPixelsForTesting, StillImagesAwaitPixelsForTestingResponse, StopCanvasCapture,
     StopPresentingToClient, TakeInputTraceForTesting, TakeInputTraceForTestingResponse, TakePendingAsyncScrollUpdates,
     TakePendingAsyncScrollUpdatesResponse, TakeWheelEventFromMainThread, TakeWheelEventFromMainThreadResponse,
     UpdateCanvas2dStream, UpdateDisplayList, UpdateScrollState, UpdateVisualContextTree, WebglClearDrawingBuffer,
@@ -61,8 +67,9 @@ use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     WebglReadBufferSubDataResponse, WebglReadPixels, WebglReadPixelsResponse, WebglSetCommandBuffer, WebglSyncCall,
     WebglSyncCallResponse, WheelEventCanceled, WheelEventLetThrough, WheelEventLetThroughResponse,
 };
-use libcompositing_rust::ipc_types::render_clock_client::messages::WorkerDisplayTickRefused;
-use libcompositing_rust::ipc_types::render_clock_server::messages::{RequestClockTick, RequestWorkerDisplayTick};
+use libcompositing_rust::ipc_types::render_clock_server::messages::{
+    RequestClockTick, RequestWorkerDisplayTick, RequestWorkerDisplayTickResponse,
+};
 use libcompositing_rust::ipc_types::{
     Compositing_RemoteLayerHostHandle, Compositing_RemoteLayerHostKind, Compositing_WebGL_WebGLVersion,
     Compositing_WheelEventAnswer as WheelEventAnswer, Compositing_WheelStepLetThrough as WheelStepLetThrough,
@@ -256,14 +263,13 @@ impl MessagesFromWebContent<'_> {
                 self.commit_staged_rasterization(*message, None)?;
             }
             PreparedWebContentMessage::CreateSnapshot(message) => self.commit_snapshot(*message)?,
-            PreparedWebContentMessage::Canvas2dStream(message) => {
-                let canvases_that_presented = self
-                    .core
-                    .canvas_2d_contexts()
-                    .play_stream(self.client_id, self.core.raster(), &message.segments, &|canvas_id| {
-                        self.core.some_context_draws_canvas(self.client_id, canvas_id)
-                    })
-                    .map_err(Misbehavior)?;
+            PreparedWebContentMessage::Canvas2dStream(segments) => {
+                let segments =
+                    segments.map_err(|_| Misbehavior("WebContent sent a canvas 2D stream that does not validate"))?;
+                let canvases_that_presented =
+                    self.core
+                        .canvas_2d_contexts()
+                        .record_stream(self.client_id, self.core.raster(), segments);
                 self.core
                     .canvases_changed(self.client_id, &canvases_that_presented, self.now);
             }
@@ -349,7 +355,7 @@ impl MessagesFromWebContent<'_> {
             Some(frame)
         };
         let current_canvas_surface = |canvas_id| -> Option<OpaqueSurface> {
-            let surface = raster.canvas_surfaces().shown(self.client_id, canvas_id)?;
+            let surface = raster.surface_shown_by_canvas(self.client_id, canvas_id)?;
             Some(surface)
         };
         let success = raster.rasterize_staged(client, token, snapshot, |painter| {
@@ -588,9 +594,88 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
         Ok(())
     }
 
-    fn bring_video_sink_up_to_date(&mut self, message: BringVideoSinkUpToDate) -> Result<(), Misbehavior> {
+    fn bring_video_sink_up_to_date(
+        &mut self,
+        message: BringVideoSinkUpToDate,
+        reply: libipc_rust::Reply<BringVideoSinkUpToDateResponse>,
+    ) -> Result<(), Misbehavior> {
         self.core
-            .bring_video_sink_up_to_date(self.client_id, message.video_sink_handle, message.token);
+            .bring_video_sink_up_to_date(self.client_id, message.video_sink_handle, reply);
+        Ok(())
+    }
+
+    fn decode_still_image(
+        &mut self,
+        message: DecodeStillImage,
+        reply: libipc_rust::Reply<DecodeStillImageResponse>,
+    ) -> Result<(), Misbehavior> {
+        self.core
+            .decode_still_image_for_page(self.client_id, message.image_id.0, message.reduction_denominator, reply)
+    }
+
+    fn image_decoder_is_in_use(
+        &mut self,
+        _: ImageDecoderIsInUse,
+        reply: libipc_rust::Reply<ImageDecoderIsInUseResponse>,
+    ) -> Result<(), Misbehavior> {
+        reply.send(ImageDecoderIsInUseResponse {
+            is_in_use: self.core.image_decoders.is_in_use(self.client_id),
+        });
+        Ok(())
+    }
+
+    fn set_image_animation_start_time(&mut self, message: SetImageAnimationStartTime) -> Result<(), Misbehavior> {
+        self.core
+            .set_image_animation_start_time(self.client_id, message.image_id.0, message.start_time);
+        Ok(())
+    }
+
+    fn animated_image_state_for_testing(
+        &mut self,
+        message: AnimatedImageStateForTesting,
+    ) -> Result<AnimatedImageStateForTestingResponse, Misbehavior> {
+        Ok(self
+            .core
+            .animated_image_state_for_testing(self.client_id, message.image_id.0))
+    }
+
+    fn still_image_pixels_for_testing(
+        &mut self,
+        message: StillImagePixelsForTesting,
+    ) -> Result<StillImagePixelsForTestingResponse, Misbehavior> {
+        Ok(StillImagePixelsForTestingResponse {
+            size: self
+                .core
+                .still_image_pixels_for_testing(self.client_id, message.image_id.0),
+        })
+    }
+
+    fn still_images_await_pixels_for_testing(
+        &mut self,
+        _: StillImagesAwaitPixelsForTesting,
+    ) -> Result<StillImagesAwaitPixelsForTestingResponse, Misbehavior> {
+        Ok(StillImagesAwaitPixelsForTestingResponse {
+            await_pixels: self.core.still_images_await_pixels_for_testing(self.client_id),
+        })
+    }
+
+    fn discard_pixels_of_still_images_for_testing(
+        &mut self,
+        message: DiscardPixelsOfStillImagesForTesting,
+    ) -> Result<DiscardPixelsOfStillImagesForTestingResponse, Misbehavior> {
+        Ok(DiscardPixelsOfStillImagesForTestingResponse {
+            image_count: self
+                .core
+                .discard_pixels_of_still_images_for_testing(self.client_id, message.includes_needed_pixels),
+        })
+    }
+
+    fn set_delay_before_decoding_still_images_smaller_for_testing(
+        &mut self,
+        message: SetDelayBeforeDecodingStillImagesSmallerForTesting,
+    ) -> Result<(), Misbehavior> {
+        self.core
+            .set_delay_before_decoding_still_images_smaller_for_testing(self.client_id, message.delay_in_milliseconds);
         Ok(())
     }
 
@@ -867,7 +952,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
     ) -> Result<ReadBackCanvas2dPixelsResponse, Misbehavior> {
         let pixels = self.map_shared_memory(message.pixels)?;
         let raster = self.core.raster();
-        let surface = raster.canvas_surfaces().drawn_into(self.client_id, message.canvas_id);
+        let surface = raster.surface_drawn_by_canvas_2d(self.client_id, message.canvas_id);
         let size = surface.zip(pixels).and_then(|(surface, pixels)| {
             raster.read_back_surface(&surface, message.rect, message.alpha_type, message.color_space, &pixels)
         });
@@ -895,8 +980,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
                 let Some(surface) = self
                     .core
                     .raster()
-                    .canvas_surfaces()
-                    .shown(self.client_id, source_canvas_id)
+                    .surface_shown_by_canvas(self.client_id, source_canvas_id)
                 else {
                     return Ok(());
                 };
@@ -1266,7 +1350,7 @@ impl compositor_web_content_server::Stub for MessagesFromWebContent<'_> {
     fn present_frame(&mut self, message: PresentFrame) -> Result<(), Misbehavior> {
         if self.context_is_owned_by_sender(message.context_id)? {
             self.core
-                .present_frame_of_page(message.context_id, message.viewport_rect, self.now);
+                .present_frame_of_page(message.context_id, message.viewport_rect, message.generation, self.now);
         }
         Ok(())
     }
@@ -1285,18 +1369,15 @@ impl render_clock_server::Stub for MessagesFromWebContent<'_> {
         Ok(())
     }
 
-    fn request_worker_display_tick(&mut self, message: RequestWorkerDisplayTick) -> Result<(), Misbehavior> {
-        if self.context_is_owned_by_sender(message.context_id)?
-            && self.core.request_worker_display_tick(message.context_id, self.now)
-        {
-            return Ok(());
+    fn request_worker_display_tick(
+        &mut self,
+        message: RequestWorkerDisplayTick,
+        reply: libipc_rust::Reply<RequestWorkerDisplayTickResponse>,
+    ) -> Result<(), Misbehavior> {
+        if self.context_is_owned_by_sender(message.context_id)? {
+            self.core
+                .request_worker_display_tick(message.context_id, self.now, reply);
         }
-        self.core.host.post_to_render_clock_of_web_content(
-            self.client_id,
-            WorkerDisplayTickRefused {
-                context_id: message.context_id,
-            },
-        );
         Ok(())
     }
 }
@@ -1446,15 +1527,27 @@ impl compositor_control_server::Stub for MessagesFromControl<'_> {
         Ok(())
     }
 
-    fn await_synchronized_resize_frame(&mut self, message: AwaitSynchronizedResizeFrame) -> Result<(), Misbehavior> {
+    fn await_synchronized_resize_frame(
+        &mut self,
+        message: AwaitSynchronizedResizeFrame,
+        reply: libipc_rust::Reply<AwaitSynchronizedResizeFrameResponse>,
+    ) -> Result<(), Misbehavior> {
         self.core
-            .await_synchronized_resize_frame(message.remote_layer_id, message.token, message.size);
+            .await_synchronized_resize_frame(message.remote_layer_id, message.token, message.size, reply);
         Ok(())
     }
 
-    fn commit_synchronized_resize(&mut self, message: CommitSynchronizedResize) -> Result<(), Misbehavior> {
-        self.core
-            .commit_synchronized_resize(message.remote_layer_id, message.token);
+    fn commit_synchronized_resize(
+        &mut self,
+        message: CommitSynchronizedResize,
+        reply: libipc_rust::Reply<CommitSynchronizedResizeResponse>,
+    ) -> Result<(), Misbehavior> {
+        if self
+            .core
+            .commit_synchronized_resize(message.remote_layer_id, message.token)
+        {
+            reply.send(CommitSynchronizedResizeResponse);
+        }
         Ok(())
     }
 

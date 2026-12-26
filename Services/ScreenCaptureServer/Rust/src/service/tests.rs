@@ -18,17 +18,21 @@ use crate::synthetic_backend::{
 };
 use libcore_rust::anonymous_buffer::SharedMemoryMapping;
 use libcore_rust::test_support::{ManuallyPumpedEventLoop, TimeLimit};
-use libipc_rust::TransportHandle;
 use libipc_rust::wire::Endpoint;
+use libipc_rust::{ChannelEnd, TransportHandle};
 use libmedia_rust::picture_feed::i420_planes::tight_i420_layout;
 use libmedia_rust::picture_feed::picture_format::{PictureColor, PictureLayout};
 use libmedia_rust::test_support::picture_feed::PictureFeedReader;
 use std::collections::VecDeque;
-use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-type HubMessage = screen_capture_server_control_client::Message;
-type RendererMessage = screen_capture_client::Message;
+enum Incoming<Local, Remote> {
+    Notification(Local),
+    Reply(u64, Remote),
+}
+
+type HubMessage = Incoming<screen_capture_server_control_client::Message, screen_capture_server_control::Message>;
+type RendererMessage = Incoming<screen_capture_client::Message, screen_capture_server::Message>;
 type HubPeer = Peer<screen_capture_server_control_client::Endpoint, screen_capture_server_control::Endpoint>;
 type RendererPeer = Peer<screen_capture_client::Endpoint, screen_capture_server::Endpoint>;
 
@@ -44,8 +48,7 @@ fn record_termination(status: i32) {
 // Hub's or the renderer's end of a connection, which sends what a test scripts and takes what comes back.
 struct Peer<Local: Endpoint, Remote: Endpoint> {
     transport: Transport,
-    arrived: VecDeque<Local::Message>,
-    endpoints: PhantomData<fn() -> Remote>,
+    arrived: VecDeque<Incoming<Local::Message, Remote::Message>>,
 }
 
 impl<Local: Endpoint, Remote: Endpoint> Peer<Local, Remote> {
@@ -53,12 +56,16 @@ impl<Local: Endpoint, Remote: Endpoint> Peer<Local, Remote> {
         Self {
             transport,
             arrived: VecDeque::new(),
-            endpoints: PhantomData,
         }
     }
 
     fn post<Message: EndpointMessage<Endpoint = Remote>>(&self, message: Message) {
-        let (bytes, attachments) = message.encode_message().unwrap();
+        self.post_numbered(0, message);
+    }
+
+    fn post_numbered<Message: EndpointMessage<Endpoint = Remote>>(&self, id: u64, message: Message) {
+        let (mut bytes, attachments) = message.encode_message().unwrap();
+        libipc_rust::wire::set_request_id(&mut bytes, id);
         self.transport.post_message(bytes, attachments).unwrap();
     }
 
@@ -69,7 +76,13 @@ impl<Local: Endpoint, Remote: Endpoint> Peer<Local, Remote> {
             let (bytes, attachments) = message.into_parts();
             let bytes: &[u8] = bytes.as_ref();
             if bytes.starts_with(&Local::MAGIC.to_ne_bytes()) {
-                self.arrived.push_back(Local::decode(bytes, attachments).unwrap());
+                self.arrived
+                    .push_back(Incoming::Notification(Local::decode(bytes, attachments).unwrap()));
+            } else if let id = libipc_rust::MessageHeader::read(bytes).unwrap().request_id
+                && id != 0
+            {
+                self.arrived
+                    .push_back(Incoming::Reply(id, Remote::decode(bytes, attachments).unwrap()));
             } else {
                 responses.push(Remote::decode(bytes, attachments).unwrap());
             }
@@ -79,6 +92,23 @@ impl<Local: Endpoint, Remote: Endpoint> Peer<Local, Remote> {
 
     fn disconnect(&self) {
         self.transport.close();
+    }
+}
+
+impl HubPeer {
+    fn start_selection(&self, session_id: u64, options: ScreenCapture_SelectionOptions) {
+        self.post_numbered(session_id, hub_messages::StartSelection { session_id, options });
+    }
+
+    fn use_chosen_source(&self, session_id: u64, source: ScreenCapture_ChosenSource) {
+        self.post_numbered(
+            session_id,
+            hub_messages::UseChosenSource {
+                session_id,
+                source,
+                platform_file: None,
+            },
+        );
     }
 }
 
@@ -161,82 +191,66 @@ fn colors_of(mapping: &SharedMemoryMapping, size: Size<u32>) -> [Yuv; 2] {
     ]
 }
 
-fn hub_message_name(message: &HubMessage) -> &'static str {
+fn selection(message: HubMessage) -> (u64, ScreenCapture_SelectionResult) {
+    use screen_capture_server_control::Message;
     match message {
-        HubMessage::SourceSelected(_) => "source_selected",
-        HubMessage::SelectionFailed(_) => "selection_failed",
-        HubMessage::SessionEnded(_) => "session_ended",
-    }
-}
-
-fn renderer_message_name(message: &RendererMessage) -> &'static str {
-    match message {
-        RendererMessage::StreamOpened(_) => "stream_opened",
-        RendererMessage::StreamOpenFailed(_) => "stream_open_failed",
-        RendererMessage::StreamSizeChanged(_) => "stream_size_changed",
-        RendererMessage::StreamMutedChanged(_) => "stream_muted_changed",
-        RendererMessage::StreamEnded(_) => "stream_ended",
+        Incoming::Reply(id, Message::StartSelectionResponse(reply)) => (id, reply.result),
+        Incoming::Reply(id, Message::UseChosenSourceResponse(reply)) => (id, reply.result),
+        _ => panic!("Expected a selection reply"),
     }
 }
 
 fn expect_source_selected(message: HubMessage) -> (u64, SurfaceKind, String) {
-    let HubMessage::SourceSelected(message) = message else {
-        panic!("Hub heard {} rather than source_selected", hub_message_name(&message));
+    let (id, ScreenCapture_SelectionResult::Source(source)) = selection(message) else {
+        panic!("Expected a source")
     };
-    let label = message.source.label.into_string().unwrap();
-    (message.session_id, message.source.kind, label)
+    (id, source.kind, source.label.into_string().unwrap())
 }
 
 fn expect_selection_failed(message: HubMessage) -> (u64, ScreenCapture_SelectionFailure) {
-    let HubMessage::SelectionFailed(message) = message else {
-        panic!("Hub heard {} rather than selection_failed", hub_message_name(&message));
+    let (id, ScreenCapture_SelectionResult::Failure(failure)) = selection(message) else {
+        panic!("Expected selection to fail")
     };
-    (message.session_id, message.failure)
+    (id, failure)
 }
 
 fn expect_session_ended(message: HubMessage) -> (u64, SessionEndReason) {
-    let HubMessage::SessionEnded(message) = message else {
-        panic!("Hub heard {} rather than session_ended", hub_message_name(&message));
+    let Incoming::Notification(screen_capture_server_control_client::Message::SessionEnded(message)) = message else {
+        panic!("Expected the session to end")
     };
     (message.session_id, message.reason)
 }
 
 fn expect_stream_opened(message: RendererMessage) -> (u64, SurfaceKind, f64) {
-    let RendererMessage::StreamOpened(message) = message else {
-        panic!(
-            "The renderer heard {} rather than stream_opened",
-            renderer_message_name(&message)
-        );
+    let Incoming::Reply(id, screen_capture_server::Message::OpenStreamResponse(response)) = message else {
+        panic!("Expected an open reply")
     };
-    (message.stream_id, message.kind, message.frame_rate)
+    let crate::ipc_types::ScreenCapture_OpenResult::Opened(info) = response.result else {
+        panic!("Expected a stream")
+    };
+    (id, info.kind, info.frame_rate)
 }
 
 fn expect_stream_open_failed(message: RendererMessage) -> (u64, ScreenCapture_StreamOpenFailure) {
-    let RendererMessage::StreamOpenFailed(message) = message else {
-        panic!(
-            "The renderer heard {} rather than stream_open_failed",
-            renderer_message_name(&message)
-        );
+    let Incoming::Reply(id, screen_capture_server::Message::OpenStreamResponse(response)) = message else {
+        panic!("Expected an open reply")
     };
-    (message.stream_id, message.failure)
+    let crate::ipc_types::ScreenCapture_OpenResult::Failed(failure) = response.result else {
+        panic!("Expected opening to fail")
+    };
+    (id, failure)
 }
 
 fn expect_stream_muted_changed(message: RendererMessage) -> (u64, bool) {
-    let RendererMessage::StreamMutedChanged(message) = message else {
-        panic!(
-            "The renderer heard {} rather than stream_muted_changed",
-            renderer_message_name(&message)
-        );
+    let Incoming::Notification(screen_capture_client::Message::StreamMutedChanged(message)) = message else {
+        panic!("Expected mute state")
     };
     (message.stream_id, message.muted)
 }
 
 fn expect_stream_ended(message: RendererMessage) -> u64 {
-    let RendererMessage::StreamEnded(message) = message else {
-        panic!(
-            "The renderer heard {} rather than stream_ended",
-            renderer_message_name(&message)
-        );
+    let Incoming::Notification(screen_capture_client::Message::StreamEnded(message)) = message else {
+        panic!("Expected the stream to end")
     };
     message.stream_id
 }
@@ -357,10 +371,12 @@ impl Harness {
         assert!(renderer.take_incoming().is_empty());
         for message in std::mem::take(&mut renderer.arrived) {
             match message {
-                RendererMessage::StreamSizeChanged(change) => self.size_changes.push_back(StreamSizeChange {
-                    stream_id: change.stream_id,
-                    size: Size::new(change.width, change.height),
-                }),
+                Incoming::Notification(screen_capture_client::Message::StreamSizeChanged(change)) => {
+                    self.size_changes.push_back(StreamSizeChange {
+                        stream_id: change.stream_id,
+                        size: Size::new(change.width, change.height),
+                    })
+                }
                 message => renderer.arrived.push_back(message),
             }
         }
@@ -403,17 +419,12 @@ impl Harness {
     }
 
     fn connect_renderer(&mut self) {
-        self.hub.post(hub_messages::ConnectNewClient);
-        let mut response = None;
-        self.pump_until("the server answers connect_new_client", |harness| {
-            response = harness.hub.take_incoming().pop();
-            response.is_some()
+        let (renderer, client) = ChannelEnd::with_transport_of_peer().unwrap();
+        self.hub.post(hub_messages::ConnectNewClient { client });
+        self.renderer = Some(Peer::new(renderer));
+        self.pump_until("the server takes up the renderer", |harness| {
+            harness.service.renderer.get().is_some()
         });
-        let Some(screen_capture_server_control::Message::ConnectNewClientResponse(response)) = response else {
-            panic!("Hub was answered with something other than a connection");
-        };
-        let handle = response.handle.expect("The server connected the renderer");
-        self.renderer = Some(Peer::new(Transport::from_handle(handle.0).unwrap()));
     }
 
     fn next_hub_message(&mut self) -> HubMessage {
@@ -453,16 +464,12 @@ impl Harness {
 
     fn assert_hub_heard_nothing_more(&mut self) {
         self.settle();
-        if let Some(message) = self.hub.arrived.front() {
-            panic!("Hub heard {}", hub_message_name(message));
-        }
+        assert!(self.hub.arrived.is_empty());
     }
 
     fn assert_renderer_heard_nothing_more(&mut self) {
         self.settle();
-        if let Some(message) = self.renderer().arrived.front() {
-            panic!("The renderer heard {}", renderer_message_name(message));
-        }
+        assert!(self.renderer().arrived.is_empty());
     }
 
     fn assert_no_frame_arrived(&mut self) {
@@ -486,10 +493,7 @@ impl Harness {
 
     fn select(&mut self, session_id: u64, selection: SyntheticSelection) -> (SurfaceKind, String) {
         self.hub.post(hub_messages::SetNextSyntheticSelection { selection });
-        self.hub.post(hub_messages::StartSelection {
-            session_id,
-            options: offering_both(),
-        });
+        self.hub.start_selection(session_id, offering_both());
         let (selected_session_id, kind, label) = expect_source_selected(self.next_hub_message());
         assert_eq!(selected_session_id, session_id);
         (kind, label)
@@ -499,18 +503,18 @@ impl Harness {
         self.hub.post(hub_messages::SetNextSyntheticSelection {
             selection: SyntheticSelection::StaysPending,
         });
-        self.hub.post(hub_messages::StartSelection {
-            session_id,
-            options: offering_both(),
-        });
+        self.hub.start_selection(session_id, offering_both());
     }
 
     fn post_open_stream(&mut self, stream_id: u64, session_id: u64, configuration: StreamConfiguration) {
-        self.renderer().post(renderer_messages::OpenStream {
+        self.renderer().post_numbered(
             stream_id,
-            session_id,
-            configuration,
-        });
+            renderer_messages::OpenStream {
+                stream_id,
+                session_id,
+                configuration,
+            },
+        );
     }
 
     fn open_stream_without_reader(
@@ -538,7 +542,7 @@ impl Harness {
         let (transport, server_end) = Transport::create_paired().unwrap();
         self.renderer().post(renderer_messages::AttachStreamReader {
             stream_id,
-            reader: TransportHandle(server_end),
+            reader: TransportHandle(server_end).into(),
         });
         self.readers.push(StreamReaderPeer {
             stream_id,
@@ -608,22 +612,19 @@ impl Harness {
 fn a_selection_tells_hub_the_kind_and_label_of_the_source() {
     let mut harness = Harness::new();
 
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 1,
-        options: offering_both(),
-    });
+    harness.hub.start_selection(1, offering_both());
     assert_eq!(
         expect_source_selected(harness.next_hub_message()),
         (1, SurfaceKind::Monitor, synthetic_backend::MONITOR_LABEL.to_string())
     );
 
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 2,
-        options: ScreenCapture_SelectionOptions {
+    harness.hub.start_selection(
+        2,
+        ScreenCapture_SelectionOptions {
             offer_monitors: false,
             offer_windows: true,
         },
-    });
+    );
     assert_eq!(
         expect_source_selected(harness.next_hub_message()),
         (2, SurfaceKind::Window, synthetic_backend::WINDOW_LABEL.to_string())
@@ -646,10 +647,7 @@ fn a_selection_that_does_not_succeed_tells_hub_why() {
     harness.hub.post(hub_messages::SetNextSyntheticSelection {
         selection: SyntheticSelection::CancelledByUser,
     });
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 1,
-        options: offering_both(),
-    });
+    harness.hub.start_selection(1, offering_both());
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (1, ScreenCapture_SelectionFailure::CancelledByUser)
@@ -658,10 +656,7 @@ fn a_selection_that_does_not_succeed_tells_hub_why() {
     harness.hub.post(hub_messages::SetNextSyntheticSelection {
         selection: SyntheticSelection::Failure,
     });
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 2,
-        options: offering_both(),
-    });
+    harness.hub.start_selection(2, offering_both());
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (2, ScreenCapture_SelectionFailure::Failed)
@@ -671,13 +666,13 @@ fn a_selection_that_does_not_succeed_tells_hub_why() {
     harness.hub.post(hub_messages::SetNextSyntheticSelection {
         selection: SyntheticSelection::Window,
     });
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 3,
-        options: ScreenCapture_SelectionOptions {
+    harness.hub.start_selection(
+        3,
+        ScreenCapture_SelectionOptions {
             offer_monitors: true,
             offer_windows: false,
         },
-    });
+    );
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (3, ScreenCapture_SelectionFailure::Failed)
@@ -687,10 +682,7 @@ fn a_selection_that_does_not_succeed_tells_hub_why() {
 #[test]
 fn a_server_without_a_way_to_capture_says_so() {
     let mut harness = Harness::with_backend(Box::new(UnavailableBackend));
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 1,
-        options: offering_both(),
-    });
+    harness.hub.start_selection(1, offering_both());
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (1, ScreenCapture_SelectionFailure::NotAvailable)
@@ -701,24 +693,19 @@ fn a_server_without_a_way_to_capture_says_so() {
 fn a_source_chosen_elsewhere_is_taken_as_selected_by_its_label() {
     let mut harness = Harness::new();
     harness.connect_renderer();
-    harness.hub.post(hub_messages::UseChosenSource {
-        session_id: 1,
-        source: chosen(SurfaceKind::Window, "Notes"),
-        platform_file: None,
-    });
+    harness.hub.use_chosen_source(1, chosen(SurfaceKind::Window, "Notes"));
     assert_eq!(
         expect_source_selected(harness.next_hub_message()),
         (1, SurfaceKind::Window, "Notes".to_string())
     );
     // The synthetic backend has no use for what names a source of the platform.
-    harness.hub.post(hub_messages::UseChosenSource {
-        session_id: 2,
-        source: ScreenCapture_ChosenSource {
+    harness.hub.use_chosen_source(
+        2,
+        ScreenCapture_ChosenSource {
             platform_payload: vec![0x2a; 8],
             ..chosen(SurfaceKind::Monitor, "Screen 1")
         },
-        platform_file: None,
-    });
+    );
     assert_eq!(
         expect_source_selected(harness.next_hub_message()),
         (2, SurfaceKind::Monitor, "Screen 1".to_string())
@@ -742,11 +729,7 @@ fn a_source_chosen_elsewhere_is_taken_as_selected_by_its_label() {
 #[test]
 fn a_server_whose_platform_selects_in_its_own_picker_refuses_a_chosen_source() {
     let mut harness = Harness::with_backend(Box::new(UnavailableBackend));
-    harness.hub.post(hub_messages::UseChosenSource {
-        session_id: 1,
-        source: chosen(SurfaceKind::Window, "Notes"),
-        platform_file: None,
-    });
+    harness.hub.use_chosen_source(1, chosen(SurfaceKind::Window, "Notes"));
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (1, ScreenCapture_SelectionFailure::NotAvailable)
@@ -760,54 +743,26 @@ fn chosen_sources_share_the_bound_and_the_ids_of_selected_ones() {
         harness.start_pending_selection(session_id);
     }
     let one_too_many = MAX_LIVE_SESSIONS as u64 + 1;
-    harness.hub.post(hub_messages::UseChosenSource {
-        session_id: one_too_many,
-        source: chosen(SurfaceKind::Monitor, "Screen 1"),
-        platform_file: None,
-    });
+    harness
+        .hub
+        .use_chosen_source(one_too_many, chosen(SurfaceKind::Monitor, "Screen 1"));
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (one_too_many, ScreenCapture_SelectionFailure::Failed)
     );
 
-    harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
+    harness.hub.post(hub_messages::EndSession { session_id: 1 });
     expect_selection_failed(harness.next_hub_message());
-    harness.hub.post(hub_messages::UseChosenSource {
-        session_id: one_too_many + 1,
-        source: chosen(SurfaceKind::Monitor, "Screen 1"),
-        platform_file: None,
-    });
+    harness
+        .hub
+        .use_chosen_source(one_too_many + 1, chosen(SurfaceKind::Monitor, "Screen 1"));
     expect_source_selected(harness.next_hub_message());
 
-    // A session that was answered stays as it is when Hub cancels it.
-    harness.hub.post(hub_messages::CancelSelection {
-        session_id: one_too_many + 1,
-    });
-    harness.assert_hub_heard_nothing_more();
-
     // An id that a selection used is not used again for a chosen source.
-    harness.hub.post(hub_messages::UseChosenSource {
-        session_id: 2,
-        source: chosen(SurfaceKind::Monitor, "Screen 1"),
-        platform_file: None,
-    });
+    harness
+        .hub
+        .use_chosen_source(2, chosen(SurfaceKind::Monitor, "Screen 1"));
     harness.wait_until_server_ends();
-}
-
-#[test]
-fn hub_cancels_a_pending_selection_once() {
-    let mut harness = Harness::new();
-    harness.start_pending_selection(1);
-    harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
-    assert_eq!(
-        expect_selection_failed(harness.next_hub_message()),
-        (1, ScreenCapture_SelectionFailure::CancelledByHub)
-    );
-
-    harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
-    harness.hub.post(hub_messages::EndSession { session_id: 1 });
-    harness.select(2, SyntheticSelection::Monitor);
-    harness.assert_hub_heard_nothing_more();
 }
 
 #[test]
@@ -863,11 +818,8 @@ fn a_cancelled_selection_whose_picker_stays_up_is_answered_once_the_picker_is() 
     for user_selects_a_source in [false, true] {
         let picker = PickerThatStaysUp::default();
         let mut harness = Harness::with_backend(Box::new(picker.clone()));
-        harness.hub.post(hub_messages::StartSelection {
-            session_id: 1,
-            options: offering_both(),
-        });
-        harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
+        harness.hub.start_selection(1, offering_both());
+        harness.hub.post(hub_messages::EndSession { session_id: 1 });
         // The server takes what Hub asks in order, so it cancelled the selection before it connected the renderer.
         harness.connect_renderer();
         // Hub starts no other selection, which the picker's answer could be taken for, until it hears of this one.
@@ -882,7 +834,6 @@ fn a_cancelled_selection_whose_picker_stays_up_is_answered_once_the_picker_is() 
             expect_selection_failed(harness.next_hub_message()),
             (1, ScreenCapture_SelectionFailure::CancelledByHub)
         );
-        harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
         harness.hub.post(hub_messages::EndSession { session_id: 1 });
         harness.assert_hub_heard_nothing_more();
 
@@ -893,32 +844,19 @@ fn a_cancelled_selection_whose_picker_stays_up_is_answered_once_the_picker_is() 
 }
 
 #[test]
-fn cancelling_a_selection_that_was_answered_leaves_its_session() {
-    let mut harness = Harness::new();
-    harness.connect_renderer();
-    harness.select(1, SyntheticSelection::Window);
-    harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
-    assert_eq!(harness.open_stream(1, 1, unconstrained()), SurfaceKind::Window);
-    harness.assert_hub_heard_nothing_more();
-}
-
-#[test]
 fn hub_has_a_bounded_number_of_live_sessions() {
     let mut harness = Harness::new();
     for session_id in 1..=MAX_LIVE_SESSIONS as u64 {
         harness.start_pending_selection(session_id);
     }
     let one_too_many = MAX_LIVE_SESSIONS as u64 + 1;
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: one_too_many,
-        options: offering_both(),
-    });
+    harness.hub.start_selection(one_too_many, offering_both());
     assert_eq!(
         expect_selection_failed(harness.next_hub_message()),
         (one_too_many, ScreenCapture_SelectionFailure::Failed)
     );
 
-    harness.hub.post(hub_messages::CancelSelection { session_id: 1 });
+    harness.hub.post(hub_messages::EndSession { session_id: 1 });
     expect_selection_failed(harness.next_hub_message());
     harness.select(one_too_many + 1, SyntheticSelection::Monitor);
 }
@@ -927,23 +865,20 @@ fn hub_has_a_bounded_number_of_live_sessions() {
 fn hub_reusing_a_session_id_ends_the_server() {
     let mut harness = Harness::new();
     harness.select(1, SyntheticSelection::Monitor);
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 1,
-        options: offering_both(),
-    });
+    harness.hub.start_selection(1, offering_both());
     harness.wait_until_server_ends();
 }
 
 #[test]
 fn hub_offering_no_kind_of_source_ends_the_server() {
     let mut harness = Harness::new();
-    harness.hub.post(hub_messages::StartSelection {
-        session_id: 1,
-        options: ScreenCapture_SelectionOptions {
+    harness.hub.start_selection(
+        1,
+        ScreenCapture_SelectionOptions {
             offer_monitors: false,
             offer_windows: false,
         },
-    });
+    );
     harness.wait_until_server_ends();
 }
 
@@ -958,7 +893,7 @@ fn the_server_ends_once_hub_is_gone() {
 fn the_server_connects_one_renderer() {
     let mut harness = Harness::new();
     harness.connect_renderer();
-    harness.hub.post(hub_messages::ConnectNewClient);
+    harness.connect_renderer();
     harness.wait_until_server_ends();
 }
 
@@ -1005,10 +940,7 @@ fn a_renderer_cannot_open_a_session_that_hub_never_granted() {
             harness.hub.post(hub_messages::SetNextSyntheticSelection {
                 selection: SyntheticSelection::Failure,
             });
-            harness.hub.post(hub_messages::StartSelection {
-                session_id: 1,
-                options: offering_both(),
-            });
+            harness.hub.start_selection(1, offering_both());
             expect_selection_failed(harness.next_hub_message());
         },
     ];
@@ -1419,6 +1351,9 @@ fn closing_a_stream_takes_back_its_frames() {
     let frames_of_other_stream: Vec<ReceivedFrame> =
         frames.iter().filter(|frame| frame.stream_id == 2).copied().collect();
     harness.release_all(&frames_of_other_stream);
+    harness.pump_until("the server takes the frames of the other stream back", |harness| {
+        harness.service.loan_count() == 0
+    });
     harness.tick();
     let stream_ids: Vec<u64> = harness.take_frames().iter().map(|frame| frame.stream_id).collect();
     assert_eq!(stream_ids, [2]);
@@ -2027,7 +1962,7 @@ fn a_reader_that_goes_away_is_let_go_of_without_affecting_the_renderer() {
 }
 
 #[test]
-fn a_reader_releasing_what_it_was_not_lent_is_ignored() {
+fn a_reader_releasing_what_it_was_not_lent_is_let_go_of() {
     let mut harness = Harness::new();
     harness.connect_renderer();
     harness.select(1, SyntheticSelection::Monitor);
@@ -2035,18 +1970,11 @@ fn a_reader_releasing_what_it_was_not_lent_is_ignored() {
     harness.tick();
     let frame = harness.next_frame();
 
-    for frame_id in [0, frame.frame_id + 1, u64::MAX] {
-        harness.reader(1).peer.release(frame_id);
-    }
-    harness.release(&frame);
-    harness.release(&frame);
-    harness.pump_until("the reader releases the frame", |harness| {
-        harness.service.loan_count() == 0
+    harness.reader(1).peer.release(frame.frame_id + 1);
+    harness.pump_until("the stream lets go of its reader", |harness| {
+        !harness.service.stream_has_reader(1)
     });
-    assert!(harness.service.stream_has_reader(1));
     assert!(!harness.service.renderer_is_gone.get());
-    harness.tick();
-    assert_eq!(harness.next_frame().frame_id, 2);
 }
 
 #[test]

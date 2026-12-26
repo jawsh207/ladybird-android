@@ -7,12 +7,12 @@
 //! What the animated style updates and the rendering updates of a document decide of the animations associated with
 //! it.
 
-use super::animation::{AnimationCell, AnimationHandle};
+use super::animation::{AnimationCell, AnimationHandle, WaitsForUpdate};
 use super::composite_order::composite_order;
 use super::compositor_update::{
     next_throttled_animation_iteration_event_time, request_observation_sample, set_needs_animated_style_update,
 };
-use super::document_animations::{DocumentAnimationSetKind, DocumentAnimations};
+use super::document_animations::{CssAnimationsBegin, DocumentAnimationSetKind, DocumentAnimations};
 use super::effect::{AnimationEffectCell, EffectFlag, EffectHandle, ObservationSampleRequest};
 use super::element_animations::ElementAnimations;
 use super::ffi::{FfiKeepAlive, HostEffectPerformer, element_tree_order, run_procedure};
@@ -389,6 +389,15 @@ fn rendering_update_makes_ready(animation: &AnimationCell) -> bool {
         }
 }
 
+/// Whether the pending play tasks run as a rendering update ends, or as a style read beside it takes its style in.
+#[expect(dead_code, reason = "C++ constructs the variants")]
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EndsRenderingUpdate {
+    No,
+    Yes,
+}
+
 /// Runs the pending play tasks of the CSS animations and transitions associated with the timelines of a document whose
 /// animations are `animations` that the style of a rendering update began, which the update makes ready once its style
 /// and layout are done, having the host keep each alive through `keep_alive` with `context`.
@@ -399,6 +408,7 @@ fn rendering_update_makes_ready(animation: &AnimationCell) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
     animations: *mut DocumentAnimations,
+    ends_rendering_update: EndsRenderingUpdate,
     context: *mut c_void,
     keep_alive: FfiKeepAlive,
     perform: HostEffectPerformer,
@@ -412,8 +422,18 @@ pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
             timeline
                 .associated_animations_needing_update()
                 .into_iter()
-                .filter(|animation| rendering_update_makes_ready(animation)),
+                .filter(|animation| rendering_update_makes_ready(animation))
+                .filter(|animation| {
+                    matches!(
+                        animation.borrow().waits_for_update,
+                        WaitsForUpdate::No | WaitsForUpdate::EndOfNextOnly
+                    )
+                }),
         );
+    }
+    if ends_rendering_update == EndsRenderingUpdate::Yes {
+        // SAFETY: Guaranteed by the caller, and the borrow ends here.
+        unsafe { &mut *animations }.note_end_of_rendering_update();
     }
     for animation in &pending {
         // SAFETY: Guaranteed by the caller.
@@ -424,6 +444,23 @@ pub unsafe extern "C" fn animations_document_run_pending_css_play_tasks(
             procedures.run_pending_play_task_if_ready();
         });
     }
+}
+
+/// Has the CSS animations that a task beside the last rendering update began, which wait for the next one, wait no more:
+/// the style read that comes now would have created them.
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_document_note_style_read(animations: &mut DocumentAnimations) {
+    animations.note_style_read();
+}
+
+/// Has the CSS animations that are associated with a document whose animations are `animations` from now on begin with
+/// the rendering update `begin` says, and answers which one they began with so far.
+#[unsafe(no_mangle)]
+pub extern "C" fn animations_document_set_css_animations_begin(
+    animations: &mut DocumentAnimations,
+    begin: CssAnimationsBegin,
+) -> CssAnimationsBegin {
+    std::mem::replace(&mut animations.css_animations_begin, begin)
 }
 
 /// Whether an animation associated with a timeline of a document whose animations are `animations` has a rendering

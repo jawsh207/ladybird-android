@@ -43,7 +43,8 @@ use crate::runtime::realm::Realm;
 use crate::runtime::regexp_constructor::is_raw_native_function_running;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 
-static RESOLVE_FUNCTION: RawNativeFunctionPointer = raw_native!(PromiseConstructor::resolve);
+/// Promise.resolve, which JIT code calls through a runtime helper.
+pub(crate) static RESOLVE_FUNCTION: RawNativeFunctionPointer = raw_native!(PromiseConstructor::resolve);
 
 // 27.2.4.1.1 GetPromiseResolve ( promiseConstructor ), https://tc39.es/ecma262/#sec-getpromiseresolve
 fn get_promise_resolve(vm: &Vm, constructor: Value) -> ThrowCompletionOr<Value> {
@@ -740,7 +741,7 @@ impl PromiseConstructor {
     }
 
     // 27.2.3.1 Promise ( executor ), https://tc39.es/ecma262/#sec-promise-executor
-    fn construct(_: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
+    fn construct(function: &NativeFunction, vm: &Vm, new_target: Gc<FunctionObject>) -> ThrowCompletionOr<Gc<Object>> {
         let realm = vm.current_realm().expect("there is a current realm");
 
         let executor = vm.argument(0);
@@ -755,13 +756,19 @@ impl PromiseConstructor {
         // 5. Set promise.[[PromiseFulfillReactions]] to a new empty List.
         // 6. Set promise.[[PromiseRejectReactions]] to a new empty List.
         // 7. Set promise.[[PromiseIsHandled]] to false.
-        let promise = ordinary_create_from_constructor_of(
-            vm,
-            realm,
-            new_target,
-            |intrinsics, vm| intrinsics.promise_prototype(vm),
-            |defer_gc, prototype| Promise::new(defer_gc, vm, realm, prototype),
-        )?;
+        // OPTIMIZATION: The intrinsic Promise constructor's "prototype" is a non-writable, non-configurable data
+        //               property, so its promises get the premade shape of promises with %Promise.prototype%.
+        let promise = if new_target == function.as_function_object_gc() {
+            Promise::create(vm, realm)
+        } else {
+            ordinary_create_from_constructor_of(
+                vm,
+                realm,
+                new_target,
+                |intrinsics, vm| intrinsics.promise_prototype(vm),
+                |defer_gc, prototype| Promise::new(defer_gc, vm, realm, prototype),
+            )?
+        };
 
         // 8. Let resolvingFunctions be CreateResolvingFunctions(promise).
         let resolving_functions = promise.create_resolving_functions(vm);

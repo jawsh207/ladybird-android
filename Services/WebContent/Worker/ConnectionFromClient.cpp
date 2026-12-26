@@ -8,7 +8,6 @@
 #include <LibCore/EventLoop.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Function.h>
-#include <LibImageDecoderClient/Client.h>
 #include <LibRequests/RequestClient.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
@@ -32,10 +31,7 @@
 #include <LibWeb/MediaClient/Client.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
 #include <LibWeb/Platform/FontPlugin.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
-#include <LibWeb/Platform/RemoteImageCodecPlugin.h>
-#include <LibWeb/ServiceWorker/CacheStorage.h>
-#include <LibWeb/ServiceWorker/HandleFetch.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/WebRTC/RTCRtpScriptTransformer.h>
 #include <LibWeb/WebRTC/RTCTransformEvent.h>
@@ -49,21 +45,16 @@
 
 namespace WebWorker {
 
-void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site)
+void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClientEndpoint> end, int client_id, Optional<Utf16String> top_level_site)
 {
     // NB: Without a client a fetch fails as a network error, and without a loader it would take the whole process down.
     if (!Web::ResourceLoader::is_initialized())
         Web::ResourceLoader::initialize(GC::Heap::the());
 
-    auto connect = [&] -> ErrorOr<void> {
-        auto transport = TRY(handle.create_transport());
-        // Querying the client ID runs the event loop and could dispatch a request before the client is ready.
-        auto request_client = TRY(try_make_ref_counted<Requests::RequestClient>(move(transport), client_id));
-        Web::ResourceLoader::the().set_client(top_level_site, move(request_client));
-        return {};
-    };
-    if (auto result = connect(); result.is_error())
-        dbgln("Failed to connect to resource loader: {}", result.error());
+    if (auto request_client = end.connect<Requests::RequestClient>(client_id); request_client.is_error())
+        dbgln("Failed to connect to resource loader: {}", request_client.error());
+    else
+        Web::ResourceLoader::the().set_client(top_level_site, request_client.release_value());
 
     // A real connection loss defers this callback. Exercise the case where the replacement connection arrives before
     // that deferred callback runs.
@@ -71,65 +62,40 @@ void ConnectionFromClient::connect_to_request_server(IPC::TransportHandle handle
         request_server_died_callback();
 }
 
-void ConnectionFromClient::simulate_request_server_connection_loss_and_reconnect_for_testing(IPC::TransportHandle replacement_handle, int client_id, Optional<Utf16String> top_level_site)
+void ConnectionFromClient::simulate_request_server_connection_loss_and_reconnect_for_testing(IPC::ChannelEnd<RequestClientEndpoint> replacement_end, int client_id, Optional<Utf16String> top_level_site)
 {
     if (auto disconnected_client = Web::ResourceLoader::the().take_client_for_testing(top_level_site))
         m_request_server_died_callback_for_testing = move(disconnected_client->on_request_server_died);
 
-    connect_to_request_server(move(replacement_handle), client_id, move(top_level_site));
-}
-
-ErrorOr<IPC::TransportHandle> ConnectionFromClient::request_media_server_transport_handle()
-{
-    async_request_media_server_connection();
-    auto answer = wait_for_specific_endpoint_message<Messages::WebWorkerServer::MediaServerConnectionReady>(MayCancel::Yes);
-    if (!answer || !answer->handle().has_value())
-        return Error::from_string_literal("The Browser did not connect a media server");
-    return answer->take_handle().release_value();
-}
-
-void ConnectionFromClient::media_server_connection_ready(Optional<IPC::TransportHandle>)
-{
-    dbgln("The Browser connected a media server that nothing is waiting for");
-}
-
-ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_image_decoder_transport()
-{
-    auto response = send_sync_but_allow_failure<Messages::WebWorkerClient::RequestImageDecoderConnection>();
-    if (!response || !response->handle().has_value())
-        return Error::from_string_literal("The Browser did not connect an image decoder");
-    return response->take_handle()->create_transport();
+    connect_to_request_server(move(replacement_end), client_id, move(top_level_site));
 }
 
 void ConnectionFromClient::connect_to_compositor()
 {
     // NB: This process may host a page too, so a worker without a compositor goes on without one.
-    async_request_compositor_connection();
-    auto response = wait_for_specific_endpoint_message<Messages::WebWorkerServer::CompositorConnectionReady>(MayCancel::Yes);
-    if (!response)
-        return;
-    auto previous_generation = exchange(m_compositor_generation, response->compositor_generation());
-    auto transport_or_error = response->take_handle().create_transport();
-    if (transport_or_error.is_error()) {
-        if (previous_generation != m_compositor_generation)
-            m_did_ask_for_compositor_connection = false;
-        dbgln("Failed to connect to the compositor: {}", transport_or_error.error());
+    auto channel = IPC::open_channel<Web::Compositor::CompositorConnection>();
+    if (channel.is_error()) {
+        dbgln("Failed to connect to the compositor: {}", channel.error());
+        m_did_ask_for_compositor_connection = false;
         return;
     }
-    m_compositor_connection = adopt_ref(*new Web::Compositor::CompositorConnection(transport_or_error.release_value()));
+    m_compositor_connection = channel.value().connection;
     m_compositor_connection->on_compositor_lost = [this] {
         m_page_host->compositor_process_lost();
     };
-}
-
-void ConnectionFromClient::compositor_connection_ready(IPC::TransportHandle, u64)
-{
-    dbgln("The Browser connected a compositor that nothing is waiting for");
+    m_compositor_generation = {};
+    async_request_compositor_connection(channel.value().peer_end, agent_requests().track([this](IPC::ReplyOr<u64> compositor_generation) {
+        if (compositor_generation.is_error())
+            m_did_ask_for_compositor_connection = false;
+        else
+            m_compositor_generation = compositor_generation.value();
+    }));
 }
 
 void ConnectionFromClient::compositor_process_reconnected(u64 compositor_generation)
 {
-    if (!m_did_ask_for_compositor_connection || m_compositor_generation >= compositor_generation)
+    // NB: The channel of a request that has no answer yet goes to this Compositor, or to one after it.
+    if (!m_did_ask_for_compositor_connection || !m_compositor_generation.has_value() || *m_compositor_generation >= compositor_generation)
         return;
     // NB: The connection to the Compositor that went away may not have noticed yet, and must not later tell the page
     //     of a loss that this already did.
@@ -228,22 +194,20 @@ void ConnectionFromClient::set_up_agent_services()
     m_page_host->ensure_compositor_host();
     Web::IndexedDB::set_indexed_db_client(this);
 
-    MediaClient::Client::set_transport_factory([this] {
-        return request_media_server_transport_handle();
+    MediaClient::Client::set_server_connector([this](auto client) {
+        async_request_media_server_connection(client);
     });
 
-    // Many workers never decode an image, so the Browser connects this one to a decoder when it first has one to decode.
-    Web::Platform::ImageCodecPlugin::install(*new Web::Platform::RemoteImageCodecPlugin(
-        [this] -> ErrorOr<NonnullRefPtr<ImageDecoderClient::Client>> {
-            return try_make_ref_counted<ImageDecoderClient::Client>(TRY(request_image_decoder_transport()));
-        },
-        [this] { async_did_release_image_decoder(); }));
+    Web::Platform::set_image_decoder_host({
+        .connect = [this](auto end) { async_request_image_decoder_connection(end); },
+        .release = [this] { async_did_release_image_decoder(); },
+    });
 }
 
 void ConnectionFromClient::shut_down_agent()
 {
     release_agent_state();
-    MediaClient::Client::set_transport_factory(nullptr);
+    MediaClient::Client::set_server_connector(nullptr);
     Web::Bindings::shut_down_agent();
     finish_shutdown();
 }
@@ -269,9 +233,8 @@ void ConnectionFromClient::release_agent_state()
 
     m_transformers.clear();
     m_pending_transform_inits.clear();
-    m_requested_files.clear();
-    // NB: The callbacks of extension file reads still pending hold roots in the heap, which goes away next.
-    m_requested_extension_resources.clear();
+    // The callbacks can hold roots in the heap that goes away next. What still runs before that can make requests.
+    m_agent_requests.close();
     m_request_server_died_callback_for_testing = nullptr;
     if (m_compositor_connection)
         m_compositor_connection->on_compositor_lost = nullptr;
@@ -289,27 +252,27 @@ void ConnectionFromClient::finish_shutdown()
 
 void ConnectionFromClient::request_file(Web::FileRequest request)
 {
-    auto request_id = ++last_id;
-
-    auto path = request.path();
-    m_requested_files.set(request_id, move(request));
-    async_did_request_file(path, request_id);
+    async_did_request_file(request.path(), agent_requests().track([finish = move(request.on_file_request_finish)](IPC::ReplyOr<Messages::WebWorkerClient::DidRequestFileResponse> reply) {
+        if (reply.is_error()) {
+            finish(Error::from_errno(EIO));
+            return;
+        }
+        auto& result = reply.value();
+        if (result.error() || !result.file().has_value())
+            finish(Error::from_errno(result.error() ? result.error() : EIO));
+        else
+            finish(result.file()->take_handle());
+    }));
 }
 
 void ConnectionFromClient::request_extension_resource(URL::URL const& url, StringView method, Optional<URL::URL> const& url_that_redirected, StringView web_request_type, Web::PageClient::ExtensionResourceCallback on_complete)
 {
-    auto request_id = ++last_id;
-    m_requested_extension_resources.set(request_id, move(on_complete));
-    async_did_request_extension_resource(url, method, url_that_redirected, web_request_type, request_id);
-}
-
-void ConnectionFromClient::handle_extension_resource_return(i32 request_id, Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
-{
-    // NB: The read is no longer pending once the agent shuts down.
-    auto on_complete = m_requested_extension_resources.take(request_id);
-    if (!on_complete.has_value())
-        return;
-    (*on_complete)(move(data), move(response_headers));
+    async_did_request_extension_resource(url, method, url_that_redirected, web_request_type, agent_requests().track([on_complete = move(on_complete)](IPC::ReplyOr<Messages::WebWorkerClient::DidRequestExtensionResourceResponse> reply) {
+        if (!reply.is_error())
+            on_complete(reply.value().take_data(), reply.value().take_response_headers());
+        else
+            on_complete({}, {});
+    }));
 }
 
 void ConnectionFromClient::blob_url_entry_removed(Utf16String url)
@@ -336,15 +299,9 @@ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transpo
     // NB: The thread that handles close_worker() may be stuck in script, so that message and the loss of the client have
     //     to abort the script from the IO thread, for this thread to get to them at all.
     this->transport().set_incoming_message_observer([script_abort_handle = m_script_abort_handle](ReadonlyBytes message) {
-        struct [[gnu::packed]] Header {
-            u32 endpoint_magic;
-            i32 message_id;
-        };
         if (!message.is_empty()) {
-            if (message.size() < sizeof(Header))
-                return;
-            auto const& header = *reinterpret_cast<Header const*>(message.data());
-            if (header.endpoint_magic != WebWorkerServerEndpoint::static_magic() || header.message_id != Messages::WebWorkerServer::CloseWorker::static_message_id())
+            auto header = IPC::MessageHeader::read(message);
+            if (!header.has_value() || header->endpoint_magic != WebWorkerServerEndpoint::static_magic() || header->message_id != Messages::WebWorkerServer::CloseWorker::static_message_id())
                 return;
         }
         script_abort_handle->abort_script();
@@ -414,12 +371,12 @@ void ConnectionFromClient::start_worker(URL::URL url, Web::HTML::WorkerType type
     m_worker_host->run(page(), move(implicit_port), outside_settings, credentials, is_shared, move(origin), move(environment_id), has_process_to_itself, move(active_service_worker));
 }
 
-void ConnectionFromClient::start_service_worker(Web::ServiceWorker::ServiceWorkerStartRequest request)
+void ConnectionFromClient::start_service_worker(Web::ServiceWorker::ServiceWorkerStartRequest request, IPC::Reply<Web::ServiceWorker::RunServiceWorkerResult, Vector<String>> reply)
 {
     if (!m_page_host)
         return;
 
-    m_service_worker_host = make_ref_counted<ServiceWorkerHost>(move(request));
+    m_service_worker_host = make_ref_counted<ServiceWorkerHost>(move(request), move(reply));
     m_service_worker_host->start(page());
 }
 
@@ -428,16 +385,6 @@ void ConnectionFromClient::connect_shared_worker(Web::HTML::TransferDataEncoder 
     if (!m_worker_host)
         return;
     m_worker_host->connect_shared_worker(move(message_port), move(outside_settings));
-}
-
-void ConnectionFromClient::handle_file_return(i32 error, Optional<IPC::File> file, i32 request_id)
-{
-    auto file_request = m_requested_files.take(request_id);
-
-    VERIFY(file_request.has_value());
-    VERIFY(file_request.value().on_file_request_finish);
-
-    file_request.value().on_file_request_finish(error != 0 ? Error::from_errno(error) : ErrorOr<Core::Handle> { file->take_handle() });
 }
 
 void ConnectionFromClient::broadcast_channel_message(Web::HTML::BroadcastChannelMessage message)
@@ -451,16 +398,6 @@ void ConnectionFromClient::report_violation_of_environment(Web::HTML::Environmen
     if (!settings)
         return;
     Web::ContentSecurityPolicy::report_a_violation_found_in_another_process(*settings, policy_index, directive, move(resource));
-}
-
-void ConnectionFromClient::service_worker_job_settled(u64 request_id, Web::ServiceWorker::ServiceWorkerJobResult result)
-{
-    Web::ServiceWorker::service_worker_job_settled(request_id, move(result));
-}
-
-void ConnectionFromClient::service_worker_registration_lookup_finished(u64 request_id, Vector<Web::ServiceWorker::ServiceWorkerRegistrationSnapshot> registrations)
-{
-    Web::ServiceWorker::service_worker_registration_lookup_finished(request_id, move(registrations));
 }
 
 void ConnectionFromClient::service_worker_registration_state_changed(u64 registration_id, Web::ServiceWorker::ServiceWorkerRegistrationSlot target, Optional<Web::ServiceWorker::ServiceWorkerDescriptor> source)
@@ -482,11 +419,6 @@ void ConnectionFromClient::service_worker_registration_update_via_cache_changed(
     Web::ServiceWorker::service_worker_registration_update_via_cache_changed(registration_id, update_via_cache);
 }
 
-void ConnectionFromClient::service_worker_ready(u64 request_id, Web::ServiceWorker::ServiceWorkerRegistrationSnapshot registration)
-{
-    Web::ServiceWorker::service_worker_ready(request_id, move(registration));
-}
-
 void ConnectionFromClient::service_worker_state_changed(Web::ServiceWorker::ServiceWorkerDescriptor worker)
 {
     if (m_service_worker_host)
@@ -494,41 +426,20 @@ void ConnectionFromClient::service_worker_state_changed(Web::ServiceWorker::Serv
     Web::ServiceWorker::service_worker_state_changed(move(worker));
 }
 
-void ConnectionFromClient::dispatch_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, u64 timeout_ms)
+void ConnectionFromClient::dispatch_service_worker_lifecycle_event(Web::ServiceWorker::ServiceWorkerLifecycleEvent event, u64 timeout_ms, IPC::Reply<bool> reply)
 {
     if (m_service_worker_host)
-        m_service_worker_host->dispatch_lifecycle_event(event, AK::Duration::from_milliseconds(timeout_ms));
+        m_service_worker_host->dispatch_lifecycle_event(event, AK::Duration::from_milliseconds(timeout_ms), move(reply));
 }
 
-void ConnectionFromClient::service_worker_skip_waiting_finished(u64 request_id)
+void ConnectionFromClient::request_service_worker_client_snapshots(Vector<Web::HTML::EnvironmentId> client_ids, IPC::Reply<Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot>> reply)
 {
-    if (m_service_worker_host)
-        m_service_worker_host->skip_waiting_finished(request_id);
+    reply(Web::ServiceWorker::service_worker_client_snapshots(client_ids));
 }
 
-void ConnectionFromClient::navigation_preload_settled(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerNavigationPreloadState> state)
+void ConnectionFromClient::service_worker_heartbeat(IPC::Reply<> reply)
 {
-    Web::ServiceWorker::navigation_preload_settled(request_id, state);
-}
-
-void ConnectionFromClient::cache_storage_operation_finished(u64 request_id, Web::ServiceWorker::CacheStorageResult result)
-{
-    Web::ServiceWorker::cache_storage_operation_finished(request_id, move(result));
-}
-
-void ConnectionFromClient::request_service_worker_client_snapshots(u64 gather_id, Vector<Web::HTML::EnvironmentId> client_ids)
-{
-    async_did_provide_service_worker_client_snapshots(gather_id, Web::ServiceWorker::service_worker_client_snapshots(client_ids));
-}
-
-void ConnectionFromClient::service_worker_clients_matched(u64 request_id, Vector<Web::ServiceWorker::ServiceWorkerClientSnapshot> clients)
-{
-    Web::ServiceWorker::service_worker_clients_matched(request_id, clients);
-}
-
-void ConnectionFromClient::service_worker_heartbeat(u64 heartbeat_id)
-{
-    async_did_respond_to_service_worker_heartbeat(heartbeat_id);
+    reply();
 }
 
 void ConnectionFromClient::dispatch_service_worker_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin origin, Web::HTML::SerializedTransferRecord message, u64 timeout_ms)
@@ -542,32 +453,12 @@ void ConnectionFromClient::service_worker_message_to_client(Web::HTML::Environme
     Web::ServiceWorker::service_worker_message_to_client(client_id, move(source), origin, move(message));
 }
 
-void ConnectionFromClient::service_worker_match_finished(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerControllerMatch> match)
-{
-    Web::ServiceWorker::service_worker_match_finished(request_id, move(match));
-}
-
 void ConnectionFromClient::service_worker_controller_changed(Web::HTML::EnvironmentId client_id, Web::ServiceWorker::ServiceWorkerDescriptor controller)
 {
     Web::ServiceWorker::service_worker_controller_changed(client_id, move(controller));
 }
 
-void ConnectionFromClient::service_worker_claim_finished(u64 request_id, bool succeeded)
-{
-    Web::ServiceWorker::service_worker_claim_finished(request_id, succeeded);
-}
-
-void ConnectionFromClient::service_worker_client_navigated(u64 request_id, Optional<Web::ServiceWorker::ServiceWorkerJobError> error, Optional<Web::ServiceWorker::ServiceWorkerClientSnapshot> client)
-{
-    Web::ServiceWorker::service_worker_client_navigated(request_id, error, client);
-}
-
-void ConnectionFromClient::service_worker_fetch_channel_ready(u64 request_id, bool should_skip_fetch_events, Optional<IPC::TransportHandle> handle)
-{
-    Web::ServiceWorker::service_worker_fetch_channel_ready(request_id, should_skip_fetch_events, move(handle));
-}
-
-void ConnectionFromClient::connect_service_worker_fetch_channel(IPC::TransportHandle handle, Optional<Web::HTML::EnvironmentId> client_id, Optional<Web::HTML::EnvironmentId> script_request_client_id)
+void ConnectionFromClient::connect_service_worker_fetch_channel(IPC::ChannelEnd<ServiceWorkerFetchServerEndpoint> handle, Optional<Web::HTML::EnvironmentId> client_id, Optional<Web::HTML::EnvironmentId> script_request_client_id)
 {
     if (m_service_worker_host)
         m_service_worker_host->connect_fetch_channel(move(handle), move(client_id), move(script_request_client_id));

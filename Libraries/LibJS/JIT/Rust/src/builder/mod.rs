@@ -672,6 +672,10 @@ struct GraphBuilder<'a, 'z> {
     /// on its right-hand side (see `GlobalValueSnapshot::has_instance`), by
     /// their bits.
     has_instance: ZoneMap<'a, u64, crate::snapshot::OrdinaryHasInstanceSnapshot>,
+    /// The addresses of the typed arrays that the data addresses made from
+    /// constant storage offsets belong to, by the data address (see
+    /// `element_storage_and_bound()`).
+    constant_storage_owners: ZoneMap<'a, NodeId, NodeId>,
     /// Sets of slots that are free to use again (see `live_in()`).
     free_slot_sets: ZoneVec<'a, ZoneBitSet<'a>>,
     /// Lists of slots that are free to use again (see `slot_list()`).
@@ -735,6 +739,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             inlinable_functions: ZoneMap::new_in(work),
             direct_call_functions: ZoneMap::new_in(work),
             has_instance: ZoneMap::new_in(work),
+            constant_storage_owners: ZoneMap::new_in(work),
             free_slot_sets: ZoneVec::new_in(work),
             free_slot_lists: ZoneVec::new_in(work),
             free_node_lists: ZoneVec::new_in(work),
@@ -1831,6 +1836,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 }
             }
             Instruction::CallConstruct { .. } => {
+                self.prepare_generic_call(instruction);
                 if let Some(flow) = self.try_build_object_construct(instruction)? {
                     return Ok(Some(flow));
                 }
@@ -1853,6 +1859,9 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(Some(flow));
                 }
                 if let Some(flow) = self.try_build_regexp_construct(instruction)? {
+                    return Ok(Some(flow));
+                }
+                if let Some(flow) = self.try_native_construct(instruction)? {
                     return Ok(Some(flow));
                 }
                 return self.try_inline_construct(instruction);
@@ -1998,9 +2007,6 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                     return Ok(Some(Flow::Continue));
                 }
                 if self.try_build_primitive_method(dst, base, cache)? {
-                    return Ok(Some(Flow::Continue));
-                }
-                if self.try_build_cached_getter(dst, base, cache)? {
                     return Ok(Some(Flow::Continue));
                 }
                 if let Some(flow) = self.try_inline_getter(dst, base, cache)? {

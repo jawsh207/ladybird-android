@@ -331,24 +331,6 @@ impl RetainedState {
         &self.rules
     }
 
-    /// The process-global atom for one interned name identity.
-    ///
-    /// Selector names and DOM facts intern through here and nowhere else. Two tables keyed by the
-    /// same word but assigning their own sequences would compare unequal for the same name, which
-    /// is a silent failure to match rather than a loud one.
-    pub fn intern_atom(&mut self, raw: usize) -> StyleAtomID {
-        self.atoms.intern_raw(raw)
-    }
-
-    /// The document-local atom for a name qualified by a namespace.
-    ///
-    /// `[ns|x]` names an attribute that `[x]` does not, and one element can carry both. So the
-    /// qualified form is a name of its own: the attribute is published under it as well as under
-    /// its local name, and the selector that names a namespace tests only this one.
-    pub fn intern_qualified_atom(&mut self, namespace: StyleAtomID, name: StyleAtomID) -> StyleAtomID {
-        self.atoms.intern_qualified(namespace, name)
-    }
-
     /// Record what a custom property's name atom spells, and the fly string it is.
     ///
     /// # Safety
@@ -423,13 +405,6 @@ impl RetainedState {
         }
         Arc::make_mut(&mut self.attribute_value_text_names).extend(summary.attribute_value_text_names);
         self.attribute_value_text_requirements_version += 1;
-    }
-
-    /// Starts the keys over from `keys`, as a sweep that reclaimed some of their atoms leaves them.
-    pub(super) fn replace_relational_arrival_keys(&mut self, keys: HashSet<DispatchKey>) {
-        self.relational_arrival_keys = Arc::default();
-        self.unresolved_relational_arrival_keys = keys;
-        self.relational_arrival_keys_version += 1;
     }
 
     /// Resolves the keys rules added since the host last learned them to what it compares an element's names and
@@ -804,13 +779,13 @@ impl RetainedState {
             .is_some_and(crate::css::computed_value_views::ComputedValuesView::counter_reset_has_reversed_counter)
     }
 
-    /// Whether `node` or one of its inclusive ancestors computed `display: none` in its record, as
-    /// the record stood before any animation was layered on it: the host's
-    /// `has_inclusive_ancestor_with_display_none_ignoring_animations()`. A node that holds no
+    /// Whether `node` or one of its inclusive ancestors computed `display: none` in its record, both
+    /// before any animation was layered on it and with its animations: the host's
+    /// `has_inclusive_ancestor_hidden_by_display_none()`. A node that holds no
     /// record, a shadow root or one style has not reached yet, is passed over, as the host passes
     /// over a node that is not an element. A slottable is below the slot it is assigned to.
     #[must_use]
-    pub(crate) fn has_inclusive_ancestor_with_display_none_ignoring_animations(&self, node: StyleNodeID) -> bool {
+    pub(crate) fn has_inclusive_ancestor_hidden_by_display_none(&self, node: StyleNodeID) -> bool {
         std::iter::successors(Some(node), |&current| {
             self.projection
                 .assigned_slot_of(current)
@@ -827,6 +802,7 @@ impl RetainedState {
                             .display()
                             .is_none()
                             && !view.longhands().display_none_is_animated()
+                            && !super::pipeline::are_displayed(view.payloads)
                     })
         })
     }

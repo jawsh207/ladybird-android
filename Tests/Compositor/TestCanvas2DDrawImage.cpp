@@ -27,7 +27,7 @@ public:
     Compositing::RegisteredImageFrame const* image_frame(Compositing::ImageFrameResourceId) const override { return registered_image_frame.ptr(); }
     sk_sp<SkImage> image_of_image_frame(Compositing::RegisteredImageFrame const& image_frame, Compositing::ImageFrameResourceId) const override
     {
-        return Compositor::image_of_canvas_image_frame(image_frame.frame(), skia_backend_context_of_canvas);
+        return Compositor::image_of_canvas_image_frame(*image_frame.frame(), skia_backend_context_of_canvas);
     }
     sk_sp<SkImage> image_of_canvas(Gfx::PaintingSurface const&) const override { return nullptr; }
     sk_sp<SkImage> image_of_video_frame(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, Gfx::IntSize& picture_size) const override

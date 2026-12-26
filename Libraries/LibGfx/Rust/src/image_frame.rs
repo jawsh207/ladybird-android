@@ -4,6 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+use crate::IntSize;
+use libipc_rust::cpp_connection::{RawAttachment, encode_for_cpp};
+use libipc_rust::wire::Encode;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -14,6 +17,13 @@ unsafe extern "C" {
         out_snapshot: *mut FfiImageFrameSnapshot,
     ) -> *mut c_void;
     fn ladybird_gfx_decoded_image_frame_release(frame: *mut c_void);
+    /// Decodes a `Gfx::DecodedImageFrame` from what it goes as over IPC, taking the attachments over. Gives one allocated with
+    /// `new`, with the id unless that is 0, or null.
+    fn ladybird_gfx_decoded_image_frame_receive(
+        bytes: ak::Span<'_, u8>,
+        attachments: ak::Span<'_, RawAttachment>,
+        id: u64,
+    ) -> *mut c_void;
 }
 
 #[repr(C)]
@@ -22,9 +32,6 @@ pub struct FfiImageFrameSnapshot {
     pub id: u64,
     pub width: i32,
     pub height: i32,
-    pub natural_width: i32,
-    pub natural_height: i32,
-    pub image_id: u64,
     pub bitmap_format_value: i32,
     pub alpha_type_value: i32,
     pub pixels: *const u8,
@@ -37,9 +44,6 @@ impl Default for FfiImageFrameSnapshot {
             id: 0,
             width: 0,
             height: 0,
-            natural_width: 0,
-            natural_height: 0,
-            image_id: 0,
             bitmap_format_value: 0,
             alpha_type_value: 0,
             pixels: std::ptr::null(),
@@ -101,6 +105,22 @@ impl ImageFrameHandle {
         handle
     }
 
+    /// Maps the pixels of a frame that another process sent, whose type goes over IPC as `Gfx::DecodedImageFrame` does. None for
+    /// a frame that does not hold what it says.
+    pub fn receive(frame: impl Encode) -> Option<Self> {
+        Self::receive_with_id(frame, 0)
+    }
+
+    /// receive() for a frame with the pixels of one that had the id, or 0 for a new one.
+    pub fn receive_with_id(frame: impl Encode, id: u64) -> Option<Self> {
+        let (bytes, attachments) = encode_for_cpp(frame).ok()?;
+        // SAFETY: C++ copies the bytes and takes every attachment over.
+        let frame =
+            unsafe { ladybird_gfx_decoded_image_frame_receive(ak::Span::new(&bytes), ak::Span::new(&attachments), id) };
+        // SAFETY: C++ hands over the frame that it allocated.
+        (!frame.is_null()).then(|| unsafe { Self::adopt(frame) })
+    }
+
     #[inline]
     pub fn id(&self) -> u64 {
         self.0.snapshot.id
@@ -116,16 +136,12 @@ impl ImageFrameHandle {
         self.0.snapshot.height
     }
 
-    /// The size of the image in its own pixels, of which the frame may hold a reduction.
     #[inline]
-    pub fn natural_size(&self) -> (i32, i32) {
-        (self.0.snapshot.natural_width, self.0.snapshot.natural_height)
-    }
-
-    /// An id that the image's frames at every size share, or none for an image that is only decoded at one size.
-    #[inline]
-    pub fn image_id(&self) -> Option<std::num::NonZeroU64> {
-        std::num::NonZeroU64::new(self.0.snapshot.image_id)
+    pub fn size(&self) -> IntSize {
+        IntSize {
+            width: self.width(),
+            height: self.height(),
+        }
     }
 
     #[inline]

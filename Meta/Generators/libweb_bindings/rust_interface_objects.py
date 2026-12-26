@@ -8,8 +8,8 @@
 # static table of definitions by the value of Web::Bindings::InterfaceName, with the functions that define the
 # properties of each object, which Libraries/LibWeb/Bindings/Rust/src/bindings/intrinsics.rs walks. It writes the host
 # classes of the wrappers of every interface, and of the default iterator objects of the interfaces implemented in Rust,
-# to the module `wrapper_classes`, with the table by which the bindings create the wrappers of the interfaces
-# implemented in C++.
+# to the module `wrapper_classes`, with the tables by which the bindings create the wrappers of the interfaces
+# implemented in C++ and find the interface of a node.
 
 from typing import Dict
 from typing import List
@@ -20,28 +20,24 @@ from Generators.libweb_bindings import overload_resolution
 from Generators.libweb_bindings.constants import CONSTANT_CPP_TYPES
 from Generators.libweb_bindings.context import GenerationContext
 from Generators.libweb_bindings.intrinsics import InterfaceSets
-from Generators.libweb_bindings.intrinsics import interface_prototype_has_immutable_prototype
 from Generators.libweb_bindings.intrinsics import lookup_legacy_constructor
 from Generators.libweb_bindings.intrinsics import should_have_interface_object
 from Generators.libweb_bindings.named_and_indexed_properties import interface_supports_named_properties
 from Generators.libweb_bindings.named_and_indexed_properties import verify_cpp_special_operations
 from Generators.libweb_bindings.overload_resolution import parameter_list_length
-from Generators.libweb_bindings.rust_bindings import direct_getter_fields
 from Generators.libweb_bindings.rust_bindings import rust_host_class_flag
-from Generators.libweb_bindings.rust_bindings import wrapper_class_path
 from Generators.libweb_bindings.rust_bindings import write_rust_host_class
 from Generators.libweb_bindings.rust_bindings import write_rust_wrapper_host_class
-from Generators.libweb_bindings.rust_event_handlers import checks_host_class
 from Generators.libweb_bindings.rust_event_handlers import event_handler_attribute_number
 from Generators.libweb_bindings.rust_event_handlers import is_event_handler_in_rust
 from Generators.libweb_bindings.rust_members import rust_members
 from Generators.libweb_bindings.rust_reflection import is_reflected_in_rust
 from Generators.libweb_bindings.rust_reflection import reflected_attribute_number
+from Generators.libweb_bindings.rust_types import attribute_has_rust_steps
 from Generators.libweb_bindings.rust_types import cpp_constructors
 from Generators.libweb_bindings.rust_types import cpp_defines_rust_attribute
 from Generators.libweb_bindings.rust_types import is_implemented_in_rust
-from Generators.libweb_bindings.rust_types import is_member_implemented_in_rust
-from Generators.libweb_bindings.rust_types import is_stringifier_implemented_in_rust
+from Generators.libweb_bindings.rust_types import node_class_name
 from Generators.libweb_bindings.rust_types import rust_attribute_function
 from Generators.libweb_bindings.rust_types import rust_cpp_constructor_entry_point
 from Generators.libweb_bindings.rust_types import rust_legacy_factory_function_entry_point
@@ -55,10 +51,9 @@ from Generators.libweb_bindings.wrappers import legacy_platform_object_info_fiel
 from Generators.libweb_bindings.wrappers import parent_interface
 from Generators.libweb_bindings.wrappers import wrapper_host_class_flags
 from Generators.libweb_bindings.wrappers import wrapper_host_class_hooks
-from Generators.libweb_bindings.wrappers import wrapper_keeps_shape
+from Generators.libweb_bindings.wrappers import wrapper_is_only_created_with_kept_shape
 from Generators.libweb_bindings.wrappers import wrapper_name
 from Utils.utils import title_case_to_snake_case
-from Utils.webidl_parser import Attribute
 from Utils.webidl_parser import Interface
 
 GLOBAL_EXPOSURE_TABLES = {
@@ -78,12 +73,6 @@ def upper(interface: Interface) -> str:
     return snake(interface).upper()
 
 
-def direct_getter_offset_symbol(interface: Interface, attribute: Attribute) -> str:
-    """The C symbol of the offset of the field of the C++ object that a [DirectGetter] attribute with C++ steps reads,
-    which the C++ bindings define."""
-    return f"web_bindings_{snake(interface)}_{title_case_to_snake_case(attribute.name)}_offset"
-
-
 def integer_constant_value(token: str) -> int:
     """The value of the integer token of a constant, whose leading 0 means octal and leading 0x hexadecimal."""
     sign = -1 if token.startswith("-") else 1
@@ -98,6 +87,12 @@ class Writer:
         self.out = out
         self.context = context
         self.values = values
+        self.immutable_prototypes = {
+            ancestor.name
+            for interface in context.interfaces.values()
+            if "Global" in interface.extended_attributes
+            for ancestor in context.inheritance_stack(interface)
+        }
 
     def value(self, name: str) -> int:
         return self.values[name]
@@ -136,7 +131,7 @@ class Writer:
             if ("LegacyUnforgeable" in attribute.extended_attributes) != unforgeable:
                 continue
             experimental_name = f"{interface.name}.{attribute.name}"
-            if is_member_implemented_in_rust(attribute) and not cpp_defines_rust_attribute(attribute):
+            if attribute_has_rust_steps(attribute) and not cpp_defines_rust_attribute(attribute):
                 definition = f"{self.module_of(interface)}::{rust_member_definition_entry_point(interface, attribute)}(vm, realm, object);"
                 out.write(self.exposure_checks(attribute.extended_attributes, definition, experimental_name))
                 continue
@@ -146,17 +141,14 @@ class Writer:
                 continue
             if is_event_handler_in_rust(interface, attribute, self.context):
                 number = event_handler_attribute_number(interface, attribute, self.context)
-                host_class = "None"
-                if checks_host_class(interface, self.context):
-                    host_class = f"Some(&{wrapper_class_path(interface)})"
-                definition = f"define_event_handler_attribute(vm, realm, object, {number}, {host_class});"
+                definition = f"define_event_handler_attribute(vm, realm, object, {number});"
                 out.write(self.exposure_checks(attribute.extended_attributes, definition, experimental_name))
                 continue
             if "FIXME" in attribute.extended_attributes:
                 definition = f'define_unimplemented_property(vm, object, "{attribute.name}");'
                 out.write(self.exposure_checks(attribute.extended_attributes, definition, experimental_name))
                 continue
-            if not is_member_implemented_in_rust(attribute):
+            if not attribute_has_rust_steps(attribute):
                 raise without_rust_bindings(interface, attribute.name)
             module = self.module_of(interface)
             getter = f"{module}::{rust_attribute_function(interface, attribute, 'getter')}"
@@ -175,10 +167,6 @@ class Writer:
                     f'define_unforgeable_attribute(vm, realm, object, {self.value(interface.name)}, "{attribute.name}", '
                     f"{getter}, {setter}, {cached}, None);"
                 )
-            elif "DirectGetter" in attribute.extended_attributes:
-                symbol = direct_getter_offset_symbol(interface, attribute)
-                fields = direct_getter_fields(interface, attribute, self.context, cpp_offset=symbol)
-                definition = f'define_direct_getter_attribute(vm, realm, object, "{attribute.name}", || ({getter}, {fields}), {setter});'
             else:
                 raise RuntimeError(f"Unexpected attribute '{interface.name}.{attribute.name}'")
             out.write(self.exposure_checks(attribute.extended_attributes, definition, experimental_name))
@@ -189,8 +177,6 @@ class Writer:
             if any("LegacyUnforgeable" in operation.extended_attributes for operation in operations) != unforgeable:
                 continue
             operation = operations[0]
-            if not is_member_implemented_in_rust(operation):
-                raise without_rust_bindings(interface, name)
             definition = f"{self.module_of(interface)}::{rust_member_definition_entry_point(interface, operation)}(vm, realm, object);"
             out.write(self.exposure_checks(operation.extended_attributes, definition, f"{interface.name}.{name}"))
 
@@ -215,14 +201,10 @@ class Writer:
         extended_attributes = interface.stringifier.extended_attributes
         if ("LegacyUnforgeable" in extended_attributes) != unforgeable:
             return
-        if not is_stringifier_implemented_in_rust(interface):
-            raise without_rust_bindings(interface, "toString")
         definition = f"{self.module_of(interface)}::{rust_member_definition_entry_point(interface, interface.stringifier)}(vm, realm, object);"
         self.out.write(self.exposure_checks(extended_attributes, definition, f"{interface.name}.toString"))
 
     def write_named_special_operation(self, interface: Interface, operation) -> None:
-        if not is_member_implemented_in_rust(operation):
-            raise without_rust_bindings(interface, operation.name)
         self.out.write(
             f"    {self.module_of(interface)}::{rust_member_definition_entry_point(interface, operation)}(vm, realm, object);\n"
         )
@@ -282,12 +264,6 @@ class Writer:
         name = snake(interface)
         id = self.value(interface.name)
         out.write(f"\n// {interface.name}\n\n")
-        for attribute in interface.regular_attributes:
-            if "DirectGetter" in attribute.extended_attributes and cpp_defines_rust_attribute(attribute):
-                out.write(
-                    f'unsafe extern "C" {{\n    static {direct_getter_offset_symbol(interface, attribute)}: usize;\n}}\n\n'
-                )
-
         if interface.is_callback_interface:
             out.write(
                 f"""fn initialize_{name}_prototype(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) {{
@@ -341,8 +317,6 @@ fn initialize_{name}_constructor(vm: &Vm, _realm: Gc<Realm>, object: Gc<Object>)
             )
         for operation_name, operations in overload_resolution.operation_overload_sets(interface, static=True).items():
             operation = operations[0]
-            if not is_member_implemented_in_rust(operation):
-                raise without_rust_bindings(interface, operation_name)
             definition = f"{self.module_of(interface)}::{rust_static_operation_definition_entry_point(interface, operation)}(vm, realm, object);"
             out.write(
                 self.exposure_checks(operation.extended_attributes, definition, f"{interface.name}.{operation_name}")
@@ -371,12 +345,15 @@ fn initialize_{name}_constructor(vm: &Vm, _realm: Gc<Realm>, object: Gc<Object>)
             out.write("}\n")
 
     def write_global_object_initialization(self, interface: Interface) -> None:
-        """Sets up the global object of a realm, a wrapper of the global: the interfaces exposed on it, and the members of
-        the global's interface, which are properties of the global object itself."""
+        """Sets up the global object of a realm, a wrapper of the global: the members of the global's interface, which
+        are properties of the global object itself, and the interfaces exposed on it, which a window gets separately."""
         out = self.out
         name = snake(interface)
         id = self.value(interface.name)
-        out.write(f"\nfn initialize_{name}_global_object(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) {{\n")
+        visibility = "pub(crate) " if interface.name == "Window" else ""
+        out.write(
+            f"\n{visibility}fn initialize_{name}_global_object(vm: &Vm, realm: Gc<Realm>, object: Gc<Object>) {{\n"
+        )
         if interface.name == "Window":
             out.write(
                 f"""    if object.shape().prototype().is_none() {{
@@ -389,14 +366,16 @@ fn initialize_{name}_constructor(vm: &Vm, _realm: Gc<Realm>, object: Gc<Object>)
 
 """
             )
-        out.write(f"    define_exposed_interfaces(vm, realm, object, &{GLOBAL_EXPOSURE_TABLES[interface.name]});\n\n")
-        out.write(f"    object.set_prototype(vm, Some(interface_prototype_object(realm, {id})));\n")
-        self.write_members(interface)
-        self.write_constants(interface)
-        if interface.name == "Window":
             self.write_attributes(interface, unforgeable=True)
             self.write_operations(interface, unforgeable=True)
             self.write_stringifier(interface, unforgeable=True)
+        else:
+            out.write(
+                f"    define_exposed_interfaces(vm, realm, object, &{GLOBAL_EXPOSURE_TABLES[interface.name]});\n\n"
+            )
+        out.write(f"    object.set_prototype(vm, Some(interface_prototype_object(realm, {id})));\n")
+        self.write_members(interface)
+        self.write_constants(interface)
         out.write("}\n")
 
     def unforgeable_members_function(self, interface: Interface) -> Optional[str]:
@@ -457,7 +436,7 @@ unsafe extern "C" fn {function}(_constructor: *mut c_void, new_target: *mut c_vo
             initialize_prototype = f"initialize_{name}_prototype"
             initialize_constructor = f"initialize_{name}_constructor"
         construct = self.construct_steps(interface)
-        immutable = "true" if interface_prototype_has_immutable_prototype(interface) else "false"
+        immutable = "true" if interface.name in self.immutable_prototypes else "false"
         named_properties = "None"
         if interface_supports_named_properties(interface):
             named_properties = f"Some(create_{name}_named_properties_object)"
@@ -615,7 +594,7 @@ pub(crate) static INTERFACE_EXPOSURES: [InterfaceExposure; {len(entries)}] = [
             legacy_constructor = lookup_legacy_constructor(interface)
             if legacy_constructor is not None:
                 entries.append(entry(legacy_constructor.name, f"legacy_factory_function_accessor::<{id}>", interface))
-        self.out.write(f"\nstatic {table}: [ExposedInterface; {len(entries)}] = [\n{''.join(entries)}];\n")
+        self.out.write(f"\npub(crate) static {table}: [ExposedInterface; {len(entries)}] = [\n{''.join(entries)}];\n")
 
 
 IMPORTS = """    use core::ffi::c_void;
@@ -725,20 +704,18 @@ pub(crate) fn iterator_prototype_definition(interface_name: u16) -> &'static Ite
     arms = "".join(
         f"        {values[name]} => initialize_{title_case_to_snake_case(name)}_global_object(vm, realm, global),\n"
         for name in GLOBAL_EXPOSURE_TABLES
+        if name != "Window"
     )
     out.write(
         f"""
-/// The value of Web::Bindings::InterfaceName of Window.
-pub(crate) const WINDOW_INTERFACE_NAME: u16 = {values["Window"]};
-
 /// The value of Web::Bindings::InterfaceName of CSSStyleSheet.
 pub(crate) const CSS_STYLE_SHEET_INTERFACE_NAME: u16 = {values["CSSStyleSheet"]};
 
-/// Sets up the global object of the realm, a wrapper of the global whose interface the value of
+/// Sets up the global object of the realm, a wrapper of the global other than a window whose interface the value of
 /// Web::Bindings::InterfaceName names: the interfaces exposed on it, and the members of that interface.
 pub(crate) fn initialize_global_object(vm: &Vm, realm: Gc<Realm>, global: Gc<Object>, interface_name: u16) {{
     match interface_name {{
-{arms}        _ => unreachable!("the interface is that of a global"),
+{arms}        _ => unreachable!("the interface is that of a global other than a window"),
     }}
 }}
 }}
@@ -749,30 +726,20 @@ pub(crate) fn initialize_global_object(vm: &Vm, realm: Gc<Realm>, global: Gc<Obj
 WRAPPER_CLASSES_IMPORTS = """    use core::ffi::c_void;
 
     use libjs_rust::api::{
-        JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_GLOBAL_OBJECT, JS_HOST_CLASS_IS_HTMLDDA,
-        JS_HOST_CLASS_IS_PLATFORM_OBJECT, JS_HOST_CLASS_MAY_INTERFERE_WITH_INDEXED_PROPERTY_ACCESS,
-        JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE,
+        JS_HOST_CLASS_IMMUTABLE_PROTOTYPE, JS_HOST_CLASS_IS_GLOBAL_OBJECT, JS_HOST_CLASS_IS_PLATFORM_OBJECT,
+        JS_HOST_CLASS_NOT_CACHEABLE_FOR_INDEXED_PROPERTY_ABSENCE,
         JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE, JS_HOST_CLASS_OBJECT,
         JS_HOST_CLASS_REQUIRES_SLOW_ADD_OWN_PROPERTY, JSHostClass,
     };
+    use libweb_rust::dom::node_class::{NODE_CLASS_ID_COUNT, NodeClassId};
 
-    use crate::bindings::intrinsics::{CppWrapperClass, WrapperCreation};
+    use crate::bindings::interface::wrapper_host_class;
     use crate::bindings::platform_object::{
         LegacyPlatformObjectInfo, PLATFORM_OBJECT_HOST_CLASS_FLAGS, web_bindings_dom_exception_wrapper_hooks,
         web_bindings_global_platform_object_hooks, web_bindings_indexed_legacy_platform_object_hooks,
         web_bindings_legacy_platform_object_hooks, web_bindings_platform_object_hooks,
     };
-    use crate::html::location_internal_methods::web_html_location_wrapper_hooks;
 """
-
-
-def cpp_wrapper_creation(context: GenerationContext, interface: Interface) -> str:
-    """How the bindings create a new wrapper of an interface implemented in C++, as a WrapperCreation."""
-    if "Global" in interface.extended_attributes:
-        return "WrapperCreation::Global"
-    if wrapper_keeps_shape(context, interface):
-        return "WrapperCreation::WithKeptShape"
-    return "WrapperCreation::WithOwnShape"
 
 
 def write_cpp_wrapper_host_class(out: TextIO, context: GenerationContext, interface: Interface) -> None:
@@ -785,12 +752,29 @@ def write_cpp_wrapper_host_class(out: TextIO, context: GenerationContext, interf
     write_rust_host_class(
         out,
         f"{wrapper_name(interface).upper()}_HOST_CLASS",
-        interface.name,
+        interface,
         f"&{wrapper_name(parent).upper()}_HOST_CLASS" if parent is not None else None,
         f"(&raw const {wrapper_host_class_hooks(context, interface)}).cast()",
         info_fields,
         " | ".join(rust_host_class_flag(flag) for flag in wrapper_host_class_flags(context, interface)),
         "",
+    )
+
+
+def write_node_interface_names(
+    out: TextIO, table: str, documentation: str, interfaces: List[Interface], values: Dict[str, int]
+) -> None:
+    # NB: The C++ class of an interface's nodes has the interface's name, see node_class_name().
+    rows = "".join(
+        f"    table[NodeClassId::{interface.name}.index()] = {values[interface.name]};\n" for interface in interfaces
+    )
+    out.write(
+        f"""
+{documentation}pub(crate) static {table}: [u16; NODE_CLASS_ID_COUNT] = {{
+    let mut table = [0; NODE_CLASS_ID_COUNT];
+{rows}    table
+}};
+"""
     )
 
 
@@ -800,8 +784,8 @@ def write_rust_wrapper_classes(
     out.write(
         f"""
 /// The host classes of the wrappers of the interfaces and of the default iterator objects of the interfaces implemented
-/// in Rust, and the table by which crate::bindings::intrinsics creates the wrappers of the interfaces implemented in
-/// C++.
+/// in Rust, the table by which crate::bindings::intrinsics creates the wrappers of the interfaces implemented in C++,
+/// and the tables by which crate::bindings::wrapper finds the interface of a node.
 #[allow(
     clippy::too_many_lines,
     unused_imports,
@@ -825,15 +809,33 @@ pub(crate) mod wrapper_classes {{
 
     entries = ["None"] * (len(interface_sets.intrinsics) + 1)
     for interface in cpp_interfaces:
-        entries[values[interface.name]] = (
-            f"Some(CppWrapperClass {{ host_class: &{wrapper_name(interface).upper()}_HOST_CLASS, "
-            f"creation: {cpp_wrapper_creation(context, interface)} }})"
-        )
+        entries[values[interface.name]] = f"Some(&{wrapper_name(interface).upper()}_HOST_CLASS)"
     rows = "".join(f"    {entry},\n" for entry in entries)
     out.write(
         f"""/// The wrapper classes of the interfaces implemented in C++, by the value of their Web::Bindings::InterfaceName.
-pub(crate) static CPP_WRAPPER_CLASSES: [Option<CppWrapperClass>; {len(entries)}] = [
+pub(crate) static CPP_WRAPPER_CLASSES: [Option<&JSHostClass>; {len(entries)}] = [
 {rows}];
-}}
 """
     )
+
+    node_interfaces = [interface for interface in cpp_interfaces if node_class_name(interface, context) is not None]
+    write_node_interface_names(
+        out,
+        "NODE_INTERFACE_NAMES",
+        """/// The Web::Bindings::InterfaceName of the nodes of each class, by class id, or 0 for a class whose nodes do not
+/// implement an interface of their own.
+""",
+        node_interfaces,
+        values,
+    )
+    write_node_interface_names(
+        out,
+        "NODE_WRAPPER_INTERFACE_NAMES",
+        """/// The Web::Bindings::InterfaceName of the wrappers of the nodes of each class, by class id, for a class whose
+/// wrappers are created with nothing beyond the shape that their realm keeps for the wrappers of the interface,
+/// once it keeps one, or 0 for any other class.
+""",
+        [interface for interface in node_interfaces if wrapper_is_only_created_with_kept_shape(context, interface)],
+        values,
+    )
+    out.write("}\n")

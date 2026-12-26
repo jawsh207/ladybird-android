@@ -14,6 +14,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/FileWatcher.h>
 #include <LibCore/GeolocationProvider.h>
+#include <LibCore/Platform/ProcessResourceUsage.h>
 #include <LibCore/Process.h>
 #include <LibCore/Socket.h>
 #include <LibCore/System.h>
@@ -21,6 +22,7 @@
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <LibThreading/Thread.h>
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
@@ -132,6 +134,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFileOpenEvent>
 #include <QFont>
 #include <QKeyEvent>
@@ -624,6 +627,9 @@ Hub::UIInfo Application::current_ui_info() const
 
 [[maybe_unused]] static bool user_wants_to_replace_unresponsive_browser()
 {
+    // Qt keeps the cursor theme that it finds when the pointer first enters a window, so read the settings before that.
+    SystemAppearance::the();
+
     QMessageBox dialog;
     dialog.setIcon(QMessageBox::Warning);
     dialog.setText(QObject::tr(BROWSER_NAME " is already running, but it is not responding."));
@@ -802,7 +808,7 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     auto state = initial_state.release_value();
     m_hub_connection->did_initialize();
 
-    m_settings = make<WebView::Settings>(WebView::Settings::create_from_json(TRY(JsonValue::from_string(state.settings_json))));
+    m_settings = adopt_own(*new WebView::Settings(WebView::Settings::create_from_json(state.settings_json)));
     create_session_store(state.data_directory, state.persists_sessions);
     create_history_store(state.data_directory, state.uses_sql_database);
     m_bookmark_store = make<BookmarkStore>(BookmarkStore::create(LexicalPath::join(state.config_directory, "Bookmarks.json"sv).string(), *m_favicon_store));
@@ -841,13 +847,9 @@ ErrorOr<void> Application::connect_to_hub(Main::Arguments const& arguments)
     });
 
     WebView::ReportSubmission::set_post_function([](auto const& url, auto headers, auto body, auto on_response) -> Function<void()> {
-        auto request_id = HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
+        return HubConnection::the().post_report(url, move(headers), move(body), [on_response = move(on_response)](auto response) {
             on_response({ .had_network_error = response.had_network_error, .response_code = response.response_code, .headers = move(response.headers), .body = move(response.body) });
         });
-        return [request_id] {
-            if (auto* hub = HubConnection::the_if_connected())
-                hub->stop_request(request_id);
-        };
     });
 
 #if defined(AK_OS_MACOS)
@@ -931,8 +933,32 @@ Vector<WebView::ProcessSnapshot> Application::process_snapshots()
     snapshot.pid = statistics.pid;
     snapshot.type = WebView::ProcessType::UI;
     snapshot.cpu_percent = statistics.cpu_percent;
-    snapshot.memory_usage_bytes = statistics.memory_usage_bytes;
+    // NB: Where the statistics count memory that this process has freed, leave that out as the Hub does for its
+    //     processes, with the same times. That walks every page of this process, so it is measured off the main
+    //     thread for the next time.
+    static constexpr auto measurement_interval = AK::Duration::from_seconds(2);
+    static constexpr auto measurement_lifetime = AK::Duration::from_seconds(6);
+    auto measurement_age = m_ui_memory_in_use->measured_at.map([](auto time) { return MonotonicTime::now() - time; });
+    auto is_measured = measurement_age.has_value() && (*measurement_age <= measurement_lifetime || m_ui_memory_in_use->is_pending);
+    snapshot.memory_usage_bytes = is_measured ? m_ui_memory_in_use->bytes.value_or(statistics.memory_usage_bytes) : statistics.memory_usage_bytes;
     snapshots.append(move(snapshot));
+
+    auto is_due = !measurement_age.has_value() || *measurement_age > measurement_interval;
+    if (Core::Platform::attributed_memory_counts_freed_memory && is_due && !m_ui_memory_in_use->is_pending) {
+        auto thread = Threading::Thread::construct("Memory use"sv, [pid = statistics.pid, memory = m_ui_memory_in_use, event_loop = Core::EventLoop::current_weak()] mutable -> intptr_t {
+            auto bytes = Core::Platform::attributed_memory_in_use_bytes(pid);
+            event_loop->deferred_invoke([bytes, memory = move(memory)] {
+                memory->bytes = bytes;
+                memory->measured_at = MonotonicTime::now();
+                memory->is_pending = false;
+            });
+            return 0;
+        });
+        if (!thread->try_start().is_error()) {
+            thread->detach();
+            m_ui_memory_in_use->is_pending = true;
+        }
+    }
     return snapshots;
 }
 
@@ -1164,11 +1190,12 @@ void Application::show_process_manager()
 
 void Application::initialize_platform_actions(PageOptions const& options)
 {
-    if (auto* hub = HubConnection::the_if_connected())
-        hub->set_settings_from_hub(m_settings->serialize_json());
-    m_settings->on_persist = [](JsonValue const& settings) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->send_settings_changes(settings);
+    m_settings->on_persist = [this] {
+        auto* hub = HubConnection::the_if_connected();
+        if (!hub)
+            return;
+        if (auto changes = m_settings->take_changes_for_hub(); changes.has_value())
+            hub->async_update_settings(changes->id, move(changes->json));
     };
     m_settings->on_private_force_dark_change = [](String const& host, Optional<bool> enabled) {
         if (auto* hub = HubConnection::the_if_connected())
@@ -1232,9 +1259,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
     // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
     //     it by this name.
     QCoreApplication::setApplicationName(QStringLiteral("Ladybird"));
-    auto qt_version = WebView::version_number_from(StringView { qVersion(), strlen(qVersion()) });
-    auto ui_toolkit = qt_version.is_empty() ? "Qt"_string : MUST(String::formatted("Qt {}", qt_version));
-    WebView::set_ui_toolkit_for_reports(move(ui_toolkit), ak_string_from_qstring(QGuiApplication::platformName()));
+    WebView::set_ui_toolkit_for_reports("Qt"_string, MUST(String::from_utf8(StringView { qVersion(), strlen(qVersion()) })), ak_string_from_qstring(QGuiApplication::platformName()));
 #if defined(AK_OS_MACOS)
     // NB: Qt owns its converters, and deletes them along with the QApplication.
     new PNGMimeConverter;
@@ -1545,8 +1570,8 @@ void Application::create_history_store(ByteString const& data_directory, bool us
 
 Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine const& engine, String const& query, WebView::IsPrivate is_private, Function<void(RemoteResponse)> on_response)
 {
-    auto request_id = HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
-        [on_response = move(on_response)](HubConnection::RequestResponse response) {
+    return HubConnection::the().fetch_search_suggestions(engine.name, query, is_private,
+        [on_response = move(on_response)](Hub::RequestResponse response) {
             auto content_type = HTTP::HeaderList::create(move(response.headers))->get("Content-Type"sv);
             on_response({
                 .had_network_error = response.had_network_error,
@@ -1555,10 +1580,6 @@ Function<void()> Application::fetch_remote_suggestions(WebView::SearchEngine con
                 .body = MUST(ByteBuffer::copy(response.body.bytes())),
             });
         });
-    return [request_id] {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->stop_request(request_id);
-    };
 }
 
 WebView::FaviconStore& Application::favicon_store(WebView::IsPrivate is_private)
@@ -1985,11 +2006,25 @@ void Application::update_feedback_buttons()
     }
 }
 
+void Application::remember_open_file(QString const& path, WebView::IsPrivate is_private)
+{
+    if (!QDir::isAbsolutePath(path))
+        return;
+    settings().set_last_open_directory(ak_byte_string_from_qstring(QFileInfo(path).absolutePath()), is_private);
+}
+
+Optional<URL::URL> Application::choose_file_to_open(QWidget* parent, WebView::IsPrivate is_private)
+{
+    auto directory = qstring_from_ak_string(settings().last_open_directory(is_private));
+    auto filename = QFileDialog::getOpenFileUrl(parent, "Open file", QUrl::fromLocalFile(directory), "All Files (*.*)");
+    remember_open_file(filename.toLocalFile(), is_private);
+    return ak_url_from_qurl(filename);
+}
+
 void Application::open_file()
 {
     if (!m_active_window) {
-        auto filename = QFileDialog::getOpenFileUrl(nullptr, "Open file", QDir::homePath(), "All Files (*.*)");
-        if (auto url = ak_url_from_qurl(filename); url.has_value())
+        if (auto url = choose_file_to_open(nullptr, WebView::IsPrivate::No); url.has_value())
             new_window({ url.release_value() });
         return;
     }
@@ -2332,7 +2367,8 @@ void Application::do_window_request(WebView::WindowRequest const& request, Funct
             window->pin_tab(*tab);
         else
             window->unpin_tab(*tab);
-        on_done({}, {});
+        auto pin_was_refused = request.kind == Kind::SetTabPinned && request.pinned && !tab->is_pinned();
+        on_done(pin_was_refused ? "Cannot pin a tab while it is closing"_string : Optional<String> {}, {});
         return;
     }
 
@@ -2675,25 +2711,27 @@ void Application::open_navigation_in_new_window(Web::HTML::PreparedNavigationDes
     new_window({ move(url) }, configuration_for_new_window(), BrowserWindow::IsPopupWindow::No, is_private, {}, ShowWindow::Yes, move(navigation));
 }
 
-void Application::ask_user_for_download_path(u64 request_id, ByteString const& file) const
+void Application::ask_user_for_download_path(ByteString const& file, IPC::Reply<Optional<ByteString>> reply) const
 {
-    // NB: The suggestion is either an absolute path in the downloads directory or a bare file name.
+    // NB: The suggestion is either an absolute path in the downloads directory or, if there is no such directory, a bare
+    //     file name. A dialog given a directory that does not exist suggests the name of that directory for the file.
     auto suggested_path = LexicalPath { file };
     auto directory = suggested_path.is_absolute()
         ? qstring_from_ak_string(suggested_path.dirname())
         : QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (!QDir { directory }.exists())
+        directory = QDir::homePath();
 
     auto* dialog = new QFileDialog(nullptr, "Select save location", directory);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setAcceptMode(QFileDialog::AcceptSave);
     dialog->selectFile(qstring_from_ak_string(suggested_path.basename()));
 
-    QObject::connect(dialog, &QDialog::finished, [request_id, dialog = QPointer { dialog }](auto result) {
+    QObject::connect(dialog, &QDialog::finished, [reply = move(reply), dialog = QPointer { dialog }](auto result) {
         Optional<ByteString> path;
         if (result == QDialog::Accepted && dialog && !dialog->selectedFiles().isEmpty())
             path = ak_byte_string_from_qstring(dialog->selectedFiles().first());
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_answer_download_path(request_id, move(path));
+        reply(path);
     });
 
     dialog->open();
@@ -2825,7 +2863,7 @@ void Application::display_update_check_result(WebView::UpdateCheckResult::Kind k
 #if defined(AK_OS_LINUX)
 void Application::watch_for_replaced_installation()
 {
-    if (!WebView::install_method_traits(WebView::describe_current_system().install_method).is_native_package)
+    if (!WebView::is_installed_as_native_package())
         return;
     // /proc/self/exe stays the file that this process runs, even once another one took its place at its path.
     auto running = Core::System::stat("/proc/self/exe"sv);
@@ -2938,7 +2976,7 @@ void Application::show_update_popover(BrowserWindow& window)
 
     auto text = qformatted("You're on {}.", current_version);
     MessagePopover::Action primary { "Download", open_url(move(release_page)) };
-    if (WebView::install_method_traits(offer.install_method).repository.has_value()) {
+    if (WebView::updates_from_repository(offer.install_method)) {
         text = qformatted("You're on {}. Your system's software updater installs it.", current_version);
         primary = release_notes.release_value();
     }
@@ -3396,35 +3434,29 @@ WebView::NotificationBackend& Application::notification_backend()
     return *m_notification_backend;
 }
 
-void Application::resolve_external_url_handler_for_hub(u64 request_id, URL::URL const& url)
+void Application::resolve_external_url_handler_for_hub(URL::URL const& url, IPC::Reply<Optional<u64>, String, bool> reply)
 {
-    resolve_external_url_handler(url, [this, request_id](RefPtr<WebView::ExternalURLHandler> handler) {
-        auto* hub = HubConnection::the_if_connected();
-        if (!hub)
-            return;
+    resolve_external_url_handler(url, [this, reply = move(reply)](RefPtr<WebView::ExternalURLHandler> handler) {
         if (!handler) {
-            hub->async_external_url_handler_resolved(request_id, Optional<u64> {}, String {}, false);
+            reply(Optional<u64> {}, String {}, false);
             return;
         }
         auto handler_id = m_next_external_url_handler_id++;
         auto application_name = handler->application_name();
         auto is_ladybird = handler->is_ladybird();
         m_external_url_handlers.set(handler_id, handler.release_nonnull());
-        hub->async_external_url_handler_resolved(request_id, handler_id, move(application_name), is_ladybird);
+        reply(handler_id, move(application_name), is_ladybird);
     });
 }
 
-void Application::launch_external_url(u64 handler_id, u64 request_id, URL::URL const& url)
+void Application::launch_external_url(u64 handler_id, URL::URL const& url, IPC::Reply<bool> reply)
 {
     auto handler = m_external_url_handlers.get(handler_id);
     if (!handler.has_value()) {
-        HubConnection::the().async_external_url_launched(request_id, false);
+        reply(false);
         return;
     }
-    (*handler)->launch(url, [request_id](bool launched) {
-        if (auto* hub = HubConnection::the_if_connected())
-            hub->async_external_url_launched(request_id, launched);
-    });
+    (*handler)->launch(url, move(reply));
 }
 
 void Application::release_external_url_handler(u64 handler_id)

@@ -15,7 +15,6 @@
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/RefCounted.h>
-#include <Compositor/AnimatedImage.h>
 #include <Compositor/CompositorCoreRustFFI.h>
 #include <Compositor/ContextRasterTargets.h>
 #include <Compositor/Direct3DCompletionFence.h>
@@ -32,8 +31,12 @@
 #include <LibGfx/ShareableBitmap.h>
 #include <LibGfx/SharedImage.h>
 #include <LibGfx/Size.h>
+#include <LibIPC/ChannelEnd.h>
 #include <LibIPC/RawMessage.h>
-#include <LibIPC/TransportHandle.h>
+#include <LibIPC/Reply.h>
+
+class ImageDecoderClientEndpoint;
+class VideoPresentationClientEndpoint;
 
 namespace Compositor {
 
@@ -69,16 +72,15 @@ public:
     // color of the pixel of its snapshot, if the snapshot has the pixel.
     Optional<Gfx::FloatRect> drag_image_for_testing(ConnectionFromWebContent&, Web::CompositorContextId, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
     // Hands the logic in Rust the end of the client's video presentation channel that shows its videos.
-    void connect_video_presentation(WebContentClientId, IPC::TransportHandle);
-    void add_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId, AnimatedImage::Description);
-    void remove_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void start_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void stop_animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    void animated_image_frames_decoded(ConnectionFromWebContent&, i64 session_id, Vector<NonnullRefPtr<Gfx::Bitmap>>);
-    void animated_image_decode_failed(ConnectionFromWebContent&, i64 session_id);
-    // The client's images lost the decoder their sessions were on. Each keeps the frame it shows.
-    void animated_image_decoder_lost(ConnectionFromWebContent&);
-    AnimatedImage const* animated_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId) const;
+    void connect_video_presentation(WebContentClientId, IPC::ChannelEnd<VideoPresentationClientEndpoint> const&);
+    // The logic in Rust asks the client's image decoder for the images that the client registers.
+    void connect_image_decoder(WebContentClientId, IPC::ChannelEnd<ImageDecoderClientEndpoint> const&);
+    void register_animated_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&);
+
+    // The logic in Rust decides when the still images of a client are decoded, and when their pixels go again.
+    // Answers false for an image with pixels of another one.
+    [[nodiscard]] bool register_still_image(ConnectionFromWebContent&, Compositing::EncodedImageResource const&);
+    void unregister_encoded_image(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
     // The messages of WebContent and of a presentation that the scroll and input logic takes undecoded.
     IPC::RawMessage::OutcomeInRust handle_message_from_web_content(WebContentClientId, IPC::RawMessage&);
     // Hands a message that is prepared on another thread over to that thread as it arrives, payload and all.
@@ -91,16 +93,13 @@ public:
     void did_refresh_display(u64 display_id, MonotonicTime refresh_time, AK::Duration refresh_interval);
     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
     // A screenshot for the Browser of a context of the client, which names the context and area once it has handed over
-    // their frames. The Browser is answered through on_screenshot_taken.
-    void request_screenshot(Compositing::ScreenshotRequestId, ConnectionFromWebContent& client);
+    // their frames.
+    void request_screenshot(Compositing::ScreenshotRequestId, ConnectionFromWebContent& client, IPC::Reply<Optional<Gfx::ShareableBitmap>>);
     // Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
     // it, and tells the client once every one of them has handed over its frames, or gone away. Only a screenshot that
     // the Browser asked the client for, of a context the client owns, has them paint.
-    void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId);
+    void prepare_remote_descendants_for_screenshot(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId, IPC::Reply<>);
     void screenshot_frame_ready(ConnectionFromWebContent& client, Compositing::ScreenshotRequestId, Web::CompositorContextId, Gfx::IntSize, Gfx::IntPoint origin);
-    void cancel_screenshot(Compositing::ScreenshotRequestId);
-    void did_paint_contexts_for_screenshot(ConnectionFromWebContent& painter, u64 preparation_id);
-    Function<void(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>)> on_screenshot_taken;
     Optional<Gfx::ShareableBitmap> take_frame_snapshot(Web::CompositorContextId);
     void presented_bitmap_ready_to_paint(Web::CompositorContextId, i32 bitmap_id);
 
@@ -194,7 +193,6 @@ private:
     };
     HashMap<WebContentClientId, HashMap<u64, NonnullOwnPtr<StagedRasterization>>> m_staged_rasterizations;
 
-    // A screenshot whose context has descendants in other processes, which waits for those processes to paint them.
     // The context and area of a screenshot, as named by the client the Browser asked for it.
     struct ScreenshotFrame {
         WebContentClientId client;
@@ -204,19 +202,11 @@ private:
         Gfx::IntPoint origin;
     };
     void take_screenshot_of_frame(ScreenshotFrame);
+    void cancel_screenshot(Compositing::ScreenshotRequestId);
     void finish_screenshot(Compositing::ScreenshotRequestId, Optional<Gfx::ShareableBitmap>);
+    HashMap<Compositing::ScreenshotRequestId, IPC::Reply<Optional<Gfx::ShareableBitmap>>> m_screenshot_replies;
     // The screenshots waiting for their clients to name their frames.
     HashMap<Compositing::ScreenshotRequestId, WebContentClientId> m_requested_screenshots;
-    struct ScreenshotPreparation {
-        WebContentClientId requester;
-        Compositing::ScreenshotRequestId request_id;
-        HashTable<WebContentClientId> awaited_painters;
-        RefPtr<Core::Timer> deadline;
-    };
-    void finish_screenshot_preparation_if_done(u64 preparation_id);
-    void finish_screenshot_preparation(u64 preparation_id);
-    HashMap<u64, ScreenshotPreparation> m_screenshot_preparations;
-    u64 m_next_screenshot_preparation_id { 1 };
     u64 m_next_web_content_client_id { 1 };
     HashMap<WebContentClientId, ConnectionFromWebContent*> m_web_content_clients;
     HashMap<u64, NonnullRefPtr<Core::Timer>> m_timers;
@@ -236,28 +226,19 @@ private:
     u64 m_next_presentation_id { 1 };
     HashMap<PresentationId, ConnectionFromPresentation*> m_presentations_by_id;
 
-    // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not.
+    // A screenshot that waits for the video sinks it draws to catch up to their clocks, ticking or not, and for the still
+    // images it draws to be decoded.
     struct PendingScreenshot {
         ScreenshotFrame frame;
         Gfx::ShareableBitmap target_bitmap;
+        MonotonicTime waits_since;
         RefPtr<Core::Timer> deadline;
     };
-    void paint_screenshots_whose_sinks_have_caught_up();
+    void paint_screenshots_whose_content_is_ready();
     void paint_pending_screenshot(u64 screenshot_id);
     HashMap<u64, PendingScreenshot> m_pending_screenshots;
     bool m_screenshot_check_is_scheduled { false };
     u64 m_next_pending_screenshot_id { 1 };
-
-    AnimatedImage* animated_image_mutable(ConnectionFromWebContent&, Compositing::ImageFrameResourceId);
-    AnimatedImage* animated_image_with_session(ConnectionFromWebContent&, i64 session_id);
-    bool animated_image_is_drawn(ConnectionFromWebContent*, Compositing::ImageFrameResourceId);
-    void show_animated_image_frame(ConnectionFromWebContent*, Compositing::ImageFrameResourceId, Gfx::DecodedImageFrame const&);
-    // A frame that names an animated image brings frame 0 with it, whichever frame the image is at.
-    void show_animated_image_frames_in(PresentedContext&);
-    void update_animated_images();
-    void schedule_animated_image_update(AK::Duration delay);
-    HashMap<ConnectionFromWebContent*, HashMap<u64, NonnullOwnPtr<AnimatedImage>>> m_animated_images;
-    RefPtr<Core::Timer> m_animated_image_update_timer;
 
     RefPtr<Compositing::RegisteredImageFrame> registered_image_frame_of(WebContentClientId, Compositing::ImageFrameResourceId) const;
 

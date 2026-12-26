@@ -9,21 +9,23 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::mem::offset_of;
 
 use ak::Utf16String;
 use libjs_rust::api::{ConsoleLogLevel, Gc, GcRefCell, Realm, Trace, Utf16View, Vm};
+use libweb_rust::dom::bindings::OnMainThreadByContract;
+use libweb_rust::html::fragment_scrolling::process_scroll_behavior_for_the_fragment;
 
 use crate::bindings::callback::PromiseCallbackFunction;
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::CppCell;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate};
+use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::css::css_rule::wrap_cpp_cell;
 use crate::dom::abort_controller::AbortController;
 use crate::dom::abort_signal::AbortSignal;
+use crate::dom::event::inherits_event;
 use crate::dom::event::{Event, EventInit};
 use crate::html::navigation::navigation_of_window;
 use crate::html::navigation_destination::NavigationDestination;
@@ -32,7 +34,6 @@ use crate::xhr::form_data::FormData;
 
 unsafe extern "C" {
     fn web_html_navigation_restore_scroll_position_data(window: *mut c_void);
-    fn web_html_navigation_scroll_to_the_fragment(window: *mut c_void);
     fn web_html_navigation_reset_the_focus(window: *mut c_void);
 }
 
@@ -206,13 +207,7 @@ pub(crate) struct NavigateEvent {
     source_element: Option<CppCell>,
 }
 
-impl Inherits<Event> for NavigateEvent {
-    const PARENT_IS_AT_START: bool = offset_of!(Self, event) == 0;
-
-    fn parent(&self) -> &Event {
-        &self.event
-    }
-}
+inherits_event!(NavigateEvent, Event, event);
 
 impl Wrappable for NavigateEvent {
     fn relevant_realm(&self) -> Option<Gc<Realm>> {
@@ -601,8 +596,9 @@ impl NavigateEvent {
         }
         // 4. Otherwise:
         else {
-            // SAFETY: The Window is live.
-            unsafe { web_html_navigation_scroll_to_the_fragment(self.window.as_ptr()) };
+            // SAFETY: The bindings run on the main thread.
+            let cx = unsafe { OnMainThreadByContract::new() };
+            process_scroll_behavior_for_the_fragment(cx, self.window.associated_document().cell());
         }
     }
 

@@ -1,5 +1,4 @@
 set(SOURCES
-    AnimatedImage.cpp
     BackingStoreFactory.cpp
     BitmapExport.cpp
     CanvasHost.cpp
@@ -59,7 +58,7 @@ target_include_directories(compositorservice PRIVATE ${LADYBIRD_SOURCE_DIR}/Serv
 target_link_libraries(Compositor PRIVATE compositorservice LibCore LibGfx LibMain LibPlatformFeatures LibSandbox)
 # ANGLE must precede Skia so macOS GLES symbols bind to ANGLE rather than the
 # OpenGL framework pulled in by Skia.
-target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibImageDecoderClient LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
+target_link_libraries(compositorservice PRIVATE LibCore LibGfx LibIPC LibMediaCodecs LibCompositing compositor_core ${ANGLE_TARGETS} skia)
 if (ANDROID)
     # The Choreographer times frames to the display.
     target_sources(compositorservice PRIVATE VSyncSchedulerAndroid.cpp)

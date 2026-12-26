@@ -11,7 +11,7 @@
 //! change.
 
 use super::StyleEngine;
-use super::atoms::{AtomKey, AtomLease};
+use super::atoms::AtomLease;
 use super::bridge::{
     FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
     FfiRecordDemand, FfiRecordDemandAnswer, borrow,
@@ -194,6 +194,23 @@ impl EngineWrite {
         !matches!(self, Self::TextData { .. } | Self::EndStyleUpdate { .. })
     }
 
+    /// Whether the write is a publication, says where nodes stand in the tree whose links one publishes, or has the
+    /// engine read rows that one made before it holds.
+    pub(crate) fn goes_with_publications(&self) -> bool {
+        matches!(
+            self,
+            Self::Publish(_)
+                | Self::DomOrderLinks(_)
+                | Self::RetireTexts(_)
+                | Self::ShadowRoot { .. }
+                | Self::TreeScopeRoot { .. }
+                | Self::SlotAssignedNodes
+                | Self::TopLayerMove { .. }
+                | Self::BoxKindChange { .. }
+                | Self::MoveHover(_)
+        )
+    }
+
     pub(crate) fn apply(self, engine: &mut StyleEngine) {
         match self {
             Self::EndStyleUpdate { pinned } => {
@@ -306,15 +323,7 @@ impl EngineWrite {
                         .map_or(Default::default(), |data| data.custom_properties()),
                 );
             }
-            Self::AdoptAtom(lease) => {
-                debug_assert!(lease.is_of(engine.retained.atoms.process_atoms()));
-                let atom = match lease.key() {
-                    AtomKey::Raw(raw) => engine.intern_atom(raw).0,
-                    AtomKey::Qualified(namespace, name) => engine.intern_qualified_atom(namespace, name).0,
-                };
-                // The engine took a reference of its own, so the global atom stays the one the lease held.
-                assert_eq!(atom, lease.atom().0, "a document adopts the atom its host interned");
-            }
+            Self::AdoptAtom(lease) => engine.atoms.adopt(lease),
             Self::ParkRandomBaseValues { node, slot } => {
                 *slot.lock().expect("a parked row is never poisoned") =
                     engine.random_base_values.take_element_values(node);
@@ -422,7 +431,7 @@ pub extern "C" fn style_engine_mint_style_node(host: &DocumentHost) -> u32 {
 
 /// The host publishes the nodes' facts under the same identities it sends the engine.
 /// A shadow root can take its identity alone before any of its descendants arrive.
-pub(super) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
+pub(crate) fn mint_style_nodes(host: &DocumentHost, count: usize) -> MintedElements {
     let nodes = host.engine_memo().identities.borrow_mut().mint_elements(count);
     host.engine_memo().projection.borrow_mut().writes().mint(nodes.iter());
     host.queue_change(ArenaChange::Engine(EngineWrite::MintStyleNodes(nodes.clone())));
@@ -1087,6 +1096,23 @@ pub extern "C" fn style_engine_end_composition_settling(host: &DocumentHost, rea
     with_engine(read, host, |engine| engine.end_composition_settling());
 }
 
+/// Note that the host kept `record` as the style of `node`, which the installation it takes told it to clear.
+///
+/// # Safety
+/// `record` must be null or a record the host holds a reference to.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn style_engine_keep_descendant_style(
+    host: &DocumentHost,
+    read: &BegunRead,
+    node: u32,
+    record: *const super::pipeline::Record,
+) {
+    let node = StyleNodeID::from_raw(node).expect("a kept style is an element's");
+    // SAFETY: Guaranteed by the caller.
+    let record = unsafe { super::bridge::retain_host_record(record.cast()) };
+    with_engine(read, host, |engine| engine.keep_descendant_style(node, record));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_has_pending_transaction(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
@@ -1188,65 +1214,45 @@ pub extern "C" fn style_engine_has_size_containers_needing_evaluation_after_layo
     has_size_containers_needing_evaluation_after_layout(host, read)
 }
 
+/// Whether an element of the document of `host` may remember its size.
+pub(crate) fn may_have_elements_remembering_size(host: &DocumentHost, read: &BegunRead) -> bool {
+    match host.known_engine_facts() {
+        Some(facts) => facts.may_have_elements_remembering_size,
+        None => with_engine(read, host, |engine| engine.may_have_elements_remembering_size()),
+    }
+}
+
 /// Whether some element is a size container, or a size query or a container-relative unit resolved against one: the
 /// style that such a query or unit decides moves with the layout of the container.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_may_have_styles_decided_by_size_containers(
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> bool {
+pub(crate) fn may_have_styles_decided_by_size_containers(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
         Some(facts) => facts.may_have_styles_decided_by_size_containers,
         None => with_engine(read, host, |engine| engine.may_have_styles_decided_by_size_containers()),
     }
 }
 
-/// The engine's id of the native rule `identity` names, plus one, or 0 for none.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_engine_native_rule_id(
+pub extern "C" fn style_engine_may_have_styles_decided_by_size_containers(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-) -> u32 {
-    with_engine(read, host, |engine| {
-        engine.native_rule_id(identity).map_or(0, |id| id.0 + 1)
-    })
+    read: &BegunRead,
+) -> bool {
+    may_have_styles_decided_by_size_containers(host, read)
 }
 
-/// The name of the style memory owner at `index`, with its length written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_owner_name(index: usize, out_name_length: &mut usize) -> *const u8 {
-    let Some(owner) = super::memory_report::MemoryOwner::ALL.get(index) else {
-        return std::ptr::null();
-    };
-    let name = owner.name();
-    *out_name_length = name.len();
-    name.as_ptr()
-}
-
-/// What the document's style engine holds on the heap, by owner, as a job on the render owner: the bytes of each owner
-/// in the order `style_engine_memory_owner_name` names them, with the elements the document holds and those of them
-/// holding a style record.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_report(
+/// What the document's style engine holds on the heap, by owner, with the elements the document holds and those of them
+/// holding a style record, past what `sizer` has counted already.
+pub(crate) fn memory_report(
     host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    out_bytes: ak::SpanMut<'_, u64>,
-    out_elements: &mut u64,
-    out_styled_elements: &mut u64,
-) -> usize {
-    use super::memory_report::MemoryOwner;
-    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report(arena));
+    read: &BegunRead,
+    sizer: crate::heap_size::HeapSizer,
+) -> super::memory_report::MemoryReport {
+    let report = super::memory_report::MemoryReport::past(sizer);
+    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report(report, arena));
     // NB: The host's rows share every chunk they were not written in since the barrier with the
     //     published projection the engine counted.
     host.engine_memo().projection.borrow().report_memory(&mut report);
     host.engine_memo().report_memory(&mut report);
-    for (slot, owner) in out_bytes.into_slice().iter_mut().zip(MemoryOwner::ALL) {
-        *slot = report.bytes(*owner) as u64;
-    }
-    *out_elements = report.elements as u64;
-    *out_styled_elements = report.styled_elements as u64;
-    MemoryOwner::COUNT
+    report
 }
 
 /// Lets go of what the style passes of `host`'s document work in and keep for the next one, for a document that has not
@@ -1258,57 +1264,15 @@ pub extern "C" fn style_engine_trim_scratch(host: &DocumentHost, read: &crate::r
     host.ask(read, |state| state.arena_handle_mut().trim_scratch());
 }
 
-/// A record of the allocations reports have counted, for [`style_engine_memory_beyond`].
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_sizer_create() -> *mut crate::heap_size::HeapSizer {
-    Box::into_raw(Box::default())
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_sizer_destroy(
-    sizer: crate::css::ffi_support::OwnedBox<crate::heap_size::HeapSizer>,
-) {
-    drop(sizer);
-}
-
-/// What the document's style engine holds on the heap that the reports `sizer` has been through have not counted.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_memory_beyond(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    sizer: &mut crate::heap_size::HeapSizer,
-) -> u64 {
-    use super::memory_report::{MemoryOwner, MemoryReport};
-    let report = MemoryReport::past(std::mem::take(sizer));
-    let mut report = with_engine_and_arena(read, host, |engine, arena| engine.memory_report_into(report, arena));
-    host.engine_memo().projection.borrow().report_memory(&mut report);
-    host.engine_memo().report_memory(&mut report);
-    *sizer = std::mem::take(&mut report.sizer);
-    MemoryOwner::ALL.iter().map(|&owner| report.bytes(owner) as u64).sum()
-}
-
-/// The name of the engine's counter at `index`, with its length and value written out, or null past the last one.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_counter(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    index: usize,
-    out_value: &mut u64,
-    out_name_length: &mut usize,
-) -> *const u8 {
-    let counter = with_engine(read, host, |engine| {
+/// The name and the value of each of the engine's counters.
+pub(crate) fn counters(host: &DocumentHost, read: &BegunRead) -> Vec<(&'static str, u64)> {
+    with_engine(read, host, |engine| {
         let retired = engine.computed_group_sets.retired_animation_overlay_records();
         engine
             .counters
             .set(Counter::RetiredAnimationOverlayRecords, retired as u64);
-        engine.counters().iter().nth(index)
-    });
-    let Some((name, value)) = counter else {
-        return std::ptr::null();
-    };
-    *out_value = value;
-    *out_name_length = name.len();
-    name.as_ptr()
+        engine.counters().iter().collect()
+    })
 }
 
 /// Decides what the transition step of the target `input` names, which holds the transitions `existing`, does to its

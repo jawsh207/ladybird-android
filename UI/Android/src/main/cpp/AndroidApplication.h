@@ -57,15 +57,15 @@ struct AndroidApplication {
     // The Hub started a helper in one of the isolated processes that the app keeps ready.
     static void isolated_process_launcher_taken();
 
-    static void request_capture_authorization(WebView::CaptureDevice);
-    static void make_default_browser();
+    static void request_capture_authorization(u64 request_id, WebView::CaptureDevice);
+    static void make_default_browser(u64 request_id);
 
-    // Links of schemes that other apps open, such as mailto: and tel:. Answered with external_url_handler_resolved,
-    // external_url_launched and view_answer.
+    // Links of schemes that other apps open, such as mailto: and tel:. HubConnection keeps the replies that
+    // the request IDs stand for.
     static void resolve_external_url_handler(u64 request_id, String const& url);
     static void launch_external_url(u64 handler_id, u64 request_id, String const& url);
     static void release_external_url_handler(u64 handler_id);
-    static void request_external_url_confirmation(u64 view_id, u64 answer_id, String const& url, String const& initiator, String const& application_name, bool is_private);
+    static void request_external_url_confirmation(u64 request_id, String const& url, String const& initiator, String const& application_name, bool is_private);
 
     // Extensions, which Kotlin's Extensions shows: their buttons, popups and prompts, and what they ask of the tabs.
     static void extension_actions_changed(Vector<Hub::ExtensionAction> const&, bool has_loaded_extensions);
@@ -78,7 +78,7 @@ struct AndroidApplication {
     static void extension_prompt_close(u64 request_id);
     static void extension_notice(String const& title, String const& text);
     static void choose_extension_to_install();
-    static void window_request(WebView::WindowRequest const&);
+    static void window_request(u64 request_id, WebView::WindowRequest const&);
 };
 
 }

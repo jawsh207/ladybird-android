@@ -34,9 +34,6 @@ namespace Parser {
 extern "C" {
 // Defined in Rust/src/html/the_end.rs.
 void rust_html_the_end_schedule_progress_check(DOM::Document&);
-void rust_html_the_end_cancel(DOM::Document&);
-// NB: Can run script.
-void rust_html_update_the_current_document_readiness(DOM::Document&, DocumentReadyState);
 
 // Defined in Rust/src/html/parser.rs.
 HTMLParser* rust_html_active_parser(DOM::Document const&);
@@ -45,9 +42,7 @@ HTMLParser* rust_html_active_parser(DOM::Document const&);
 }
 
 extern "C" {
-void web_html_parser_did_run(DOM::Document&);
-void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool parsing_fragment, bool has_disabled_attribute);
-void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
+void web_html_parser_did_create_media_element(HTMLMediaElement&);
 }
 
 // An HTML parser, which Rust/src/html/parser.rs lays out and allocates.
@@ -97,14 +92,6 @@ public:
     bool stopped() const;
 
     void schedule_resume_check();
-
-private:
-    friend void web_html_parser_did_run(DOM::Document&);
-    friend void web_html_parser_did_create_element(DOM::Element&, DOM::Document&, bool, bool);
-    friend void web_html_parser_set_had_duplicate_attribute(DOM::Element&);
-
-    // The badge that the functions above that set up the C++ state of nodes for the parser show.
-    static Badge<HTMLParser> badge() { return {}; }
 };
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values

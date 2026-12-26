@@ -58,21 +58,6 @@ void CompositorContextHandle::invalidate_wheel_event_listener_state(u64 generati
     m_host.invalidate_wheel_event_listener_state(m_context_id, generation);
 }
 
-Compositing::WheelEventAnswer CompositorContextHandle::take_wheel_event_from_main_thread(Web::MouseEvent const& event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing)
-{
-    return m_host.take_wheel_event_from_main_thread(m_context_id, event, operation_tracking, routing);
-}
-
-Compositing::WheelEventAnswer CompositorContextHandle::wheel_event_let_through(Compositing::WheelStepLetThrough const& step, Compositing::AsyncScrollOperationTracking operation_tracking)
-{
-    return m_host.wheel_event_let_through(m_context_id, step, operation_tracking);
-}
-
-void CompositorContextHandle::wheel_event_canceled(u64 wheel_gesture_id)
-{
-    m_host.wheel_event_canceled(m_context_id, wheel_gesture_id);
-}
-
 String CompositorContextHandle::scroll_state_for_testing(Web::AsyncScrollNodeStableID stretched_scroller)
 {
     return m_host.scroll_state_for_testing(m_context_id, stretched_scroller);
@@ -209,12 +194,12 @@ Optional<Snapshot> CompositorHost::snapshot_image(Layout::RustFFI::FfiImageRaste
     return connection->snapshot_image(image, size);
 }
 
-Optional<Snapshot> CompositorHost::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, ReadonlySpan<GC::Ref<DOM::Range>> text_fragment_ranges, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
+Optional<Snapshot> CompositorHost::snapshot_element(DOM::Document const& document, Layout::RustFFI::DocumentHost const& document_host, Layout::BegunRead const& read, Compositing::RustFFI::NodeSlotId viewport, Layout::RustFFI::FfiRecordingInputs const& inputs, Compositing::RustFFI::NodeSlotId element, Layout::RustFFI::FfiRecordingPublishCallbacks const& publish, Optional<CSSPixelSize> maximum_size, Optional<CSSPixelPoint> point_in_viewport, CSSPixelSize& size, CSSPixelPoint& point_in_raster) const
 {
     auto* connection = compositor_connection();
     if (!connection)
         return {};
-    return connection->snapshot_element(document, document_host, read, viewport, inputs, text_fragment_ranges, element, publish, maximum_size, point_in_viewport, size, point_in_raster);
+    return connection->snapshot_element(document, document_host, read, viewport, inputs, element, publish, maximum_size, point_in_viewport, size, point_in_raster);
 }
 
 Optional<Gfx::FloatRect> CompositorHost::drag_image_for_testing(Web::CompositorContextId context_id, Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color)
@@ -245,53 +230,6 @@ void CompositorHost::stop_presenting_to_client(Web::CompositorContextId context_
 {
     if (auto* connection = compositor_connection())
         connection->stop_presenting_to_client(context_id);
-}
-
-void CompositorHost::add_animated_image(u64 frame_id, AnimatedImageRegistration image)
-{
-    if (auto* connection = compositor_connection())
-        connection->add_animated_image(frame_id, image);
-    m_animated_images.set(frame_id, move(image));
-}
-
-void CompositorHost::remove_animated_image(u64 frame_id)
-{
-    m_animated_images.remove(frame_id);
-    if (auto* connection = compositor_connection())
-        connection->remove_animated_image(frame_id);
-}
-
-void CompositorHost::start_animated_image(u64 frame_id)
-{
-    m_animated_images.get(frame_id)->is_started = true;
-    if (auto* connection = compositor_connection())
-        connection->start_animated_image(frame_id);
-}
-
-void CompositorHost::stop_animated_image(u64 frame_id)
-{
-    m_animated_images.get(frame_id)->is_started = false;
-    if (auto* connection = compositor_connection())
-        connection->stop_animated_image(frame_id);
-}
-
-AnimatedImageState CompositorHost::animated_image_state_for_testing(u64 frame_id) const
-{
-    if (auto* connection = compositor_connection())
-        return connection->animated_image_state_for_testing(frame_id);
-    return {};
-}
-
-void CompositorHost::register_animated_images_with_new_compositor()
-{
-    auto* connection = compositor_connection();
-    if (!connection)
-        return;
-    for (auto const& [frame_id, image] : m_animated_images) {
-        connection->add_animated_image(frame_id, image);
-        if (image.is_started)
-            connection->start_animated_image(frame_id);
-    }
 }
 
 bool CompositorHost::add_video_sink(Compositing::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
@@ -336,26 +274,6 @@ void CompositorHost::invalidate_wheel_event_listener_state(Web::CompositorContex
 {
     if (auto* connection = compositor_connection())
         connection->invalidate_wheel_event_listener_state(context_id, generation);
-}
-
-Compositing::WheelEventAnswer CompositorHost::take_wheel_event_from_main_thread(Web::CompositorContextId context_id, Web::MouseEvent const& event, Compositing::AsyncScrollOperationTracking operation_tracking, Compositing::WheelEventRouting routing)
-{
-    if (auto* connection = compositor_connection())
-        return connection->take_wheel_event_from_main_thread(context_id, event, operation_tracking, routing);
-    return {};
-}
-
-Compositing::WheelEventAnswer CompositorHost::wheel_event_let_through(Web::CompositorContextId context_id, Compositing::WheelStepLetThrough const& step, Compositing::AsyncScrollOperationTracking operation_tracking)
-{
-    if (auto* connection = compositor_connection())
-        return connection->wheel_event_let_through(context_id, step, operation_tracking);
-    return {};
-}
-
-void CompositorHost::wheel_event_canceled(Web::CompositorContextId context_id, u64 wheel_gesture_id)
-{
-    if (auto* connection = compositor_connection())
-        connection->wheel_event_canceled(context_id, wheel_gesture_id);
 }
 
 String CompositorHost::scroll_state_for_testing(Web::CompositorContextId context_id, Web::AsyncScrollNodeStableID stretched_scroller)

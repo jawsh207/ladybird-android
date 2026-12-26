@@ -25,3 +25,12 @@ reason = """Upstream's race, seen once in 22 runs. A service worker answers a me
 message's event is still pending. If the page calls unregister() in between, the worker is ended, and the test waits for \
 its next answer until it times out."""
 link = "https://github.com/kleops9/ladybird-android/issues/32"
+
+[[failure]]
+test = "Rust/mediaserver_service/lib-mediaserver_service"
+case = "remote_video_decoder::tests::a_server_that_reports_more_failures_than_frames_submitted_is_treated_as_lost"
+sometimes = true
+reason = """A race in upstream's test, seen in 2 of 3 runs. It tells a fake server to fail instead of sending the next \
+frame, but the server can still be decoding an older one. That one uses up the failure, and the test waits until it \
+times out."""
+link = "https://github.com/kleops9/ladybird-android/issues/44"

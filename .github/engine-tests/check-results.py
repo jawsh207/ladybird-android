@@ -35,11 +35,11 @@ def libtest_failures(output: str) -> set[str] | None:
 
 
 def rust_failures(output: str) -> set[str] | None:
+    # Each Rust test in ctest is one test binary, which runs its cases once and then counts them.
     failures = re.findall(r"^test (\S+)(?: - .+)? \.\.\. FAILED$", output, re.M)
-    counted = sum(map(int, re.findall(r"^test result: FAILED\. \d+ passed; (\d+) failed", output, re.M)))
-    # Without --no-fail-fast, Cargo leaves out the crates after the first that failed. With it, it counts them at the end.
-    ran_every_crate = re.search(r"^error: \d+ targets? failed:", output, re.M)
-    if len(failures) != counted or not ran_every_crate or re.search(r"\(signal: |could not compile", output):
+    starts = re.findall(r"^running \d+ tests?$", output, re.M)
+    results = re.findall(r"^test result: (?:ok|FAILED)\. \d+ passed; (\d+) failed", output, re.M)
+    if len(starts) != 1 or len(results) != 1 or len(failures) != int(results[0]):
         return None
     return set(failures)
 

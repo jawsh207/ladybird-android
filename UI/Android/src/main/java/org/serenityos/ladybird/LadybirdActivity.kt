@@ -2280,7 +2280,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setMessage(message)
             .apply { stop?.let { setView(pageDialogView(it)) } }
             .setPositiveButton(android.R.string.ok, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.alertClosed() }) { onTabAlert(tab, message) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.alertClosed() }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabAlert(tab, message) }
     }
 
     override fun onTabConfirm(tab: Tab, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.confirmClosed(false) }) {
@@ -2292,7 +2292,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .apply { stop?.let { setView(pageDialogView(it)) } }
             .setPositiveButton(android.R.string.ok) { _, _ -> accepted = true }
             .setNegativeButton(android.R.string.cancel, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.confirmClosed(accepted) }) { onTabConfirm(tab, message) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.confirmClosed(accepted) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabConfirm(tab, message) }
     }
 
     override fun onTabPrompt(tab: Tab, message: String, default: String): Unit = showPageDialog(tab, { tab.view?.impl?.promptClosed(null) }) {
@@ -2305,7 +2305,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setView(pageDialogView(input, stop))
             .setPositiveButton(android.R.string.ok) { _, _ -> response = input.text.toString() }
             .setNegativeButton(android.R.string.cancel, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.promptClosed(response) }) { onTabPrompt(tab, message, input.text.toString()) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.promptClosed(response) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabPrompt(tab, message, input.text.toString()) }
     }
 
     /** Dialogs of pages in tabs that aren't on screen, which wait for the user to go to their tab. */
@@ -2354,17 +2354,38 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     /** The dialogs of pages, which wait until they're closed, and what shows them again. */
     private val pageDialogs = mutableMapOf<Dialog, () -> Unit>()
 
-    private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, reopen: () -> Unit) = create().showForPage(onClose, reopen)
+    /** The dialogs that ask one of WebViewImplementation's QUESTION_* kinds, which the page can take back. */
+    private val questionDialogs = mutableMapOf<Pair<Tab, Int>, Dialog>()
 
-    private fun Dialog.showForPage(onClose: () -> Unit, reopen: () -> Unit): Dialog {
+    private fun MaterialAlertDialogBuilder.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, reopen: () -> Unit) =
+        create().showForPage(onClose, question, reopen)
+
+    private fun Dialog.showForPage(onClose: () -> Unit, question: Pair<Tab, Int>? = null, reopen: () -> Unit): Dialog {
         val dialog = this
         pageDialogs[dialog] = reopen
+        question?.let { questionDialogs[it] = dialog }
         dialog.setOnDismissListener {
+            if (question != null && questionDialogs[question] === dialog)
+                questionDialogs.remove(question)
             if (pageDialogs.remove(dialog) != null)
                 onClose()
         }
         dialog.show()
         return dialog
+    }
+
+    /** Closes what asks the user for the page, which went away or asks something else, without an answer. */
+    override fun onTabWithdrawQuestion(tab: Tab, question: Int) {
+        if (question == WebViewImplementation.QUESTION_FILE_PICKER) {
+            // Android's picker stays open, but the page gets none of its files.
+            filePickerRequests.remove(tab)?.isWithdrawn = true
+            return
+        }
+        if (question == WebViewImplementation.QUESTION_DIALOG)
+            waitingPageDialogs.remove(tab)
+        val dialog = questionDialogs.remove(tab to question) ?: return
+        pageDialogs.remove(dialog)
+        dialog.dismiss()
     }
 
     /**
@@ -2399,14 +2420,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     dialog.dismiss()
                 }
             }
-            .showForPage({ tab.view?.impl?.selectDropdownClosed(chosen) }) { onTabSelectDropdown(tab, labels, ids, enabled, selectedIndex) }
+            .showForPage({ tab.view?.impl?.selectDropdownClosed(chosen) }, tab to WebViewImplementation.QUESTION_SELECT_DROPDOWN) { onTabSelectDropdown(tab, labels, ids, enabled, selectedIndex) }
     }
 
     // --- Pickers and permissions of pages ---
 
     /** Asks for the files of an <input type=file>. MIME types, which can end in a wildcard, or extensions such as .pdf. */
     override fun onTabFilePicker(tab: Tab, types: Array<String>, multiple: Boolean) {
-        if (pendingFilePickerTab != null) {
+        if (pendingFilePicker != null) {
             tab.view?.impl?.filePickerClosed(emptyArray(), IntArray(0))
             return
         }
@@ -2421,19 +2442,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             mimeTypes.size == 1 -> intent.type = mimeTypes[0]
             else -> intent.setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toTypedArray())
         }
-        pendingFilePickerTab = tab
+        val request = FilePickerRequest(tab)
+        pendingFilePicker = request
+        filePickerRequests[tab] = request
         try {
             filePicker.launch(intent)
         } catch (e: ActivityNotFoundException) {
-            pendingFilePickerTab = null
+            pendingFilePicker = null
+            filePickerRequests.remove(tab)
             tab.view?.impl?.filePickerClosed(emptyArray(), IntArray(0))
             Toast.makeText(this, getString(R.string.no_file_picker), Toast.LENGTH_SHORT).show()
         }
     }
 
     private val filePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        val tab = pendingFilePickerTab ?: return@registerForActivityResult
-        pendingFilePickerTab = null
+        val request = pendingFilePicker ?: return@registerForActivityResult
+        val tab = request.tab
+        pendingFilePicker = null
         val data = result.data
         val uris = mutableListOf<Uri>()
         if (result.resultCode == RESULT_OK && data != null) {
@@ -2458,7 +2483,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 }
             }
             binding.root.post {
-                val impl = tab.view?.impl
+                if (filePickerRequests[tab] === request)
+                    filePickerRequests.remove(tab)
+                val impl = tab.view?.impl?.takeIf { !request.isWithdrawn }
                 if (impl == null)
                     fds.forEach { ParcelFileDescriptor.adoptFd(it).close() }
                 else
@@ -2593,15 +2620,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     override fun onTabDatePicker(tab: Tab, type: String, value: String, minimum: String, maximum: String) {
         val close: (String?) -> Unit = { picked -> tab.view?.impl?.datePickerClosed(picked) }
         if (type == "time") {
-            showTimePicker(value, close)
+            showTimePicker(tab, value, close)
             return
         }
-        showDatePicker(type, value, minimum, maximum) { date ->
+        showDatePicker(tab, type, value, minimum, maximum) { date ->
             if (date.isNullOrEmpty() || type != "datetime-local") {
                 close(date)
                 return@showDatePicker
             }
-            showTimePicker(value.substringAfter('T', "")) { time ->
+            showTimePicker(tab, value.substringAfter('T', "")) { time ->
                 close(if (time.isNullOrEmpty()) time else "${date}T$time")
             }
         }
@@ -2625,7 +2652,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /** Answers with the date in the form of the type, an empty string to clear it, or null if nothing was picked. */
-    private fun showDatePicker(type: String, value: String, minimum: String, maximum: String, done: (String?) -> Unit) {
+    private fun showDatePicker(tab: Tab, type: String, value: String, minimum: String, maximum: String, done: (String?) -> Unit) {
         val date = parseDate(type, value) ?: LocalDate.now()
         var picked: String? = null
         val dialog = DatePickerDialog(this, { _, year, month, day -> picked = formatDate(type, LocalDate.of(year, month + 1, day)) }, date.year, date.monthValue - 1, date.dayOfMonth)
@@ -2640,11 +2667,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             "week" -> dialog.setTitle(getString(R.string.pick_day_in_week))
         }
         dialog.setButton(DialogInterface.BUTTON_NEUTRAL, getString(R.string.clear)) { _, _ -> picked = "" }
-        dialog.showForPage({ done(picked) }) { showDatePicker(type, value, minimum, maximum, done) }
+        dialog.showForPage({ done(picked) }, tab to WebViewImplementation.QUESTION_DATE_PICKER) { showDatePicker(tab, type, value, minimum, maximum, done) }
     }
 
     /** A time keeps the seconds that it had, which the picker doesn't show. */
-    private fun showTimePicker(value: String, done: (String?) -> Unit) {
+    private fun showTimePicker(tab: Tab, value: String, done: (String?) -> Unit) {
         val parts = value.split(":")
         val hour = parts.getOrNull(0)?.toIntOrNull()?.takeIf { it in 0..23 }
         val minute = parts.getOrNull(1)?.take(2)?.toIntOrNull()?.takeIf { it in 0..59 }
@@ -2654,11 +2681,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val dialog = TimePickerDialog(this, { _, h, m -> picked = String.format(java.util.Locale.ROOT, "%02d:%02d", h, m) + seconds },
             hour ?: now.hour, minute ?: now.minute, android.text.format.DateFormat.is24HourFormat(this))
         dialog.setButton(DialogInterface.BUTTON_NEUTRAL, getString(R.string.clear)) { _, _ -> picked = "" }
-        dialog.showForPage({ done(picked) }) { showTimePicker(value, done) }
+        dialog.showForPage({ done(picked) }, tab to WebViewImplementation.QUESTION_DATE_PICKER) { showTimePicker(tab, value, done) }
     }
 
-    /** The prompts of pages for permissions, by tab, which the Hub can take back. */
-    private val permissionPrompts = mutableMapOf<Tab, Dialog>()
+    /** The prompts of pages for permissions, by the ID of the answer, which the Hub can take back. */
+    private val permissionPrompts = mutableMapOf<Long, Dialog>()
 
     /** What a site asks to use, in the words of the prompts. */
     private fun permissionWords(permission: Int) = when (permission) {
@@ -2704,8 +2731,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         }
         lateinit var dialog: Dialog
         dialog = builder.create().showForPage({
-            if (permissionPrompts[tab] === dialog)
-                permissionPrompts.remove(tab)
+            if (permissionPrompts[answerId] === dialog)
+                permissionPrompts.remove(answerId)
             val allowed = outcome == WebViewImplementation.PROMPT_ALLOW_ALWAYS || outcome == WebViewImplementation.PROMPT_ALLOW_ONCE
             if (!allowed) {
                 tab.view?.impl?.answerPermissionRequest(answerId, outcome)
@@ -2719,7 +2746,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }) { onTabPermissionRequest(tab, answerId, permission, origin, systemDenied) }
         dialog.holdAllowingButtons()
-        permissionPrompts[tab] = dialog
+        permissionPrompts[answerId] = dialog
     }
 
     private fun openAppSettings() {
@@ -2763,8 +2790,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** The settings page asks to make Ladybird the default browser. */
     @Suppress("unused") // Called from native code.
-    private fun onMakeDefaultBrowserRequest() {
-        becomeDefaultBrowser { isDefault -> (current ?: this).nativeDefaultBrowserMakeDefaultFinished(!isDefault) }
+    private fun onMakeDefaultBrowserRequest(requestId: Long) {
+        becomeDefaultBrowser { isDefault -> (current ?: this).nativeDefaultBrowserMakeDefaultFinished(requestId, !isDefault) }
     }
 
     private var defaultBrowserRequestedAt = 0L
@@ -2818,8 +2845,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         androidPermissionRequest.launch(permissions)
     }
 
-    override fun onTabCancelPermissionPrompt(tab: Tab) {
-        val dialog = permissionPrompts.remove(tab) ?: return
+    override fun onTabCancelPermissionPrompt(answerId: Long) {
+        val dialog = permissionPrompts.remove(answerId) ?: return
         pageDialogs.remove(dialog)
         dialog.dismiss()
     }
@@ -5076,7 +5103,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             if (!answered) {
                 answered = true
                 extensionPrompts.remove(requestId)
-                nativeAnswerExtensionPrompt(requestId, isInstall, accepted)
+                nativeAnswerConfirmation(requestId, accepted)
             }
         }
         val dialog = menuDialog()
@@ -5089,7 +5116,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         extensionPrompts[requestId] = dialog
     }
 
-    /** The Hub no longer wants the answer of a permission prompt, as when the extension went away. */
+    /** The Hub no longer wants the answer of a prompt, as when the extension went away. */
     @Suppress("unused")
     private fun onExtensionPromptClose(requestId: Long) {
         val dialog = extensionPrompts.remove(requestId) ?: return
@@ -5553,7 +5580,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * engine asks again when it starts.
      */
     @Suppress("unused") // Called from native code.
-    private fun onCaptureAuthorizationRequest(device: Int) {
+    private fun onCaptureAuthorizationRequest(requestId: Long, device: Int) {
         withAndroidPermission(arrayOf(capturePermission(device))) { granted ->
             if (!granted)
                 captureDeniedThisSession[device] = true
@@ -5561,6 +5588,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val authorization = activity.captureAuthorization(device)
             reportedCaptureAuthorizations[device] = authorization
             activity.nativeCaptureAuthorizationChanged(device, authorization)
+            activity.nativeCaptureRequestAnswered(requestId, authorization)
         }
     }
 
@@ -5771,7 +5799,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             makeSnackbar(getString(R.string.no_app_for_link), Snackbar.LENGTH_LONG).show()
     }
 
-    private fun onConfirmExternalUrl(viewId: Long, answerId: Long, url: String, initiator: String, applicationName: String, isPrivate: Boolean) {
+    private fun onConfirmExternalUrl(requestId: Long, url: String, initiator: String, applicationName: String, isPrivate: Boolean) {
         val site = Uri.parse(initiator).host?.takeIf { it.isNotEmpty() }
         val app = applicationName
         var accepted = false
@@ -5793,8 +5821,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .setPositiveButton(getString(R.string.action_open)) { _, _ -> accepted = true }
             .setNegativeButton(android.R.string.cancel, null)
             .create()
-            .showForPage({ nativeAnswerView(viewId, answerId, accepted) }) {
-                onConfirmExternalUrl(viewId, answerId, url, initiator, applicationName, isPrivate)
+            .showForPage({ nativeAnswerConfirmation(requestId, accepted) }) {
+                onConfirmExternalUrl(requestId, url, initiator, applicationName, isPrivate)
             }
         dialog.holdAllowingButtons()
     }
@@ -5834,14 +5862,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun nativeResumeDownload(id: Long)
     private external fun nativeGeolocationAuthorizationChanged(authorization: Int)
     private external fun nativeCaptureAuthorizationChanged(device: Int, authorization: Int)
+    private external fun nativeCaptureRequestAnswered(requestId: Long, authorization: Int)
     private external fun nativeDefaultBrowserStatusChanged(status: Int)
-    private external fun nativeDefaultBrowserMakeDefaultFinished(failed: Boolean)
+    private external fun nativeDefaultBrowserMakeDefaultFinished(requestId: Long, failed: Boolean)
     private external fun nativeNotificationEvent(id: Long, event: Int)
     private external fun nativeGeolocationPosition(id: Long, values: DoubleArray)
     private external fun nativeGeolocationError(id: Long, type: Int, message: String)
 
     /** The engine's own settings, which the Hub keeps, as on desktop. */
-    private val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }
+    internal val engineSettings by lazy { EngineSettings({ nativeSettingsJson() }, { nativeUpdateSettings(it) }) }
 
     private external fun execMainEventLoop()
 
@@ -5956,9 +5985,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private external fun nativeExternalUrlHandlerResolved(requestId: Long, handler: Long, applicationName: String)
         @JvmStatic
         private external fun nativeExternalUrlLaunched(requestId: Long, launched: Boolean)
-        /** The user's yes or no to what a view asked. */
+        /** The user's yes or no to opening another app, or to what an extension asked. */
         @JvmStatic
-        private external fun nativeAnswerView(viewId: Long, answerId: Long, answer: Boolean)
+        private external fun nativeAnswerConfirmation(requestId: Long, accepted: Boolean)
 
         /** The kind of a request of extensions for the tabs that shows a tab, as in WebView::WindowRequest::Kind. */
         private const val WINDOW_REQUEST_ACTIVATE_TAB = 1
@@ -5977,11 +6006,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private external fun nativeExtensionPopupDismissed(viewId: Long)
         @JvmStatic
         private external fun nativeInstallExtensionFromFile(path: String)
-        @JvmStatic
-        private external fun nativeAnswerExtensionPrompt(requestId: Long, isInstall: Boolean, accepted: Boolean)
 
-        /** The tab whose page waits for the files that the user picks. */
-        private var pendingFilePickerTab: Tab? = null
+        /** A page's request for files, which it may no longer want once the user picked them. */
+        private class FilePickerRequest(val tab: Tab) {
+            var isWithdrawn = false
+        }
+
+        /** The request that Android's picker is open for. */
+        private var pendingFilePicker: FilePickerRequest? = null
+        /** The requests that wait for the user, or for the files that they picked to open. */
+        private val filePickerRequests = mutableMapOf<Tab, FilePickerRequest>()
 
         // Icons make up most of a file of bookmarks: thousands of them come to a few megabytes.
         private const val MAX_BOOKMARK_FILE_SIZE = 64 * 1024 * 1024

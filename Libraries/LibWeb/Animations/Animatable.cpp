@@ -21,7 +21,7 @@ Optional<RustFFI::AnimationOwnerSlot> Animatable::owner_slot(Optional<CSS::Pseud
 {
     if (!pseudo_element.has_value())
         return RustFFI::AnimationOwnerSlot { 0 };
-    if (!CSS::Selector::PseudoElementSelector::is_known_pseudo_element_type(*pseudo_element))
+    if (!CSS::is_known_pseudo_element_type(*pseudo_element))
         return {};
     return RustFFI::AnimationOwnerSlot { static_cast<u8>(to_underlying(*pseudo_element) + 1) };
 }
@@ -41,8 +41,11 @@ void Animatable::finalize_animations()
 
 RustFFI::ElementAnimations& Animatable::ensure_animations()
 {
-    if (!m_animations)
+    if (!m_animations) {
+        // NB: From here on, the element dirties itself whenever it is traced, see trace_cxx_members() in libweb_rust.
+        GC::remember(&m_animations);
         m_animations = RustFFI::animations_element_animations_create();
+    }
     return *m_animations;
 }
 
@@ -73,11 +76,6 @@ void Animatable::invalidate_associated_animation_composite_order()
 bool Animatable::has_associated_animations() const
 {
     return !associated_animations_unordered().is_empty();
-}
-
-size_t Animatable::animation_record_memory_size(bool (*first_counted)(void*, RustFFI::KeyframeSet const*), void* context) const
-{
-    return m_animations ? RustFFI::animations_element_animations_record_memory_size(m_animations, first_counted, context) : 0;
 }
 
 void Animatable::associate_with_animation(AnimationRef const& animation)

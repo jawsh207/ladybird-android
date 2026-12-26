@@ -22,7 +22,6 @@
 #include <LibGfx/SystemTheme.h>
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
-#include <LibWeb/Bindings/Element.h>
 #include <LibWeb/Bindings/HostDefined.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/PlatformObject.h>
@@ -52,12 +51,11 @@
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
-#include <LibWeb/Platform/ImageCodecPlugin.h>
+#include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/Platform/ThreadPoolWork.h>
 #include <LibWeb/ServiceWorker/CacheStorage.h>
 #include <LibWeb/ServiceWorker/HandleFetch.h>
 #include <LibWeb/WebIDL/AbstractOperations.h>
-#include <LibWebCommon/ContentSecurityPolicy/Directives/KeywordSources.h>
 #include <LibWebCommon/ContentSecurityPolicy/Directives/Names.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
@@ -230,7 +228,7 @@ void shut_down_agent()
 
     web_rust_shut_down_agent();
     ResourceLoader::shut_down();
-    Platform::ImageCodecPlugin::shut_down();
+    Platform::shut_down_image_decoder();
 
     // NB: The agent goes before the heap does, as it holds roots. The VM stays reachable while it is destroyed, as the
     //     finalizers of the cells in its heap use it.

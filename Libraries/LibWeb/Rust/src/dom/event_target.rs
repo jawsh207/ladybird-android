@@ -18,6 +18,7 @@ use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use libgc_api::member::store_member;
+use libgc_api::visitor::EdgeStores;
 
 use super::event_handlers::EventHandlerMaps;
 use super::event_listeners::EventListenerList;
@@ -64,6 +65,11 @@ unsafe impl Trace for EventTargetDataField {
             }
         }
     }
+
+    fn edge_stores() -> EdgeStores {
+        // SAFETY: The data is outside the heap, and ensure() and record_change() dirty the target for what changes in it.
+        unsafe { EdgeStores::assume_recorded() }
+    }
 }
 
 impl EventTargetDataField {
@@ -89,12 +95,22 @@ impl EventTargetDataField {
         unsafe { self.data() }.map(|data| &data.listener_list)
     }
 
-    /// The target's data, which this allocates if the target never needed it before.
+    /// Has the next minor collection visit the target, for code that changes what its data holds, or the size of it.
+    /// Nothing may collect garbage between this and the change.
+    #[inline(always)]
+    pub(super) fn record_change(&self) {
+        // SAFETY: The field is in a live event target, which only this thread uses.
+        unsafe { libgc_api::member::remember(self) };
+    }
+
+    /// The target's data, for code that may change it, which must not collect garbage before it does. This allocates
+    /// the data if the target never needed it before.
     ///
     /// # Safety
     ///
     /// The field must be that of a live event target, used on the main thread.
     pub(super) unsafe fn ensure(&self) -> &EventTargetData {
+        self.record_change();
         // SAFETY: Guaranteed by the caller.
         unsafe {
             if (*self.0.get()).is_null() {
@@ -259,12 +275,9 @@ impl From<NodeRef> for EventTargetRef {
 
 impl EventTargetRef {
     /// The event target `cell` is, as an FFI entry point that holds a main thread token is handed it.
-    ///
-    /// # Safety
-    ///
-    /// `cell` must be a live event target, which the caller keeps alive for as long as the reference is held.
+    /// The reference to the cell shows that it is live, and the stack that holds the result keeps it alive from there.
     #[inline(always)]
-    pub(crate) unsafe fn from_cell(cell: &EventTargetCell, _main_thread: &MainThread<'_>) -> Self {
+    pub(crate) fn from_cell(cell: &EventTargetCell, _main_thread: &MainThread<'_>) -> Self {
         Self {
             cell: NonNull::from(cell),
         }
@@ -327,6 +340,13 @@ impl EventTargetRef {
         }
         // SAFETY: A node starts with its event target, and the target is alive for as long as the reference is held.
         Some(unsafe { NodeRef::from_cell_unchecked(self.cell.cast::<NodeCell>()) })
+    }
+
+    /// The start of the target's cell, as the bindings take it.
+    #[inline(always)]
+    pub(crate) fn cell(&self) -> &EventTargetCell {
+        // SAFETY: The target is alive for as long as the reference is held.
+        unsafe { &*self.pinned_cell() }
     }
 
     /// The start of the target's cell, as C++ takes it.

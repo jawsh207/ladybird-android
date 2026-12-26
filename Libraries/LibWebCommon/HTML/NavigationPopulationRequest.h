@@ -64,7 +64,9 @@ struct NavigationResponseLoadsADocument {
 
 struct NavigationResponseHandledAsADownload { };
 
-struct NavigationResponseCreatesAnHTTPErrorPage { };
+struct NavigationResponseCreatesAnHTTPErrorPage {
+    bool response_is_empty { false };
+};
 
 using NavigationResponseHandling = Variant<Empty, NavigationResponseLoadsADocument, NavigationResponseHandledAsADownload, NavigationResponseCreatesAnHTTPErrorPage>;
 
@@ -86,7 +88,6 @@ struct NavigationDocument {
     NavigationResponseDescriptor response;
     Optional<NavigationFetchTimingInfoDescriptor> fetch_timing_info;
     SerializedPolicyContainer policy_container;
-    ReferrerPolicy::ReferrerPolicy iframe_element_referrer_policy;
     Optional<URL::URL> about_base_url;
     NavigationDocumentContent content;
 };

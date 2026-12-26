@@ -6,7 +6,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-#include <ImageDecoder/ControlConnection.h>
 #include <ImageDecoder/Sandbox.h>
 #include <LibCore/ArgsParser.h>
 #include <LibCore/CrashHandler.h>
@@ -17,12 +16,14 @@
 #include <LibCore/Process.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
-#include <LibIPC/SingleServer.h>
 #include <LibMain/Main.h>
 #if defined(AK_OS_ANDROID)
 #    include <LibSandbox/ExecutableMemory.h>
 #    include <stdlib.h>
 #endif
+
+// Serves the connections of the process on the event loop of this thread, which runs once this returns 0.
+extern "C" int image_decoder_initialize(ReadonlyBytes mach_server_name);
 
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
@@ -81,7 +82,8 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
     if (!disable_sandbox)
         TRY(ImageDecoder::apply_sandbox(mach_server_name));
 
-    auto client = TRY(IPC::take_over_accepted_client_from_system_server<ImageDecoder::ControlConnection>(mach_server_name));
+    if (auto result = image_decoder_initialize(mach_server_name.bytes()); result != 0)
+        return result;
 
     if (stats_log)
         stats_log->start_sampling();

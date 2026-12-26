@@ -921,6 +921,10 @@ TabBar::TabBar(TabWidget* tab_widget)
         // NB: A selection that moves because its tab closed fades from the picture of the closing tab, if there is one.
         m_previously_selected_tab = selected_tab;
         selected_tab = tab;
+
+        if (selected_tab != m_previously_selected_tab)
+            emit selection_changed();
+
         if ((!m_previously_selected_tab && !m_closing_tab.has_value()) || !isVisible()) {
             m_selection_animation->stop();
             m_selection_progress = 1.0;
@@ -1845,7 +1849,7 @@ void TabBar::mouseMoveEvent(QMouseEvent* event)
 
     if (m_pressed_tab && event->buttons().testFlag(Qt::LeftButton)) {
         auto pressed_tab_index = m_tab_widget ? m_tab_widget->index_of(m_pressed_tab) : -1;
-        if (pressed_tab_index < 0) {
+        if (pressed_tab_index < 0 || pressed_tab_index != currentIndex()) {
             m_pressed_tab = nullptr;
         } else if ((event->pos() - m_drag_start_position).manhattanLength() >= TAB_DRAG_START_DISTANCE) {
             start_tab_drag(pressed_tab_index);
@@ -2640,10 +2644,12 @@ void TabBar::start_strip_drag(int index)
 
     m_strip_drag_card->show();
     m_strip_drag_card->raise();
-    m_strip_drag_cancellation_filter = new TabDragCancellationFilter(*this, [this] {
+    auto cancel = [this] {
         end_strip_drag();
         clear_drop_preview();
-    });
+    };
+    connect(this, &TabBar::selection_changed, m_strip_drag_card, cancel);
+    m_strip_drag_cancellation_filter = new TabDragCancellationFilter(*this, AK::move(cancel));
     QApplication::instance()->installEventFilter(m_strip_drag_cancellation_filter);
 
     update_tab_button_geometry();
@@ -3849,6 +3855,7 @@ Tab* TabWidget::replace_tab(int index, Tab* widget)
     if (m_tab_bar->currentIndex() >= 0)
         m_stacked_widget->setCurrentIndex(m_tab_bar->currentIndex());
     m_tab_bar->did_replace_tab(*old_widget, *widget);
+    emit tab_replaced(*old_widget, *widget);
 
     m_tab_bar->update();
     m_tab_bar->update_loading_ring_animation();
@@ -3902,6 +3909,7 @@ void TabWidget::did_get_view_of(Tab& tab)
 //     host of another window or goes away. The page area would be empty otherwise until another tab is shown in it.
 void TabWidget::forget_view_of(Tab& tab)
 {
+    dismiss_context_menu(*tab.context_menu());
     if (tab.is_loaded())
         tab.view().removeEventFilter(this);
     disconnect(&tab, &Tab::loaded, this, nullptr);

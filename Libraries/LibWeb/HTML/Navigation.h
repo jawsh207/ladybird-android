@@ -10,11 +10,11 @@
 #include <AK/Function.h>
 #include <AK/Utf16String.h>
 #include <LibGC/Ptr.h>
-#include <LibWeb/Bindings/Navigation.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/StructuredSerializeTypes.h>
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
+#include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/Bindings/NavigationType.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 
@@ -31,8 +31,6 @@ class Navigation final : public Bindings::RustInterfaceCell {
     WEB_RUST_INTERFACE(Navigation, navigation)
 
 public:
-    [[nodiscard]] static GC::Ref<Navigation> create(Window&);
-
     // Calls the callback with the session history entry of each of the entries, which are none if the navigation has
     // entries and events disabled.
     void for_each_entry(Function<void(SessionHistoryEntry&)> const&) const;

@@ -415,16 +415,16 @@ void AndroidApplication::show_notification(u64 id, Optional<u64> replaces, Web::
         jenv->DeleteLocalRef(pixels);
 }
 
-void AndroidApplication::request_capture_authorization(WebView::CaptureDevice device)
+void AndroidApplication::request_capture_authorization(u64 request_id, WebView::CaptureDevice device)
 {
     JavaEnvironment env(global_vm);
-    env.get()->CallVoidMethod(s_java_instance, s_request_capture_method, static_cast<jint>(device));
+    env.get()->CallVoidMethod(s_java_instance, s_request_capture_method, static_cast<jlong>(request_id), static_cast<jint>(device));
 }
 
-void AndroidApplication::make_default_browser()
+void AndroidApplication::make_default_browser(u64 request_id)
 {
     JavaEnvironment env(global_vm);
-    env.get()->CallVoidMethod(s_java_instance, s_make_default_browser_method);
+    env.get()->CallVoidMethod(s_java_instance, s_make_default_browser_method, static_cast<jlong>(request_id));
 }
 
 void AndroidApplication::close_notification(u64 id)
@@ -455,13 +455,13 @@ void AndroidApplication::release_external_url_handler(u64 handler_id)
     env.get()->CallVoidMethod(s_java_instance, s_release_external_url_method, static_cast<jlong>(handler_id));
 }
 
-void AndroidApplication::request_external_url_confirmation(u64 view_id, u64 answer_id, String const& url, String const& initiator, String const& application_name, bool is_private)
+void AndroidApplication::request_external_url_confirmation(u64 request_id, String const& url, String const& initiator, String const& application_name, bool is_private)
 {
     JavaEnvironment env(global_vm);
     auto jurl = env.jstring_from_ak_string(url);
     auto jinitiator = env.jstring_from_ak_string(initiator);
     auto jname = env.jstring_from_ak_string(application_name);
-    env.get()->CallVoidMethod(s_java_instance, s_confirm_external_url_method, static_cast<jlong>(view_id), static_cast<jlong>(answer_id), jurl, jinitiator, jname, static_cast<jboolean>(is_private));
+    env.get()->CallVoidMethod(s_java_instance, s_confirm_external_url_method, static_cast<jlong>(request_id), jurl, jinitiator, jname, static_cast<jboolean>(is_private));
     env.get()->DeleteLocalRef(jurl);
     env.get()->DeleteLocalRef(jinitiator);
     env.get()->DeleteLocalRef(jname);
@@ -576,11 +576,11 @@ void AndroidApplication::choose_extension_to_install()
 }
 
 // NB: Kotlin does what it can of the request and answers it with nativeWindowRequestDone().
-void AndroidApplication::window_request(WebView::WindowRequest const& request)
+void AndroidApplication::window_request(u64 request_id, WebView::WindowRequest const& request)
 {
     JavaEnvironment env(global_vm);
     auto view_id = request.view_id.has_value() ? static_cast<jlong>(*request.view_id) : -1;
-    env.get()->CallVoidMethod(s_java_instance, s_window_request_method, static_cast<jlong>(request.id), static_cast<jint>(request.kind), view_id);
+    env.get()->CallVoidMethod(s_java_instance, s_window_request_method, static_cast<jlong>(request_id), static_cast<jint>(request.kind), view_id);
 }
 
 }
@@ -652,14 +652,14 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_show_notification_method = env->GetMethodID(clazz, "onShowNotification", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;IZ[III)V");
     s_close_notification_method = env->GetMethodID(clazz, "onCloseNotification", "(J)V");
     VERIFY(s_media_playing_changed_method && s_media_session_changed_method && s_did_upgrade_to_https_method && s_geolocation_request_method && s_location_authorization_method);
-    s_request_capture_method = env->GetMethodID(clazz, "onCaptureAuthorizationRequest", "(I)V");
+    s_request_capture_method = env->GetMethodID(clazz, "onCaptureAuthorizationRequest", "(JI)V");
     s_capture_authorization_method = env->GetMethodID(clazz, "captureAuthorization", "(I)I");
-    s_make_default_browser_method = env->GetMethodID(clazz, "onMakeDefaultBrowserRequest", "()V");
+    s_make_default_browser_method = env->GetMethodID(clazz, "onMakeDefaultBrowserRequest", "(J)V");
     VERIFY(s_show_notification_method && s_close_notification_method && s_request_capture_method && s_capture_authorization_method && s_make_default_browser_method);
     s_resolve_external_url_method = env->GetMethodID(clazz, "onResolveExternalUrl", "(JLjava/lang/String;)V");
     s_launch_external_url_method = env->GetMethodID(clazz, "onLaunchExternalUrl", "(JJLjava/lang/String;)V");
     s_release_external_url_method = env->GetMethodID(clazz, "onReleaseExternalUrlHandler", "(J)V");
-    s_confirm_external_url_method = env->GetMethodID(clazz, "onConfirmExternalUrl", "(JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V");
+    s_confirm_external_url_method = env->GetMethodID(clazz, "onConfirmExternalUrl", "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V");
     VERIFY(s_resolve_external_url_method && s_launch_external_url_method && s_release_external_url_method && s_confirm_external_url_method);
     s_extension_actions_changed_method = env->GetMethodID(clazz, "onExtensionActionsChanged", "([Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Z[Z[Z[Ljava/lang/Object;[I[IZ)V");
     s_extension_popup_open_method = env->GetMethodID(clazz, "onExtensionPopupOpen", "(JJLjava/lang/String;II)V");
@@ -879,7 +879,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationPosition(JNIEnv* 
         .heading = optional(v[5]),
         .speed = optional(v[6]),
     };
-    s_hub_connection->async_geolocation_position(static_cast<u64>(id), coordinates);
+    s_hub_connection->did_get_position(static_cast<u64>(id), coordinates);
 }
 
 // Error types as Core::GeolocationError::Type has them.
@@ -892,11 +892,12 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeGeolocationError(JNIEnv* env
         .type = static_cast<Core::GeolocationError::Type>(type),
         .message = String::from_utf8_with_replacement_character(byte_string_from_jstring(env, message)),
     };
-    s_hub_connection->async_geolocation_error(static_cast<u64>(id), error);
+    s_hub_connection->did_fail_to_get_position(static_cast<u64>(id), error);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeNotificationEvent(JNIEnv*, jobject, jlong, jint);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeCaptureAuthorizationChanged(JNIEnv*, jobject, jint, jint);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeCaptureRequestAnswered(JNIEnv*, jobject, jlong, jint);
 
 // Devices and authorizations as WebView::CaptureDevice and WebView::CaptureAuthorization have them.
 extern "C" JNIEXPORT void JNICALL
@@ -907,7 +908,14 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeCaptureAuthorizationChanged(
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserStatusChanged(JNIEnv*, jobject, jint);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserMakeDefaultFinished(JNIEnv*, jobject, jboolean);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserMakeDefaultFinished(JNIEnv*, jobject, jlong, jboolean);
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeCaptureRequestAnswered(JNIEnv*, jobject, jlong request_id, jint authorization)
+{
+    if (s_hub_connection)
+        s_hub_connection->capture_requests().answer(static_cast<u64>(request_id), static_cast<WebView::CaptureAuthorization>(authorization));
+}
 
 // Statuses as WebView::DefaultBrowserStatus has them.
 extern "C" JNIEXPORT void JNICALL
@@ -918,10 +926,10 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserStatusChanged(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserMakeDefaultFinished(JNIEnv*, jobject, jboolean failed)
+Java_org_serenityos_ladybird_LadybirdActivity_nativeDefaultBrowserMakeDefaultFinished(JNIEnv*, jobject, jlong request_id, jboolean failed)
 {
     if (s_hub_connection)
-        s_hub_connection->async_default_browser_make_default_finished(failed, {});
+        s_hub_connection->default_browser_requests().answer(static_cast<u64>(request_id), { .failed = static_cast<bool>(failed), .system_message = {} });
 }
 
 // What became of a notification, mirrored in SiteNotifications.kt.
@@ -980,7 +988,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_00024Companion_nativeSetEnvironmen
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlHandlerResolved(JNIEnv*, jclass, jlong, jlong, jstring);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlLaunched(JNIEnv*, jclass, jlong, jboolean);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerView(JNIEnv*, jclass, jlong, jlong, jboolean);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerConfirmation(JNIEnv*, jclass, jlong, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeReportWindow(JNIEnv*, jclass, jlong, jboolean, jboolean, jboolean, jlongArray, jint, jint, jint);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeWindowRequestDone(JNIEnv*, jclass, jlong, jstring);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExtensionActionClicked(JNIEnv*, jclass, jlong, jstring);
@@ -988,7 +996,6 @@ extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExtensionPopupDidShow(JNIEnv*, jclass, jlong);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeExtensionPopupDismissed(JNIEnv*, jclass, jlong);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeInstallExtensionFromFile(JNIEnv*, jclass, jstring);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerExtensionPrompt(JNIEnv*, jclass, jlong, jboolean, jboolean);
 
 // A negative handler means that no app opens the link.
 extern "C" JNIEXPORT void JNICALL
@@ -1000,14 +1007,14 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlHandlerResolved(J
     if (handler_id >= 0)
         handler = static_cast<u64>(handler_id);
     auto name = string_from_jstring(env, application_name);
-    s_hub_connection->async_external_url_handler_resolved(static_cast<u64>(request_id), handler, move(name), false);
+    s_hub_connection->external_url_handlers().answer(static_cast<u64>(request_id), handler, name, false);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_org_serenityos_ladybird_LadybirdActivity_nativeExternalUrlLaunched(JNIEnv*, jclass, jlong request_id, jboolean launched)
 {
     if (s_hub_connection)
-        s_hub_connection->async_external_url_launched(static_cast<u64>(request_id), launched);
+        s_hub_connection->external_url_launches().answer(static_cast<u64>(request_id), launched);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguageDetected(JNIEnv*, jclass, jlong, jstring);
@@ -1023,7 +1030,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguageDetected(J
     Optional<String> detected;
     if (language)
         detected = string_from_jstring(env, language);
-    s_hub_connection->async_translator_language_detected(static_cast<u64>(request_id), move(detected));
+    s_hub_connection->language_detections().answer(static_cast<u64>(request_id), detected);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1046,7 +1053,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorTargetLanguagesRea
     }
     env->ReleaseBooleanArrayElements(needs_download, needs, JNI_ABORT);
     env->ReleaseBooleanArrayElements(downloading, busy, JNI_ABORT);
-    s_hub_connection->async_translator_target_languages_ready(static_cast<u64>(request_id), move(targets));
+    s_hub_connection->target_language_requests().answer(static_cast<u64>(request_id), targets);
 }
 
 // No texts means that the unit couldn't be translated.
@@ -1069,7 +1076,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorTranslationFinishe
         env->ReleaseIntArrayElements(tokens, token_values, JNI_ABORT);
         env->ReleaseBooleanArrayElements(keep_as_is, keep_values, JNI_ABORT);
     }
-    s_hub_connection->async_translator_translation_finished(static_cast<u64>(request_id), move(runs));
+    s_hub_connection->translations().answer(static_cast<u64>(request_id), runs);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1113,10 +1120,10 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*,
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerView(JNIEnv*, jclass, jlong view_id, jlong answer_id, jboolean answer)
+Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerConfirmation(JNIEnv*, jclass, jlong request_id, jboolean accepted)
 {
     if (s_hub_connection)
-        s_hub_connection->async_view_answer(static_cast<u64>(view_id), static_cast<u64>(answer_id), answer);
+        s_hub_connection->confirmations().answer(static_cast<u64>(request_id), accepted);
 }
 
 // The app's tabs, which it reports to the Hub as one window for its normal tabs and one for its incognito tabs, for the
@@ -1151,7 +1158,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeWindowRequestDone(JNIEnv* en
     Optional<String> message;
     if (error)
         message = string_from_jstring(env, error);
-    s_hub_connection->async_window_request_done(static_cast<u64>(request_id), message, {});
+    s_hub_connection->window_requests().answer(static_cast<u64>(request_id), message, {});
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1187,15 +1194,4 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeInstallExtensionFromFile(JNI
 {
     if (s_hub_connection)
         s_hub_connection->async_install_extension_from_file(string_from_jstring(env, path).to_byte_string());
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativeAnswerExtensionPrompt(JNIEnv*, jclass, jlong request_id, jboolean is_install, jboolean accepted)
-{
-    if (!s_hub_connection)
-        return;
-    if (is_install)
-        s_hub_connection->async_answer_extension_install(static_cast<u64>(request_id), accepted);
-    else
-        s_hub_connection->async_answer_extension_permission_prompt(static_cast<u64>(request_id), accepted);
 }

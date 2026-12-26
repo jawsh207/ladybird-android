@@ -12,9 +12,9 @@ use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
 use crate::gc::root::MarkedVec;
-use crate::gc::visitor::Visitor;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
+use crate::layout::member::RecordedCell;
 use crate::layout::object::{Object, ViewWindow, typed_array_kind};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
@@ -39,7 +39,7 @@ use crate::runtime::iterator::{get_iterator_from_method_impl, iterator_to_list};
 use crate::runtime::native_function::{NativeFunction, define_native_function_class};
 use crate::runtime::object::{
     CacheableGetPropertyMetadata, CacheableSetPropertyMetadata, MayInterfereWithIndexedPropertyAccess,
-    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, define_object_class,
+    ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult, define_object_class,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
@@ -127,7 +127,7 @@ impl Kind {
 /// The parts of a TypedArrayBase the interpreter does not read.
 #[derive(Trace)]
 pub struct TypedArrayBaseStorage {
-    pub(crate) viewed_array_buffer: Cell<Option<Gc<ArrayBuffer>>>,
+    pub(crate) viewed_array_buffer: RecordedCell<Option<Gc<ArrayBuffer>>>,
     #[gc(untraced)]
     byte_length: Cell<ByteLength>,
     #[gc(untraced)]
@@ -161,12 +161,7 @@ pub static TYPED_ARRAY_BASE_METHODS: ObjectMethods = ObjectMethods {
 define_cell!(TypedArrayBase, Object, extends: [Object], methods: TYPED_ARRAY_BASE_METHODS);
 
 // SAFETY: The viewed buffer in the storage is the only cell a TypedArrayBase adds to its Object.
-unsafe impl Trace for TypedArrayBase {
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
-        self.base.trace(visitor);
-        self.storage.trace(visitor);
-    }
-}
+libgc_api::trace_fields!(unsafe TypedArrayBase { base, storage; untraced: window, kind, element_size });
 
 impl Deref for TypedArrayBase {
     type Target = Object;
@@ -194,13 +189,8 @@ impl TypedArrayBase {
         kind: Kind,
     ) -> TypedArrayBase {
         let element_size = kind.element_type().size() as u8;
-        let object = Object::new_with_prototype(
-            vm,
-            class,
-            realm,
-            Some(prototype),
-            MayInterfereWithIndexedPropertyAccess::Yes,
-        );
+        let shape = realm.intrinsics().shape_for_new_typed_array(vm, prototype);
+        let object = Object::new_with_shape(class, shape, MayInterfereWithIndexedPropertyAccess::Yes);
         object.set_is_typed_array();
         let typed_array = TypedArrayBase {
             base: object,
@@ -208,7 +198,7 @@ impl TypedArrayBase {
             kind: Cell::new(kind as u8),
             element_size: Cell::new(element_size),
             storage: TypedArrayBaseStorage {
-                viewed_array_buffer: Cell::new(None),
+                viewed_array_buffer: RecordedCell::new(None),
                 byte_length: Cell::new(ByteLength::Length(0)),
                 content_type: Cell::new(kind.content_type()),
             },
@@ -275,13 +265,9 @@ impl TypedArrayBase {
         let previous_array_buffer = self.storage.viewed_array_buffer.replace(Some(array_buffer));
         // A cached offset means the view is registered with the buffer it was cached for, which is not this one.
         if previous_array_buffer != Some(array_buffer) {
-            self.invalidate_cached_data_offset();
+            self.window.invalidate_cached_data_offset(vm, self.as_gc());
         }
         self.update_cached_data_offset(vm);
-    }
-
-    pub fn invalidate_cached_data_offset(&self) {
-        self.window.invalidate_cached_data_offset();
     }
 
     #[inline]
@@ -606,7 +592,7 @@ impl TypedArrayBase {
         receiver: Value,
         _cacheable_metadata: Option<&mut CacheableSetPropertyMetadata>,
         _phase: PropertyLookupPhase,
-    ) -> ThrowCompletionOr<bool> {
+    ) -> ThrowCompletionOr<SetResult> {
         assert!(!value.is_empty());
         assert!(!receiver.is_empty());
 
@@ -630,12 +616,12 @@ impl TypedArrayBase {
                     typed_array_set_element(vm, typed_array, numeric_index, value)?;
 
                     // 2. Return true.
-                    return Ok(true);
+                    return Ok(SetResult::Succeeded);
                 }
 
                 // ii. If IsValidIntegerIndex(O, numericIndex) is false, return true.
                 if !is_valid_integer_index(typed_array, numeric_index) {
-                    return Ok(true);
+                    return Ok(SetResult::Succeeded);
                 }
             }
         }

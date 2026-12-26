@@ -8,7 +8,6 @@
 #include <LibURL/URL.h>
 #include <RequestServer/CacheLevel.h>
 #include <RequestServer/IsPrivate.h>
-#include <RequestServer/RequestType.h>
 
 endpoint RequestServer
 {
@@ -27,7 +26,7 @@ endpoint RequestServer
     adopt_request(int source_client_id, u64 source_request_id, u64 target_request_id, bool preserve_transfer_lease, Optional<int> owner_client_id) =|
     release_request_transfer_lease(int source_client_id, u64 source_request_id) =|
     // follows_redirect: whether the client stops the request as it follows the redirect that is its response.
-    stop_request(u64 request_id, bool follows_redirect) => (bool success)
+    stop_request(u64 request_id, bool follows_redirect) =|
 
     // Only the UI process's own clients move responses between RequestServers: a response fetched by one site's
     // RequestServer is exported from it and imported into the RequestServer of the site that navigates to it.
@@ -38,17 +37,16 @@ endpoint RequestServer
 
     // Looks up a host that something other than a request connects to, such as a WebRTC ICE server, so that the
     // browser's DNS settings apply to it too.
-    resolve_host(u64 lookup_id, ByteString host, bool cache_only, bool bypass_cache) =|
-    probe_host(u64 lookup_id, ByteString host) =|
+    resolve_host(ByteString host, bool cache_only, bool bypass_cache) => async (Vector<ByteString> addresses, ByteString canonical_name)
+    probe_host(ByteString host) => async (Vector<ByteString> addresses, ByteString canonical_name)
 
-    look_up_known_hsts_host(u64 lookup_id, String host) =|
+    look_up_known_hsts_host(String host) => async (bool is_known)
 
     // The ID of the stored credentials for the realm that a request to the URL may send, if there are any.
-    look_up_authentication_entry(u64 lookup_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) =|
-    // Prompts the user for the credentials for the realm, in the tab of the page. prompted_for_credentials() names
-    // the stored credentials that the user gave, if any, unless close_prompt_for_credentials() closed the prompt.
-    prompt_for_credentials(u64 prompt_id, u64 page_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) =|
-    close_prompt_for_credentials(u64 prompt_id) =|
+    look_up_authentication_entry(URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) => async (Optional<u64> entry_id)
+    // Prompts the user for the credentials for the realm, in the tab of the page. The reply names the stored credentials
+    // that the user gave, if any. Cancelling the request closes the prompt.
+    prompt_for_credentials(u64 page_id, URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) => async (Optional<u64> entry_id)
     // Stores the credentials of the URL, which the server accepted, for the realm.
     store_url_credentials(URL::URL url, Optional<HTTP::NetworkIsolationKey> network_isolation_key, ByteString realm) =|
 
