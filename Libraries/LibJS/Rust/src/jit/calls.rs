@@ -727,7 +727,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
             let callee = load(call.callee);
             let this_value = load(call.this_value);
             if let Some(control) = call_from_jit(vm, &site, callee, this_value, &arguments, 0) {
-                return control.0;
+                return control.to_bits();
             }
             let mut values = op::CallValues {
                 dst: Value::EMPTY,
@@ -853,7 +853,7 @@ pub unsafe extern "C" fn libjs_jit_call(vm: *const Vm, frame: *mut ExecutionCont
         }
         _ => unreachable!("libjs_jit_call runs call instructions only"),
     };
-    control.0
+    control.to_bits()
 }
 
 /// Runs the CallConstruct instruction `call` at the site with `callee` and `arguments` to completion, like
@@ -976,7 +976,7 @@ pub unsafe extern "C" fn libjs_jit_call_forwarding_arguments(
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
     if executable.bytecode()[pc as usize] == OpCode::CallWithArgumentArray as u8 {
         let call = instruction_at::<op::CallWithArgumentArray>(&executable, pc);
-        return call_spreading_arguments_from_jit(vm, frame, pc, call).0;
+        return call_spreading_arguments_from_jit(vm, frame, pc, call).to_bits();
     }
     let call = instruction_at::<op::Call>(&executable, pc);
     let argument_count = call.argument_count;
@@ -994,7 +994,7 @@ pub unsafe extern "C" fn libjs_jit_call_forwarding_arguments(
     let function = slots[call.this_value.0 as usize].get();
     // 2. If IsCallable(func) is false, throw a TypeError exception.
     if !function.is_function() {
-        return throw_error(vm, pc, ErrorKind::TypeError, ErrorType::NotAFunction, &[&function]).0;
+        return throw_error(vm, pc, ErrorKind::TypeError, ErrorType::NotAFunction, &[&function]).to_bits();
     }
     // NB: The argument list of the arguments object is the frame's passed arguments, which nothing changed.
     let operands = call.arguments();
@@ -1019,18 +1019,19 @@ pub unsafe extern "C" fn libjs_jit_call_forwarding_arguments(
             .iter()
             .map(core::cell::Cell::get),
     );
-    call_from_jit_or_generic(vm, &site, function, this_argument, &arguments.values(), 1).0
+    call_from_jit_or_generic(vm, &site, function, this_argument, &arguments.values(), 1).to_bits()
 }
 
 /// `i64 libjs_jit_finish_direct_call(VM*, ExecutionContext* frame, u32 pc, u64 status)`: finishes a direct call made
-/// for the Call instruction at `pc` of `frame` that did not return to JIT code: `status` is the `EntryStatus` the
-/// callee's JIT code returned (Resume or ExitInterpreter), or Returned if JIT code did not enter the callee's frame,
-/// which is the running execution context. Runs the callee's frame to completion in the interpreter as needed, and
-/// returns a slow path control word for the call, whose result is in its destination slot.
+/// for the Call instruction (or for the accessor of the GetById or PutById) at `pc` of `frame` that did not return to
+/// JIT code: `status` is the `EntryStatus` the callee's JIT code returned (Resume or ExitInterpreter), or Returned if
+/// JIT code did not enter the callee's frame, which is the running execution context. Runs the callee's frame to
+/// completion in the interpreter as needed, and returns a slow path control word for the call, whose result is in its
+/// destination slot.
 ///
 /// # Safety
 ///
-/// JIT code calls this with its VM and frame, and the pc of the Call instruction.
+/// JIT code calls this with its VM and frame, and the pc of the instruction.
 #[jit_abi]
 pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     vm: *const Vm,
@@ -1044,20 +1045,27 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_call(
     let frame_ref = frame_of(frame);
     let executable = Executable::from_head(frame_ref.executable.get().expect("the frame runs an executable"));
     // NB: The call stub makes the calls of CallWithRestArguments instructions too.
-    let (length, dst) = if executable.bytecode()[pc as usize] == OpCode::CallWithRestArguments as u8 {
+    let opcode = executable.bytecode()[pc as usize];
+    let (length, dst) = if opcode == OpCode::CallWithRestArguments as u8 {
         let call = instruction_at::<op::CallWithRestArguments>(&executable, pc);
-        (op::CallWithRestArguments::LENGTH, call.dst)
+        (op::CallWithRestArguments::LENGTH, call.dst.0.into())
+    } else if opcode == OpCode::GetById as u8 {
+        let get = instruction_at::<op::GetById>(&executable, pc);
+        (op::GetById::LENGTH, get.dst.0.into())
+    } else if opcode == OpCode::PutById as u8 {
+        // NB: Nothing reads a setter's result.
+        (op::PutById::LENGTH, Register::ACCUMULATOR.0)
     } else {
         let call = instruction_at::<op::Call>(&executable, pc);
-        (call.length(), call.dst)
+        (call.length(), call.dst.0.into())
     };
     let site = JitCallSite {
         frame,
         pc,
         return_pc: pc + length,
-        dst: dst.0.into(),
+        dst,
     };
-    finish_direct_call_frames(vm, frame, &site, status).0
+    finish_direct_call_frames(vm, frame, &site, status).to_bits()
 }
 
 /// `i64 libjs_jit_finish_async_call(VM*, ExecutionContext* frame, ExecutionContext* callee_frame, u64 value)`: finishes
@@ -1084,7 +1092,7 @@ pub unsafe extern "C" fn libjs_jit_finish_async_call(
     vm.running_execution_context_ref().runs_jit_code.set(false);
     vm.return_promise_from_running_frame(Ok(Value::from_bits(value)));
     assert_eq!(vm.running_execution_context(), Some(frame));
-    SlowPathControl::continue_at(frame_of(frame).program_counter.get()).0
+    SlowPathControl::continue_at(frame_of(frame).program_counter.get()).to_bits()
 }
 
 /// Runs the callee frame of a direct call or construct from JIT code that did not return to it to completion (see
@@ -1183,7 +1191,7 @@ pub unsafe extern "C" fn libjs_jit_prepare_construct(
     };
     let done = |control: SlowPathControl| PreparedConstruct {
         callee_frame: 0,
-        value: control.0 as u64,
+        value: control.to_bits() as u64,
     };
 
     // NB: Constructs without a frame run to completion here, with the instruction decoded once.
@@ -1311,7 +1319,7 @@ pub unsafe extern "C" fn libjs_jit_construct_this(
                 Err(throw) => {
                     return ConstructThis {
                         this_value: 1,
-                        new_target: handle_asm_exception(vm, pc, throw.value()).0 as u64,
+                        new_target: handle_asm_exception(vm, pc, throw.value()).to_bits() as u64,
                     };
                 }
             };
@@ -1320,7 +1328,7 @@ pub unsafe extern "C" fn libjs_jit_construct_this(
         if let Err(throw) = function.compiled_executable(vm) {
             return ConstructThis {
                 this_value: 1,
-                new_target: handle_asm_exception(vm, pc, throw.value()).0 as u64,
+                new_target: handle_asm_exception(vm, pc, throw.value()).to_bits() as u64,
             };
         }
         return ConstructThis {
@@ -1352,7 +1360,7 @@ pub unsafe extern "C" fn libjs_jit_throw_call_stack_size_exceeded(
     // SAFETY: JIT code passes live pointers.
     let vm = unsafe { &*vm };
     assert_eq!(vm.running_execution_context(), NonNull::new(frame));
-    throw_call_stack_size_exceeded(vm, pc).0
+    throw_call_stack_size_exceeded(vm, pc).to_bits()
 }
 
 /// `i64 libjs_jit_construct_result_error(VM*, ExecutionContext* frame, u32 pc, u64 result)`: throws the error of a
@@ -1382,7 +1390,7 @@ pub unsafe extern "C" fn libjs_jit_construct_result_error(
         None,
         SlowPathControl::continue_at(site.return_pc),
     )
-    .0
+    .to_bits()
 }
 
 /// `i64 libjs_jit_finish_direct_construct(VM*, ExecutionContext* frame, u32 pc, u64 status, u64 value)`: like
@@ -1406,11 +1414,11 @@ pub unsafe extern "C" fn libjs_jit_finish_direct_construct(
     let site = construct_site(frame, pc);
     let control = finish_direct_call_frames(vm, frame, &site, status);
     if !control.continues_in_frame() {
-        return control.0;
+        return control.to_bits();
     }
     let value = Value::from_bits(value);
     let this_argument = value.is_object().then(|| value.as_object());
-    finish_construct(vm, &site, this_argument, this_argument.is_none(), None, control).0
+    finish_construct(vm, &site, this_argument, this_argument.is_none(), None, control).to_bits()
 }
 
 /// What `libjs_jit_prepare_call_environment()` returns, in two registers.

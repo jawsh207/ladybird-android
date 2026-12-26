@@ -51,16 +51,6 @@ u8 Node::dom_paint_facts_of(DOM::Node const* node)
     return facts;
 }
 
-// The StyleNodeID a row bound to this DOM node records: an element's or a text node's.
-CSS::StyleNodeID Node::style_node_of(DOM::Node const* node)
-{
-    if (auto const* element = as_if<DOM::Element>(node))
-        return element->style_node_id();
-    if (auto const* text = as_if<DOM::Text>(node))
-        return text->style_node_id();
-    return {};
-}
-
 // The build stamps a row out of its node's identity, binds it to the node, and makes the layout node for it here. A row
 // stamped for no node at all is an anonymous box.
 Node::Node(DOM::Document& document, BindToPreparedArenaSlot, Compositing::RustFFI::NodeSlotId slot, RustFFI::NodeKind kind)
@@ -217,15 +207,17 @@ void NodeWithStyle::apply_style(CSS::InstalledStyle style, StyleImages images)
     auto const* element = as_if<DOM::Element>(dom_node());
     did_update_style_record(element);
     release_pinned_style_record();
-    set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, false);
-    // NB: The viewport propagation derives the new style of a source again first, so the relayout the reinherit
-    //     below decides compares it with the derived style it replaces, and not with the record the source publishes.
-    if (!installed_by_render_state && element && element->is_viewport_propagation_source())
-        RustFFI::render_state_propagate_root_styles_to_viewport(document_host());
-    // A style change can introduce the properties that make a node carry replaced-content facts,
-    // such as size containment arriving on a kept layout node.
-    if (!installed_by_render_state)
+    if (!installed_by_render_state) {
+        set_flag(RustFFI::NodeFlag::HasAnimatedOpacityOrTransform, false);
+        // NB: The viewport propagation derives the new style of a source again first, so the relayout the reinherit
+        //     below decides compares it with the derived style it replaces, and not with the record the source
+        //     publishes.
+        if (element && element->is_viewport_propagation_source())
+            RustFFI::render_state_propagate_root_styles_to_viewport(document_host());
+        // A style change can introduce the properties that make a node carry replaced-content facts,
+        // such as size containment arriving on a kept layout node.
         RustFFI::render_state_reinherit_anonymous_descendants(document_host(), slot_id(this), display().is_table_inside());
+    }
     // Viewport propagation and anonymous box inheritance can give the box a different record.
     if (images == StyleImages::Unchanged && !changes_published_record && !m_has_layout_derived_style && (!element || !element->is_viewport_propagation_source()))
         Painting::push_paint_facts_after_style_attach(*this);
@@ -271,19 +263,6 @@ void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::Com
     did_update_style_record(as_if<DOM::Element>(dom_node()));
     if (should_attach_resources)
         attach_style_resources();
-}
-
-void NodeWithStyle::set_computed_values(Layout::BegunRead const& read, NonnullRefPtr<CSS::ComputedValues const> computed_values)
-{
-    CSS::StyleRecordID record;
-    if (is_generated_for_pseudo_element())
-        record = document().style_computer().intern_computed_style_inputs(read, { *pseudo_element_generator(), generated_for_pseudo_element() }, *computed_values);
-    else if (auto* element = as_if<DOM::Element>(dom_node()))
-        record = document().style_computer().intern_computed_style_inputs(read, { *element }, *computed_values);
-    else
-        record = document().style_computer().intern_anonymous_layout_style(read, *computed_values);
-    RustFFI::render_state_adopt_derived_node_style(document_host(), slot_id(this), record.value());
-    m_has_layout_derived_style = true;
 }
 
 static bool uses_button_layout(Node const& node, DOM::Element const* element)
@@ -381,8 +360,8 @@ void NodeWithStyle::adopt_style_record_installed_by_render_state(CSS::InstalledS
 
 void NodeWithStyle::did_update_style_record(DOM::Element const* element)
 {
-    if (element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->custom_highlight_styles()))
-        Painting::push_highlight_pseudo_styles(*element);
+    if (element && (element->has_style(CSS::PseudoElement::Selection) || element->has_style(CSS::PseudoElement::SearchText) || element->has_style(CSS::PseudoElement::SearchTextCurrent) || element->has_style(CSS::PseudoElement::SpellingError) || element->has_custom_highlight_styles()))
+        DOM::RustFFI::rust_dom_element_push_highlight_pseudo_styles(element);
 
     if (style_group<CSS::ComputedValues::MiscInteractionValues>().scroll_snap_strictness_value() != CSS::ScrollSnapStrictness::None)
         document().set_may_have_scroll_snap_areas();
@@ -469,30 +448,6 @@ static_assert(Node::encode_generated_for(CSS::PseudoElement::Selection) == RustF
 static_assert(Node::encode_generated_for(CSS::PseudoElement::SearchText) == RustFFI::SEARCH_TEXT_PSEUDO_KIND + 1);
 static_assert(Node::encode_generated_for(CSS::PseudoElement::SearchTextCurrent) == RustFFI::SEARCH_TEXT_CURRENT_PSEUDO_KIND + 1);
 static_assert(Node::encode_generated_for(CSS::PseudoElement::SpellingError) == RustFFI::SPELLING_ERROR_PSEUDO_KIND + 1);
-
-void Node::dom_node_style_node_changed(DOM::Node& dom_node, CSS::StyleNodeID old_style_node)
-{
-    auto* arena = dom_node.document().layout_node_arena_if_created();
-    if (!arena)
-        return;
-    auto new_style_node = Node::style_node_of(&dom_node);
-    // The node's rows, and those of its pseudo-elements, take its new identity along with their bindings. A retired
-    // identity may be reused, so it then leaves every row carrying it, including rows of a removed subtree that outlive
-    // the disconnection. Nor does a layout tree update mark the new identity's previous holder left stay: the marks are
-    // keyed by the identity alone.
-    Vector<u8, 4> generated_for;
-    if (auto* element = as_if<DOM::Element>(dom_node); element && old_style_node != 0 && new_style_node != 0) {
-        element->for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element, DOM::SyntheticPseudoElement const&) {
-            generated_for.append(encode_generated_for(pseudo_element));
-        });
-    }
-    RustFFI::render_state_style_node_changed(arena->host(), old_style_node.value(), new_style_node.value(), generated_for.span());
-    // The arena tells a node about a change to its layout node through its StyleNodeID, so a node whose StyleNodeID
-    // changes is one it cannot name. Its box presence is committed again here instead. A node that had no StyleNodeID
-    // had no layout node either, and a fresh StyleNodeID has none bound yet, so it has nothing to commit.
-    if (old_style_node != 0)
-        arena->commit_box_presence(dom_node);
-}
 
 CSS::StyleNodeID Node::style_node_id() const
 {

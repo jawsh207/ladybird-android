@@ -106,8 +106,8 @@ private:
 
         Vector<ValueParserFFI::FfiValueParsingContext, 2> value_contexts;
         Optional<ValueParserFFI::FfiViewportSize> viewport_size;
-        String document_url;
-        String document_base_url;
+        StringView document_url;
+        StringView document_base_url;
         ValueParserFFI::ParseContext context {};
     };
 

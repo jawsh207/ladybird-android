@@ -76,6 +76,7 @@ namespace Web::DOM {
     X(NavigableSetViewportSize)                       \
     X(SVGImageElementFetchTheDocument)                \
     X(SVGResourceElementAttributeChange)              \
+    X(SVGNaturalSizeChange)                           \
     X(SVGViewBoxChange)                               \
     X(StyleChange)
 
@@ -130,11 +131,7 @@ struct VtableProbe { };
 // layout class lays out, and C++ constructs the members that come after that, its payload, in place. The constructors
 // of the classes of the prefix leave what libweb_rust owns as it is, and give C++'s own members in the prefix the
 // values libweb_rust gave them.
-struct RustMadePrefix {
-    // The custom element state that libweb_rust gave the element, a DOM::CustomElementState, which the constructor of
-    // DOM::Element gives it again.
-    u8 custom_element_state { 0 };
-};
+struct RustMadePrefix { };
 
 // The C++ half of the elements whose objects libweb_rust defines (see DOM/ElementObjects.cpp), which the shells of
 // their classes befriend.
@@ -179,7 +176,7 @@ bool completed_normally(RustFFI::HookException& exception, WebIDL::ExceptionOr<T
 
 class WEB_API Node : public EventTarget
     , public TreeNode<Node> {
-    WEB_WRAPPABLE(Node, EventTarget);
+    GC_CELL(Node, EventTarget);
 
 public:
     ParentNode* parent_or_shadow_host();
@@ -209,7 +206,6 @@ public:
     bool is_svg_script_element() const { return fast_is<SVG::SVGScriptElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
     bool is_svg_svg_element() const { return fast_is<SVG::SVGSVGElement>(); }
-    bool is_svg_a_element() const { return fast_is<SVG::SVGAElement>(); }
     bool is_svg_gradient_element() const { return fast_is<SVG::SVGGradientElement>(); }
     bool is_svg_pattern_element() const { return fast_is<SVG::SVGPatternElement>(); }
     bool is_svg_clip_path_element() const { return fast_is<SVG::SVGClipPathElement>(); }
@@ -343,7 +339,6 @@ public:
     void set_descendant_style_arrival_pending(bool value) { m_core.cpp_flags.descendant_style_arrival_pending = value; }
     // Whether this element arrived alone in a display:none subtree, its children waiting to arrive until something
     // could observe them. See CSS::take_in_pending_style_arrivals().
-    bool child_style_arrivals_wait() const { return m_core.cpp_flags.child_style_arrivals_wait; }
     void set_child_style_arrivals_wait(bool value) { m_core.cpp_flags.child_style_arrivals_wait = value; }
 
     // OPTIMIZATION: Ancestor walks and removals ask this of every node they pass, and almost none are assigned to a slot,
@@ -395,8 +390,6 @@ public:
     void set_needs_layout_tree_update(bool, SetNeedsLayoutTreeUpdateReason);
     // Which narrower rebuild a layout tree update mark made for `reason` permits.
     static u8 layout_tree_update_reuse_reason(SetNeedsLayoutTreeUpdateReason);
-
-    [[nodiscard]] bool may_reuse_layout_node_for_child_list_insertion() const { return layout_tree_update_reuse_reasons() & ChildListInsertion; }
 
     // The number of animations associated with this node's shadow-including inclusive subtree. A
     // synchronous read of layout geometry has to catch up the style of a throttled animation that
@@ -540,7 +533,6 @@ protected:
         // The element's box may stay if a fresh build gives it a box of the same kind.
         Restyle = 128,
     };
-    [[nodiscard]] u8 layout_tree_update_reuse_reasons() const;
 
     // NB: libweb_rust keeps the count, see Rust/src/dom/links.rs.
     u32 m_associated_animation_count_in_subtree { 0 };
@@ -641,8 +633,6 @@ struct CellConstructionHook<T> {
             if (!IsSame<decltype(&T::box_kind), CSS::ElementBoxKind (DOM::Element::*)() const>)
                 steps |= NODE_CLASS_HAS_BOX_KIND;
         }
-        if (!IsSame<decltype(&T::has_activation_behavior), bool (DOM::EventTarget::*)() const>)
-            steps |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
         if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
             steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
         return steps;

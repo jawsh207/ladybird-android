@@ -381,12 +381,12 @@ impl Op<'_> {
             // NB: The elements kind of a typed array never changes.
             Op::CheckElements {
                 kind: ElementsKind::TypedArray(_),
-            } => OpInfo::check(ExitKind::BadElements, I::TAGGED),
+            } => OpInfo::check(ExitKind::BadElements, I::OBJECT),
             Op::CheckElements { .. } => {
-                OpInfo::check(ExitKind::BadElements, I::TAGGED).with_properties(P::reading(Locations::ELEMENT_COUNTS))
+                OpInfo::check(ExitKind::BadElements, I::OBJECT).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
             Op::CheckTypedArray => OpInfo::check(ExitKind::BadElements, I::TAGGED),
-            Op::CheckArray => OpInfo::check(ExitKind::BadType, I::TAGGED),
+            Op::CheckArray => OpInfo::check(ExitKind::BadType, I::OBJECT),
             // NB: The class of an object never changes.
             Op::CheckDate => OpInfo::check(ExitKind::BadType, I::TAGGED),
             Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
@@ -410,7 +410,7 @@ impl Op<'_> {
                     ElementsKind::TypedArray(_) => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
                     _ => I::POINTER_INT32,
                 };
-                OpInfo::pure(inputs).with_properties(P::reading(Locations::ELEMENTS))
+                OpInfo::pure(inputs).with_properties(P::reading(kind.locations()))
             }
             // NB: Stores within the bounds change no element count.
             Op::StoreElementAt { kind } => {
@@ -423,13 +423,12 @@ impl Op<'_> {
                     }
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
                 };
-                OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
+                OpInfo::pure(inputs).with_properties(P::writing(kind.locations()))
             }
-            // NB: DataViews and typed arrays may share their buffers, whose
-            //     bytes are all ELEMENTS.
+            // NB: DataViews and typed arrays may share their buffers.
             Op::LoadDataViewValue { .. } => {
                 OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer]))
-                    .with_properties(P::reading(Locations::ELEMENTS))
+                    .with_properties(P::reading(Locations::BUFFER_BYTES))
             }
             Op::StoreDataViewValue { element } => {
                 let inputs = if element.is_float() {
@@ -437,7 +436,7 @@ impl Op<'_> {
                 } else {
                     I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer])
                 };
-                OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
+                OpInfo::pure(inputs).with_properties(P::writing(Locations::BUFFER_BYTES))
             }
             Op::AtomicsAccess { op, .. } => {
                 let inputs = match op.operand_count() {
@@ -446,7 +445,7 @@ impl Op<'_> {
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer]),
                 };
                 OpInfo::pure(inputs).with_properties(P {
-                    reads: Locations::ELEMENTS,
+                    reads: Locations::BUFFER_BYTES,
                     writes: Locations::SYNCHRONIZED,
                     ..P::PURE
                 })
@@ -463,7 +462,10 @@ impl Op<'_> {
                     ..P::PURE
                 })
                 .never_empty(),
-            Op::InitializeNamed { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::writing(Locations::NAMED_SLOTS)),
+            Op::InitializeNamed { .. } => {
+                OpInfo::pure(I::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Pointer]))
+                    .with_properties(P::writing(Locations::NAMED_SLOTS))
+            }
             // NB: Virtual objects are in no block, so the verifier sees no inputs of theirs.
             Op::VirtualObject { .. } => OpInfo::pure(I::Unchecked),
             Op::AllocateArray { .. } => OpInfo::pure(I::NONE)
@@ -646,7 +648,7 @@ impl Op<'_> {
             // NB: It reads the shapes and the indexed properties of the
             //     prototypes too.
             Op::CheckAppendableArray => {
-                OpInfo::check(ExitKind::SlowPath, I::TAGGED).with_properties(P::reading(Locations::ALL))
+                OpInfo::check(ExitKind::SlowPath, I::OBJECT).with_properties(P::reading(Locations::ALL))
             }
             Op::LoadElementsLength | Op::LoadElementsCapacity => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ELEMENT_COUNTS))
@@ -801,7 +803,6 @@ impl BranchCondition {
             | BranchCondition::Undefined
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
-            | BranchCondition::ElementsKind(_)
             | BranchCondition::Int32Value
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
@@ -823,7 +824,9 @@ impl BranchCondition {
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet
             | BranchCondition::ResolvedString => &[Repr::Pointer],
-            BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
+            BranchCondition::ElementsKind(_)
+            | BranchCondition::Shape(_)
+            | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
             BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],
         }

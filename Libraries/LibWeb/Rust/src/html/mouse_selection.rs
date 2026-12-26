@@ -22,11 +22,13 @@ use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::box_description::{describe_box, describe_node};
 use crate::dom::cssom_view::{
     ClientRect, document_element, forced_read, range_get_bounding_client_rect, range_get_client_rects,
+    viewport_and_page_facts, viewport_rect,
 };
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, fire_an_event, retarget_node};
+use crate::dom::document::{self, UpdateLayoutReason, update_layout_that_sizes_viewport_of};
 use crate::dom::editability::{editing_host, is_editable, is_editable_or_editing_host, is_editing_host};
 use crate::dom::element_steps::element_box_kind;
-use crate::dom::hooks::{self, GeometryRead, GeometryReadFacts, ImageStep};
+use crate::dom::hooks::{self, ImageStep};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_STYLE_HAS_SPELLING_MARKERS, NodeMember};
@@ -243,6 +245,8 @@ pub struct MouseSelectionInput<'a> {
     /// Whether the press may start a drag and drop.
     pub press_is_drag_candidate: bool,
     pub pressed_node: Option<&'a NodeCell>,
+    /// What a press of the primary button was on before its events were dispatched.
+    pub pressed_position: Option<PressedPosition>,
     /// The link whose text a context menu press selects, if any.
     pub link: Option<&'a NodeCell>,
 }
@@ -281,6 +285,17 @@ struct Caret {
     debug_rect: Option<FfiCssPixelRect>,
 }
 
+/// What a press is on, as hit tested before its events are dispatched, whose listeners may then cover, move or remove it.
+///
+/// NB: It holds nodes, so it only lives on the stack.
+#[derive(Clone, Copy)]
+pub struct PressedPosition {
+    hit_node: NodeRef,
+    /// The node of the boundary of `caret`. The identity that `caret` names it by may name another node after script ran.
+    caret_node: NodeRef,
+    caret: Caret,
+}
+
 /// The topmost hit at a point.
 #[derive(Clone, Copy)]
 pub(super) struct Hit {
@@ -299,33 +314,36 @@ pub(super) struct MouseSelector<'a, 'm> {
     pub(super) main_thread: &'a mut MainThread<'m>,
     state: &'a MouseSelection,
     document: NodeRef,
-    facts: GeometryReadFacts,
+    /// What the press was on, if a listener of its events put something else under the pointer.
+    displaced_press: Option<PressedPosition>,
     outcome: MouseSelectionOutcome,
 }
 
 impl<'a, 'm> MouseSelector<'a, 'm> {
-    /// A selector of the document, whose facts it reads first. The steps that bring layout up to date themselves read
-    /// the facts of the document again as they do.
     pub(super) fn new(main_thread: &'a mut MainThread<'m>, state: &'a MouseSelection, document: NodeRef) -> Self {
-        let mut selector = Self {
+        Self {
             main_thread,
             state,
             document,
-            facts: GeometryReadFacts::default(),
+            displaced_press: None,
             outcome: MouseSelectionOutcome::default(),
-        };
-        selector.prepare(GeometryRead::DocumentState);
-        selector
+        }
     }
 
-    /// Brings layout up to date where `read` asks for it, and answers whether the document has its viewport's box.
-    fn prepare(&mut self, read: GeometryRead) -> bool {
-        self.facts = hooks::prepare_geometry_read(self.main_thread, self.document, read);
-        self.facts.is_rendered
-    }
-
+    /// Brings layout up to date, and answers whether the document has the committed box of its viewport.
     fn update_layout(&mut self) -> bool {
-        self.prepare(GeometryRead::MouseSelection)
+        document::update_layout(
+            self.main_thread,
+            self.document,
+            UpdateLayoutReason::EventHandlerHandleMouseDown,
+        );
+        self.document.cpp_flags().is_rendered()
+    }
+
+    /// Brings layout up to date for the hit test of a point in the viewport, once the viewport has its size.
+    fn update_layout_of_sized_viewport(&mut self, reason: UpdateLayoutReason) {
+        update_layout_that_sizes_viewport_of(self.main_thread, self.document);
+        document::update_layout(self.main_thread, self.document, reason);
     }
 
     pub(super) fn host(&self) -> Option<&DocumentHost> {
@@ -335,7 +353,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
 
     /// The hit test query of the document, after it published its image map areas and prepared its paint properties.
     fn hit_test_query(&mut self, visual_animation_sample_time_ns: Option<i64>) -> Option<FfiHitTestQuery> {
-        if !self.facts.is_rendered {
+        if !self.document.cpp_flags().is_rendered() {
             return None;
         }
         let document = self.document;
@@ -347,9 +365,10 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         let root_element = document_element(document)
             .and_then(|element| element.read(self.main_thread).core().style_node_id())
             .map_or(0, StyleNodeID::raw);
+        let facts = viewport_and_page_facts(document);
         Some(FfiHitTestQuery {
-            device_pixels_per_css_pixel: self.facts.device_pixels_per_css_pixel,
-            chrome_metrics: chrome_metrics(self.facts.zoom_level),
+            device_pixels_per_css_pixel: facts.device_pixels_per_css_pixel,
+            chrome_metrics: chrome_metrics(facts.zoom_level),
             has_visual_animation_sample_time: visual_animation_sample_time_ns.is_some(),
             visual_animation_sample_time_ns: visual_animation_sample_time_ns.unwrap_or(0),
             root_element,
@@ -403,7 +422,11 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         })
     }
 
+    /// The node that `point` hits, or, after a listener displaced what the press was on, the node that the press hit.
     fn hit_node(&mut self, point: CssPixelPoint) -> Option<NodeRef> {
+        if let Some(pressed) = self.rendered_displaced_press() {
+            return Some(pressed.hit_node);
+        }
         self.hit_test(point).and_then(|hit| hit.node)
     }
 
@@ -443,15 +466,86 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
             .filter(|&row| identities.shell_facts(row).is_some())
     }
 
-    /// The row that the layout of the document bound the node of the boundary of `caret` to, if any.
-    fn boundary_row(&self, caret: &Caret) -> Option<NodeSlotId> {
+    /// The row that the layout of the document bound the node of the identity to, if any.
+    fn row_of_identity(&self, node: FfiNodeIdentity) -> Option<NodeSlotId> {
         let identities = self.host()?.row_identities(forced_read());
-        let row = if caret.boundary.node.is_document {
+        let row = if node.is_document {
             identities.bound_viewport_row()
         } else {
-            identities.bound_row(StyleNodeID::from_raw(caret.boundary.node.style_node)?)
+            identities.bound_row(StyleNodeID::from_raw(node.style_node)?)
         };
         row.filter(|&row| identities.shell_facts(row).is_some())
+    }
+
+    /// The row that the layout of the document bound the node of the boundary of `caret` to, if any.
+    fn boundary_row(&self, caret: &Caret) -> Option<NodeSlotId> {
+        self.row_of_identity(caret.boundary.node)
+    }
+
+    fn is_in_document(&self, node: NodeRef) -> bool {
+        node.is_connected() && node.document() == self.document
+    }
+
+    fn pressed_position(&mut self, point: CssPixelPoint) -> Option<PressedPosition> {
+        let hit_node = self.hit_node(point)?;
+        let caret = self.caret_position_from_point(point, None)?;
+        let caret_node = self.resolve(caret.boundary.node)?;
+        Some(PressedPosition {
+            hit_node,
+            caret_node,
+            caret,
+        })
+    }
+
+    /// Whether a listener has since moved what the press hit away from `point`, or covered it.
+    fn is_displaced(&mut self, pressed: &PressedPosition, point: CssPixelPoint) -> bool {
+        let Some(Hit {
+            node: Some(hit_node),
+            row,
+            ..
+        }) = self.hit_test(point)
+        else {
+            return true;
+        };
+        let pressed_box = if pressed.hit_node.class_id().is_a(NodeClassId::Text) {
+            pressed.hit_node.parent().unwrap_or(pressed.hit_node)
+        } else {
+            pressed.hit_node
+        };
+        // NB: What a listener adds to the pressed box takes the press as the rest of its content does, unless it can't be
+        //     selected, as a cover that the box contains.
+        !is_shadow_including_inclusive_descendant_of(hit_node, pressed_box)
+            || (hit_node != pressed.hit_node
+                && row.is_some_and(|row| self.user_select_of_row(row) == user_select::NONE))
+    }
+
+    fn rendered_displaced_press(&self) -> Option<PressedPosition> {
+        self.displaced_press.filter(|pressed| {
+            self.is_in_document(pressed.hit_node)
+                && self
+                    .row_of_identity(node_identity_of(self.main_thread, pressed.hit_node))
+                    .is_some()
+        })
+    }
+
+    fn caret_of_displaced_press(&self) -> Option<Caret> {
+        let PressedPosition { caret_node, caret, .. } = self.rendered_displaced_press()?;
+        if !self.is_in_document(caret_node) {
+            return None;
+        }
+        let node = node_identity_of(self.main_thread, caret_node);
+        // NB: A listener may have shortened the text.
+        let length = caret_node.read(self.main_thread).length() as u32;
+        let in_caret_node = |boundary: FfiBoundaryIdentity| FfiBoundaryIdentity {
+            node,
+            offset: boundary.offset.min(length),
+        };
+        Some(Caret {
+            boundary: in_caret_node(caret.boundary),
+            secondary_boundary: caret.secondary_boundary.map(in_caret_node),
+            debug_rect: None,
+            ..caret
+        })
     }
 
     /// The row of a text node that the boundary of `caret` is in, if it is one.
@@ -519,9 +613,8 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         cell.map(|cell| NodeRef::from_cell(cell, self.main_thread))
     }
 
-    fn is_active(&mut self) -> bool {
-        self.prepare(GeometryRead::DocumentState);
-        self.facts.is_active
+    fn is_active(&self) -> bool {
+        document::is_active(self.document)
     }
 
     fn focus(&mut self, target: NodeRef, trigger: FocusTrigger) {
@@ -800,6 +893,9 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
             caret_is_in_focused_text_control = caret.is_some();
         }
         if caret.is_none() {
+            caret = self.caret_of_displaced_press();
+        }
+        if caret.is_none() {
             caret = self.caret_position_from_point(point, None);
         }
         // NB: A text control inside an editing host keeps the caret a press on it places in its own text.
@@ -1060,6 +1156,16 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         let point = input.point;
         let pressed_select = self.node_of_input(input.pressed_node).and_then(select_for_press);
         let previous_focus = focused_area(self.document);
+
+        // INTEROP: A press focuses and selects what it hit before its events were dispatched, also where a listener covered
+        //          that or moved it away from the pointer since, unless it is no longer rendered.
+        if let Some(pressed) = input.pressed_position
+            && self.update_layout()
+            && self.is_displaced(&pressed, point)
+        {
+            self.displaced_press = Some(pressed);
+        }
+
         let caret = self.prepare_mouse_selection(point);
         if let Some(select) = pressed_select
             && select.document() == self.document
@@ -1092,9 +1198,11 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         }
 
         let single_click = input.click_count == 1 && input.modifiers & MODIFIER_SHIFT == 0;
+        // NB: The release and a drag hit test again, and would find what displaced the press.
         let preserve_selection = cfg!(target_os = "macos")
             && input.press_is_drag_candidate
             && single_click
+            && self.rendered_displaced_press().is_none()
             && self.selection_contains_position(&caret);
         if preserve_selection {
             self.stop_updating_selection();
@@ -1138,7 +1246,7 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         };
 
         let selection_started = match input.click_count {
-            3 => self.initiate_paragraph_selection(&caret, user_select),
+            3.. => self.initiate_paragraph_selection(&caret, user_select),
             2 => self.initiate_word_selection(&caret, user_select),
             _ => self.initiate_character_selection(&caret, user_select, input.modifiers & MODIFIER_SHIFT != 0),
         };
@@ -1232,12 +1340,11 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
                 NodeClassId::HTMLImageElement
                 | NodeClassId::HTMLAudioElement
                 | NodeClassId::HTMLVideoElement
-                | NodeClassId::HTMLCanvasElement
                 | NodeClassId::HTMLSelectElement
                 | NodeClassId::HTMLEmbedElement
                 | NodeClassId::HTMLButtonElement => return false,
-                // NB: An object element takes the box its display gives only where it shows its fallback content.
-                NodeClassId::HTMLObjectElement
+                // NB: These elements take the box their display gives only where they show their fallback content.
+                NodeClassId::HTMLCanvasElement | NodeClassId::HTMLObjectElement
                     if element_box_kind(self.main_thread, current) != ElementBoxKind::FromDisplay =>
                 {
                     return false;
@@ -1804,11 +1911,9 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
             x: CssPixels::nearest_value_for(x),
             y: CssPixels::nearest_value_for(y),
         };
+        let viewport = viewport_rect(self.document);
         // FIXME: This should account for the size of the scroll bar.
-        let is_outside = x < 0.0
-            || y < 0.0
-            || position.x > CssPixels::from_raw(self.facts.viewport_width)
-            || position.y > CssPixels::from_raw(self.facts.viewport_height);
+        let is_outside = x < 0.0 || y < 0.0 || position.x > viewport.width || position.y > viewport.height;
         (!is_outside).then_some(position)
     }
 
@@ -1903,10 +2008,9 @@ impl<'a, 'm> MouseSelector<'a, 'm> {
         // 2. If either argument is negative, x is greater than the viewport width excluding the size of a rendered scroll
         //    bar (if any), or y is greater than the viewport height excluding the size of a rendered scroll bar (if any),
         //    return null.
+        // NB: Ensure the layout tree exists prior to hit testing, and that the viewport has its size.
+        self.update_layout_of_sized_viewport(UpdateLayoutReason::DocumentCaretPositionFromPoint);
         let position = self.point_in_viewport(x, y)?;
-
-        // Ensure the layout tree exists prior to hit testing.
-        self.prepare(GeometryRead::CaretPositionFromPoint);
 
         // 3. If at the coordinates x,y in the viewport no text insertion point indicator would have been inserted when
         //    applying the transforms that apply to the descendants of the viewport, return null.
@@ -2028,6 +2132,13 @@ pub(super) fn focus_for_press(main_thread: &mut MainThread<'_>, document: NodeRe
     MouseSelector::new(main_thread, &MouseSelection::idle(), document).focus_for_press(point);
 }
 
+/// What a press at `point` in the visual viewport of `document` is on, for [`MouseSelectionStep::Press`] to use after the
+/// events of the press were dispatched.
+pub fn pressed_position(cx: impl OnMainThread, document: &NodeCell, point: CssPixelPoint) -> Option<PressedPosition> {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    MouseSelector::new(&mut main_thread, &MouseSelection::idle(), document).pressed_position(point)
+}
+
 /// Takes `step` of the selection `state` that follows the mouse in `document`, the active document of the navigable whose
 /// pointers hold the state. Runs script.
 pub fn mouse_selection_step(
@@ -2110,10 +2221,9 @@ pub unsafe fn element_from_point(
     // 1. If either argument is negative, x is greater than the viewport width excluding the size of a rendered scroll
     //    bar (if any), or y is greater than the viewport height excluding the size of a rendered scroll bar (if any), or
     //    there is no viewport associated with the document, return null and terminate these steps.
+    // NB: Ensure the layout tree exists prior to hit testing, and that the viewport has its size.
+    selector.update_layout_of_sized_viewport(UpdateLayoutReason::DocumentElementFromPoint);
     let position = selector.point_in_viewport(x, y)?;
-
-    // NB: Ensure the layout tree exists prior to hit testing.
-    selector.prepare(GeometryRead::ElementFromPoint);
 
     // 2. If there is a box in the viewport that would be a target for hit testing at coordinates x,y, when applying the transforms
     //    that apply to the descendants of the viewport, return the associated element and terminate these steps.
@@ -2151,12 +2261,11 @@ pub fn point_is_in_viewport_outside_other_shadow_trees(
     //    * y is negative
     //    * x is greater than the viewport width excluding the size of a rendered scroll bar (if any)
     //    * y is greater than the viewport height excluding the size of a rendered scroll bar (if any)
+    // NB: Ensure the layout tree exists prior to hit testing, and that the viewport has its size.
+    selector.update_layout_of_sized_viewport(UpdateLayoutReason::DocumentElementFromPoint);
     let Some(position) = selector.point_in_viewport(x, y) else {
         return false;
     };
-
-    // NB: Ensure the layout tree exists prior to hit testing.
-    selector.prepare(GeometryRead::ElementFromPoint);
 
     //    * The topmost box in the viewport in paint order that would be a target for hit testing at coordinates x,y
     //      when applying the transforms that apply to the descendants of the viewport, has an element associated to
@@ -2194,12 +2303,11 @@ pub fn elements_from_point(
     // 2. If either argument is negative, x is greater than the viewport width excluding the size of a rendered scroll bar (if any),
     //    or y is greater than the viewport height excluding the size of a rendered scroll bar (if any),
     //    or there is no viewport associated with the document, return sequence and terminate these steps.
+    // NB: Ensure the layout tree exists prior to hit testing, and that the viewport has its size.
+    selector.update_layout_of_sized_viewport(UpdateLayoutReason::DocumentElementsFromPoint);
     let Some(position) = selector.point_in_viewport(x, y) else {
         return;
     };
-
-    // NB: Ensure the layout tree exists prior to hit testing.
-    selector.prepare(GeometryRead::ElementsFromPoint);
 
     // 3. For each box in the viewport, in paint order, starting with the topmost box, that would be a target for
     //    hit testing at coordinates x,y even if nothing would be overlapping it, when applying the transforms that

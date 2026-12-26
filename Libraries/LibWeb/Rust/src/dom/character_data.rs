@@ -248,6 +248,11 @@ fn did_replace_data(main_thread: &mut MainThread<'_>, node: NodeRef, old_data: &
             if let Some(parent) = node.parent() {
                 set_needs_layout_tree_update(main_thread, parent, LayoutTreeUpdateReason::WhitespaceTextBoxChange);
             }
+            // NB: The box of a slotted text goes in the child list of the box its slot, or the slot's nearest ancestor
+            //     with a box, has.
+            if let Some(slot) = node.assigned_slot() {
+                set_needs_layout_tree_update(main_thread, slot, LayoutTreeUpdateReason::WhitespaceTextBoxChange);
+            }
         }
     }
 
@@ -363,6 +368,18 @@ pub unsafe extern "C" fn rust_dom_set_data(node: EntryNode<'_>, data: usize) {
     // [The data] setter must replace data with node this, offset 0, count this's length, and data new value.
     let length = length_of(&main_thread, node);
     replace_data(&mut main_thread, node, 0, length, data.units(), Some(data));
+}
+
+/// Marks `element`, whose style started or stopped collapsing white space, and each white space text in it, which may
+/// gain or lose its box.
+pub(crate) fn white_space_collapse_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // NB: The list of the element may be built again only around its marked children, so its own mark is not enough.
+    for child in element.children() {
+        if is_text(child) && units_are_ascii_whitespace(child.read(main_thread).data().units()) {
+            set_needs_layout_tree_update(main_thread, child, LayoutTreeUpdateReason::WhitespaceTextBoxChange);
+        }
+    }
+    set_needs_layout_tree_update(main_thread, element, LayoutTreeUpdateReason::WhitespaceTextBoxChange);
 }
 
 /// "Substring data" of the CharacterData node with `offset` and `count`, or none where it throws an "IndexSizeError"

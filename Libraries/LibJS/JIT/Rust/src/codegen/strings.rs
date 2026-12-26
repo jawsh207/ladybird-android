@@ -42,8 +42,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// are interned or if their lengths differ. Compare short strings by their
     /// storage words. For longer strings, check for shared storage or a mismatch
     /// in the first word before calling out. With `check_rhs`, input 1 need
-    /// not be a string.
-    pub(in crate::codegen) fn emit_strings_equal(&mut self, node: NodeId, equal: bool, check_rhs: bool) {
+    /// not be a string. Input 0 is known to be interned if `lhs_is_interned`.
+    pub(in crate::codegen) fn emit_strings_equal(
+        &mut self,
+        node: NodeId,
+        equal: bool,
+        check_rhs: bool,
+        lhs_is_interned: bool,
+    ) {
         let (lhs, rhs, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
         let left = self.temp(node, 0);
         let right = self.temp(node, 1);
@@ -62,17 +68,26 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let is_interned = layout.primitive_string_is_interned as i32;
         let interned_mask = u32::from(layout.primitive_string_interned_mask);
         let contents = self.masm.new_label();
-        self.emit_unbox_cell(left, lhs);
+        if !lhs_is_interned {
+            self.emit_unbox_cell(left, lhs);
+        }
         self.emit_unbox_cell(right, rhs);
-        self.masm.load8(scratch, &Address::new(left, is_interned));
-        self.masm
-            .branch_test32(Condition::Zero, scratch, interned_mask, contents);
+        if !lhs_is_interned {
+            self.masm.load8(scratch, &Address::new(left, is_interned));
+            self.masm
+                .branch_test32(Condition::Zero, scratch, interned_mask, contents);
+        }
         self.masm.load8(scratch, &Address::new(right, is_interned));
         self.masm
             .branch_test32(Condition::NonZero, scratch, interned_mask, different);
 
         self.masm.bind(contents);
-        self.branch_if_string_is_deferred(left, slow);
+        if lhs_is_interned {
+            // NB: Interned strings are never deferred.
+            self.emit_unbox_cell(left, lhs);
+        } else {
+            self.branch_if_string_is_deferred(left, slow);
+        }
         self.branch_if_string_is_deferred(right, slow);
         let length = layout.primitive_string_length as i32;
         self.masm.load32(scratch, &Address::new(left, length));
@@ -150,7 +165,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.bind(slow);
             match self.graph.node(node).op {
                 // Loosely equal strings are strictly equal too.
-                Op::StringsEqual { equal } | Op::StringEqualsValue { equal } => self.emit_strictly_equals(node, equal),
+                Op::StringsEqual { equal } | Op::StringEqualsValue { equal, .. } => {
+                    self.emit_strictly_equals(node, equal);
+                }
                 _ => self.emit_same_value_call(node),
             }
             self.masm.jump(done);
@@ -242,28 +259,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             wide,
         );
         let units = layout.utf16_string_data_storage as i32;
-        self.masm.move32(scratch, index);
-        self.masm
-            .load8(code_unit, &Address::indexed(code_unit, scratch, Scale::One, units));
+        let unit = M::address_with_extended_index32(code_unit, index, Scale::One, units);
+        self.masm.load8(code_unit, &unit);
         self.masm.jump(done);
         self.masm.bind(wide);
-        self.masm.move32(scratch, index);
-        self.masm
-            .load16(code_unit, &Address::indexed(code_unit, scratch, Scale::Two, units));
+        let unit = M::address_with_extended_index32(code_unit, index, Scale::Two, units);
+        self.masm.load16(code_unit, &unit);
         self.masm.jump(done);
 
         // The bytes of inline strings are in the cell.
         self.masm.bind(inline);
-        self.masm.move32(scratch, index);
-        self.masm.load8(
-            code_unit,
-            &Address::indexed(
-                string,
-                scratch,
-                Scale::One,
-                layout.primitive_string_inline_storage as i32,
-            ),
-        );
+        let unit =
+            M::address_with_extended_index32(string, index, Scale::One, layout.primitive_string_inline_storage as i32);
+        self.masm.load8(code_unit, &unit);
         self.masm.jump(done);
 
         // The data of static strings is in the table of static strings, at the offset in 8-byte words above their tag
@@ -288,9 +296,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         }
 
         // The bytes of short strings follow their count in the storage word.
-        self.masm.move32(scratch, index);
-        self.masm
-            .load8(code_unit, &Address::indexed(string, scratch, Scale::One, storage + 1));
+        let unit = M::address_with_extended_index32(string, index, Scale::One, storage + 1);
+        self.masm.load8(code_unit, &unit);
         self.masm.bind(done);
     }
 
@@ -366,12 +373,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn emit_single_character_string(&mut self, node: NodeId) {
         let (code_unit, output) = (self.input(node, 0), self.output(node));
         let scratch = self.pinned.scratch;
-        // NB: Int32 values only have their low 32 bits defined.
-        self.masm.move32(output, code_unit);
         self.masm
             .move_imm64(scratch, self.runtime.layout.single_ascii_character_strings);
-        self.masm
-            .load64(output, &Address::indexed(scratch, output, Scale::Eight, 0));
+        let string = M::address_with_extended_index32(scratch, code_unit, Scale::Eight, 0);
+        self.masm.load64(output, &string);
         self.box_cell_with_tag(output, output, value::STRING_TAG);
     }
 

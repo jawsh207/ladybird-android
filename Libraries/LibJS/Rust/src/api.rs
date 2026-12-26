@@ -27,7 +27,7 @@ pub use crate::embedding::abi_types::{
     JSSourceCode, completion_from_abi, completion_into_abi, object_from_abi, vm_from_abi,
 };
 pub use crate::embedding::async_wait::{AsyncWaitHostHooks, AsyncWaitQueue};
-pub use crate::embedding::compile::{EmbedderCompiledProgram, EmbedderProgram, clear_jit_hints};
+pub use crate::embedding::compile::{EmbedderCompiledProgram, EmbedderProgram, HintSource, clear_jit_hints};
 pub use crate::embedding::completion::{log_exception_if_enabled, set_log_all_exceptions};
 pub use crate::embedding::function::{compile_function_now, functions_share_code};
 pub use crate::embedding::host::hook_arguments::{
@@ -75,6 +75,7 @@ pub use crate::layout::host_class::{
 };
 pub use crate::layout::host_object::{JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET};
 pub use crate::layout::member::{Member, NullableMember};
+pub use crate::layout::member::{RecordedCell, RecordedOnceCell};
 pub use crate::layout::value::Value;
 pub use crate::layout_forward::{RawNativeFunctionPointer, RawNativeFunctionResult};
 pub use crate::parser_error::ParserError;
@@ -105,7 +106,10 @@ pub use crate::runtime::data_view::{
     DataView, DataViewWithBufferWitness, get_view_byte_length, is_view_out_of_bounds,
     make_data_view_with_buffer_witness_record,
 };
-pub use crate::runtime::date::{Date, clear_system_time_zone_cache, make_date, make_day, make_time, time_clip};
+pub use crate::runtime::date::{
+    Date, clear_system_time_zone_cache, date_from_time, hour_from_time, local_time, make_date, make_day, make_time,
+    min_from_time, month_from_time, sec_from_time, time_clip, year_from_time,
+};
 pub use crate::runtime::environment::InitializeBindingHint;
 pub use crate::runtime::error::{Error, ErrorKind};
 pub use crate::runtime::error_data::{CompactTraceback, ErrorData, ErrorDataCell, StackFrameSyntax};

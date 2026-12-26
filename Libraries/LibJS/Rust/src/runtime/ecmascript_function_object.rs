@@ -682,7 +682,7 @@ impl EcmascriptFunctionObject {
     pub(crate) fn frame_info_for_executable(&self, executable: &Executable, argument_count: usize) -> StackFrameInfo {
         StackFrameInfo {
             registers_and_locals_count: executable.registers_and_locals_count(),
-            constant_count: u32::try_from(executable.constants().len()).expect("the constant count fits in u32"),
+            constant_count: executable.constant_count(),
             argument_count: u32::try_from(argument_count)
                 .expect("the argument count fits in u32")
                 .max(self.formal_parameter_count()),
@@ -928,6 +928,12 @@ impl EcmascriptFunctionObject {
         // 2. If thisMode is lexical, return unused.
         // NB: Callers skip OrdinaryCallBindThis for functions that do not use the supplied receiver, including arrows.
         debug_assert!(self.uses_this() && self.this_mode() != ThisMode::Lexical);
+
+        // OPTIMIZATION: An object is the this value in both of the other modes, and most functions have no environment
+        //               that keeps it.
+        if this_argument.is_object() && !self.shared_data().function_environment_has_this_binding() {
+            return this_argument;
+        }
 
         // 3. Let calleeRealm be F.[[Realm]].
         let callee_realm = self.realm().expect("an ECMAScript function has a realm");

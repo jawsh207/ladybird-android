@@ -126,27 +126,6 @@ void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, S
         note_css_transitions_may_observe_style_changes();
 }
 
-StyleRecordID StyleEngine::install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store)
-{
-    return StyleRecordID { StyleEngineFFI::style_engine_install_host_style_record(host(), &read, payloads.data(), payloads.size(), inherited.bits, inherited.effective_zoom_bits, reset, custom_property_environment, counter_style_environment_identity, source_record, custom_property_store) };
-}
-
-ParkedRandomBaseValues StyleEngine::park_element_random_base_values(StyleNodeID node)
-{
-    return ParkedRandomBaseValues { StyleEngineFFI::style_engine_park_element_random_base_values(host(), node.value()) };
-}
-
-void StyleEngine::unpark_element_random_base_values(StyleNodeID node, ParkedRandomBaseValues values)
-{
-    StyleEngineFFI::style_engine_unpark_element_random_base_values(host(), node.value(), values.leak_slot());
-}
-
-ParkedRandomBaseValues::~ParkedRandomBaseValues()
-{
-    if (m_slot)
-        StyleEngineFFI::style_engine_release_random_base_values(m_slot);
-}
-
 #define ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(name) \
     static_assert(to_underlying(StyleEngine::DemandedPseudoElement::name) == to_underlying(PseudoElement::name));
 ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(After)
@@ -552,7 +531,6 @@ struct StyleEngine::LentComputationInputs {
     ~LentComputationInputs() { StyleEngineFFI::style_engine_lent_custom_functions_release(custom_functions); }
 
     StyleEngineFFI::FfiDocumentStyleComputationInputs inputs {};
-    String document_base_url;
     StyleEngineFFI::LentCustomFunctions* custom_functions { nullptr };
 };
 
@@ -562,7 +540,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         return;
     auto& document = m_style_computer->document();
     StyleEngineFFI::rust_style_scope_publish_rule_caches_of_document(&document);
-    lent.document_base_url = document.serialized_base_url();
+    auto document_base_url = document.serialized_base_url();
     auto document_api_base_url = HTML::relevant_settings_object(document).api_base_url();
     if (!m_style_sheet_resource_contexts.has_value()
         || m_style_sheet_resource_contexts->style_sheet_set_generation != document.style_sheet_set_generation()
@@ -628,8 +606,8 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .document_supported_scheme_codes = {},
         .custom_property_registry = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(m_style_computer->document().rust_custom_property_registry()),
         .custom_property_registration_generation = m_style_computer->document().custom_property_registration_generation(),
-        .document_base_url = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(lent.document_base_url.bytes().data()),
-        .document_base_url_length = lent.document_base_url.bytes().size(),
+        .document_base_url = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(document_base_url.bytes().data()),
+        .document_base_url_length = document_base_url.bytes().size(),
         .style_sheet_resource_contexts = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(m_style_sheet_resource_contexts->entries.data()),
         .style_sheet_resource_context_count = m_style_sheet_resource_contexts->entries.size(),
         .style_sheet_resource_contexts_version = m_style_sheet_resource_contexts->version,
@@ -692,7 +670,22 @@ StyleEngine::StyleUpdateTimings StyleEngine::drain_flown_style_update(Layout::Be
 
 void StyleEngine::end_flown_style_drain()
 {
-    StyleEngineFFI::style_engine_end_flown_style_drain(m_render_document->host());
+    // NB: Where the host set its writes aside, those made beside the transaction are queued only once it queues them again.
+    if (!StyleEngineFFI::style_engine_end_flown_style_drain(m_render_document->host())) {
+        m_changes_wait_for_writes_set_aside = true;
+        return;
+    }
+    queue_changes_that_waited_for_flown_style_drain();
+}
+
+void StyleEngine::did_queue_writes_set_aside()
+{
+    if (exchange(m_changes_wait_for_writes_set_aside, false))
+        queue_changes_that_waited_for_flown_style_drain();
+}
+
+void StyleEngine::queue_changes_that_waited_for_flown_style_drain()
+{
     // Behind the writes made beside the transaction, the children it counted whose siblings changed beside it are
     // counted again.
     for (auto parent : exchange(m_parents_whose_children_changed_beside_flown_transaction, {})) {
@@ -785,54 +778,6 @@ bool StyleEngine::begin_deferred_geometry_transaction_flush(Layout::BegunRead co
 {
     submit_recorded_input();
     return StyleEngineFFI::style_engine_begin_deferred_geometry_transaction_flush(m_render_document->host(), &read);
-}
-
-// Resolves the children's environments over what the element hands down, and substitutes the element's own values under
-// what its animations sampled, laid over what its style resolves to: name the environment the element holds, and the
-// one its animation overlay lies over, with what each hands down under the registrations as they are now.
-void StyleEngine::note_element_custom_property_environments(Layout::BegunRead const& read, DOM::Element const& element, CustomPropertyData const& data, IsAnimationOverlay is_animation_overlay)
-{
-    auto note = [&](CustomPropertyData const& environment) {
-        // NB: Many elements of an installation take one environment, which the render side keeps by identity.
-        if (!element.document().style_computer().custom_property_environment_needs_note(environment))
-            return;
-        auto inheritable = environment.inheritable(read, element.document());
-        StyleEngineFFI::style_engine_note_custom_property_environment(host(), environment.identity(), environment.rust_store(),
-            inheritable ? inheritable->identity() : 0, inheritable ? inheritable->rust_store() : nullptr);
-    };
-    if (is_animation_overlay == IsAnimationOverlay::Yes) {
-        if (auto base = data.parent())
-            note(*base);
-    }
-    note(data);
-}
-
-void StyleEngine::set_element_custom_property_data(Layout::BegunRead const& read, DOM::Element const& element, CustomPropertyData const* data, IsAnimationOverlay is_animation_overlay)
-{
-    auto const* base = is_animation_overlay == IsAnimationOverlay::Yes ? data->parent().ptr() : data;
-    if (data)
-        note_element_custom_property_environments(read, element, *data, is_animation_overlay);
-    StyleEngineFFI::style_engine_set_element_custom_property_data(m_render_document->host(), element.style_node_id().value(), data, data ? data->identity() : 0, is_animation_overlay == IsAnimationOverlay::Yes,
-        base ? base->identity() : 0);
-}
-
-// The registrations decide what an environment hands down, and the engine resolves a child's environment over what
-// its parent's hands down as the host last named it. Once the registrations change, name it again for every
-// environment an element holds, so a child the engine styles from here on gets an environment the host can install.
-void StyleEngine::republish_element_custom_property_environments(Layout::BegunRead const& read, DOM::Document& document)
-{
-    struct Context {
-        StyleEngine& style_engine;
-        Layout::BegunRead const& read;
-        GC::Ref<DOM::Document> document;
-    } context { *this, read, document };
-    StyleEngineFFI::style_engine_for_each_element_custom_property_environment(host(), &read, &context, [](void* context_pointer, u32 style_node, void const* data) {
-        auto& context = *static_cast<Context*>(context_pointer);
-        auto element = context.document->style_computer().element_for_style_node(StyleNodeID { style_node });
-        if (!element)
-            return;
-        context.style_engine.note_element_custom_property_environments(context.read, *element, *static_cast<CustomPropertyData const*>(data), element->custom_property_data_is_animation_overlay({}) ? IsAnimationOverlay::Yes : IsAnimationOverlay::No);
-    });
 }
 
 static_assert(to_underlying(PseudoElement::KnownPseudoElementCount) <= 64);

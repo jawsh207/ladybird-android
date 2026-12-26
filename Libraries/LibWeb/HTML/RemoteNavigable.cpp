@@ -45,7 +45,7 @@ GC::Ref<RemoteNavigable> RemoteNavigable::create(GC::Ref<Page> page, CrossProces
 }
 
 RemoteNavigable::RemoteNavigable(GC::Ref<Page> page, CrossProcessId id, GC::Ptr<Navigable> parent, ReplicatedNavigableState replicated_state)
-    : Navigable(page)
+    : Navigable(page, IsLocal::No)
     , m_replicated_state(move(replicated_state))
 {
     set_id(id);
@@ -136,16 +136,6 @@ Vector<GC::Root<Navigable>> RemoteNavigable::document_tree_child_navigables()
         if (child->container_is_in_document_tree())
             navigables.append(*child);
     }
-    return navigables;
-}
-
-Vector<GC::Root<Navigable>> RemoteNavigable::active_document_inclusive_descendant_navigables()
-{
-    // The navigable's subtree as the UI process replicates it: itself, then each child's inclusive descendants.
-    Vector<GC::Root<Navigable>> navigables;
-    navigables.append(*this);
-    for (auto& child : m_children)
-        navigables.extend(child->active_document_inclusive_descendant_navigables());
     return navigables;
 }
 

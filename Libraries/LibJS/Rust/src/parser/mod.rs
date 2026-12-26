@@ -32,6 +32,7 @@ use crate::ast::ProgramType;
 use crate::ast::Resolution;
 use crate::ast::SyntaxTree;
 use crate::ast::TreeView;
+use crate::called_functions::{self, CalledFunctions};
 use crate::host::RegexError;
 use crate::source_text::SourceText;
 use crate::u32_from_usize;
@@ -144,6 +145,9 @@ pub struct ScriptData {
     /// What the JIT hints of the functions of this source are found by (see `jit_hints::script_key()`), or 0 if the
     /// embedder gave the source no partition and content to key them by, and its functions have no hints.
     jit_hint_key: AtomicU64,
+    /// The functions that this run of the source called, and those that its last run did if that is remembered, if the
+    /// source has a key to remember them by.
+    called_functions: OnceLock<(Arc<CalledFunctions>, Option<Arc<CalledFunctions>>)>,
 }
 
 /// Checks a regular expression literal with the regex engine of the runtime, for the parser (see `ValidateRegex`).
@@ -195,6 +199,28 @@ impl ScriptData {
         self.jit_hint_key.store(key, Ordering::Relaxed);
     }
 
+    /// Remembers which functions of this source get called from now on, for the next time the source loads.
+    pub(crate) fn start_run(&self) {
+        let key = self.jit_hint_key();
+        if key != 0 {
+            let run = Arc::new(CalledFunctions::of_script_with(self.index.start.len()));
+            self.called_functions
+                .set((run, called_functions::latest_run(key)))
+                .ok()
+                .expect("a source is compiled once");
+        }
+    }
+
+    pub(crate) fn note_function_called(&self, row: FunctionRow) {
+        if let Some((run, _)) = self.called_functions.get() {
+            run.note_call(self.jit_hint_key(), row);
+        }
+    }
+
+    pub(crate) fn last_run_called(&self, row: FunctionRow) -> bool {
+        matches!(self.called_functions.get(), Some((_, Some(last_run))) if last_run.contains(row))
+    }
+
     /// The bytes of this source and of the tables that compile jobs read, and of the code kept for its functions so far.
     pub(crate) fn memory_size(&self) -> usize {
         size_of::<Self>()
@@ -216,6 +242,7 @@ impl ScriptData {
                 ast: columns,
                 root,
                 first_token_start: 0,
+                source_url: None,
                 is_strict_mode: false,
                 has_top_level_await: false,
                 eval_referenced_private_names: &[],
@@ -679,11 +706,13 @@ fn parse_code_units<'z, U: Unit, R>(
         retains_compiled_functions: AtomicBool::new(false),
         retained_code_size: AtomicUsize::new(0),
         jit_hint_key: AtomicU64::new(0),
+        called_functions: OnceLock::new(),
     });
     let view = TreeView {
         ast: parser.ast.into_columns(),
         root,
         first_token_start: parser.first_token_start,
+        source_url: parser.source_url,
         is_strict_mode: parser.strict,
         has_top_level_await: options.program_type == ProgramType::Module && parser.has_top_level_await,
         eval_referenced_private_names,

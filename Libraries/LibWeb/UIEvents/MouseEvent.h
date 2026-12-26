@@ -34,6 +34,7 @@ struct PlatformPointerInput {
     CSSPixelPoint page;
     CSSPixelPoint client;
     CSSPixelPoint offset;
+    CSSPixelPoint layer;
     CSSPixelPoint movement {};
     // A MouseButton, MouseButton flags and KeyModifier flags.
     u32 button { 0 };
@@ -62,6 +63,8 @@ struct MouseEventData {
     double offset_y { 0 };
     double movement_x { 0 };
     double movement_y { 0 };
+    i32 layer_x { 0 };
+    i32 layer_y { 0 };
     i16 button { 0 };
     u16 buttons { 0 };
     u16 modifiers { 0 };
@@ -69,7 +72,6 @@ struct MouseEventData {
     bool created_in_isolated_world { false };
 
     bool ctrl_key() const { return modifiers & Ctrl; }
-    bool shift_key() const { return modifiers & Shift; }
     bool meta_key() const { return modifiers & Meta; }
     bool platform_ctrl_key() const
     {
@@ -91,8 +93,8 @@ Optional<MouseEventData> mouse_event_attributes(DOM::Event const&);
 
 i32 mouse_event_detail(DOM::Event const&);
 
-// Sets the offsetX and offsetY of the event, which is a mouse event.
-void set_mouse_event_offset(DOM::Event&, double offset_x, double offset_y);
+// Makes the offsetX, offsetY, layerX and layerY of the event, which is a mouse event, relative to the target.
+void move_mouse_event_to_target(DOM::Event&, DOM::Node const& target);
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
 WEB_API bool fire_a_synthetic_pointer_event(DOM::Element& target, Utf16FlyString const& type, bool not_trusted);

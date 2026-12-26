@@ -54,7 +54,6 @@ WEB_API CSSPixelRect visible_rect_in_containing_blocks(Layout::Node const&, CSSP
 // The point mapped into the space the box is painted in, past any clips, or the point itself where the box's transforms
 // hide it.
 WEB_API CSSPixelPoint point_to_local(Layout::Node const&, CSSPixelPoint, Layout::RustFFI::ViewportSpace);
-WEB_API CSSPixelPoint mouse_event_offset(Layout::Node const&, CSSPixelPoint viewport_position);
 
 WEB_API Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const&);
 WEB_API Optional<String> grid_layout_json(Layout::Node const&, UniqueNodeID);
@@ -65,7 +64,6 @@ WEB_API Layout::RustFFI::FfiCaret caret_at_position(Layout::BegunRead const&, DO
 
 // Per-document paint facts the recording inputs carry, resolved once per recording.
 WEB_API Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead const&, DOM::Document&);
-WEB_API void push_highlight_pseudo_styles(DOM::Element const&);
 
 // The node a layout row stands for, as the arena names it.
 WEB_API DOM::NodeIdentity node_identity_of(Layout::RustFFI::FfiNodeIdentity);

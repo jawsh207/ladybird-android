@@ -5,9 +5,9 @@
  */
 
 #include <AK/Utf16String.h>
+#include <LibURL/RustIntegration.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/DOM/Document.h>
-#include <LibWeb/HTML/DedicatedWorkerGlobalScope.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/Location.h>
@@ -15,15 +15,12 @@
 #include <LibWeb/HTML/RemoteWindow.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowProxy.h>
-#include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Page/RenderingStats.h>
-#include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
 
-// NB: The engine functions that the Rust bindings of the members of Window and of the worker global scopes call. The
-//     Rust bindings check the this value and pass the start of its cell, the DOM::EventTarget of the global scope, and
-//     whether it is a Window where a member of WindowOrWorkerGlobalScope runs on either.
+// NB: The engine functions that the Rust bindings of the members of Window call. The Rust bindings check the this value
+//     and pass the start of its cell, the DOM::EventTarget of the Window.
 
 namespace Web::HTML {
 
@@ -32,18 +29,12 @@ static Window& as_window(DOM::EventTarget* target)
     return static_cast<Window&>(*target);
 }
 
-static WorkerGlobalScope& as_worker_global_scope(DOM::EventTarget* target)
-{
-    return static_cast<WorkerGlobalScope&>(*target);
-}
-
 extern "C" {
 bool web_html_window_associated_document_is_sandboxed_from_modals(DOM::EventTarget*);
 size_t web_html_event_loop_termination_nesting_level();
 void web_html_window_page_did_request_alert(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_page_did_request_confirm(DOM::EventTarget*, FlatPtr message);
 bool web_html_window_page_did_request_prompt(DOM::EventTarget*, FlatPtr message, FlatPtr default_, FlatPtr* result);
-void web_html_window_update_layout_of_container(NavigableContainer&);
 WindowProxy* web_html_remote_window_window(RemoteWindow const&);
 Location* web_html_remote_window_location(RemoteWindow*);
 void web_html_remote_window_close(RemoteWindow&);
@@ -54,14 +45,11 @@ WindowProxy* web_html_remote_window_top(RemoteWindow const&);
 WindowProxy* web_html_remote_window_opener(RemoteWindow const&);
 WindowProxy* web_html_remote_window_parent(RemoteWindow const&);
 RemoteNavigable* web_html_remote_window_navigable(RemoteWindow*);
+void web_html_remote_window_document_tree_child_navigables(RemoteWindow&, void* navigables, void (*on_navigable)(void*, Navigable*));
+void web_html_remote_window_origin(RemoteWindow const&, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*));
 void web_html_window_did_request_animation_frame(DOM::EventTarget*, size_t callback_count);
 void web_html_window_did_cancel_animation_frame(DOM::EventTarget*, size_t callback_count);
 void web_html_run_animation_frame_steps(GC::Function<void(double)>&, double now);
-GC::ForeignCell* web_html_window_state(DOM::EventTarget*);
-GC::ForeignCell* web_html_worker_global_scope_state(DOM::EventTarget*);
-GC::ForeignCell* web_html_dedicated_worker_global_scope_state(DOM::EventTarget*);
-GC::ForeignCell* web_html_service_worker_global_scope_state(DOM::EventTarget*);
-GC::Cell* web_html_worker_global_scope_import_scripts_perform_the_fetch_hook(DOM::EventTarget*);
 }
 
 bool web_html_window_associated_document_is_sandboxed_from_modals(DOM::EventTarget* target)
@@ -100,13 +88,6 @@ bool web_html_window_page_did_request_prompt(DOM::EventTarget* target, FlatPtr m
 Location* web_html_remote_window_location(RemoteWindow* remote_window)
 {
     return remote_window->location().ptr();
-}
-
-void web_html_window_update_layout_of_container(NavigableContainer& container)
-{
-    // NB: A layout update that is running sizes the viewport itself before it is over.
-    if (!container.document().is_running_update_layout())
-        container.document().update_layout_if_needed_for_node(container, DOM::UpdateLayoutReason::WindowInnerSize);
 }
 
 WindowProxy* web_html_remote_window_window(RemoteWindow const& remote_window)
@@ -154,6 +135,17 @@ RemoteNavigable* web_html_remote_window_navigable(RemoteWindow* remote_window)
     return remote_window->post_message_target().ptr();
 }
 
+void web_html_remote_window_document_tree_child_navigables(RemoteWindow& remote_window, void* navigables, void (*on_navigable)(void*, Navigable*))
+{
+    for (auto const& navigable : remote_window.document_tree_child_navigables())
+        on_navigable(navigables, navigable.ptr());
+}
+
+void web_html_remote_window_origin(RemoteWindow const& remote_window, void* origin, void (*on_origin)(void*, URL::FFI::FfiOrigin const*))
+{
+    URL::RustIntegration::lend_origin_to_ffi(remote_window.origin(), [&](auto const& ffi_origin) { on_origin(origin, &ffi_origin); });
+}
+
 void web_html_window_did_request_animation_frame(DOM::EventTarget* target, size_t callback_count)
 {
     auto& window = as_window(target);
@@ -169,31 +161,6 @@ void web_html_window_did_cancel_animation_frame(DOM::EventTarget* target, size_t
 void web_html_run_animation_frame_steps(GC::Function<void(double)>& steps, double now)
 {
     steps.function()(now);
-}
-
-GC::ForeignCell* web_html_window_state(DOM::EventTarget* target)
-{
-    return as_window(target).state().ptr();
-}
-
-GC::ForeignCell* web_html_worker_global_scope_state(DOM::EventTarget* target)
-{
-    return as_worker_global_scope(target).state().ptr();
-}
-
-GC::ForeignCell* web_html_dedicated_worker_global_scope_state(DOM::EventTarget* target)
-{
-    return static_cast<DedicatedWorkerGlobalScope&>(*target).dedicated_worker_state().ptr();
-}
-
-GC::ForeignCell* web_html_service_worker_global_scope_state(DOM::EventTarget* target)
-{
-    return static_cast<ServiceWorker::ServiceWorkerGlobalScope&>(*target).service_worker_state().ptr();
-}
-
-GC::Cell* web_html_worker_global_scope_import_scripts_perform_the_fetch_hook(DOM::EventTarget* target)
-{
-    return as_worker_global_scope(target).import_scripts_perform_the_fetch_hook().ptr();
 }
 
 }

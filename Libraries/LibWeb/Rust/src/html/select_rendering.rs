@@ -16,25 +16,29 @@
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
 use crate::dom::entry_node::EntryNode;
-use crate::dom::entry_node::LentNode;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::shadow_root::remove_shadow_root;
 use ak::Utf16StringUnits;
+use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use crate::css::css_enums;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::dom::bindings::{self, OnMainThread};
+use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
 use crate::dom::element_steps::ChildrenChangeKind;
+use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::SelectPickerItem;
 use crate::dom::hooks::SelectPickerItemKind;
 use crate::dom::hooks::SelectStep;
+use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::replace_all_data;
@@ -48,10 +52,9 @@ use crate::dom::remove::remove_all_children;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
-use crate::html::focus::meets_focusable_area_rendering_requirements;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::html_element::set_attribute_value;
-use crate::html::key_input::editing_host_focus_changed;
+use crate::html::key_input::{MOD_CTRL, MOD_SHIFT, MOD_SUPER, editing_host_focus_changed};
 use crate::html::option;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::scroll_into_view::{ScrollIntoViewAlignment, ScrollIntoViewMode, scroll_element_into_view};
@@ -309,15 +312,9 @@ pub(crate) fn clone_selected_option_into_select_button(main_thread: &mut MainThr
     });
 }
 
-/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-select-element
-/// https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
-pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool {
-    !is_disabled_form_control(main_thread, select) && meets_focusable_area_rendering_requirements(main_thread, select)
-}
-
 pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, select: NodeRef, has_focus: bool) {
     if has_focus {
-        hooks::select_step(main_thread, select, SelectStep::ForgetTypeAhead, None);
+        hooks::select_step(main_thread, select, SelectStep::ForgetTypeAhead);
     }
     editing_host_focus_changed(main_thread, select, has_focus);
 }
@@ -393,7 +390,7 @@ pub(crate) fn size_or_multiple_attribute_changed(
         select,
         crate::css::style::element_facts::ELEMENT_FACTS_CONSTRUCTION,
     );
-    hooks::select_step(main_thread, select, SelectStep::RebuildBox, None);
+    hooks::select_step(main_thread, select, SelectStep::RebuildBox);
     remove_all_children(main_thread, shadow_root, false);
     for member in [
         &core.inner_text_element,
@@ -524,13 +521,6 @@ fn create_list_box_shadow_tree(main_thread: &mut MainThread<'_>, select: NodeRef
     append(main_thread, list_box, slot);
     set_member(&core.list_box_slot, Some(slot));
 
-    hooks::select_step(
-        main_thread,
-        select,
-        SelectStep::ListenForListBoxMousedown,
-        Some(list_box),
-    );
-
     update_list_box(main_thread, select);
 }
 
@@ -541,7 +531,7 @@ pub(crate) fn options_did_change(main_thread: &mut MainThread<'_>, select: NodeR
         && !select::has_flag(select, SELECT_PICKER_UPDATE_QUEUED)
     {
         select::set_flag(select, SELECT_PICKER_UPDATE_QUEUED, true);
-        hooks::select_step(main_thread, select, SelectStep::QueuePickerUpdate, None);
+        hooks::select_step(main_thread, select, SelectStep::QueuePickerUpdate);
     }
 
     if element_of(&select_core(&select).list_box_element).is_none()
@@ -674,7 +664,7 @@ fn set_is_open(main_thread: &mut MainThread<'_>, select: NodeRef, open: bool) {
     if open == select::has_flag(select, SELECT_IS_OPEN) {
         return;
     }
-    hooks::select_step(main_thread, select, SelectStep::ForgetTypeAhead, None);
+    hooks::select_step(main_thread, select, SelectStep::ForgetTypeAhead);
     select::set_flag(select, SELECT_IS_OPEN, open);
     record_element_state_changed(select, FfiStateFact::Open, open);
 }
@@ -684,7 +674,7 @@ fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, select: NodeR
     // To show the picker, if applicable for a select element element:
 
     // 1. If element's relevant global object does not have transient activation, then return.
-    if !hooks::select_step(main_thread, select, SelectStep::HasTransientActivation, None) {
+    if !hooks::select_step(main_thread, select, SelectStep::HasTransientActivation) {
         return;
     }
 
@@ -694,7 +684,7 @@ fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, select: NodeR
     }
 
     // 3. Consume user activation given element's relevant global object.
-    hooks::select_step(main_thread, select, SelectStep::ConsumeUserActivation, None);
+    hooks::select_step(main_thread, select, SelectStep::ConsumeUserActivation);
 
     // 4. If element does not support a picker, then return.
     // NB: Select elements always support a picker.
@@ -832,7 +822,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 
     // 2. If this's relevant settings object's origin is not same origin with this's relevant settings object's
     //    top-level origin, and this is a select element, then throw a "SecurityError" DOMException.
-    if !hooks::select_step(main_thread, select, SelectStep::IsSameOriginWithTopLevelOrigin, None) {
+    if !hooks::select_step(main_thread, select, SelectStep::IsSameOriginWithTopLevelOrigin) {
         return Err(ShowPickerException {
             name: "SecurityError",
             message: "Cross origin pickers are not allowed",
@@ -841,7 +831,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 
     // 3. If this's relevant global object does not have transient activation, then throw a "NotAllowedError"
     //    DOMException.
-    if !hooks::select_step(main_thread, select, SelectStep::HasTransientActivation, None) {
+    if !hooks::select_step(main_thread, select, SelectStep::HasTransientActivation) {
         return Err(ShowPickerException {
             name: "NotAllowedError",
             message: "Too long since user activation to show picker",
@@ -849,8 +839,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
     }
 
     // 4. If this is a select element, and this is not being rendered, then throw a "NotSupportedError" DOMException.
-    // NB: This treats an element outside a display: none subtree as being rendered, without forcing layout.
-    if !meets_focusable_area_rendering_requirements(main_thread, select) {
+    if !is_being_rendered(main_thread, select) {
         return Err(ShowPickerException {
             name: "NotSupportedError",
             message: "Element is not being rendered",
@@ -865,7 +854,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 pub(crate) fn handle_dropdown_mousedown(main_thread: &mut MainThread<'_>, select: NodeRef) {
     if !select::renders_as_list_box(main_thread, select)
         && !select::has_flag(select, SELECT_IS_OPEN)
-        && meets_focusable_area_rendering_requirements(main_thread, select)
+        && is_being_rendered(main_thread, select)
     {
         show_the_picker_if_applicable(main_thread, select);
     }
@@ -931,8 +920,9 @@ fn choose(main_thread: &mut MainThread<'_>, option: NodeRef, selected: bool) {
 }
 
 /// Chooses the option at `index` of the list box of `select`, or, where `extend` says so, the options from the anchor
-/// up to it, and sends select update notifications where that changes the selectedness of any option.
-fn choose_list_box_row(main_thread: &mut MainThread<'_>, select: NodeRef, index: usize, extend: bool) {
+/// up to it. Answers whether that changed the selectedness of any option, which the caller is to send select update
+/// notifications for.
+fn choose_list_box_row(main_thread: &mut MainThread<'_>, select: NodeRef, index: usize, extend: bool) -> bool {
     let core = select_core(&select);
     with_rooted_nodes(main_thread, |main_thread, options| {
         for option in select::list_of_options(select) {
@@ -972,66 +962,64 @@ fn choose_list_box_row(main_thread: &mut MainThread<'_>, select: NodeRef, index:
             ScrollIntoViewMode::Always,
         );
 
-        let changed = options
+        options
             .as_slice()
             .iter()
             .zip(was_selected)
-            .any(|(&option, was_selected)| option::selectedness(option) != was_selected);
-        if changed {
-            send_select_update_notifications(main_thread, select);
-        }
-    });
+            .any(|(&option, was_selected)| option::selectedness(option) != was_selected)
+    })
 }
 
-/// Runs the default action of a mousedown event at `target`, a node of the list box of `select`, where it presses an
-/// option with the primary `button`.
-fn handle_list_box_mousedown(
-    main_thread: &mut MainThread<'_>,
-    select: NodeRef,
-    target: Option<NodeRef>,
-    button: i16,
-    modifiers: ListBoxModifiers,
-) {
-    if button != 0 || !is_mutable(main_thread, select) {
-        return;
-    }
-
-    let mut node = target;
-    while let Some(current) = node {
-        if current == select || current.class_id() == NodeClassId::HTMLOptionElement {
-            break;
-        }
-        node = current.parent();
-    }
+/// Chooses the option of a list box that `pressed_node` is in, if it is in one, as the primary button presses it while
+/// `modifiers`, UIEvents::KeyModifier flags, are held. Answers the select element if that changed the selectedness of
+/// any option, which report_list_box_choice() is to tell the page of.
+pub fn choose_pressed_list_box_option(
+    cx: impl OnMainThread,
+    pressed_node: &NodeCell,
+    modifiers: u32,
+) -> Option<NonNull<NodeCell>> {
+    let (mut main_thread, pressed_node) = bindings::main_thread_and_node(cx, pressed_node);
+    let main_thread = &mut main_thread;
+    let option = core::iter::successors(Some(pressed_node), |node| node.parent_or_shadow_host())
+        .find(|node| node.class_id() == NodeClassId::HTMLOptionElement)?;
+    let select = option::cached_nearest_ancestor_select(option)?;
     let core = select_core(&select);
-    let Some(option) = node.filter(|&node| node != select) else {
-        return;
-    };
-    if element_of(&core.list_box_element).is_none() {
-        return;
+    if element_of(&core.list_box_element).is_none() || !is_mutable(main_thread, select) {
+        return None;
     }
     update_list_box_if_needed(main_thread, select);
-
-    let Some(index) = core.list_box_options.position(option) else {
-        return;
-    };
+    let index = core.list_box_options.position(option)?;
     if option::is_disabled(main_thread, option) {
-        return;
+        return None;
     }
 
     // NB: Pressing an option chooses it. In a multiple select, a press with Ctrl or Cmd held toggles the option, and a
     //     press with Shift held chooses the options from the last one pressed up to this one.
     let multiple = has_attribute_named(main_thread, select, ak::fly_string_raw!("multiple"));
-    let toggle = multiple && (modifiers.ctrl || modifiers.meta);
-    if !toggle {
-        choose_list_box_row(main_thread, select, index, multiple && modifiers.shift);
-        return;
-    }
+    let changed = if multiple && modifiers & (MOD_CTRL | MOD_SUPER) != 0 {
+        option::set_selected(main_thread, option, !option::selectedness(option));
+        core.list_box_anchor_index.set(list_box_index(Some(index)));
+        core.list_box_focus_index.set(list_box_index(Some(index)));
+        true
+    } else {
+        choose_list_box_row(main_thread, select, index, multiple && modifiers & MOD_SHIFT != 0)
+    };
+    changed.then(|| NonNull::from(select.cell()))
+}
 
-    option::set_selected(main_thread, option, !option::selectedness(option));
-    core.list_box_anchor_index.set(list_box_index(Some(index)));
-    core.list_box_focus_index.set(list_box_index(Some(index)));
-    send_select_update_notifications(main_thread, select);
+/// Sends the select update notifications of the choice that a press made in `select`, a select element, now that the
+/// press has ended.
+pub fn report_list_box_choice(cx: impl OnMainThread, select: &NodeCell) {
+    let (mut main_thread, select) = bindings::main_thread_and_node(cx, select);
+    let main_thread = &mut main_thread;
+    // INTEROP: Other browsers fire no events for a choice in a list box that was removed, hidden or disabled, or that
+    //          turned into a drop-down box, before the button was released.
+    if select::renders_as_list_box(main_thread, select)
+        && is_mutable(main_thread, select)
+        && is_being_rendered(main_thread, select)
+    {
+        send_select_update_notifications(main_thread, select);
+    }
 }
 
 /// The options that a type-ahead search runs over, see type_ahead_label_at().
@@ -1117,7 +1105,9 @@ fn type_ahead(main_thread: &mut MainThread<'_>, select: NodeRef, code_point: u32
         };
         let option = options.get(found);
         if list_box {
-            choose_list_box_row(main_thread, select, found, false);
+            if choose_list_box_row(main_thread, select, found, false) {
+                send_select_update_notifications(main_thread, select);
+            }
         } else if !option::selectedness(option) {
             option::set_selected(main_thread, option, true);
             clone_selected_option_into_select_button(main_thread, select);
@@ -1134,15 +1124,6 @@ pub(crate) enum ListBoxKey {
     Up,
     Home,
     End,
-}
-
-/// The modifier keys held as an option of a list box is pressed or a key moves through its options.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct ListBoxModifiers {
-    pub ctrl: bool,
-    pub meta: bool,
-    pub shift: bool,
 }
 
 /// Moves through the options of the list box of `select` with `key`, and answers whether `select` took it.
@@ -1182,7 +1163,9 @@ fn handle_list_box_key(main_thread: &mut MainThread<'_>, select: NodeRef, key: L
 
     if let Some(target) = target {
         let multiple = has_attribute_named(main_thread, select, ak::fly_string_raw!("multiple"));
-        choose_list_box_row(main_thread, select, target, multiple && shift);
+        if choose_list_box_row(main_thread, select, target, multiple && shift) {
+            send_select_update_notifications(main_thread, select);
+        }
     }
     true
 }
@@ -1289,20 +1272,6 @@ pub(crate) fn handle_key(
     types_a_character && type_ahead(main_thread, select, code_point)
 }
 
-/// Runs the default action of a mousedown event at `target`, a node of the list box of `select`, see
-/// SelectStep::ListenForListBoxMousedown.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_select_list_box_mousedown(
-    select: EntryNode<'_>,
-    target: Option<&LentNode>,
-    button: i16,
-    modifiers: ListBoxModifiers,
-) {
-    let (mut main_thread, select) = select.enter();
-    let target = target.map(|target| target.hold(&main_thread));
-    handle_list_box_mousedown(&mut main_thread, select, target, button, modifiers);
-}
-
 /// Sends the items of the open drop-down box of `select` again, as the task that SelectStep::QueuePickerUpdate queues.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_select_update_picker(select: EntryNode<'_>) {
@@ -1312,7 +1281,7 @@ pub extern "C" fn rust_html_select_update_picker(select: EntryNode<'_>) {
         return;
     }
     // A select moved to a document that isn't shown has no picker to update.
-    if !hooks::select_step(&mut main_thread, select, SelectStep::IsInShownDocument, None) {
+    if !is_fully_active(select.document()) {
         close_the_picker(&mut main_thread, select);
         return;
     }

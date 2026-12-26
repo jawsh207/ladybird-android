@@ -275,9 +275,11 @@ impl Pointers {
         self.mouse.pending_capture_target.set(None);
         self.mouse.capture_target.set(None);
         self.mouse.buttons.set(0);
+        self.press.released_into_context_menu.set(None);
         self.for_each_pointer(|pointer| {
             pointer.end_media_controls_slider_drag(vm);
             pointer.slider_drag.replace(None);
+            pointer.list_box_with_unreported_choice.set(None);
         });
         self.contacts.borrow_mut(vm).clear();
     }

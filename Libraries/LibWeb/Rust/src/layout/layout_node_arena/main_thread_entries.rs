@@ -112,17 +112,6 @@ pub(crate) fn render_state_node_is_live(
     live_row(host, read, id).is_some()
 }
 
-/// The row takes the derived style record `record` its layout node made.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `record` a live record.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn render_state_adopt_derived_node_style(host: &DocumentHost, node: NodeSlotId, record: u64) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { write_and_pay(host, node_read(), LayoutWrite::AdoptDerivedNodeStyle { node, record }) };
-}
-
 /// The style record the render side installed in the box `node` ahead of the host with the style update the host
 /// took last, which the box's layout node adopts without publishing it again, or 0 where it installed none.
 #[unsafe(no_mangle)]
@@ -153,8 +142,7 @@ pub unsafe extern "C" fn render_state_reinherit_anonymous_descendants(
 
 /// The anonymous boxes that give the text of the `display: contents` element `element` its style take it again, which
 /// their layout nodes hear of once the host has its next job back.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_reinherit_display_contents_text(host: &DocumentHost, element: u32) {
+pub(crate) fn render_state_reinherit_display_contents_text(host: &DocumentHost, element: u32) {
     let Some(element) = StyleNodeID::from_raw(element) else {
         return;
     };

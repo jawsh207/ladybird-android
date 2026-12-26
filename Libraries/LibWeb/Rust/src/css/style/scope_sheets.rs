@@ -537,18 +537,33 @@ pub(super) fn publish_cascade_layer_order(scope: NodeRef, mut pending_attachment
     {
         sheets.push(pending.retained());
     }
+    let document = scope.document();
+    // NB: The user sheets rank in the scope of the document, whichever tree an element they style is in.
+    let mut user_sheets = Vec::new();
+    if scope.is_document() {
+        non_author_sheets(document, FfiNonAuthorSheets::User, &mut |sheet| {
+            if sheet.media_matches() && sheet.rule_sheet().may_name_layers() {
+                user_sheets.push(sheet.retained());
+            }
+        });
+    }
     let flags = flags_of(scope);
     let previously_had_layers = flags.get() & STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER != 0;
-    if sheets.is_empty() && !previously_had_layers {
+    if sheets.is_empty() && user_sheets.is_empty() && !previously_had_layers {
         return;
     }
-    let document = scope.document();
     let host = sheet_input::host_of(document);
     let tree_scope = sheet_input::tree_scope_of(host, scope);
-    let has_layers =
-        crate::css::style_sheet::publish_layer_order(&sheets, host, tree_scope.0, previously_had_layers, || {
+    let has_layers = crate::css::style_sheet::publish_layer_order(
+        &sheets,
+        &user_sheets,
+        host,
+        tree_scope.0,
+        previously_had_layers,
+        || {
             sheet_input::flush_deferred_style_change_event(document);
-        });
+        },
+    );
     let others = flags.get() & !STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER;
     flags.set(if has_layers {
         others | STYLE_SCOPE_HAS_PUBLISHED_NAMED_LAYER_ORDER
@@ -1769,24 +1784,12 @@ pub extern "C" fn rust_style_scope_settle_counter_style_scopes(document: EntryNo
     document.document_core().set_counter_style_scopes_need_update(false);
 }
 
-/// # Safety
-///
-/// As for [`rust_style_scope_for_each_sheet`], and `read` a read of the render state of the scope's document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_counter_style_environment_identity(
-    scope: &NodeCell,
-    read: &BegunRead,
-) -> u64 {
-    // SAFETY: Guaranteed by the caller.
-    counter_style_environment_identity(unsafe { node(scope) }, read)
-}
-
 /// Whether the marker text of a list item in `scope` whose `list-style-type` is `list_style_type` differs between
 /// counter values.
 ///
 /// # Safety
 ///
-/// As for [`rust_style_scope_counter_style_environment_identity`].
+/// As for [`rust_style_scope_for_each_sheet`], and `read` a read of the render state of the scope's document.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_style_scope_list_style_type_depends_on_counter_value(
     scope: &NodeCell,

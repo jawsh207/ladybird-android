@@ -22,6 +22,7 @@ use crate::dom::cssom_view::document_and_host;
 use crate::dom::cssom_view::forced_read;
 use crate::dom::cssom_view::layout_node;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event, fire_input_event};
+use crate::dom::document::{UpdateLayoutReason, is_fully_active, update_layout_if_needed_for_node};
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
@@ -35,8 +36,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
 use crate::dom::element_core::INPUT_TYPE_STATE_URL;
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks;
-use crate::dom::hooks::GeometryRead;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -268,8 +267,8 @@ fn slider_fraction_at_position(
     thumb: NodeRef,
     viewport_position: CssPixelPoint,
 ) -> Option<f64> {
-    let facts = hooks::prepare_geometry_read(main_thread, track, GeometryRead::OffsetLeft);
-    let geometry = MouseEventGeometry::of_document(main_thread, track.document(), &facts);
+    update_layout_if_needed_for_node(main_thread, track, UpdateLayoutReason::HTMLElementOffsetLeft);
+    let geometry = MouseEventGeometry::of_document(main_thread, track.document());
     let host = document_and_host(main_thread, track.document())?;
     let track = layout_node(main_thread, host, track)?;
     let thumb = layout_node(main_thread, host, thumb);
@@ -405,9 +404,9 @@ pub fn slider_dragged_by_press(cx: impl OnMainThread, pressed_node: &NodeCell) -
 
 /// Whether the user may go on dragging the thumb of `input`, an input element.
 pub fn may_drag_slider(cx: impl OnMainThread, input: &NodeCell) -> bool {
-    let (mut main_thread, input) = bindings::main_thread_and_node(cx, input);
+    let (main_thread, input) = bindings::main_thread_and_node(cx, input);
     input.is_connected()
-        && hooks::is_fully_active(&mut main_thread, input.document())
+        && is_fully_active(input.document())
         && is_mutable(&main_thread, input)
         && type_state(input) == INPUT_TYPE_STATE_RANGE
 }

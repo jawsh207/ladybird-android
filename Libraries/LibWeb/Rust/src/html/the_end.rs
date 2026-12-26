@@ -25,6 +25,8 @@ use libgc_api::Visitor;
 
 use crate::dom::dispatch;
 use crate::dom::dispatch::EVENT_INIT_BUBBLES;
+use crate::dom::document::is_fully_active;
+use crate::dom::document::set_ready_for_post_load_tasks;
 use crate::dom::document_load_event_delayer::{DocumentLoadEventDelayer, anything_is_delaying_the_load_event};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -32,6 +34,7 @@ use crate::dom::node_core::DocumentLoadingFlag;
 use crate::dom::node_core::DocumentReadyState;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_node_list;
+use crate::html::document_activation::completely_finish_loading;
 use crate::html::fragment_scrolling::{
     IndicatedPart, clear_pending_text_directives, determine_the_indicated_part, has_pending_text_directives,
     has_text_fragment_ranges, pending_text_directive_scroll_is_allowed,
@@ -39,6 +42,7 @@ use crate::html::fragment_scrolling::{
 };
 use crate::html::parser::HtmlParser;
 use crate::html::script;
+use crate::html::window::fire_a_page_transition_event;
 use crate::stage::MainThread;
 
 /// The phases of the steps that spin the event loop.
@@ -55,15 +59,6 @@ enum Phase {
     /// Step 9 has queued its task.
     Completed,
     Cancelled,
-}
-
-/// What C++ answers about the Document, see web_html_the_end_query().
-/// NB: Laid out as C++'s TheEndQuery.
-#[repr(u8)]
-#[derive(Clone, Copy)]
-enum Query {
-    IsFullyActive,
-    ForceLoadAtTop,
 }
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -92,16 +87,11 @@ enum Operation {
     ReleaseServiceWorkerJobs,
     EnableClientMessageQueue,
     InvokeWebDriverBiDiDOMContentLoaded,
-    SetReadyForPostLoadTasks,
     SetLoadEventStartTime,
     LogLoadStatsEvent,
-    FireLoadEventAtWindow,
     InvokeWebDriverBiDiLoadComplete,
-    ClearDuringLoadingNavigationId,
     SetLoadEventEndTime,
     SetPageShowing,
-    FirePageshow,
-    CompletelyFinishLoading,
     QueueNavigationTimingEntry,
     RunThePrintingSteps,
 }
@@ -118,7 +108,7 @@ pub enum Task {
 }
 
 unsafe extern "C" {
-    fn web_html_the_end_query(document: &NodeCell, query: Query) -> bool;
+    fn web_html_the_end_force_load_at_top(document: &NodeCell) -> bool;
     /// NB: Can run script.
     fn web_html_the_end_run(document: &NodeCell, operation: Operation);
     /// Fires an event named load at the svg element `svg`. NB: Runs script.
@@ -209,11 +199,6 @@ unsafe impl Trace for EndStateField {
     }
 }
 
-fn query(document: &NodeCell, query: Query) -> bool {
-    // SAFETY: The document is live.
-    unsafe { web_html_the_end_query(document, query) }
-}
-
 fn run(document: &NodeCell, operation: Operation) {
     // SAFETY: The document is live.
     unsafe { web_html_the_end_run(document, operation) }
@@ -293,9 +278,15 @@ pub(crate) fn discard_speculative_preloads(document: &NodeCell) {
     run(document, Operation::DiscardSpeculativePreloads);
 }
 
-/// Lets the service worker jobs of the Document run, which wait for it to dispatch DOMContentLoaded.
+/// Run Job holds a document's service worker jobs until it has dispatched DOMContentLoaded, which a document whose parser
+/// was aborted never does.
 pub(crate) fn release_service_worker_jobs(document: &NodeCell) {
-    run(document, Operation::ReleaseServiceWorkerJobs);
+    if node_of(document)
+        .document_core()
+        .has_service_worker_jobs_waiting_for_dom_content_loaded()
+    {
+        run(document, Operation::ReleaseServiceWorkerJobs);
+    }
 }
 
 /// Fires load at each svg element in the shadow-including tree of `document`, each one after the svg elements inside
@@ -365,8 +356,9 @@ fn parser_was_replaced_or_aborted(document: &NodeCell, parser: Option<NonNull<Ht
 }
 
 /// https://wicg.github.io/scroll-to-text-fragment/#restricting-scroll-on-load
-pub(super) fn force_load_at_top(document: NodeRef) -> bool {
-    query(document.cell(), Query::ForceLoadAtTop)
+pub(crate) fn force_load_at_top(document: NodeRef) -> bool {
+    // SAFETY: The document is live.
+    unsafe { web_html_the_end_force_load_at_top(document.cell()) }
 }
 
 fn scroll_to_the_pending_text_directive(main_thread: &mut MainThread<'_>, document: NodeRef) {
@@ -420,7 +412,7 @@ impl EndState {
         }
 
         // AD-HOC: Bail out if the document is no longer fully active (e.g. navigated away from).
-        if !query(document, Query::IsFullyActive) {
+        if !is_fully_active(node_of(document)) {
             self.complete(document);
             return;
         }
@@ -625,10 +617,10 @@ impl EndState {
         //     fetch has to delay the load event too.
         // AD-HOC: Update layout first so font loads selected by text shaping can delay the load event.
         // INTEROP: Gecko also flushes layout before firing the load event — so lazily-started font loads hold it back.
-        if query(document, Query::IsFullyActive) {
+        if is_fully_active(node_of(document)) {
             run(document, Operation::UpdateLayoutIfContainerIsRendered);
         }
-        if query(document, Query::IsFullyActive) && anything_is_delaying_the_load_event(node_of(document)) {
+        if is_fully_active(node_of(document)) && anything_is_delaying_the_load_event(node_of(document)) {
             self.phase.set(Phase::WaitingForLoadEventDelay);
             self.schedule_progress_check(document);
             return;
@@ -657,7 +649,7 @@ impl EndState {
         //     deferred invocations, which run ahead of queued tasks, so flip readiness inside this task instead;
         //     an ancestor then cannot complete until this task (and everything it queues) is already in the queue.
         //     WebKit and Blink time their equivalent flag the same way.
-        run(document, Operation::SetReadyForPostLoadTasks);
+        set_ready_for_post_load_tasks(node_of(document), true);
 
         // 1. Update the current document readiness to "complete".
         update_the_current_document_readiness(document, DocumentReadyState::Complete);
@@ -709,16 +701,15 @@ impl EndState {
         run(document, Operation::LogLoadStatsEvent);
 
         // 5. Fire an event named load at window, with legacy target override flag set.
-        run(document, Operation::FireLoadEventAtWindow);
+        // SAFETY: The document is live, and the steps run on the main thread.
+        let (mut main_thread, document_ref) = unsafe { main_thread_and_node(document) };
+        dispatch::fire_an_event_at_the_window(&mut main_thread, document_ref, ak::fly_string_raw!("load"));
 
         // INTEROP: A load event handler can call document.open(), which associates a replacement parser after the old
         //          parser was detached above. Do not let this completion continue into the replacement document.
         if parser_generation(document) != generation {
             return;
         }
-
-        // SAFETY: The document is live, and the steps run on the main thread.
-        let (mut main_thread, document_ref) = unsafe { main_thread_and_node(document) };
 
         // AD-HOC: Perform the final lifecycle-driven text-fragment search after all
         //         load-event-delaying resources have settled and the load event has run. This also
@@ -761,7 +752,7 @@ impl EndState {
         }
 
         // 7. Set the Document object's during-loading navigation ID for WebDriver BiDi to null.
-        run(document, Operation::ClearDuringLoadingNavigationId);
+        document_ref.document_core().clear_navigation_id();
 
         // 8. Set the Document's load timing info's load event end time to the current high resolution time given
         //    window.
@@ -774,7 +765,9 @@ impl EndState {
         run(document, Operation::SetPageShowing);
 
         // 11. Fire a page transition event named pageshow at window with false.
-        run(document, Operation::FirePageshow);
+        let window = dispatch::relevant_window(&mut main_thread, document_ref.into())
+            .expect("a document with a browsing context has a Window");
+        fire_a_page_transition_event(&mut main_thread, window, ak::fly_string_raw!("pageshow"), false);
 
         // INTEROP: Step 11 can run a pageshow event handler which calls document.open(). As with the load event above,
         //          do not let this completion continue into the replacement document contents.
@@ -783,7 +776,7 @@ impl EndState {
         }
 
         // 12. Completely finish loading the Document.
-        run(document, Operation::CompletelyFinishLoading);
+        completely_finish_loading(&mut main_thread, document_ref);
 
         // 13. Queue the navigation timing entry for the Document.
         run(document, Operation::QueueNavigationTimingEntry);
