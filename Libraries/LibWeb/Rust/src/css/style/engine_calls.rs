@@ -156,9 +156,9 @@ pub(crate) struct HostPublication {
 }
 
 impl HostPublication {
-    /// How many elements' links the publication wrote, each of which may deepen the tree by a level.
-    pub(crate) fn link_rows_written(&self) -> usize {
-        self.projection.link_rows_written()
+    /// How many levels deeper the tree may be once it settles the publication.
+    pub(crate) fn levels_added(&self) -> usize {
+        self.projection.levels_added()
     }
 }
 

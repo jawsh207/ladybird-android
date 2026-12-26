@@ -2275,20 +2275,20 @@ impl StyleEngine {
             .write_projection_for_test(|writes| writes.stage_first_child(parent, child));
     }
 
-    /// Raises `deepest_element` to the depth of the deepest element the tree holds, and keeps `link_rows_written` at
-    /// how many elements' links were written and not settled yet, both of which the document's host reads, rather than
-    /// counts of the engine's own. Nothing is written yet.
+    /// Raises `deepest_element` to the depth of the deepest element the tree holds, and keeps `levels_added` at how
+    /// many levels deeper the links written and not released yet may make it, both of which the document's host reads,
+    /// rather than counts of the engine's own. Nothing is written yet.
     pub(crate) fn share_tree_depth(
         &mut self,
         deepest_element: std::sync::Arc<std::sync::atomic::AtomicU32>,
-        link_rows_written: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        levels_added: std::sync::Arc<std::sync::atomic::AtomicU32>,
     ) {
         deepest_element.fetch_max(
             self.retained.deepest_element.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
         self.retained.deepest_element = deepest_element;
-        self.retained.projection.share_link_rows_written(link_rows_written);
+        self.retained.projection.share_levels_added(levels_added);
     }
 
     /// Gives a fork counts of the tree's depth of its own in place of those it shares with the host, holding what they
@@ -2297,7 +2297,7 @@ impl StyleEngine {
         // NB: The depth lives beside the tree, so that a fork that never writes the tree shares it whole.
         let deepest = self.retained.deepest_element.load(std::sync::atomic::Ordering::Relaxed);
         self.retained.deepest_element = Arc::new(std::sync::atomic::AtomicU32::new(deepest));
-        self.retained.projection.detach_link_rows_written_for_fork();
+        self.retained.projection.detach_levels_added_for_fork();
     }
 
     /// Settle the relation tree at the transaction barrier: recompute the depth of what the links written into the
