@@ -82,26 +82,25 @@ jobs:
 
           # The pull request for the branch, once it has upstream's master.
           open_pr() {
-            cat > "$RUNNER_TEMP/body.md" <<EOF
-          Upstream's changes: $compare
-
-          Upstream may have changed APIs that the port uses, even where git merged its changes without conflicts. Build
-          the app and try it before this goes into \`$BASE\`. Fixes can be pushed to \`$BRANCH\`, and the daily run merges
-          newer upstream changes on top of them.
-
-          To finish, say in the merge's message what the port had to change, and fast-forward \`$BASE\`:
-
-          \`\`\`
-          git fetch origin
-          git switch -C $BRANCH origin/$BRANCH
-          git commit --amend   # if the merge is the last commit
-          git switch $BASE && git merge --ff $BRANCH
-          git push origin $BASE
-          \`\`\`
-          EOF
             if [ -n "$pr" ]; then
+              # What was written in it since stays.
+              gh pr view "$pr" --json body --jq .body |
+                sed "s|^Upstream's changes: .*|Upstream's changes: $compare|" > "$RUNNER_TEMP/body.md"
               gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/body.md"
             else
+              cat > "$RUNNER_TEMP/body.md" <<EOF
+          Upstream's changes: $compare
+
+          Upstream may have changed APIs that the port uses, even where git merged its changes without conflicts. Fixes
+          can be pushed to \`$BRANCH\`, and the daily run merges newer upstream changes on top of them.
+
+          To finish:
+
+          1. Wait until the checks pass. If they don't, the port needs a fix.
+          2. Try the debug APK on a phone. It's an artifact of the run of "Android tests".
+          3. Say here what the port had to change.
+          4. Merge with **Create a merge commit**. Squashing or rebasing would lose upstream's commits.
+          EOF
               gh pr create --base "$BASE" --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"
             fi
             if [ -n "$issue" ]; then

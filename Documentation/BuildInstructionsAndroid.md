@@ -134,17 +134,14 @@ Releases are made on GitHub, and every step that signs or publishes something wa
 The next version's run waits until the one before it is published or rejected. An approval can wait for 30 days, and
 counts as rejected after that.
 
-`release.sh` can also do all of it on a computer:
+`release.sh` can also build a release on a computer, without publishing it:
 
 ```sh
-UI/Android/release.sh 0.2.0                       # Builds Build/release/Vedalia-0.2.0-arm64-v8a.apk
-UI/Android/release.sh 0.2.0 --publish             # Also pushes it, and makes a GitHub release
-UI/Android/release.sh 0.2.0 --publish-prerelease  # Makes a GitHub prerelease instead, which F-Droid doesn't offer
+UI/Android/release.sh 0.2.0  # Builds Build/release/Vedalia-0.2.0-arm64-v8a.apk
 ```
 
-This makes the same commit as `prepare`, tags it as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes
-the commit and the tag and makes a GitHub release with the APK, its SHA-256 and the notes. release.yml leaves a version
-alone that has a tag.
+This makes the same commit as `prepare`, tags it as `v0.2.0`, and builds and signs the APK. The commit and the tag stay
+on the computer, as `android` only takes commits from pull requests.
 
 To turn a prerelease into a release by hand, run `gh release edit v0.2.0 --prerelease=false --latest` and then
 `UI/Android/fdroid-repo.sh --publish`.
@@ -180,8 +177,8 @@ them. GitHub doesn't give them back, so keep a copy that isn't online.
 
 The project's own F-Droid repository, https://kleops9.github.io/ladybird-android-fdroid/repo, offers the APKs of the
 newest three GitHub releases that aren't prereleases. The store listing it shows is in
-[UI/Android/fastlane](../UI/Android/fastlane/metadata/android/en-US). `release.sh --publish` updates it, and it can be
-updated by itself:
+[UI/Android/fastlane](../UI/Android/fastlane/metadata/android/en-US). weekly-release.yml updates it, and it can be
+updated by hand:
 
 ```sh
 UI/Android/fdroid-repo.sh            # Builds it in ~/.config/ladybird-android/fdroid
@@ -194,11 +191,22 @@ This needs [fdroidserver](https://f-droid.org/docs/Installing_the_Server_and_Rep
 added the repository only accept an index signed with that key. GitHub doesn't take files over 100 MB, which is a limit
 on the size of the APK.
 
+## How `android` is protected
+
+Two rulesets on GitHub guard the branch `android`:
+
+- It only takes commits through pull requests, merged with a merge commit, and nobody can delete it or rewrite its
+  history. A pull request needs the approval of the port's owner. GitHub doesn't let anyone approve their own, so for
+  those the owner can merge without waiting for an approval.
+- `android-tests` has to pass on every pull request. Nobody can go around this one, the owner included.
+
+A pull request doesn't have to be up to date with `android`. The tests run again on `android` after the merge.
+
 ## Following upstream
 
 `master` mirrors upstream, and upstream is merged into `android`, which is published and released from, so it isn't
-rebased. A merge's message says what the port had to change for it, such as an API that upstream changed. The engine
-changes are commits of their own, which keeps conflicts small.
+rebased. A merge's pull request says what the port had to change for it, such as an API that upstream changed. The
+engine changes are commits of their own, which keeps conflicts small.
 
 The workflow [upstream-merge.yml](../.github/workflows/upstream-merge.yml) does this once a day, and can be run by hand
 from the Actions tab:
@@ -208,9 +216,9 @@ from the Actions tab:
   request is open, newer upstream changes are merged on top of the branch, along with any fixes pushed to it.
 - If git can't make the merge on its own, it opens the issue "Upstream merge has conflicts", which lists the files and
   how to merge by hand: push the merge to `upstream-merge`, and the next run opens the pull request.
-- It never pushes to `android`: a merge without conflicts can still break the build. Build the app from the branch and
-  try it, say in the merge's message what the port had to change, and fast-forward `android` to it, as the pull request
-  describes. Once `android` has the branch's upstream changes, the next run deletes the branch.
+- It never pushes to `android`: a merge without conflicts can still break the build. Once the checks pass, try the debug
+  APK that they built, say in the pull request what the port had to change, and merge it with "Create a merge commit".
+  Squashing or rebasing it would lose upstream's commits, and with them the point that the next merge starts from.
 
 Each push to `upstream-merge` runs [android-build.yml](../.github/workflows/android-build.yml), which builds the app for
 arm64-v8a, so a merge that breaks the build shows as a failed check on the pull request. It keeps the debug APK for a
