@@ -23,27 +23,27 @@ use crate::css::state_invalidation::{
     invalidate_after_pseudo_class_state_change, push_focus_within_chain, record_focus_of_elements_that_have_the_focus,
 };
 use crate::css::style::bridge::FfiStateFact;
-use crate::css::style::computed_style_read::{
-    container_query_style_awaits_layout, update_style_stopping_at_display_none,
-};
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::dom::cssom_view::{document_element, host_of, layout_node};
 use crate::dom::dispatch::{self, FocusEventAt, FocusEventType};
+use crate::dom::document::{UpdateLayoutReason, is_fully_active, update_layout};
 use crate::dom::editability;
 use crate::dom::element::as_element;
 use crate::dom::element_core::ELEMENT_IS_INERT;
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_BUTTON, INPUT_TYPE_STATE_CHECKBOX, INPUT_TYPE_STATE_COLOR, INPUT_TYPE_STATE_FILE_UPLOAD,
-    INPUT_TYPE_STATE_IMAGE_BUTTON, INPUT_TYPE_STATE_RADIO_BUTTON, INPUT_TYPE_STATE_RESET_BUTTON,
-    INPUT_TYPE_STATE_SUBMIT_BUTTON,
+    INPUT_TYPE_STATE_HIDDEN, INPUT_TYPE_STATE_IMAGE_BUTTON, INPUT_TYPE_STATE_RADIO_BUTTON,
+    INPUT_TYPE_STATE_RESET_BUTTON, INPUT_TYPE_STATE_SUBMIT_BUTTON,
 };
 use crate::dom::element_steps::element_steps;
-use crate::dom::element_visibility::is_in_content_visibility_hidden_skipped_contents;
+use crate::dom::element_visibility::{
+    is_being_rendered, is_delegating_its_rendering_to_its_children, is_in_content_visibility_hidden_skipped_contents,
+    update_style_for_rendering,
+};
 use crate::dom::highlight_states::next_in_pre_order;
 use crate::dom::hooks;
 use crate::dom::hooks::FocusAction;
 use crate::dom::hooks::FocusStep;
-use crate::dom::hooks::GeometryRead;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE;
@@ -67,12 +67,16 @@ use crate::html::date_time_fields;
 use crate::html::dialog;
 use crate::html::form_controls::is_actually_disabled;
 use crate::html::form_controls::is_disabled_form_control;
+use crate::html::html_canvas_element::is_being_used_as_relevant_canvas_fallback_content;
 use crate::html::hyperlink;
+use crate::html::image::area_has_rendered_associated_image;
 use crate::html::input_state::{INPUT_FACT_HAS_DATE_PICKER, INPUT_FACT_HAS_SELECTABLE_TEXT, facts, type_state};
 use crate::html::key_input::editing_host_focus_changed;
 use crate::html::label;
 use crate::html::microsyntaxes::parse_integer_units;
+use crate::html::navigable::NavigableRef;
 use crate::html::navigable::has_cross_origin_ancestor;
+use crate::html::navigable_container::{content_navigable, node_navigable};
 use crate::html::popover;
 use crate::html::presentational_hints::attribute;
 use crate::html::radio_button_group::checked_element_in_group;
@@ -191,9 +195,7 @@ fn shadow_root_delegating_focus(element: NodeRef) -> Option<NodeRef> {
 
 /// Whether the DOM anchor of `node` is inert, as the focusing steps need it.
 pub(crate) fn is_inert_for_focus(node: NodeRef) -> bool {
-    // NB: The shapes of area elements in an image map have their associated img element as their DOM anchor, so
-    //     inertness applies to the image rather than the area element. map::is_area_focusable() accounts for the
-    //     inertness of the associated image.
+    // NB: For image map shapes, area_has_rendered_associated_image() checks the inertness of the associated image.
     if node.class_id().is_a(NodeClassId::HTMLAreaElement) {
         return false;
     }
@@ -201,23 +203,134 @@ pub(crate) fn is_inert_for_focus(node: NodeRef) -> bool {
     is_inert(node)
 }
 
-/// Whether `node` is a focusable area.
+/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute
+fn is_focusable_by_default(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
+    // Modulo platform conventions, it is suggested that the following elements should be considered as focusable
+    // areas and be sequentially focusable:
+
+    // * a elements that have an href attribute
+    if hyperlink::creates_a_hyperlink(main_thread, element) {
+        return true;
+    }
+
+    // * button elements
+    if element.class_id() == NodeClassId::HTMLButtonElement {
+        // NB: An input's internal buttons leave focus with the input.
+        return !containing_shadow_root(element)
+            .filter(|root| root.is_user_agent_internal_shadow_root())
+            .and_then(NodeRef::host)
+            .is_some_and(|host| host.class_id() == NodeClassId::HTMLInputElement);
+    }
+
+    // * input elements whose type attribute are not in the Hidden state
+    if element.class_id() == NodeClassId::HTMLInputElement {
+        return type_state(element) != INPUT_TYPE_STATE_HIDDEN;
+    }
+
+    // * select elements
+    // * textarea elements
+    if matches!(
+        element.class_id(),
+        NodeClassId::HTMLSelectElement | NodeClassId::HTMLTextAreaElement
+    ) {
+        return true;
+    }
+
+    // * summary elements that are the first summary element child of a details element
+    if element.class_id() == NodeClassId::HTMLSummaryElement && summary::is_summary_for_its_parent_details(element) {
+        return true;
+    }
+
+    // FIXME: * Elements with a draggable attribute set, if that would enable the user agent to allow the user to begin
+    //          drag operations for those elements without the use of a pointing device
+
+    // * Editing hosts
+    if editability::is_editing_host(main_thread, element) {
+        return true;
+    }
+
+    // * Navigable containers
+    if element.class_id().is_a(NodeClassId::NavigableContainer) {
+        return true;
+    }
+
+    // NB: Ladybird also makes dialogs and media elements focusable by default.
+    if matches!(
+        element.class_id(),
+        NodeClassId::HTMLDialogElement | NodeClassId::HTMLAudioElement | NodeClassId::HTMLVideoElement
+    ) {
+        return true;
+    }
+
+    element.class_id().is_a(NodeClassId::SVGElement) && svg::focus::is_focusable_by_default(main_thread, element)
+}
+
+/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
+pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    if !element.is_element() {
+        return false;
+    }
+
+    // The shapes of area elements in an image map associated with an img element that is being rendered and is
+    // not inert.
+    if element.class_id() == NodeClassId::HTMLAreaElement {
+        // NB: We allow focus on shapes that create a hyperlink or have a tabindex value.
+        return (hyperlink::creates_a_hyperlink(main_thread, element)
+            || tabindex_value(main_thread, element).is_some())
+            && area_has_rendered_associated_image(main_thread, element);
+    }
+
+    // https://svgwg.org/svg2-draft/interact.html#Focus
+    // - any directly rendered element with a valid integer ‘tabindex’ attribute
+    // NB: A never-rendered element and its descendants are never directly rendered.
+    if element.class_id().is_a(NodeClassId::SVGElement)
+        && document_element(element.document()) != Some(element)
+        && svg::box_kinds::is_in_never_rendered_subtree(element.read(main_thread))
+    {
+        return false;
+    }
+
+    // Elements that meet all the following criteria:
+
+    // * the element's tabindex value is non-null, or the element is determined by the user agent to be focusable;
+    if tabindex_value(main_thread, element).is_none() && !is_focusable_by_default(main_thread, element) {
+        return false;
+    }
+
+    // * the element is either not a shadow host, or has a shadow root whose delegates focus is false;
+    if shadow_root_delegating_focus(element).is_some() {
+        return false;
+    }
+
+    // * the element is not actually disabled;
+    if is_actually_disabled(main_thread, element) {
+        return false;
+    }
+
+    // * the element is not inert;
+    if is_inert(element) {
+        return false;
+    }
+
+    // * the element is either being rendered, delegating its rendering to its children, or being used as relevant
+    //   canvas fallback content.
+    if is_being_rendered(main_thread, element) || is_delegating_its_rendering_to_its_children(main_thread, element) {
+        return is_visible_for_focus(main_thread, element);
+    }
+
+    is_being_used_as_relevant_canvas_fallback_content(main_thread, element)
+        && update_style_for_rendering(main_thread, element)
+        && !is_in_content_visibility_hidden_skipped_contents(main_thread, element)
+        && is_visible_for_focus(main_thread, element)
+}
+
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 pub(crate) fn is_focusable_area(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
-    if node.node_type() == NodeType::DOCUMENT_NODE {
+    // The viewport of a Document that has a non-null browsing context and is not inert.
+    if node.is_document() {
         return hooks::focus_step(main_thread, node, FocusStep::HasFocusableViewport).0;
     }
-
-    // NB: Only elements are focusable, so no other node needs to ask C++.
     if !node.is_element() {
-        return false;
-    }
-
-    if is_inert_for_focus(node) {
-        return false;
-    }
-
-    if shadow_root_delegating_focus(node).is_some() {
         return false;
     }
 
@@ -389,7 +502,8 @@ pub(crate) fn get_the_focusable_area(
     // navigable container's content navigable's active document.
     if focus_target.class_id().is_a(NodeClassId::NavigableContainer)
         && !is_inert_for_focus(focus_target)
-        && meets_focusable_area_rendering_requirements(main_thread, focus_target)
+        && is_being_rendered(main_thread, focus_target)
+        && is_visible_for_focus(main_thread, focus_target)
     {
         // NB: The active document of a navigable another process hosts is there; the focusing steps focus it through its
         //     container.
@@ -709,45 +823,11 @@ pub(crate) fn tabindex_value(main_thread: &MainThread<'_>, element: NodeRef) -> 
     parse_integer_units(attribute(element, ak::fly_string_raw!("tabindex"))?.units())
 }
 
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) fn is_focusable_by_tabindex(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    // Elements that have their tabindex focus flag set, that are not actually disabled, that are not expressly inert,
-    // and that are either being rendered, delegating its rendering to its children, or being used as relevant canvas
-    // fallback content.
-    tabindex_value(main_thread, element).is_some()
-        && !is_actually_disabled(main_thread, element)
-        && meets_focusable_area_rendering_requirements(main_thread, element)
-}
-
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) fn is_html_element_focusable(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    is_focusable_by_tabindex(main_thread, element)
-        || (editability::is_editing_host(main_thread, element)
-            && meets_focusable_area_rendering_requirements(main_thread, element))
-}
-
 /// Whether `node` is inert, for C++.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_html_is_inert(node: EntryNode<'_>) -> bool {
     let (_, node) = node.enter();
     is_inert(node)
-}
-
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, node: NodeRef) -> bool {
-    if !node.is_element() {
-        return false;
-    }
-    if let Some(is_focusable) = element_steps(node.class_id()).is_focusable {
-        return is_focusable(main_thread, node);
-    }
-    if node.class_id().is_a(NodeClassId::HTMLElement) {
-        return is_html_element_focusable(main_thread, node);
-    }
-    if node.class_id().is_a(NodeClassId::SVGElement) {
-        return svg::focus::is_focusable(main_thread, node);
-    }
-    is_focusable_by_tabindex(main_thread, node)
 }
 
 /// See [`is_focusable`], for C++.
@@ -760,7 +840,10 @@ pub extern "C" fn rust_html_is_focusable(node: EntryNode<'_>) -> bool {
 /// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
 fn is_focusable_scroll_container(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // The scrollable regions of elements that are being rendered and are not inert.
-    if !meets_focusable_area_rendering_requirements(main_thread, element) {
+    if is_inert(element)
+        || shadow_root_delegating_focus(element).is_some()
+        || !update_style_for_rendering(main_thread, element)
+    {
         return false;
     }
 
@@ -781,7 +864,17 @@ fn is_focusable_scroll_container(main_thread: &mut MainThread<'_>, element: Node
         return false;
     }
 
-    hooks::prepare_geometry_read(main_thread, element, GeometryRead::FocusableScrollContainer);
+    if is_in_content_visibility_hidden_skipped_contents(main_thread, element)
+        || !is_visible_for_focus(main_thread, element)
+    {
+        return false;
+    }
+
+    update_layout(
+        main_thread,
+        element.document(),
+        UpdateLayoutReason::ElementIsFocusableScrollContainer,
+    );
     let Some(host) = host_of(main_thread, element) else {
         return false;
     };
@@ -793,25 +886,7 @@ fn is_focusable_scroll_container(main_thread: &mut MainThread<'_>, element: Node
     axes.horizontal || axes.vertical
 }
 
-pub(crate) fn meets_focusable_area_rendering_requirements(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
-    // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-    // Elements can only be focusable areas if they are being rendered, delegating their rendering to
-    // their children, or being used as relevant canvas fallback content. Reject display: none
-    // subtrees without forcing layout; display: contents is intentionally allowed by this check.
-    if !element.is_connected() {
-        return false;
-    }
-
-    let mut has_style = update_style_stopping_at_display_none(main_thread, element);
-    // NB: The display that a size container query decides is only known once layout is up to date.
-    if container_query_style_awaits_layout(main_thread, element) {
-        hooks::prepare_geometry_read(main_thread, element, GeometryRead::FocusableAreaRendering);
-        has_style = update_style_stopping_at_display_none(main_thread, element);
-    }
-    if !has_style {
-        return false;
-    }
-
+pub(crate) fn is_visible_for_focus(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
     // NB: Elements whose boxes are not visible cannot be focused.
     if !as_element(main_thread, element)
         .installed_style()
@@ -820,15 +895,11 @@ pub(crate) fn meets_focusable_area_rendering_requirements(main_thread: &mut Main
         return false;
     }
 
-    // NB: Skipped contents of a content-visibility: hidden element are not focusable, as in a closed details element.
-    if is_in_content_visibility_hidden_skipped_contents(main_thread, element) {
-        return false;
-    }
-
-    // Nothing in a child navigable's document is rendered while its container isn't (an iframe in a display: none
-    // subtree, e.g.).
+    // NB: A child navigable can have its own layout even when its container is hidden.
     let (_, container) = hooks::focus_step(main_thread, element.document(), FocusStep::ParentNavigableContainer);
-    container.is_none_or(|container| meets_focusable_area_rendering_requirements(main_thread, container))
+    container.is_none_or(|container| {
+        is_being_rendered(main_thread, container) && is_visible_for_focus(main_thread, container)
+    })
 }
 
 /// https://drafts.csswg.org/selectors/#indicate-focus
@@ -887,7 +958,7 @@ pub(crate) fn should_indicate_focus(main_thread: &MainThread<'_>, element: NodeR
         //         focused element indicated it: It isn't indicated if the user last moved focus with a pointing device
         //         and hasn't used the keyboard since, even when the element clicked was a text control that indicated
         //         focus. But focus that a script moves before the user has moved focus at all (while a page loads) is
-        //         indicated.
+        //         indicated. Focus that a closed dialog or a hidden popover gives back follows the same rule.
         FocusTrigger::Script => !last_user_focus_was_by_pointer,
 
         // FIXME: * If a newly-displayed element automatically gains focus (such as an action button in a freshly opened
@@ -924,7 +995,8 @@ pub(crate) fn tab_index(main_thread: &MainThread<'_>, element: NodeRef) -> i32 {
         NodeClassId::MathMLAnchorElement,
     ]
     .into_iter()
-    .any(|id| class.is_a(id));
+    .any(|id| class.is_a(id))
+        || (class == NodeClassId::HTMLSummaryElement && summary::is_summary_for_its_parent_details(element));
     if is_one_of { 0 } else { -1 }
 }
 
@@ -1427,6 +1499,71 @@ fn page_has_system_focus(main_thread: &mut MainThread<'_>, node: NodeRef) -> boo
     hooks::focus_step(main_thread, node, FocusStep::PageHasSystemFocus).0
 }
 
+/// https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
+pub(crate) fn has_focus(main_thread: &mut MainThread<'_>, target: NodeRef) -> bool {
+    // 1. If target's node navigable is null, then return false.
+    let Some(navigable) = node_navigable(target) else {
+        return false;
+    };
+
+    // 2. If target's node navigable's top-level traversable does not have system focus, then return false.
+    if !page_has_system_focus(main_thread, target) {
+        return false;
+    }
+
+    // NB: The active document of a navigable another process hosts is there, and so is its focused area. The currently
+    //     focused area this page holds below that navigable stands for the rest of the walk: target is on it if the
+    //     area is in target, or in a document below target's node navigable.
+    let walk_reaches_target_below = |remote_navigable: NavigableRef| {
+        let Some(focused_area) = remote_navigable.currently_focused_area_shown_by_focused_navigable() else {
+            return false;
+        };
+        let focused_document = focused_area.document();
+        focused_document == target
+            || node_navigable(focused_document)
+                .is_some_and(|focused_navigable| navigable.is_ancestor_of(*focused_navigable))
+    };
+
+    // 3. Let candidate be target's node navigable's top-level traversable's active document.
+    let top_level_traversable = navigable.top_level_traversable();
+    let Some(local_top_level_traversable) = top_level_traversable.as_local() else {
+        return walk_reaches_target_below(top_level_traversable);
+    };
+    let mut candidate = local_top_level_traversable.active_document();
+
+    // 4. While true:
+    while let Some(document) = candidate {
+        // 1. If candidate is target, then return true.
+        if document == target {
+            return true;
+        }
+
+        // 2. If the focused area of candidate is a navigable container with a non-null content navigable, then set
+        //    candidate to the active document of that navigable container's content navigable.
+        if let Some(content_navigable) = focused_area(document)
+            .filter(|area| area.class_id().is_a(NodeClassId::NavigableContainer))
+            .and_then(content_navigable)
+        {
+            let Some(local_navigable) = content_navigable.as_local() else {
+                return walk_reaches_target_below(content_navigable);
+            };
+            candidate = local_navigable.active_document();
+            continue;
+        }
+
+        // 3. Otherwise, return false.
+        return false;
+    }
+
+    false
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_document_has_focus(document: EntryNode<'_>) -> bool {
+    let (mut main_thread, document) = document.enter();
+    has_focus(&mut main_thread, document)
+}
+
 /// Whether `document` has a top-level traversable whose currently focused area the focus algorithms compare against,
 /// and that currently focused area.
 fn currently_focused_area_of_top_level_traversable(
@@ -1510,7 +1647,7 @@ pub(super) fn register_an_autofocus_candidate(main_thread: &mut MainThread<'_>, 
     let target = element.document();
 
     // 3. If target is not fully active, then return.
-    if !hooks::is_fully_active(main_thread, target) {
+    if !is_fully_active(target) {
         return;
     }
 
@@ -1596,7 +1733,7 @@ fn flush_autofocus_candidates(main_thread: &mut MainThread<'_>, top_document: No
         let doc = element.document();
 
         // 3. If doc is not fully active, then remove element from candidates, and continue.
-        if !hooks::is_fully_active(main_thread, doc) {
+        if !is_fully_active(doc) {
             candidates.remove(0);
             continue;
         }
@@ -2174,9 +2311,7 @@ pub(crate) fn run_focus_update_steps(
                     designate_document_viewport_as_focused_area(main_thread, entry);
                 } else if focused_area(document) != Some(entry) {
                     transition.restore_focus_state_for_focusability_check();
-                    if is_focusable(main_thread, entry)
-                        || (entry.is_element() && is_focusable_scroll_container(main_thread, entry))
-                    {
+                    if is_focusable_area(main_thread, entry) {
                         set_focus_changed_during_ongoing_navigation(main_thread, entry, true);
 
                         // 2. Designate entry as the focused area of the document.
@@ -2327,8 +2462,6 @@ fn focus_fixup_rule_may_apply_after_layout(main_thread: &mut MainThread<'_>, foc
     focused_area.is_some_and(|focused_area| {
         !focused_area.is_element()
             || focused_area.class_id().is_a(NodeClassId::HTMLAreaElement)
-            || is_inert_for_focus(focused_area)
-            || shadow_root_delegating_focus(focused_area).is_some()
             || !is_focusable(main_thread, focused_area)
     })
 }
@@ -2706,10 +2839,6 @@ pub(crate) fn keyboard_activation_target(
         || !target.is_connected()
         || !is_focusable(main_thread, target)
     {
-        return None;
-    }
-    // NB: Inertness as focus sees it, where an area of an image map follows its image, which is_focusable() checks.
-    if is_inert_for_focus(target) {
         return None;
     }
 

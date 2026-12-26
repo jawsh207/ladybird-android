@@ -166,13 +166,7 @@ fn with_callee_context<T>(
     // SAFETY: The frame was just allocated and stays allocated until the guard frees it.
     let callee_context = unsafe { callee_context.as_ref() };
     // NB: The frame has a slot for every parameter, and for every argument past those.
-    let (passed, missing) = callee_context.arguments().split_at(arguments_list.len());
-    for (slot, argument) in passed.iter().zip(arguments_list) {
-        slot.set(*argument);
-    }
-    for slot in missing {
-        slot.set(Value::UNDEFINED);
-    }
+    callee_context.set_arguments(arguments_list);
     callee_context.passed_argument_count.set(arguments_list.len() as u32);
 
     body(callee_context)
@@ -1347,7 +1341,7 @@ pub fn perform_eval(vm: &Vm, x: Value, strict_caller: CallerMode, direct: EvalMo
     // 22. Let evalContext be a new ECMAScript code execution context.
     let stack = vm.interpreter_stack();
     let stack_mark = stack.top.get();
-    let constant_count = u32::try_from(executable.constants().len()).expect("the constant count fits in u32");
+    let constant_count = executable.constant_count();
     let Some(eval_context_pointer) = stack.allocate(executable.registers_and_locals_count(), constant_count, 0) else {
         return vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]);
     };
@@ -1434,7 +1428,6 @@ fn compile_eval(
     in_derived_constructor: bool,
     in_class_field_initializer: bool,
 ) -> Result<EvalResult<'_>, String> {
-    let source_code = SourceCode::create(Utf16String::default(), code);
     let context = EvalContext {
         starts_in_strict_mode: strict_caller == CallerMode::Strict,
         in_eval_function_context: in_function,
@@ -1447,13 +1440,16 @@ fn compile_eval(
         declarations,
         is_strict,
         private_names,
-    } = crate::compile::compile_eval(&source_code.code(), context).map_err(|errors| {
+        source_url,
+    } = crate::compile::compile_eval(&code, context).map_err(|errors| {
         errors
             .first()
             .map(|error| format!("{} (line: {}, column: {})", error.message, error.line, error.column))
             .unwrap_or_default()
     })?;
 
+    let source_code = SourceCode::create_for_dynamic_code(source_url, &code);
+    source_code.set_has_muted_errors(vm.is_running_code_with_muted_errors());
     let executable = Executable::create_with_source_code(vm, executable, Some(&source_code));
     executable.set_name(Utf16FlyString::from_utf8("eval"));
 
@@ -2066,8 +2062,8 @@ pub fn replace_with_template<'a>(
         })?;
         length
     } else {
-        // A template can replace the entire input with a single character.
-        0
+        // NB: Most results are about as long as the input. The string made in the end has no spare capacity.
+        input_length
     };
 
     let mut result = Utf16StringBuilder::with_capacity(capacity);

@@ -526,8 +526,11 @@ impl RetainedState {
         // A winner that needs nothing but its value absolutized against the element's context, with
         // what it computes against known from how it was written, is applied as it is. An element
         // whose every winner is one takes no drive, whatever it declares.
+        // NB: An element under an unzoomed parent can still be under a zoomed document element, as in the content of
+        //     an outermost <svg> element, whose zoom starts over. Its root font metrics take a drive to unzoom.
         let can_take_plain_values = !pseudo_kind::is_highlight(target_pseudo_kind)
-            && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0);
+            && parent_longhands.is_some_and(|longhands| longhands.effective_zoom() == 1.0)
+            && !(fonts.root.effective_zoom() > 0.0 && fonts.root.effective_zoom() != 1.0);
         let is_select = !is_pseudo_element
             && self.element_construction_facts(node) & bridge::element_construction_fact::IS_HTML_SELECT_ELEMENT != 0;
         let may_revert_native_appearance = !cascade.native_appearance_sources().is_empty()
@@ -740,11 +743,28 @@ impl RetainedState {
                     declared_font_value(prop::FONT_SIZE),
                     Some(StyleValueData::Keyword { .. })
                 ));
-        let runs_drive =
-            drives_everything || !hard.is_empty() || (builds_font && !resolves_font) || recascades_font_size;
+        let has_animated_font = records
+            .animated_font_of(computed::ComputedStyleTarget::of_pseudo_element(
+                node,
+                target_pseudo_element,
+            ))
+            .is_some();
+        let runs_drive = drives_everything
+            || !hard.is_empty()
+            || (builds_font && !resolves_font)
+            || recascades_font_size
+            || has_animated_font;
         // A drive maps a logical alias by the writing mode and direction it computes, and marks
         // the pair itself.
         if runs_drive {
+            // NB: Winners that were all plain noted that none of them substituted, and the values they compute to without
+            //     a drive, only as a whole.
+            if is_plain {
+                substituted.resize_with(winners.len(), || None);
+                for (_, _, _, known) in &mut easy {
+                    *known = Default::default();
+                }
+            }
             // NB: The drive builds the font group from the table as it ends its font phases, so
             //     the longhands the font group carries compute in it rather than after it.
             hard.extend(native_font.drain(..).map(|(property, _)| property));
@@ -1424,6 +1444,40 @@ impl RetainedState {
 
     /// The declaration at `index` of the block `source` names, with its written value and checks.
     #[inline]
+    /// The value the declaration that won `property` for `node` was written with, if one did: where that reverts, the one
+    /// it rolls back to.
+    pub(super) fn written_value_of_winner<'a>(
+        &'a self,
+        node: StyleNodeID,
+        winners: &[Winner],
+        cascade: &dyn CascadeBelow,
+        property: u16,
+    ) -> Option<&'a RetainedStyleValueData> {
+        let mut winner = *winners.iter().find(|winner| winner.property == property)?;
+        let mut priority = None;
+        let mut reverted = smallvec::SmallVec::new();
+        loop {
+            let declarations = match winner.source {
+                WinnerSource::Rule(rule) => self.rules.declarations_of(rule),
+                WinnerSource::Element(kind) => self.element_declarations.declarations(node, kind)?,
+            };
+            let written = declarations.written(winner.index);
+            let operator = crate::css::declaration_block::declaration_operator(written.optional_data()?);
+            if !matches!(
+                operator,
+                CascadeOperator::Revert | CascadeOperator::RevertLayer | CascadeOperator::RevertRule
+            ) {
+                return Some(written);
+            }
+            reverted.push((
+                priority.unwrap_or_else(|| cascade.priority_of(winner.source, winner.important)),
+                operator,
+            ));
+            let (lower_priority, lower) = cascade.winner_below(property, None, &mut reverted)?;
+            (priority, winner) = (Some(lower_priority), lower);
+        }
+    }
+
     fn declarations_of<'a>(
         &'a self,
         element_declarations: &ElementDeclarationBlocks<'a>,
@@ -2852,7 +2906,7 @@ struct RolledBack {
 }
 
 /// The logical or physical counterpart of `property` in the element's resolved writing mode and direction.
-fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option<u16> {
+pub(super) fn logical_counterpart(property: u16, writing_mode: u8, direction: u8) -> Option<u16> {
     use crate::css::style_compute::{
         LOGICAL_ALIAS_BIT, PHYSICAL_TO_LOGICAL_BIT, map_logical_alias_to_physical, map_physical_to_logical_alias,
         table_row_bits,
@@ -2897,7 +2951,7 @@ const PSEUDO_ELEMENT_ADJUSTMENT_FACTS: u32 = {
 /// The outermost shorthand a longhand pending substitution takes its part of, and the value that
 /// shorthand was written with. A shorthand nested in another, such as `border-width` in `border`,
 /// is itself pending the outer one.
-fn written_shorthand_of_pending(
+pub(super) fn written_shorthand_of_pending(
     shorthand: u16,
     value: &crate::css::style_value::RetainedStyleValueData,
 ) -> (u16, &crate::css::style_value::RetainedStyleValueData) {
@@ -2911,7 +2965,7 @@ fn written_shorthand_of_pending(
 }
 
 /// The longhand's part of a substituted shorthand value, as the cascade expands it.
-fn expanded_longhand_value(
+pub(super) fn expanded_longhand_value(
     shorthand: u16,
     property: u16,
     value: &crate::css::style_value::RetainedStyleValueData,

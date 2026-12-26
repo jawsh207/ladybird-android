@@ -22,7 +22,6 @@
 #include <LibGfx/ScalingMode.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/EventTiming/PerformanceEventTiming.h>
@@ -192,19 +191,6 @@ void clear_map_of_active_timers(EnvironmentSettingsObject& global_settings_objec
     web_html_clear_map_of_active_timers(global_settings_object);
 }
 
-// https://html.spec.whatwg.org/multipage/webappapis.html#windoworworkerglobalscope-mixin:extract-an-origin
-Optional<URL::Origin> window_or_worker_global_scope_extract_an_origin(EnvironmentSettingsObject const& relevant_settings_object)
-{
-    auto relevant_origin = relevant_settings_object.origin();
-
-    // 1. If this's relevant settings object's origin is not same origin-domain with the entry settings object's origin, then return null.
-    if (!relevant_origin.is_same_origin_domain(entry_settings_object().origin()))
-        return {};
-
-    // 2. Return this's relevant settings object's origin.
-    return relevant_origin;
-}
-
 static bool s_experimental_interfaces_exposed = false;
 
 void set_experimental_interfaces_exposed(bool exposed)
@@ -226,8 +212,8 @@ bool expose_experimental_interface(EnvironmentSettingsObject const& settings, St
         return true;
 
     // NB: A Window's interfaces are set up before it has a document to take the origin of.
-    auto origin = settings.creation_url.origin();
-    auto top_level_origin = settings.top_level_origin.value_or(origin);
+    auto origin = settings.creation_url().origin();
+    auto top_level_origin = settings.top_level_origin().value_or(origin);
     return current_loader_config()->config.exposes_experimental_interface(top_level_origin, origin, name);
 }
 

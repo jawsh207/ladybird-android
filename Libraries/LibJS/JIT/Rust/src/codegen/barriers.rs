@@ -8,12 +8,15 @@
 //! next minor collection to look at them again (see `StoreAddress`).
 
 use super::Codegen;
+use super::InputValue;
 use crate::asm::Address;
 use crate::asm::Condition;
 use crate::asm::Gpr;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::StoreAddress;
 use crate::asm::WriteBarrier;
+use crate::ir::NodeId;
+use crate::ir::Op;
 use crate::relocation::CellConstant;
 use crate::relocation::CompressedCell;
 
@@ -42,6 +45,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .branch64_imm(Condition::BelowOrEqual, value, (pattern - 1) as i64, done);
         self.dirty_card(slot);
         self.masm.bind(done);
+    }
+
+    /// Like `store_value_in_cell()`, for the tagged input `index` of `node`, which may be a constant. Leaves the barrier
+    /// out if the input is never a cell.
+    pub(super) fn store_input_in_cell(&mut self, slot: &Address, node: NodeId, index: usize) {
+        let value = match self.input_value(node, index) {
+            InputValue::Constant(value) => return self.store_constant_value_in_cell(slot, value),
+            InputValue::Register(value) => value,
+        };
+        let input = self.graph.node(node).inputs[index];
+        if matches!(self.graph.node(input).op, Op::BoxInt32 | Op::BoxBool | Op::BoxFloat64) {
+            self.masm
+                .store64(&StoreAddress::with_barrier(*slot, TakesBarrier), value);
+        } else {
+            self.store_value_in_cell(slot, value);
+        }
     }
 
     /// Like `store_value_in_cell()`, for a constant value.
@@ -89,7 +108,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             return;
         }
         let scratch = self.pinned.scratch;
-        self.masm.load_effective_address(scratch, slot);
+        let slot = if slot.index.is_none() && slot.displacement == 0 {
+            slot.base
+        } else {
+            self.masm.load_effective_address(scratch, slot);
+            scratch
+        };
         // NB: Every slot is in the heap region, whose base is card-aligned. Fold the base's card
         //     index into the address of the table so the barrier needs only one shift.
         let shift = self.runtime.card_shift;
@@ -97,7 +121,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .runtime
             .card_table
             .wrapping_sub(self.runtime.heap_region_base >> shift);
-        self.masm.shr64_imm(scratch, scratch, shift);
+        self.masm.shr64_imm(scratch, slot, shift);
         self.masm.add64_imm(scratch, scratch, table as i64);
         self.masm
             .store_imm8(&StoreAddress::outside_heap(Address::new(scratch, 0)), 1);

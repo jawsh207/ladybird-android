@@ -9,6 +9,7 @@ pub mod queries;
 pub mod scroll_state;
 mod scroll_table;
 pub mod serialize;
+mod transforms_in_motion;
 pub mod visual_animations;
 pub mod world_transforms;
 
@@ -31,6 +32,8 @@ pub use scroll_table::{
     CompositorScrollNodeKind, CompositorScrollNodeRecord, CompositorScrollTable, CompositorSnapAreaRecord,
     CompositorSnapContainerRecord,
 };
+pub use transforms_in_motion::TransformInMotion;
+pub(crate) use transforms_in_motion::largest_axis_scale;
 pub use world_transforms::{
     EntriesWorkedOutAsRead, RasterRoot, RectMapping, SpatialNodeTransforms, WorldTransforms,
     WorldTransformsWorkedOutAsRead,
@@ -811,6 +814,7 @@ pub struct VisualContextTree {
     sampled_background_color_by_effect_index: HashMap<u32, libgfx_rust::Color>,
     visual_animations: std::sync::Arc<[VisualAnimation]>,
     visual_animation_targets: std::sync::Arc<visual_animations::VisualAnimationTargets>,
+    transforms_in_motion: std::sync::Arc<[TransformInMotion]>,
     compositor_scroll_table: CompositorScrollTable,
 }
 
@@ -969,6 +973,7 @@ impl VisualContextTree {
             sampled_background_color_by_effect_index: HashMap::new(),
             visual_animations: std::sync::Arc::from(Vec::new()),
             visual_animation_targets: std::sync::Arc::default(),
+            transforms_in_motion: std::sync::Arc::default(),
             compositor_scroll_table: CompositorScrollTable::default(),
         }
     }
@@ -1014,6 +1019,7 @@ impl VisualContextTree {
             sampled_background_color_by_effect_index: HashMap::new(),
             visual_animations: std::sync::Arc::from(Vec::new()),
             visual_animation_targets: std::sync::Arc::default(),
+            transforms_in_motion: std::sync::Arc::default(),
             compositor_scroll_table: CompositorScrollTable::default(),
         }
     }
@@ -1032,6 +1038,17 @@ impl VisualContextTree {
     }
 
     fn has_same_content_but_maybe_the_visual_viewport_as(&self, other: &Self, ignores_visual_viewport: bool) -> bool {
+        self.transforms_in_motion == other.transforms_in_motion
+            && self.has_same_content_but_for_spatial_nodes(other, |node| {
+                ignores_visual_viewport && node == VISUAL_VIEWPORT_NODE_INDEX
+            })
+    }
+
+    fn has_same_content_but_for_spatial_nodes(
+        &self,
+        other: &Self,
+        ignores_data_of_node: impl Fn(SpatialNodeIndex) -> bool,
+    ) -> bool {
         self.structural_epoch == other.structural_epoch
             && self.animation_samples_taken_from_copy == other.animation_samples_taken_from_copy
             && self.root_isolation_effect == other.root_isolation_effect
@@ -1043,8 +1060,8 @@ impl VisualContextTree {
                 .enumerate()
                 .all(|(index, (node, other_node))| {
                     node.parent == other_node.parent
-                        && ((ignores_visual_viewport && index == VISUAL_VIEWPORT_NODE_INDEX.0 as usize)
-                            || node.data.has_same_content_as(&other_node.data))
+                        && (node.data.has_same_content_as(&other_node.data)
+                            || ignores_data_of_node(SpatialNodeIndex(index as u32)))
                 })
             && self.clip_nodes == other.clip_nodes
             && self.effect_nodes == other.effect_nodes

@@ -132,13 +132,7 @@ fn parse_number_percentage_argument(
     property: u16,
     value: &ComponentValue,
 ) -> Option<StyleValueData> {
-    if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        return parse_calculated_argument(context, property, VALUE_TYPE_NUMBER, None, name, values)
-            .or_else(|| parse_calculated_argument(context, property, VALUE_TYPE_PERCENTAGE, None, name, values));
-    }
-    parse_number_percentage_value(value, NumericRange::INFINITE, NumericRange::INFINITE)
+    parse_number_percentage_with_range(context, property, value, NumericRange::INFINITE)
 }
 
 fn parse_transform_argument(
@@ -222,7 +216,7 @@ pub fn parse_transform(context: &ParseContext, property: u16, values: &[Componen
         .into_iter()
         .map(|value| parse_transform_function(context, property, value))
         .collect::<Option<Vec<_>>>()?;
-    (!transformations.is_empty()).then(|| value_list(transformations, 0, true))
+    (!transformations.is_empty()).then(|| value_list(transformations, 0, false))
 }
 
 fn parse_rotate(context: &ParseContext, property: u16, values: &[ComponentValue]) -> Option<StyleValueData> {

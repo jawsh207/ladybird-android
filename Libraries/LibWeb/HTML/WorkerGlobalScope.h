@@ -15,7 +15,6 @@
 #include <LibWeb/DOM/EventTarget.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Forward.h>
-#include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWebCommon/HTML/Scripting/SerializedEnvironmentSettingsObject.h>
 #include <LibWebCommon/HTML/WorkerTypes.h>
 
@@ -37,33 +36,20 @@ namespace Web::HTML {
 // WorkerGlobalScope is the base class of each real WorkerGlobalScope that will be created when the
 // user agent runs the run a worker algorithm.
 class WEB_API WorkerGlobalScope : public DOM::EventTarget {
-    WEB_WRAPPABLE(WorkerGlobalScope, DOM::EventTarget);
+    GC_CELL(WorkerGlobalScope, DOM::EventTarget);
     GC_DECLARE_ALLOCATOR(WorkerGlobalScope);
 
 public:
+    static constexpr u8 event_target_core_flag = DOM::RustFFI::EVENT_TARGET_IS_WORKER_GLOBAL_SCOPE;
+
     using Owner = Variant<SerializedDocument, SerializedWorkerGlobalScope>;
 
     virtual ~WorkerGlobalScope() override;
-
-    // Following methods are from the WorkerGlobalScope IDL definition
-    // https://html.spec.whatwg.org/multipage/workers.html#the-workerglobalscope-common-interface
-
-    // https://html.spec.whatwg.org/multipage/workers.html#dom-workerglobalscope-self
-    GC::Ref<WorkerGlobalScope const> self() const { return *this; }
-
-    virtual Optional<URL::Origin> extract_an_origin() const override;
-
-    virtual PerformTheFetchHook import_scripts_perform_the_fetch_hook() { return nullptr; }
-
-    // Non-IDL public methods
-
-    GC::Ref<GC::ForeignCell> state() const { return m_state; }
 
     URL::URL url() const;
     void set_url(URL::URL const&);
 
     // https://html.spec.whatwg.org/multipage/workers.html#concept-workerglobalscope-cross-origin-isolated-capability
-    bool cross_origin_isolated_capability() const;
     void set_cross_origin_isolated_capability(bool);
 
     void set_name(Utf16String const&);
@@ -86,16 +72,16 @@ public:
 
     void append_to_owner_set(Owner const&);
     void clear_owner_set();
-    bool owner_is_secure_context(size_t index) const;
 
 protected:
     explicit WorkerGlobalScope(GC::Ref<Web::Page>);
 
     virtual void visit_edges(Cell::Visitor&) override;
 
+    GC::Ref<GC::ForeignCell> state() const { return m_core.state.as_nonnull(); }
+
 private:
-    // The WorkerGlobalScope of Bindings/Rust/src/html/worker_global_scope.rs.
-    GC::Ref<GC::ForeignCell> m_state;
+    DOM::RustFFI::WorkerGlobalScopeCore m_core {};
 };
 
 }

@@ -8,13 +8,13 @@
 //! records its arrival, and a publication writes the features an element arrives with in the same row.
 
 use crate::dom::entry_node::EntryNode;
+use crate::fast_hash::{FastMap, FastSet};
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 
 use super::arrivals;
-use super::boundary::{self, StyleChange};
+use super::boundary::StyleChange;
 use super::bridge::FfiElementArrival;
 use super::dom_inputs::{self, ElementArrivals};
 use super::element_facts;
@@ -27,7 +27,11 @@ use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::declaration_block::prefetch;
 use crate::css::element_states;
 use crate::css::ffi_support::{FfiUtf16View, ascii_lowercase};
-use crate::dom::element_core::{ELEMENT_EXTRA_IN_TOP_LAYER, ELEMENT_INITIAL_STYLE_FEATURES_PENDING};
+use crate::dom::element;
+use crate::dom::element_core::{
+    ELEMENT_EXTRA_IN_TOP_LAYER, ELEMENT_INITIAL_STYLE_FEATURES_PENDING, ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY,
+    ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER, ElementCore,
+};
 use crate::dom::hooks::DIRECTIONALITY_RTL;
 use crate::dom::language;
 use crate::dom::node::NodeCell;
@@ -52,11 +56,8 @@ use crate::stage::MainThread;
 unsafe extern "C" {
     /// Answers the element the hover is on or inside of, or null.
     fn web_css_begin_subtree_arrivals(document: &NodeCell) -> *const NodeCell;
-    /// Gives `element` the style node identity `style_node`, or none where it is zero, and answers its
-    /// `SIZE_CONTAINER_*` facts.
-    fn web_css_set_element_style_node_id(element: &NodeCell, style_node: u32) -> u8;
-    /// Tells the layout that `text`, a Text node, no longer has the style node identity `old_style_node`.
-    fn web_css_text_style_node_cleared(text: &NodeCell, old_style_node: u32);
+    /// Gives `element` the style node identity `style_node`, or none where it is zero.
+    fn web_css_set_element_style_node_id(element: &NodeCell, style_node: u32);
     /// Answers the facts of `element` that live in its C++ state, as `asks` asks for them, adding the states C++ keeps the
     /// input of to those `facts` holds.
     fn web_css_element_arrival_facts(element: &NodeCell, asks: u8, facts: &mut FfiElementArrivalFacts);
@@ -68,9 +69,6 @@ unsafe extern "C" {
     /// Marks each of `roots` for the layout tree build.
     fn web_css_finish_subtree_arrivals(roots: *const NodeRef, root_count: usize);
 }
-
-pub const SIZE_CONTAINER_IS_QUERIED: u8 = 1 << 0;
-pub const SIZE_CONTAINER_DEPENDENT: u8 = 1 << 1;
 
 pub const ARRIVAL_ASKS_SYNCHRONIZE_ATTRIBUTES: u8 = 1 << 0;
 pub const ARRIVAL_ASKS_LOCAL_LINK: u8 = 1 << 1;
@@ -91,7 +89,6 @@ pub const BESIDE_ROW_PARTS_AND_INLINE_STYLE: u8 = 1 << 2;
 #[derive(Default)]
 pub struct FfiElementArrivalFacts {
     pub states: u64,
-    pub associated_pseudo_kind_plus_one: u8,
     pub answers: u16,
 }
 
@@ -102,7 +99,7 @@ pub(crate) struct InitialFeatures {
     deferred: RefCell<Vec<StyleNodeID>>,
     /// The queue of those waiting to be prepared, in the order noted, with the slot of a canceled one cleared.
     awaiting_preparation: RefCell<Vec<Option<StyleNodeID>>>,
-    awaiting_preparation_slots: RefCell<HashMap<StyleNodeID, usize>>,
+    awaiting_preparation_slots: RefCell<FastMap<StyleNodeID, usize>>,
     /// Preparation also holds changes to elements with installed styles. Reads of
     /// those styles must wait for them even if the host's selector state did not move.
     pub(super) pending_placeholder_styles: Cell<bool>,
@@ -164,24 +161,28 @@ fn mint_elements(host: &DocumentHost, count: usize) -> MintedElements {
     nodes
 }
 
-fn set_element_style_node_id(element: NodeRef, style_node: StyleNodeID) -> u8 {
-    // SAFETY: The element is live.
-    unsafe { web_css_set_element_style_node_id(element.cell(), style_node.raw()) }
-}
-
-/// Takes the identity off `node`, an element or text node that held one.
-pub(super) fn clear_style_node_id(node: NodeRef) {
-    if node.is_element() {
-        // SAFETY: The element is live.
-        unsafe { web_css_set_element_style_node_id(node.cell(), 0) };
+fn set_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef, style_node: Option<StyleNodeID>) {
+    let old_style_node = element.style_node_id();
+    if old_style_node == style_node {
         return;
     }
-    let Some(old_style_node) = node.style_node_id() else {
-        return;
-    };
-    node.set_style_node_id(None);
-    // SAFETY: The Text node is live.
-    unsafe { web_css_text_style_node_cleared(node.cell(), old_style_node.raw()) };
+    // SAFETY: The element is live.
+    unsafe { web_css_set_element_style_node_id(element.cell(), style_node.map_or(0, StyleNodeID::raw)) };
+    element::style_node_changed(main_thread, element, old_style_node);
+}
+
+/// Takes the identity off `element`, if it has one.
+pub(super) fn clear_element_style_node_id(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    set_element_style_node_id(main_thread, element, None);
+    // NB: The arena tells a node about its boxes through its identity, so it cannot name this one anymore.
+    element.cpp_flags().set_box_presence(false, false);
+}
+
+/// Takes the identity off `text`, a text node.
+pub(super) fn clear_text_style_node_id(text: NodeRef) {
+    text.set_style_node_id(None);
+    // NB: As for an element.
+    text.cpp_flags().set_box_presence(false, false);
 }
 
 fn register(host: &DocumentHost, style_node: StyleNodeID, node: NodeRef) {
@@ -574,8 +575,9 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
         } else {
             crate::dom::element_steps::element_box_kind(main_thread, element)
         };
+        let associated_pseudo_kind_plus_one = element_facts::associated_pseudo_kind_plus_one(element);
         let adjustment_facts =
-            element_facts::open_style_adjustment_facts(main_thread, element, facts.associated_pseudo_kind_plus_one);
+            element_facts::open_style_adjustment_facts(main_thread, element, associated_pseudo_kind_plus_one);
         let construction_facts = element_facts::open_construction_facts(main_thread, element);
 
         let mut beside_row = 0;
@@ -611,7 +613,7 @@ impl<'r, 'a, 'b, 'c> ElementPublication<'r, 'a, 'b, 'c> {
                 custom_state_count: self.custom_states.len() as u32,
                 heading_level,
                 is_slot: element.class_id().is_a(NodeClassId::HTMLSlotElement),
-                associated_pseudo_kind_plus_one: facts.associated_pseudo_kind_plus_one,
+                associated_pseudo_kind_plus_one,
                 box_kind,
                 adjustment_facts,
                 construction_facts,
@@ -799,7 +801,7 @@ pub(crate) fn record_top_layer_changed(document: NodeRef) {
 /// of the relation publish again on arrival: a slottable the list it became a member of, a slot the list it owns.
 fn republish_assigned_slots_of(main_thread: &mut MainThread<'_>, nodes: &[NodeRef]) {
     with_rooted_nodes(main_thread, |main_thread, slot_list| {
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         for &node in nodes {
             if let Some(slot) = node.assigned_slot() {
                 slots::assign_slottables_of_slot_if_needed(main_thread, slot);
@@ -961,7 +963,7 @@ fn record_subtree_arrivals_with(
                             // Clear every cached language before publishing the first arrival. Its parent
                             // may arrive later with a language cached from where the subtree stood.
                             language::invalidate(main_thread, node);
-                            let size_container_facts = set_element_style_node_id(node, style_node);
+                            set_element_style_node_id(main_thread, node, Some(style_node));
                             register(host, style_node, node);
                             let class = node.class_id();
                             if class.is_a(NodeClassId::HTMLTableCellElement)
@@ -972,16 +974,15 @@ fn record_subtree_arrivals_with(
                             if class.is_a(NodeClassId::HTMLFrameSetElement) {
                                 frameset::publish_layout_data(main_thread, node);
                             }
-                            if size_container_facts != 0 {
-                                // SAFETY: The values are plain.
-                                unsafe {
-                                    boundary::set_element_size_container_query_facts(
-                                        host,
-                                        style_node.raw(),
-                                        size_container_facts & SIZE_CONTAINER_IS_QUERIED != 0,
-                                        size_container_facts & SIZE_CONTAINER_DEPENDENT != 0,
-                                    );
-                                }
+                            let style_flags = node.element_core().map_or(0, ElementCore::style_flags);
+                            let is_queried_container = style_flags & ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER != 0;
+                            let depends_on_container = style_flags & ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY != 0;
+                            if is_queried_container || depends_on_container {
+                                host.queue_change(ArenaChange::Style(StyleChange::SetElementSizeContainerQueryFacts {
+                                    node: style_node,
+                                    is_queried_container,
+                                    depends_on_size_container_query: depends_on_container,
+                                }));
                             }
                         } else {
                             let style_node = shadows.next().unwrap();
@@ -1140,8 +1141,7 @@ pub extern "C" fn style_engine_has_elements_awaiting_initial_style_work(host: &D
 }
 
 /// Whether the next style update of the document of `host` builds the rows of a list box again.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_has_pending_list_box_updates(host: &DocumentHost) -> bool {
+pub(crate) fn has_pending_list_box_updates(host: &DocumentHost) -> bool {
     host.engine_memo().initial_features.pending_list_box_updates.get()
 }
 

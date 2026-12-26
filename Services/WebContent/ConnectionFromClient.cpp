@@ -42,6 +42,7 @@
 #include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
+#include <LibWeb/Compositor/RenderClock.h>
 #include <LibWeb/CookieStore/CookieStore.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/CharacterData.h>
@@ -51,9 +52,9 @@
 #include <LibWeb/DOM/Node.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/DOM/Text.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
+#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
@@ -93,7 +94,6 @@
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/PointerLock/PointerLock.h>
-#include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/InputTypes.h>
@@ -611,37 +611,42 @@ void ConnectionFromClient::disconnect_from_image_decoder()
 void ConnectionFromClient::connect_to_compositor_process(IPC::ChannelEnd<CompositorWebContentClientEndpoint> end, IPC::ChannelEnd<RenderClockClientEndpoint> render_clock_end, u64 last_keyboard_dispatch_id)
 {
     m_compositor_connection_replaced_another = !m_compositor_connection.is_null();
-    if (m_compositor_connection) {
-        m_compositor_connection->on_compositor_lost = nullptr;
-        m_compositor_connection->on_keyboard_scroll_finished = nullptr;
-        m_compositor_connection->on_mouse_event = nullptr;
-        m_compositor_connection->on_pinch_event = nullptr;
-    }
+    if (m_compositor_connection)
+        m_compositor_connection->stop_telling_client();
     // A nested event loop can leave keys in an older Hub batch. The new connection cannot
     // answer those keys, and its pointer events must still follow them.
     m_last_key_before_compositor_connection = max(m_last_key_before_compositor_connection, last_keyboard_dispatch_id);
     m_last_keyboard_scroll_result_id = m_last_key_before_compositor_connection;
-    m_compositor_connection = MUST(end.connect<Web::Compositor::CompositorConnection>());
-    m_compositor_connection->on_mouse_event = [this](Web::PageId page_id, Web::MouseEvent event) {
-        mouse_event(page_id, {}, move(event), m_last_keyboard_scroll_result_id);
-    };
-    m_compositor_connection->on_keyboard_scroll_finished = [this](u64 dispatch_id, bool performed_default_action, Optional<u64> scroll_count) {
-        finish_keyboard_scroll(dispatch_id, { performed_default_action, scroll_count });
-    };
-    m_compositor_connection->on_pinch_event = [this](Web::PageId page_id, Web::PinchEvent event) {
-        pinch_event(page_id, {}, event, m_last_keyboard_scroll_result_id);
-    };
-    m_compositor_connection->on_compositor_lost = [this] {
-        m_page_host->compositor_process_lost();
-        dispatch_ready_input();
-    };
-    m_compositor_connection->on_request_video_presentation_channel = [this] {
-        async_request_video_presentation_channel();
-    };
-
-    m_compositor_connection->attach_render_clock(render_clock_end);
-    m_compositor_connection->hand_poster_to_paint_thread();
+    m_compositor_connection = MUST(Web::Compositor::CompositorConnection::create(end, *this));
+    Web::Compositor::attach_render_clock(render_clock_end);
+    m_compositor_connection->present_frames();
     dispatch_ready_input();
+}
+
+void ConnectionFromClient::compositor_was_lost()
+{
+    m_page_host->compositor_process_lost();
+    dispatch_ready_input();
+}
+
+void ConnectionFromClient::compositor_forwarded_mouse_event(Web::PageId page_id, Web::MouseEvent event)
+{
+    mouse_event(page_id, {}, move(event), m_last_keyboard_scroll_result_id);
+}
+
+void ConnectionFromClient::compositor_forwarded_pinch_event(Web::PageId page_id, Web::PinchEvent event)
+{
+    pinch_event(page_id, {}, event, m_last_keyboard_scroll_result_id);
+}
+
+void ConnectionFromClient::compositor_finished_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll)
+{
+    finish_keyboard_scroll(dispatch_id, { performed_default_action, user_input_scroll_count_with_nothing_to_scroll });
+}
+
+void ConnectionFromClient::request_video_presentation_channel()
+{
+    async_request_video_presentation_channel();
 }
 
 void ConnectionFromClient::compositor_process_reconnected()
@@ -1069,7 +1074,7 @@ void ConnectionFromClient::dispatch_ready_input()
             return;
         if (!pending->value.scroll_result.has_value()
             && m_next_keyboard_dispatch_id > m_last_key_before_compositor_connection
-            && m_compositor_connection && m_compositor_connection->can_send_message_to_compositor())
+            && m_compositor_connection && m_compositor_connection->can_reach_compositor())
             return;
 
         auto page_id = pending->value.page_id;
@@ -1493,7 +1498,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
                     if (auto styles = element->computed_style())
                         dump_style(MUST(String::formatted("Element {}", node->debug_description())), *styles, element->custom_property_data({}));
 
-                    element->for_each_synthetic_pseudo_element([&](Web::CSS::PseudoElement pseudo_element_type, Web::DOM::PseudoElement const&) {
+                    element->for_each_synthetic_pseudo_element([&](Web::CSS::PseudoElement pseudo_element_type) {
                         auto computed_values = element->computed_style(pseudo_element_type);
                         if (!computed_values)
                             return;
@@ -3409,8 +3414,6 @@ void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
     update_input_method_state(page_id);
 }
 
-static constexpr size_t maximum_input_method_surrounding_text_length = 1024;
-
 // https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute
 static Web::HTML::InputMode input_mode_of(Web::DOM::Node const& node)
 {
@@ -3471,10 +3474,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     bool is_enabled = false;
     bool is_sensitive = false;
     auto input_mode = Web::HTML::InputMode::Text;
-    i32 cursor_position = 0;
-    i32 anchor_position = 0;
-    Utf16String text_before_cursor;
-    Utf16String text_after_cursor;
+    Web::Editing::InputMethodSurroundingText surrounding;
     Utf16String input_type;
 
     auto navigable = page->page().hosted_focused_navigable();
@@ -3483,8 +3483,6 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             caret_rect = page->page().enclosing_device_rect(*rect);
 
         if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-            // A control takes typed text whether or not the selection APIs apply to it: they don't to an email or a
-            // number input, which a platform without a hardware keyboard has to show its keyboard for all the same.
             auto const& html_element = *text_control;
             auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
             // NB: Of the input elements, only those that hold text to edit take text input. That includes the email
@@ -3501,26 +3499,7 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
                 //     works without surrounding text.
                 is_sensitive = true;
             } else if (Web::HTML::text_control_selection_applies(*text_control)) {
-                auto value = Web::HTML::text_control_relevant_value(*text_control);
-                auto selection = Web::HTML::text_control_selection(*text_control);
-                auto cursor = selection.direction == Web::HTML::SelectionDirection::Backward ? selection.start : selection.end;
-                auto anchor = cursor == selection.start ? selection.end : selection.start;
-                auto value_length = value.length_in_code_units();
-                auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
-                auto text_after_length = min(value_length - cursor, maximum_input_method_surrounding_text_length);
-
-                cursor_position = AK::clamp_to<i32>(cursor);
-                anchor_position = AK::clamp_to<i32>(anchor);
-                text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, cursor - text_before_start));
-                text_after_cursor = Utf16String::from_utf16(value.substring_view(cursor, text_after_length));
-            } else if (is_enabled) {
-                // Without a selection to go by, the cursor is reported at the end of the value.
-                auto value = Web::HTML::text_control_relevant_value(*text_control);
-                auto value_length = value.length_in_code_units();
-                auto text_before_start = value_length > maximum_input_method_surrounding_text_length ? value_length - maximum_input_method_surrounding_text_length : 0;
-                cursor_position = AK::clamp_to<i32>(value_length);
-                anchor_position = cursor_position;
-                text_before_cursor = Utf16String::from_utf16(value.substring_view(text_before_start, value_length - text_before_start));
+                surrounding = Web::Editing::input_method_surrounding_text(*document);
             }
         } else if (auto focused_area = document->focused_area(); focused_area && focused_area->is_editable_or_editing_host()) {
             // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
@@ -3528,31 +3507,12 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
             is_enabled = true;
             input_mode = input_mode_of(*focused_area);
 
-            // Approximate the surrounding text as the contents of the Text node containing the selection focus. This
-            // reports exactly the text a replacement request can reach. With the caret between elements, an empty
-            // context is reported: Composition still works — but the input method just gets no surrounding text.
-            if (auto selection = document->get_selection()) {
-                if (auto const* text_node = as_if<Web::DOM::Text>(selection->focus_node().ptr())) {
-                    auto const& data = Web::DOM::data_of(*text_node);
-                    auto data_length = data.length_in_code_units();
-                    auto cursor = min(static_cast<size_t>(selection->focus_offset()), data_length);
-                    auto anchor = selection->anchor_node() == selection->focus_node()
-                        ? min(static_cast<size_t>(selection->anchor_offset()), data_length)
-                        : cursor;
-                    auto text_before_start = cursor > maximum_input_method_surrounding_text_length ? cursor - maximum_input_method_surrounding_text_length : 0;
-                    auto text_after_length = min(data_length - cursor, maximum_input_method_surrounding_text_length);
-
-                    cursor_position = AK::clamp_to<i32>(cursor);
-                    anchor_position = AK::clamp_to<i32>(anchor);
-                    text_before_cursor = Utf16String::from_utf16(data.substring_view(text_before_start, cursor - text_before_start));
-                    text_after_cursor = Utf16String::from_utf16(data.substring_view(cursor, text_after_length));
-                }
-            }
+            surrounding = Web::Editing::input_method_surrounding_text(*document);
         }
     }
 
     async_did_update_input_type(page_id, move(input_type));
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, cursor_position, anchor_position, move(text_before_cursor), move(text_after_cursor), input_mode);
+    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, surrounding.cursor, surrounding.anchor, move(surrounding.before), move(surrounding.after), input_mode);
     update_autofill_form(page_id);
 }
 

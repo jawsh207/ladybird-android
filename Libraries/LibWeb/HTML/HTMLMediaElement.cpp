@@ -582,8 +582,6 @@ bool run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argume
     case Step::InvalidateStyleAfterReadyStateChange:
         CSS::Invalidation::invalidate_style_after_media_ready_state_change(self, argument != 0);
         return false;
-    case Step::NodeDocumentIsFullyActive:
-        return self.document().is_fully_active();
     case Step::UponHasEndedPlaybackPossiblyChanged:
         upon_has_ended_playback_possibly_changed(self);
         return false;
@@ -619,8 +617,6 @@ bool run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argume
         return false;
     case Step::NodeDocumentIsCompletelyLoaded:
         return self.document().readiness() == DocumentReadyState::Complete;
-    case Step::NodeDocumentIsFullyActiveForItsObservers:
-        return self.document().is_fully_active() && self.document().observers_consider_fully_active();
     case Step::AwaitStableStateAfterRemoval:
         queue_a_microtask(&self.document(), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { self }), [](auto& self) {
             DOM::RustFFI::rust_html_media_removing_steps_in_stable_state(self.ptr());
@@ -1269,7 +1265,7 @@ bool web_html_media_element_obtain_media_provider_object(Node* element, void con
         // global's navigable's parent is null; and
         global_window->navigable()->parent() == nullptr &&
         // settingsObject's creation URL equals the URL record,
-        settings_object.creation_url == url_record) {
+        settings_object.creation_url() == url_record) {
         // then set isTopLevelSelfFetch to true.
         is_top_level_self_fetch = true;
     }

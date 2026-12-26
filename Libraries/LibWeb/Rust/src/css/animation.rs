@@ -268,8 +268,8 @@ pub(crate) fn allows_keyword_size_interpolation(
 }
 
 impl FfiAnimationContext<'_> {
-    /// Has transforms interpolate against `reference_box`, where there is one.
-    pub(crate) fn set_transform_reference_box(&mut self, reference_box: Option<crate::css::css_pixels::CssPixelRect>) {
+    /// Has transforms interpolate against a reference box of the size `reference_box`, where there is one.
+    pub(crate) fn set_transform_reference_box(&mut self, reference_box: Option<crate::css::css_pixels::CssPixelSize>) {
         if let Some(reference_box) = reference_box {
             self.has_transform_reference_box = true;
             self.transform_reference_box_width = reference_box.width.to_double();
@@ -346,6 +346,12 @@ impl SampledAnimationEffect {
             (prop::TRANSFORM, from, to) if can_interpolate_matching_transforms(from, to) => {}
             _ => return None,
         }
+        // OPTIMIZATION: A transition starts at its start value, unless interpolating changes a color even there.
+        if self.current_key == 0.0
+            && (!matches!(property, prop::COLOR | prop::BACKGROUND_COLOR) || color_interpolation_starts_at(from, to))
+        {
+            return Some((property, start.value.declared()?.clone_retained()));
+        }
         let value = interpolate_value(None, property, from, to, offset_of_key(self.current_key)).into_value()?;
         Some((property, value))
     }
@@ -410,7 +416,6 @@ pub struct FfiAnimationStyleSheetResourceContext {
 }
 
 impl FfiAnimationStyleSheetResourceContext {
-    #[cfg(test)]
     const fn empty() -> Self {
         Self {
             base_url: std::ptr::null(),
@@ -484,7 +489,12 @@ fn animation_specified_value_source(value: &StyleValueData, is_inherited: bool) 
     // https://www.w3.org/TR/css-cascade-4/#inherit-initial
     // If the cascaded value of a property is the unset keyword, then if it is an inherited
     // property, this is treated as inherit, and if it is not, this is treated as initial.
-    if *keyword == crate::css::style_compute::keyword::UNSET {
+    // NB: A `revert` that rolls back to a declaration has taken its value already.
+    // FIXME: A custom property rolls back to what a user style sheet declares.
+    if matches!(
+        *keyword,
+        crate::css::style_compute::keyword::UNSET | crate::css::style_compute::keyword::REVERT
+    ) {
         return if is_inherited {
             FfiAnimationSpecifiedValueSource::Inherited
         } else {
@@ -500,9 +510,7 @@ fn animation_specified_value_source(value: &StyleValueData, is_inherited: bool) 
     }
     if matches!(
         *keyword,
-        crate::css::style_compute::keyword::REVERT
-            | crate::css::style_compute::keyword::REVERT_LAYER
-            | crate::css::style_compute::keyword::REVERT_RULE
+        crate::css::style_compute::keyword::REVERT_LAYER | crate::css::style_compute::keyword::REVERT_RULE
     ) {
         return FfiAnimationSpecifiedValueSource::Underlying;
     }
@@ -614,8 +622,10 @@ fn resolve_animation_declarations(
     writing_mode: u8,
     direction: u8,
     important_property_bitmap: &[u8],
+    declared_below_author_styles: &dyn Fn(u16) -> Option<(u16, RetainedStyleValueData)>,
 ) -> ResolvedAnimationDeclarations {
     let mut candidates = Vec::new();
+    let mut reverts_author_styles = false;
     for declaration in declarations {
         assert!(
             declaration.value.optional_data().is_some(),
@@ -645,15 +655,34 @@ fn resolve_animation_declarations(
             &mut |longhand_id, data, _| {
                 let physical_property_id =
                     crate::css::style_compute::map_logical_alias_to_physical(longhand_id, writing_mode, direction);
+                // https://drafts.csswg.org/css-cascade-5/#default
+                // Rolls back the cascaded value to the user level, so that the specified value is calculated as if no
+                // author-origin rules were specified for this property on this element. For the purpose of revert, this
+                // origin includes the Animation origin.
+                let reverts = matches!(
+                    data.data(),
+                    StyleValueData::Keyword {
+                        keyword: crate::css::style_compute::keyword::REVERT
+                    }
+                );
+                reverts_author_styles |= reverts;
+                let reverted = reverts
+                    .then(|| declared_below_author_styles(physical_property_id))
+                    .flatten();
+                let (source_longhand_id, value) = reverted.unwrap_or_else(|| (longhand_id, data.clone_retained()));
                 candidates.push(AnimationPropertyConflictCandidate {
                     keyframe_index: declaration.keyframe_index,
                     physical_property_id,
                     custom_name_id: 0,
                     custom_is_inherited: false,
                     source_property_id: declaration.property_id,
-                    source_longhand_id: longhand_id,
-                    value: data.clone(),
-                    style_sheet_resource_context: declaration.style_sheet_resource_context,
+                    source_longhand_id,
+                    value,
+                    style_sheet_resource_context: if reverts {
+                        FfiAnimationStyleSheetResourceContext::empty()
+                    } else {
+                        declaration.style_sheet_resource_context
+                    },
                     use_initial: declaration.use_initial,
                     is_transition: declaration.is_transition,
                     // OPTIMIZATION: Values resulting from animations other than CSS transitions
@@ -790,6 +819,7 @@ fn resolve_animation_declarations(
         font_metric_reads,
         needs_document_base_url,
         unfixed_random_sharings,
+        reverts_author_styles,
         ..ResolvedAnimationDeclarations::default()
     }
 }
@@ -808,6 +838,8 @@ pub(crate) struct ResolvedAnimationDeclarations {
     pub(crate) font_metric_reads: FontMetricReads,
     pub(crate) needs_document_base_url: bool,
     pub(crate) unfixed_random_sharings: Vec<AnimationUnfixedRandomSharing>,
+    /// Whether a value is what the rules below the author ones declare, which the element's own style may not show.
+    pub(crate) reverts_author_styles: bool,
 }
 
 struct AnimationValuePlan {
@@ -1000,7 +1032,7 @@ unsafe fn handled_borrowed_value(value: &StyleValueData) -> AnimationValueResult
     })
 }
 
-/// A handled result holding a copy of `value`, a keyword or display value, which is cheap to copy.
+/// A handled result holding a copy of `value`, which may live outside of a shared style value allocation.
 fn handled_copied_value(value: &StyleValueData) -> AnimationValueResult {
     handled_retained_value(RetainedStyleValueData::from_owned(value.clone()))
 }
@@ -2357,6 +2389,19 @@ fn legacy_srgb_components(value: &StyleValueData) -> Option<([f32; 4], [bool; 4]
     let components = crate::css::color_conversion::legacy_color_to_srgb(color.color_type, color.components)?;
     let missing = carry_forward_missing_components(color.missing, color.color_type, COLOR_TYPE_SRGB);
     Some((components, missing))
+}
+
+/// Whether both values are colors in a legacy sRGB syntax, which interpolate in sRGB whatever their components are.
+pub(crate) fn are_legacy_srgb_colors(from: &StyleValueData, to: &StyleValueData) -> bool {
+    legacy_srgb_components(from).is_some() && legacy_srgb_components(to).is_some()
+}
+
+/// Whether the colors interpolate to `from` itself at the start. A color in a modern syntax moves to the color space of
+/// the interpolation, a missing component is that of the other color, and a transparent color loses its components.
+fn color_interpolation_starts_at(from: &StyleValueData, to: &StyleValueData) -> bool {
+    // NB: The conversion to sRGB forgets that a hue is missing, so ask the color as it is.
+    native_color_components(from).is_some_and(|from| from.components[3] > 0.0 && !from.missing.contains(&true))
+        && are_legacy_srgb_colors(from, to)
 }
 
 // How two colors are combined channel-wise: linear interpolation at a given progress, or addition
@@ -4456,11 +4501,15 @@ fn composite_scalar_value(
         (StyleValueData::Keyword { keyword }, StyleValueData::Transformation(transformation))
             if *keyword == crate::css::style_compute::none_keyword()
                 && is_individual_transform_property(transformation.property) =>
-        unsafe { handled_borrowed_value(animated) },
+        {
+            handled_copied_value(animated)
+        }
         (StyleValueData::Transformation(transformation), StyleValueData::Keyword { keyword })
             if *keyword == crate::css::style_compute::none_keyword()
                 && is_individual_transform_property(transformation.property) =>
-        unsafe { handled_borrowed_value(underlying) },
+        {
+            handled_copied_value(underlying)
+        }
         _ => handled_without_value(),
     }
 }
@@ -4573,7 +4622,9 @@ fn interpolate_scalar_value(
         }
         (from_value @ StyleValueData::Keyword { keyword: from }, StyleValueData::Keyword { keyword: to })
             if from == to =>
-        unsafe { handled_borrowed_value(from_value) },
+        {
+            handled_copied_value(from_value)
+        }
         (StyleValueData::Tuple { values: from_values }, StyleValueData::Tuple { values: to_values }) => {
             // https://drafts.csswg.org/web-animations-1/#animating-properties
             // Corresponding individual components of the computed values are combined (interpolated, added, or accumulated) using the indicated procedure for that value type (see CSS Values 4 § 3 Combining Values: Interpolation, Addition, and Accumulation).
@@ -9518,6 +9569,10 @@ pub(crate) fn resolve_published_animation_declarations(
         .zip(easings)
         .map(|((key, composite), easing)| AnimationKeyframePlan { key, easing, composite })
         .collect();
+    let below_author_styles = std::cell::LazyCell::new(|| engine.cascade_below_author_styles(node, pseudo, longhands));
+    let declared_below_author_styles = |property| {
+        below_author_styles.declared_value(property, &|property, written| substitute(property, &[], written))
+    };
     let mut resolved = resolve_animation_declarations(
         &declarations,
         &effects,
@@ -9525,6 +9580,7 @@ pub(crate) fn resolve_published_animation_declarations(
         writing_mode,
         direction,
         important_property_bitmap,
+        &declared_below_author_styles,
     );
     resolved.uses_tree_counting_function |= style_query_references
         .into_inner()
@@ -10109,7 +10165,7 @@ mod tests {
                 &keyword_value(keyword::REVERT),
                 crate::css::property_metadata::property_is_inherited(property_id::COLOR)
             ),
-            FfiAnimationSpecifiedValueSource::Underlying
+            FfiAnimationSpecifiedValueSource::Inherited
         );
         assert_eq!(
             animation_specified_value_source(
@@ -10175,7 +10231,7 @@ mod tests {
             result_of_transition: false,
         }];
 
-        let resolved = resolve_animation_declarations(&declarations, &effects, keyframes, 0, 0, &[]);
+        let resolved = resolve_animation_declarations(&declarations, &effects, keyframes, 0, 0, &[], &|_| None);
         assert_eq!(resolved.value_plans.len(), 1);
         let plan = &resolved.value_plans[0];
         assert_eq!(plan.property_id, property_id::OPACITY);
@@ -10201,7 +10257,7 @@ mod tests {
             use_initial: false,
             is_transition: false,
         };
-        let resolved = resolve_animation_declarations(&[declaration], &[], Vec::new(), 0, 0, &[]);
+        let resolved = resolve_animation_declarations(&[declaration], &[], Vec::new(), 0, 0, &[], &|_| None);
         assert!(!resolved.properties.is_empty());
         let mut found_synthesized = false;
         for property in &resolved.properties {
@@ -10943,6 +10999,58 @@ mod tests {
                 Some(sum)
             );
         }
+    }
+
+    #[test]
+    fn composing_a_transform_property_with_none_copies_its_value() {
+        use crate::css::property_metadata::property_id;
+        // The word before a shared value is its reference count. This value isn't shared, so nothing may change the word.
+        #[repr(C)]
+        struct Unshared {
+            preceding_word: std::sync::atomic::AtomicUsize,
+            value: StyleValueData,
+        }
+        let none = StyleValueData::Keyword {
+            keyword: crate::css::style_compute::none_keyword(),
+        };
+        for (property, source) in [
+            (property_id::TRANSLATE, "4px 8px"),
+            (property_id::ROTATE, "30deg"),
+            (property_id::SCALE, "2 3"),
+        ] {
+            let transform = Unshared {
+                preceding_word: 1234.into(),
+                value: (*parsed(property, source)).clone(),
+            };
+            for (underlying, animated) in [(&none, &transform.value), (&transform.value, &none)] {
+                let sum = composite_scalar_value(underlying, animated, FfiCompositeOperation::Add)
+                    .into_value()
+                    .unwrap()
+                    .into_arc();
+                assert_eq!(
+                    transform.preceding_word.load(std::sync::atomic::Ordering::Relaxed),
+                    1234,
+                    "{source}"
+                );
+                assert!(*sum == transform.value);
+            }
+        }
+    }
+
+    #[test]
+    fn accumulating_onto_none_returns_a_value_of_its_own() {
+        use crate::css::property_metadata::property_id;
+        let none = StyleValueData::Keyword {
+            keyword: crate::css::style_compute::none_keyword(),
+        };
+        let last = parsed(property_id::TRANSLATE, "4px 8px");
+        let sum = accumulate_smil_value(&animation_context(true), &none, &last, 3.0).unwrap();
+        let sum = sum.into_arc();
+        assert!(StyleValueArc::is_unique(&sum));
+        assert_eq!(
+            serialized(handled_retained_value(RetainedStyleValueData::from_arc(sum))).as_deref(),
+            Some("12px 24px")
+        );
     }
 
     #[test]

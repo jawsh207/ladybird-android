@@ -9,29 +9,34 @@
 
 //! The members of Window that are implemented in Rust, https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-window-object
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use ak::{Utf16FlyString, Utf16String};
 use indexmap::IndexSet;
-use libfetch_rust::infrastructure::http::request::ReferrerPolicy as RequestReferrerPolicy;
 use libjs_rust::api::{
-    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, PropertyDescriptor, PropertyKey, Trace,
-    Value, Vm, is_host_instance_of,
+    EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, PropertyDescriptor, PropertyKey,
+    RecordedCell, Trace, Value, Vm, is_host_instance_of,
 };
 use liburl_rust::origin::Origin;
 use liburl_rust::{FfiOrigin, Url};
 use libweb_rust::NativeMediaList;
 use libweb_rust::computed_style_read::computed_style_declarations;
+use libweb_rust::dom::bindings::OnMainThread;
 use libweb_rust::dom::bindings::{self as dom_bindings, CloseWatcherManager, OnMainThreadByContract};
 use libweb_rust::dom::find_in_page;
-use libweb_rust::html::navigable::{NavigateParams, UserNavigationInvolvement};
+use libweb_rust::domurl;
+use libweb_rust::html::navigable::{NavigateParams, UserNavigationInvolvement, WindowType};
 use libweb_rust::html::navigable_container::url_matches_about_blank;
 use libweb_rust::html::tokenized_features::{
     TokenizedFeatures, check_if_a_popup_window_is_requested, parse_boolean_feature, tokenize_open_features,
 };
 use libweb_rust::html::web_view_hints::web_view_hints_from_tokenized_features;
+use libweb_rust::html::window::WindowCore;
+use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
+use libwebcommon_rust::referrer_policy::ReferrerPolicy as RequestReferrerPolicy;
 
 use crate::bindings::callback::CallbackFunction;
 use crate::bindings::conversions::{CppInterface, UsvString};
@@ -48,9 +53,11 @@ use crate::bindings::interface::{
 };
 use crate::bindings::lent_string::LentUtf16String;
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
-use crate::bindings::realm_data::{WrapperWorld, realm_data, wrapper_world_of};
+use crate::bindings::realm_data::{realm_data, wrapper_world_of};
 use crate::bindings::world::with_call_context;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, StoredValue, ToWorldValue};
+use crate::bindings::wrapper::main_world_wrapper;
+use crate::bindings::wrapper_world::WrapperWorld;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::cookie_store::cookie_store::CookieStore;
 use crate::css::css::ScrollToOptions;
@@ -70,10 +77,11 @@ use crate::html::message_event::{MessageEvent, MessageEventInit, MessageEventSou
 use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
 use crate::html::mime_type::MimeType;
 use crate::html::navigable::{
-    CppNavigable, NavigablesByTargetName, WindowType, document_tree_child_navigable_target_name_property_set,
+    CppNavigable, NavigablesByTargetName, SameDocumentNavigationKind,
+    document_tree_child_navigable_target_name_property_set, perform_url_and_history_update_steps,
 };
 use crate::html::navigable_scrolling::{ScrollBehavior, window_scroll};
-use crate::html::navigation::{Navigation, SameDocumentNavigationKind, perform_url_and_history_update_steps};
+use crate::html::navigation::Navigation;
 use crate::html::navigator::Navigator;
 use crate::html::plugin::Plugin;
 use crate::html::scripts::about_blank;
@@ -96,9 +104,7 @@ use crate::storage_api::storage_area_mirror::StorageEndpointType;
 use crate::storage_api::storage_bottle::{obtain_a_local_storage_bottle_map, obtain_a_session_storage_bottle_map};
 
 unsafe extern "C" {
-    fn web_html_window_state(window: *mut c_void) -> NonNull<c_void>;
-    /// Updates the layout of the document of the navigable container, unless that is running.
-    fn web_html_window_update_layout_of_container(container: *mut c_void);
+    fn web_html_create_window() -> NonNull<c_void>;
 }
 
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window
@@ -107,19 +113,19 @@ pub(crate) struct Window {
     window: CppWindow,
 
     // https://dom.spec.whatwg.org/#window-current-event
-    current_event: Cell<Option<AnyEvent>>,
+    current_event: RecordedCell<Option<AnyEvent>>,
     // AD-HOC: The current event of each world other than the main one, as script of a world sees an event only while a
     //         listener of its own world runs. At least one other browser keeps the current event for each world too.
-    current_event_of_other_worlds: GcRefCell<Vec<(CppCell, AnyEvent)>>,
+    current_event_of_other_worlds: GcRefCell<Vec<(WrapperWorld, AnyEvent)>>,
 
     // https://w3c.github.io/mediacapture-main/#dom-navigator-mediadevices
-    media_devices: Cell<Option<Ref<MediaDevices>>>,
+    media_devices: RecordedCell<Option<Ref<MediaDevices>>>,
 
     // https://html.spec.whatwg.org/multipage/interaction.html#close-watcher-manager
     close_watcher_manager: CloseWatcherManager,
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-navigation-api
-    navigation: Cell<Option<Ref<Navigation>>>,
+    navigation: RecordedCell<Option<Ref<Navigation>>>,
 
     // https://html.spec.whatwg.org/multipage/interaction.html#user-activation-data-model
     last_activation_timestamp: Cell<f64>,
@@ -133,10 +139,6 @@ pub(crate) struct Window {
     // The system clipboard data that the paste event this window is dispatching pastes, if it pastes the clipboard.
     #[gc(untraced)]
     system_clipboard_data_being_pasted: Cell<*const c_void>,
-
-    // https://w3c.github.io/largest-contentful-paint/#has-dispatched-scroll-event
-    // Each Window has has dispatched scroll event, a boolean which is initially set to false.
-    has_dispatched_scroll_event: Cell<bool>,
 }
 
 pub(crate) type WindowRef = Gc<EmbedderCell<Window>>;
@@ -173,8 +175,8 @@ impl Window {
     ///
     /// `window` must be the start of the cell of a live Window.
     pub(crate) unsafe fn of(window: *mut c_void) -> WindowRef {
-        // SAFETY: Guaranteed by the caller, and LibWeb returns the live cell that it holds.
-        unsafe { Gc::from_non_null(web_html_window_state(window).cast()) }
+        // SAFETY: Guaranteed by the caller, and a Window keeps its state alive.
+        unsafe { Gc::from_non_null(WindowCore::of(NonNull::new_unchecked(window)).state().cast()) }
     }
 
     pub(crate) fn current_event(&self, world: WrapperWorld) -> Option<AnyEvent> {
@@ -184,7 +186,7 @@ impl Window {
         self.current_event_of_other_worlds
             .borrow()
             .iter()
-            .find(|(other_world, _)| other_world.as_ptr() == world.as_ptr())
+            .find(|(other_world, _)| *other_world == world)
             .map(|(_, event)| *event)
     }
 
@@ -194,10 +196,9 @@ impl Window {
             return;
         }
         let mut events = self.current_event_of_other_worlds.borrow_mut(vm);
-        events.retain(|(other_world, _)| other_world.as_ptr() != world.as_ptr());
+        events.retain(|(other_world, _)| *other_world != world);
         if let Some(event) = event {
-            // SAFETY: The world is live.
-            events.push((unsafe { CppCell::from_raw(world.as_ptr()) }, event));
+            events.push((world, event));
         }
     }
 
@@ -442,18 +443,8 @@ impl Window {
 
     // The viewport of a nested navigable has the size of the box of its container, which the layout of the container
     // document decides. This brings that layout up to date, outermost document first, for a read of the viewport's size.
-    fn update_layout_that_sizes_viewport(&self, vm: &Vm) {
-        let containers = MarkedVec::new(vm);
-        let mut navigable = self.navigable();
-        while let Some(container) = navigable.and_then(|navigable| navigable.container()) {
-            // SAFETY: The container is live.
-            containers.push(unsafe { CppCell::from_raw(container.as_ptr()) });
-            navigable = document_of(vm, container.cell()).navigable();
-        }
-        for container in containers.values().iter().rev() {
-            // SAFETY: The container is live.
-            unsafe { web_html_window_update_layout_of_container(container.as_ptr()) };
-        }
+    fn update_layout_that_sizes_viewport(&self, cx: impl OnMainThread) {
+        libweb_rust::dom::document::update_layout_that_sizes_viewport(cx, self.associated_document().cell());
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#document-tree-child-navigable-target-name-property-set
@@ -503,8 +494,11 @@ impl Window {
             return true;
         }
         let children = self.associated_document().document_tree_child_navigables(vm);
-        self.document_tree_child_navigable_target_name_property_set(vm, &children.values())
-            .contains_key(name)
+        // OPTIMIZATION: Most documents have no child navigables, and so need no origin to compare theirs with.
+        !children.values().is_empty()
+            && self
+                .document_tree_child_navigable_target_name_property_set(vm, &children.values())
+                .contains_key(name)
     }
 
     // https://w3c.github.io/csswg-drafts/cssom-view/#dom-window-innerwidth
@@ -523,18 +517,24 @@ impl Window {
             .map_or(0, |navigable| navigable.viewport_rect().height.to_int())
     }
 
+    fn update_layout_for_viewport_scroll_offset(&self, cx: impl OnMainThread) {
+        libweb_rust::dom::document::update_layout_for_viewport_scroll_offset(cx, self.associated_document().cell());
+    }
+
     // https://w3c.github.io/csswg-drafts/cssom-view/#dom-window-scrollx
-    pub(crate) fn scroll_x(&self) -> f64 {
+    pub(crate) fn scroll_x(&self, cx: impl OnMainThread) -> f64 {
         // The scrollX attribute must return the x-coordinate, relative to the initial containing block origin,
         // of the left of the viewport, or zero if there is no viewport.
+        self.update_layout_for_viewport_scroll_offset(cx);
         self.navigable()
             .map_or(0.0, |navigable| navigable.viewport_rect().x.to_double())
     }
 
     // https://w3c.github.io/csswg-drafts/cssom-view/#dom-window-scrolly
-    pub(crate) fn scroll_y(&self) -> f64 {
+    pub(crate) fn scroll_y(&self, cx: impl OnMainThread) -> f64 {
         // The scrollY attribute must return the y-coordinate, relative to the initial containing block origin,
         // of the top of the viewport, or zero if there is no viewport.
+        self.update_layout_for_viewport_scroll_offset(cx);
         self.navigable()
             .map_or(0.0, |navigable| navigable.viewport_rect().y.to_double())
     }
@@ -739,8 +739,69 @@ impl Window {
     }
 
     pub(crate) fn has_dispatched_scroll_event(&self) -> bool {
-        self.has_dispatched_scroll_event.get()
+        self.window.core().has_dispatched_scroll_event()
     }
+}
+
+/// The Windows of the thread's agent, in creation order.
+struct Windows {
+    windows: Vec<GcWeak<EmbedderCell<Window>>>,
+    live_after_pruning: usize,
+}
+
+impl Windows {
+    const WINDOWS_BEFORE_FIRST_PRUNING: usize = 128;
+
+    fn add(&mut self, vm: &Vm, window: WindowRef) {
+        if self.windows.len() >= (2 * self.live_after_pruning).max(Self::WINDOWS_BEFORE_FIRST_PRUNING) {
+            self.windows.retain(|window| window.get().is_some());
+            self.live_after_pruning = self.windows.len();
+        }
+        self.windows.push(GcWeak::new(vm.heap(), window));
+    }
+}
+
+thread_local! {
+    static WINDOWS: RefCell<Windows> = const {
+        RefCell::new(Windows {
+            windows: Vec::new(),
+            live_after_pruning: 0,
+        })
+    };
+}
+
+pub(crate) fn forget_windows_of_agent() {
+    WINDOWS.with_borrow_mut(|windows| {
+        windows.windows.clear();
+        windows.live_after_pruning = 0;
+    });
+}
+
+pub(crate) fn active_windows(vm: &Vm) -> MarkedVec<'_, CppWindow> {
+    let active_windows = MarkedVec::new(vm);
+    WINDOWS.with_borrow(|windows| {
+        for window in windows.windows.iter().filter_map(GcWeak::get) {
+            if window
+                .window
+                .associated_document_if_any()
+                .is_some_and(|document| document.is_fully_active())
+            {
+                active_windows.push(window.window.clone());
+            }
+        }
+    });
+    active_windows
+}
+
+static INTERNALS_OBJECT_EXPOSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_internals_object_exposed() -> bool {
+    INTERNALS_OBJECT_EXPOSED.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_set_internals_object_exposed(exposed: bool) {
+    INTERNALS_OBJECT_EXPOSED.store(exposed, Ordering::Relaxed);
 }
 
 /// The Window that the event target is.
@@ -751,19 +812,56 @@ fn window_state(this: &DomEventTarget) -> WindowRef {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_create(window: &LentCppCell<cpp_class::Window>) -> WindowRef {
-    WINDOW_CLASS.allocate(window.vm(), |_| Window {
+    let vm = window.vm();
+    let state = WINDOW_CLASS.allocate(vm, |_| Window {
         window: CppWindow::from_lent(window),
-        current_event: Cell::new(None),
+        current_event: RecordedCell::new(None),
         current_event_of_other_worlds: GcRefCell::new(Vec::new()),
-        media_devices: Cell::new(None),
+        media_devices: RecordedCell::new(None),
         close_watcher_manager: CloseWatcherManager::default(),
-        navigation: Cell::new(None),
+        navigation: RecordedCell::new(None),
         last_activation_timestamp: Cell::new(f64::INFINITY),
         has_history_action_activation: Cell::new(false),
         has_sticky_activation: Cell::new(false),
         system_clipboard_data_being_pasted: Cell::new(core::ptr::null()),
-        has_dispatched_scroll_event: Cell::new(false),
-    })
+    });
+    WINDOWS.with_borrow_mut(|windows| windows.add(vm, state));
+    state
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_window_set_associated_document(
+    window: &LentCppCell<cpp_class::Window>,
+    document: &LentCppCell<cpp_class::Document>,
+) {
+    set_associated_document(
+        window.vm(),
+        &CppWindow::from_lent(window),
+        &CppDocument::from_lent(document),
+    );
+}
+
+/// A new HTML::Window, which no realm has as its global object yet.
+pub(crate) fn create_window() -> NonNull<c_void> {
+    // SAFETY: LibWeb returns a live Window.
+    unsafe { web_html_create_window() }
+}
+
+/// https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-document-window
+pub(crate) fn set_associated_document(vm: &Vm, window: &CppWindow, document: &CppDocument) {
+    if window
+        .associated_document_if_any()
+        .is_none_or(|associated_document| associated_document.as_ptr() != document.as_ptr())
+    {
+        // The main-world Window wrapper caches the document attribute's JS
+        // value. Clear it before changing the native association so the next
+        // access wraps the new Document.
+        // SAFETY: The Window is live.
+        if let Some(wrapper) = unsafe { main_world_wrapper(window.non_null()) } {
+            wrapper.clear_cached_accessor_value(vm, &PropertyKey::from_utf8("document"));
+        }
+    }
+    window.core().set_associated_document(document.cell());
 }
 
 /// The MediaDevices of the Window, or null if it has not been created.
@@ -781,11 +879,6 @@ pub extern "C" fn web_html_window_close_watcher_manager(window: WindowRef) -> *c
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_navigation(window: WindowRef) -> *mut c_void {
     cell_into_abi(window.navigation(Vm::of_this_thread()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_window_did_dispatch_scroll_event(window: WindowRef) {
-    window.has_dispatched_scroll_event.set(true);
 }
 
 #[unsafe(no_mangle)]
@@ -829,6 +922,18 @@ pub extern "C" fn web_html_run_activation_notification_steps(
     Window::run_activation_notification_steps(document.vm(), &CppDocument::from_lent(document), notify_page_client);
 }
 
+/// For Rust/src/html/navigable.rs.
+#[unsafe(no_mangle)]
+extern "C" fn web_html_has_transient_activation(window: &LentCppCell<cpp_class::Window>) -> bool {
+    CppWindow::from_lent(window).has_transient_activation()
+}
+
+/// For Rust/src/html/navigable.rs.
+#[unsafe(no_mangle)]
+extern "C" fn web_html_consume_user_activation(window: &LentCppCell<cpp_class::Window>) {
+    CppWindow::from_lent(window).consume_user_activation();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn web_html_window_consume_user_activation(window: WindowRef) {
     window.consume_user_activation(Vm::of_this_thread());
@@ -870,10 +975,7 @@ pub extern "C" fn web_html_window_device_pixel_ratio(window: WindowRef) -> f64 {
     window.device_pixel_ratio()
 }
 
-type ReceiveOrigin = unsafe extern "C" fn(*mut c_void, *const FfiOrigin);
-
 unsafe extern "C" {
-    fn web_window_post_message_parse_target_origin(target: usize, context: *mut c_void, receive: ReceiveOrigin);
     fn web_window_post_message_send_remote(
         target: *mut c_void,
         settings: *mut c_void,
@@ -900,11 +1002,6 @@ impl EmbedderValue for PostedMessage {
     const CLASS: &'static EmbedderClass<Self> = &POSTED_MESSAGE_CLASS;
 }
 
-unsafe extern "C" fn receive_origin(context: *mut c_void, origin: *const FfiOrigin) {
-    // SAFETY: Each caller lends its result slot, and C++ lends a valid origin for the call.
-    unsafe { *context.cast::<Option<Origin>>() = Some((*origin).to_origin()) };
-}
-
 // https://html.spec.whatwg.org/multipage/web-messaging.html#window-post-message-steps
 pub(crate) fn window_post_message_steps(
     cx: &BrandedCallContext<'_>,
@@ -929,18 +1026,10 @@ pub(crate) fn window_post_message_steps(
     // 5. Otherwise, if targetOrigin is not a single U+002A ASTERISK character (*):
     else if target_origin_units.as_ref() != [u16::from(b'*')] {
         // 1. Let parsedURL be the result of running the URL parser on targetOrigin.
-        let mut parsed_url_origin = None;
-        // SAFETY: The string and the result slot are lent for the call.
-        unsafe {
-            web_window_post_message_parse_target_origin(
-                target_origin.raw_identity(),
-                (&raw mut parsed_url_origin).cast(),
-                receive_origin,
-            );
-        }
+        let parsed_url = domurl::parse(target_origin.as_units(), None, None);
 
         // 2. If parsedURL is failure, then throw a "SyntaxError" DOMException.
-        let Some(parsed_url_origin) = parsed_url_origin else {
+        let Some(parsed_url) = parsed_url else {
             return Err(Exception::Dom(
                 "SyntaxError",
                 Utf16String::from_utf8(&format!(
@@ -951,7 +1040,7 @@ pub(crate) fn window_post_message_steps(
         };
 
         // 3. Set targetOrigin to parsedURL's origin.
-        Some(parsed_url_origin)
+        Some(parsed_url.origin())
     } else {
         None
     };
@@ -1184,25 +1273,25 @@ fn window_cell(this: &DomEventTarget) -> *mut c_void {
 /// https://drafts.csswg.org/cssom-view/#dom-window-innerwidth
 pub(crate) fn inner_width(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     let window = window_state(this);
-    window.update_layout_that_sizes_viewport(cx.vm());
+    window.update_layout_that_sizes_viewport(cx);
     Ok(window.inner_width())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-innerheight
 pub(crate) fn inner_height(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<i32> {
     let window = window_state(this);
-    window.update_layout_that_sizes_viewport(cx.vm());
+    window.update_layout_that_sizes_viewport(cx);
     Ok(window.inner_height())
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scrollx
-pub(crate) fn scroll_x(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-    Ok(window_state(this).scroll_x())
+pub(crate) fn scroll_x(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+    Ok(window_state(this).scroll_x(cx))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-scrolly
-pub(crate) fn scroll_y(this: &DomEventTarget, _: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
-    Ok(window_state(this).scroll_y())
+pub(crate) fn scroll_y(this: &DomEventTarget, cx: &BrandedCallContext<'_>) -> WebIdlResult<f64> {
+    Ok(window_state(this).scroll_y(cx))
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-window-screenx
@@ -1666,7 +1755,10 @@ pub(crate) fn window_open_steps(
         // NB: The hints that the rules for choosing a navigable take do this as the top-level traversable is created.
 
         // 3. If urlRecord is null, then set urlRecord to a URL record representing about:blank.
-        let url_record = url_record.unwrap_or_else(about_blank);
+        // AD-HOC: Do the same for a URL that's too long.
+        let url_record = url_record
+            .filter(|url| !is_url_too_long_to_navigate_to(url))
+            .unwrap_or_else(about_blank);
 
         // 4. If urlRecord matches about:blank, then perform the URL and history update steps given targetNavigable's active document and urlRecord.
         if url_matches_about_blank(&url_record) {
@@ -1683,8 +1775,9 @@ pub(crate) fn window_open_steps(
             );
 
             perform_url_and_history_update_steps(
+                vm,
                 &active_document,
-                &url_record,
+                url_record,
                 None,
                 HistoryHandlingBehavior::Replace,
                 SameDocumentNavigationKind::UrlAndHistoryUpdateOfCreation,

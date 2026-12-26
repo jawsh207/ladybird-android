@@ -1,9 +1,5 @@
 set(SOURCES
     CanvasColorSpace.cpp
-    DisplayList/DisplayListResourceEncoding.cpp
-    DisplayList/DisplayListResources.cpp
-    DisplayList/RegisteredImageFrames.cpp
-    DisplayList/RegisteredTypefaces.cpp
     DisplayList/RustFFIAssertions.cpp
     Scrolling/SmoothScrollAnimation.cpp
     UIOverlays.cpp
@@ -16,10 +12,6 @@ compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorControlClient.i
 compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorControlServer.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorControlServerEndpoint.h)
 compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorPresentationClient.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorPresentationClientEndpoint.h)
 compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorPresentationServer.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorPresentationServerEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorWebContentClient.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorWebContentClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/CompositorWebContentServer.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/CompositorWebContentServerEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/RenderClockClient.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/RenderClockClientEndpoint.h)
-compile_ipc(${LADYBIRD_SOURCE_DIR}/Services/Compositor/RenderClockServer.ipc ${CMAKE_BINARY_DIR}/Services/Compositor/RenderClockServerEndpoint.h)
 compile_ipc(Types.ipc TypesCodecs.h)
 compile_ipc(UIOverlays.ipc UIOverlaysCodecs.h)
 
@@ -28,10 +20,6 @@ set(GENERATED_SOURCES
     ../../Services/Compositor/CompositorControlServerEndpoint.h
     ../../Services/Compositor/CompositorPresentationClientEndpoint.h
     ../../Services/Compositor/CompositorPresentationServerEndpoint.h
-    ../../Services/Compositor/CompositorWebContentClientEndpoint.h
-    ../../Services/Compositor/CompositorWebContentServerEndpoint.h
-    ../../Services/Compositor/RenderClockClientEndpoint.h
-    ../../Services/Compositor/RenderClockServerEndpoint.h
 )
 
 import_rust_crate(
@@ -77,7 +65,7 @@ if(NOT BUILD_SHARED_LIBS AND NOT MSVC)
 
     # POST_BUILD steps don't track inputs, so the bridge files depend on the Rust archive: when it
     # changes, LibCompositing re-archives and the merge picks up the fresh objects.
-    foreach(bridge IN ITEMS DisplayList/RegisteredImageFrames.cpp Scrolling/SmoothScrollAnimation.cpp)
+    foreach(bridge IN ITEMS Scrolling/SmoothScrollAnimation.cpp)
         set_property(SOURCE ${bridge} APPEND PROPERTY OBJECT_DEPENDS ${_libcompositing_rust_lib})
     endforeach()
 endif()

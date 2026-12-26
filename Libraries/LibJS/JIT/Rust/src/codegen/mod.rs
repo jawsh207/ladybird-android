@@ -359,6 +359,8 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     block_labels: &'a [Label],
     /// Where control that goes to each block lands (see `landing_blocks()`).
     landing_blocks: &'a [BlockId],
+    /// The block whose code follows that of each block (see `code_order()`).
+    next_blocks: &'a [Option<BlockId>],
     exit_stub: Label,
     resume: Label,
     /// Where the prologues resume in the interpreter.
@@ -380,6 +382,9 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
     deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
     deferred_equality_calls: ZoneVec<'a, (NodeId, Label, Label)>,
+    /// The `LoadElementsCapacity` nodes, with where they go without storage and where they go on.
+    deferred_missing_elements: ZoneVec<'a, (NodeId, Label, Label)>,
+    deferred_large_conversions: ZoneVec<'a, (NodeId, Label, Label)>,
     /// `InitializeNamed` nodes whose constant the allocation of their object
     /// stored already.
     absorbed_initializations: ZoneVec<'a, NodeId>,
@@ -510,6 +515,11 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     masm.forbid_untyped_cells(embedded);
     let block_labels = work.alloc_slice_from_iter(graph.blocks.iter().map(|_| masm.new_label()));
     let landing_blocks = landing_blocks(graph, allocation, work);
+    let code_order = code_order(graph, landing_blocks, work);
+    let next_blocks = work.alloc_slice_from_iter(graph.blocks.iter().map(|_| None));
+    for pair in code_order.windows(2) {
+        next_blocks[pair[0].index()] = Some(pair[1]);
+    }
     let exit_stub = masm.new_label();
     let resume = masm.new_label();
     let entry_resume = masm.new_label();
@@ -535,6 +545,7 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         fpr_dump_count,
         block_labels,
         landing_blocks,
+        next_blocks,
         exit_stub,
         resume,
         entry_resume,
@@ -550,6 +561,8 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         deferred_allocations: ZoneVec::new_in(work),
         deferred_storage_growths: ZoneVec::new_in(work),
         deferred_equality_calls: ZoneVec::new_in(work),
+        deferred_missing_elements: ZoneVec::new_in(work),
+        deferred_large_conversions: ZoneVec::new_in(work),
         absorbed_initializations: ZoneVec::new_in(work),
         inline_initializations: ZoneSet::new_in(work),
         leave_arguments: ZoneVec::new_in(work),
@@ -575,12 +588,8 @@ pub fn generate<'a, M: PortableMacroAssembler>(
     };
     codegen.lay_out_frame()?;
     codegen.emit_prologue();
-    for index in 0..graph.blocks.len() {
-        let block = BlockId::from_index(index);
-        // NB: Nothing jumps to a block that only jumps on, nor falls into it.
-        if codegen.landing_blocks[index] == block {
-            codegen.emit_block(block)?;
-        }
+    for block in &code_order {
+        codegen.emit_block(*block)?;
     }
     codegen.emit_deferred_code()?;
     codegen.emit_tails();
@@ -867,6 +876,61 @@ fn landing_blocks<'a>(graph: &Graph, allocation: &Allocation, work: &'a Zone) ->
     }))
 }
 
+/// The order of the code of the blocks: their own, without the ones that only jump on (nothing jumps to them, nor falls
+/// into them).
+///
+/// OPTIMIZATION: The code of a block that jumps back to the header of a loop comes right before the code of that header,
+///     where it falls into it. This saves a jump in each iteration, for one over that block where the loop is entered.
+///     Only the first such block of a header moves, no cold one does, and none does where that would add a jump to it.
+fn code_order<'a>(graph: &Graph, landing_blocks: &[BlockId], work: &'a Zone) -> ZoneVec<'a, BlockId> {
+    let block_count = graph.blocks.len();
+    let has_code = |block: &BlockId| landing_blocks[block.index()] == *block;
+    let blocks = ZoneVec::from_iter_in((0..block_count).map(BlockId::from_index).filter(has_code), work);
+    let lands_in = |target: &BlockId, block: BlockId| landing_blocks[target.index()] == block;
+    // The block that moves before each header, and whether a block moves.
+    let mut latches = ZoneVec::from_elem_in(None, block_count, work);
+    let mut moves = ZoneVec::from_elem_in(false, block_count, work);
+    for (position, &latch) in blocks.iter().enumerate().skip(1) {
+        let Op::Jump { target } = graph.control(latch).op else {
+            continue;
+        };
+        let header = landing_blocks[target.index()];
+        // NB: The prologue falls into the first block.
+        if header >= latch || header.index() == 0 || graph.block(latch).is_cold || latches[header.index()].is_some() {
+            continue;
+        }
+        // Where the block before the latch goes on to it, it must branch to the latch or to the block after it, so that
+        // it falls into the one that it does not branch to.
+        let previous = graph.successors(blocks[position - 1]);
+        if previous.iter().any(|successor| lands_in(successor, latch)) {
+            let falls_into_next = blocks
+                .get(position + 1)
+                .is_some_and(|next| previous.iter().any(|successor| lands_in(successor, *next)));
+            if previous.len() != 2 || !falls_into_next {
+                continue;
+            }
+        }
+        latches[header.index()] = Some(latch);
+        moves[latch.index()] = true;
+    }
+    let mut order = ZoneVec::with_capacity_in(blocks.len(), work);
+    for &block in &blocks {
+        if moves[block.index()] {
+            continue;
+        }
+        // A block that moves may be the header of another loop, whose latch comes before it.
+        let start = order.len();
+        let mut next = Some(block);
+        while let Some(block) = next {
+            order.push(block);
+            next = latches[block.index()];
+        }
+        order[start..].reverse();
+    }
+    debug_assert_eq!(order.len(), blocks.len());
+    order
+}
+
 fn checked_i32(value: u64) -> Result<i32, CompileFailure> {
     i32::try_from(value).map_err(|_| CompileFailure::CodeGeneration)
 }
@@ -942,13 +1006,12 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let exit_index = record + record_bytes;
         let root_frame = exit_index + 8;
         let leave_control = root_frame + 8;
-        let dump = (leave_control + 8).next_multiple_of(16);
+        let after_words = leave_control + 8;
         let dump_bytes = if has_exits {
             8 * (self.gpr_dump_count + self.fpr_dump_count)
         } else {
             0
         };
-        let after_dump = (dump + dump_bytes).next_multiple_of(8);
         // NB: The words of the floating point registers follow those of the general purpose ones.
         let saved_floats = (0..self.graph.blocks.len())
             .flat_map(|block| self.graph.block_nodes(BlockId::from_index(block)))
@@ -964,13 +1027,24 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             0
         };
         let spill_bytes = 8 * self.allocation.spill_slot_count;
+        // The spill slots come before the register dump, which only code that leaves uses: the nearer an offset is to the
+        // stack pointer, the shorter are the instructions on x86-64, and AArch64 pairs only reach 504 bytes.
         // Put the register saves next to the frame pointer on x86-64. Even in functions with
         // many spills, the repeated saves and restores then fit signed byte displacements.
-        let (saves, spills) = match M::ARCHITECTURE {
-            Architecture::X86_64 => (after_dump + spill_bytes, after_dump),
-            Architecture::AArch64 => (after_dump, after_dump + saves_bytes),
+        let (saves, spills, dump, size) = match M::ARCHITECTURE {
+            Architecture::X86_64 => {
+                let spills = after_words;
+                let dump = (spills + spill_bytes).next_multiple_of(16);
+                let saves = dump + dump_bytes;
+                (saves, spills, dump, saves + saves_bytes)
+            }
+            Architecture::AArch64 => {
+                let saves = after_words;
+                let spills = saves + saves_bytes;
+                let dump = (spills + spill_bytes).next_multiple_of(16);
+                (saves, spills, dump, dump + dump_bytes)
+            }
         };
-        let size = after_dump + saves_bytes + spill_bytes;
         self.locals = Locals {
             record,
             exit_index,
@@ -1247,7 +1321,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         let offsets = self.runtime.offsets;
         if offsets.executable_idle_collection_count != 0 {
             let executable = self.pinned.scratch;
-            let count = M::RETURN_GPRS[1];
             self.masm.load64(
                 executable,
                 &Address::new(self.pinned.frame, offsets.execution_context_executable as i32),
@@ -1256,9 +1329,9 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 executable,
                 offsets.executable_idle_collection_count as i32,
             ));
-            self.masm.load8(count, &idle_collection_count);
             let entered = self.masm.new_label();
-            self.masm.branch32_imm(Condition::Equal, count, 0, entered);
+            self.masm
+                .branch_test8_memory(Condition::Zero, &idle_collection_count, entered);
             self.masm.store_imm8(&idle_collection_count, 0);
             self.masm.bind(entered);
         }
@@ -1277,11 +1350,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             );
             self.masm
                 .add64_imm(top, top, self.graph.materialized_frame_bytes as i64);
-            self.masm.load64(
-                self.pinned.scratch,
-                &Address::new(self.pinned.vm, offsets.vm_interpreter_stack_limit as i32),
-            );
-            self.masm.branch64(Condition::Above, top, self.pinned.scratch, resume);
+            let limit = Address::new(self.pinned.vm, offsets.vm_interpreter_stack_limit as i32);
+            self.masm.branch64_memory(Condition::Below, &limit, top, resume);
         }
     }
 
@@ -1340,10 +1410,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             let node = self.sites[index as usize].0;
             self.annotate(CodeAnnotation::Exit { index, node });
             self.masm.bind(label);
-            let address = self.local_address(self.locals.exit_index);
-            self.masm.store_imm32(&address, index);
             let exit_stub = self.exit_stub;
-            self.masm.jump(exit_stub);
+            self.masm.jump_passing_index(index, exit_stub);
         }
         if !self.sites.is_empty() {
             self.emit_exit_stub();
@@ -1393,6 +1461,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         self.annotate(CodeAnnotation::Tail("exit stub (shared by all exits)"));
         let exit_stub = self.exit_stub;
         self.masm.bind(exit_stub);
+        self.emit_store_passed_exit_index();
         self.emit_exit_runtime_call();
         self.masm.move_imm32(M::RETURN_GPRS[0], 0);
         self.emit_return(JitStatus::Resume);
@@ -1405,11 +1474,18 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         self.annotate(CodeAnnotation::Tail("leave stub (shared by all leaves)"));
         let leave_tail = self.leave_tail;
         self.masm.bind(leave_tail);
+        self.emit_store_passed_exit_index();
         self.emit_exit_runtime_call();
         let control = self.local_address(self.locals.leave_control);
         self.masm.load64(M::RETURN_GPRS[0], &control);
         self.leave_arguments.clear();
         self.emit_leave_after_slow_path();
+    }
+
+    /// Stores the index of the exit or leave site that jumped to the stub here into the locals.
+    fn emit_store_passed_exit_index(&mut self) {
+        let address = self.local_address(self.locals.exit_index);
+        self.masm.store_passed_index(&address);
     }
 
     /// Dumps every register and calls `libjs_jit_exit()` with the exit
@@ -1430,14 +1506,22 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
     }
 
     /// Stores every register into the register dump in the locals, where
-    /// sites find the values in registers (see `RegisterDump`).
+    /// sites find the values in registers (see `RegisterDump`). Clobbers the
+    /// pinned scratch register.
     fn emit_register_dump(&mut self) {
+        // NB: The dump may be far from the stack pointer. Once the scratch register is in the dump, it holds the address
+        //     of the dump, so that the offsets of the other registers are small.
+        let base = self.pinned.scratch;
+        let base_slot = self.local_address(self.locals.dump + 8 * u32::from(base.0));
+        self.masm.store64(&base_slot, base);
+        let dump = self.local_address(self.locals.dump);
+        self.masm.load_effective_address(base, &dump);
         for encoding in 0..self.gpr_dump_count {
             let register = Gpr(encoding as u8);
-            if register == M::STACK_POINTER || M::SCRATCH_GPRS.contains(register) {
+            if register == M::STACK_POINTER || register == base || M::SCRATCH_GPRS.contains(register) {
                 continue;
             }
-            let address = self.local_address(self.locals.dump + 8 * encoding);
+            let address = StoreAddress::outside_heap(Address::new(base, 8 * encoding as i32));
             self.masm.store64(&address, register);
         }
         for encoding in 0..self.fpr_dump_count {
@@ -1445,7 +1529,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             if M::SCRATCH_FPRS.contains(register) {
                 continue;
             }
-            let address = self.local_address(self.locals.dump + 8 * (self.gpr_dump_count + encoding));
+            let address = StoreAddress::outside_heap(Address::new(base, 8 * (self.gpr_dump_count + encoding) as i32));
             self.masm.store_double(&address, register);
         }
     }
@@ -1468,9 +1552,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
 
     /// The block emitted after the one being emitted.
     fn next_block(&self) -> Option<BlockId> {
-        (self.block.index() + 1..self.graph.blocks.len())
-            .map(BlockId::from_index)
-            .find(|block| self.landing_blocks[block.index()] == *block)
+        self.next_blocks[self.block.index()]
     }
 
     fn jump_to(&mut self, target: BlockId) {
@@ -1682,7 +1764,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     .load64(output, &Address::new(output, checked_i32(8 * u64::from(*index))?));
             }
             Op::StoreEnvironmentBinding { index } => {
-                let (environment, value) = (self.input(node_id, 0), self.input(node_id, 1));
+                let environment = self.input(node_id, 0);
                 let values = self.temp(node_id, 0);
                 self.masm.load64(
                     values,
@@ -1691,7 +1773,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                         self.runtime.layout.declarative_environment_binding_values as i32,
                     ),
                 );
-                self.store_value_in_cell(&Address::new(values, checked_i32(8 * u64::from(*index))?), value);
+                let slot = Address::new(values, checked_i32(8 * u64::from(*index))?);
+                self.store_input_in_cell(&slot, node_id, 1);
             }
             Op::BoxCell => {
                 let (output, input) = (self.output(node_id), self.input(node_id, 0));
@@ -1774,7 +1857,6 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 }
             }
             Op::CellAddress => {
-                // NB: Only objects get their cell addresses taken.
                 let (output, input) = (self.output(node_id), self.input(node_id, 0));
                 self.emit_unbox_cell(output, input);
             }
@@ -1805,11 +1887,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::LoadDateValue => self.emit_load_date_value(node_id),
             Op::CheckPropertyAbsenceCacheable => {
                 let exit = self.exit_site(node_id);
-                let (value, object, class) = (self.input(node_id, 0), self.temp(node_id, 0), self.temp(node_id, 1));
+                let (value, object) = (self.input(node_id, 0), self.temp(node_id, 0));
                 let scratch = self.pinned.scratch;
                 self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, exit);
                 self.emit_unbox_cell(object, value);
-                self.branch_unless_cacheable_for_property_absence(object, class, exit);
+                self.branch_unless_cacheable_for_property_absence(object, exit);
             }
             Op::CheckNonNegativeInt32 | Op::CheckUint32IsInt32 => {
                 let exit = self.exit_site(node_id);
@@ -2001,18 +2083,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let index = u32::try_from(self.sites.len()).expect("site count fits in u32");
                 self.sites.push((node_id, SiteKind::Exit(*kind)));
                 self.annotate(CodeAnnotation::Exit { index, node: node_id });
-                let address = self.local_address(self.locals.exit_index);
-                self.masm.store_imm32(&address, index);
                 let exit_stub = self.exit_stub;
-                self.masm.jump(exit_stub);
+                self.masm.jump_passing_index(index, exit_stub);
             }
             Op::Unreachable => self.masm.unreachable(),
             Op::CheckValue { expected, .. } => {
                 let exit = self.exit_site(node_id);
-                let scratch = self.pinned.scratch;
-                self.move_value(scratch, *expected);
-                self.masm
-                    .branch64(Condition::NotEqual, self.input(node_id, 0), scratch, exit);
+                self.branch64_value(Condition::NotEqual, self.input(node_id, 0), *expected, exit);
             }
             Op::CheckInitialized => {
                 let exit = self.exit_site(node_id);
@@ -2092,7 +2169,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 let slot = self.global_binding_slot(values, *environment, *index)?;
                 self.masm
                     .branch64_memory_imm(Condition::Equal, &slot, value::EMPTY as i64, exit);
-                self.store_value_in_cell(&slot, self.input(node_id, 0));
+                self.store_input_in_cell(&slot, node_id, 0);
             }
             Op::LoadAccessorFunction { offset, part } => {
                 let exit = self.exit_site(node_id);
@@ -2131,7 +2208,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 if let Some(exit) = exit {
                     self.emit_exit_if_accessor(&slot, exit);
                 }
-                self.store_value_in_cell(&slot, self.input(node_id, 1));
+                self.store_input_in_cell(&slot, node_id, 1);
             }
             Op::AddNamed { offset, shape, .. } => self.emit_add_named(node_id, *offset, *shape)?,
             Op::ShapeSwitch { shapes, targets } => {
@@ -2241,8 +2318,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::Float64ToUint8Clamped => self.emit_float64_to_uint8_clamped(node_id),
             Op::Uint32ShiftRight => self.emit_uint32_shift_right(node_id),
             Op::Uint32ToFloat64 => self.emit_uint32_to_float64(node_id),
-            Op::StringsEqual { equal } => self.emit_strings_equal(node_id, *equal, false),
-            Op::StringEqualsValue { equal } => self.emit_strings_equal(node_id, *equal, true),
+            Op::StringsEqual { equal } => self.emit_strings_equal(node_id, *equal, false, false),
+            Op::StringEqualsValue { equal, interned } => self.emit_strings_equal(node_id, *equal, true, *interned),
             Op::ConcatenateStrings { key } => self.emit_concatenate_strings(node_id, *key)?,
             Op::IntegerToString => self.emit_integer_to_string(node_id),
             Op::StringAddress => {
@@ -2282,6 +2359,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             } => self.emit_slow_path_call_on_values(node_id, *opcode, *executable, *pc)?,
         }
 
+        if node.repr == Some(Repr::Int32)
+            && let Some(Location::Register(register)) = allocation.output
+        {
+            self.extend_int32_output(node_id, Gpr(register));
+        }
         if let (Some(Location::Register(register)), Some(slot)) = (allocation.output, allocation.spill_slot) {
             self.emit_move(&Move {
                 from: Location::Register(register),
@@ -2289,6 +2371,20 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             });
         }
         Ok(())
+    }
+
+    /// Makes the high 32 bits of `output`, the `Repr::Int32` output of `node`, zero, as those of every value of this
+    /// representation are, unless its lowering does that (see `lowering_info::zero_extends_int32_output()`).
+    fn extend_int32_output(&mut self, node: NodeId, output: Gpr) {
+        if !lowering_info::zero_extends_int32_output(&self.graph.node(node).op) {
+            self.masm.move32(output, output);
+        } else if self.verify {
+            let (scratch, extended) = (self.pinned.scratch, self.masm.new_label());
+            self.masm.shr64_imm(scratch, output, 32);
+            self.masm.branch_test64(Condition::Zero, scratch, u64::MAX, extended);
+            self.masm.unreachable();
+            self.masm.bind(extended);
+        }
     }
 
     /// Makes `leave_arguments` the slots of the compiled function's frame,
@@ -2487,11 +2583,21 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             _ => {
                 self.emit_load_compressed_shape_of(node_id, self.pinned.scratch, 1);
+                let Some((last, others)) = shapes.split_last() else {
+                    self.masm.jump(exit);
+                    return;
+                };
                 let matched = self.masm.new_label();
-                for shape in shapes {
+                for shape in others {
                     self.emit_branch_on_shape(*shape, matched, exit);
                 }
-                self.masm.jump(exit);
+                if last.dictionary_generation.is_none() {
+                    self.masm
+                        .branch32_cell(Condition::NotEqual, self.pinned.scratch, last.shape.compressed(), exit);
+                } else {
+                    self.emit_branch_on_shape(*last, matched, exit);
+                    self.masm.jump(exit);
+                }
                 self.masm.bind(matched);
             }
         }
@@ -2510,7 +2616,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         self.masm
             .load64(storage, &Address::new(cell, offsets.object_named_properties as i32));
         let slot = self.named_property_address(storage, offset)?;
-        self.store_value_in_cell(&slot, self.input(node_id, 1));
+        self.store_input_in_cell(&slot, node_id, 1);
         Ok(())
     }
 
@@ -3013,20 +3119,12 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
 
     fn emit_branch_truthy(&mut self, node: NodeId, if_true: BlockId, if_false: BlockId, fallback: BlockId) {
         let input = self.input(node, 0);
-        let scratch = self.pinned.scratch;
         let (true_label, false_label, fallback_label) =
             (self.label(if_true), self.label(if_false), self.label(fallback));
-        let boolean = self.masm.new_label();
-        let other = self.masm.new_label();
-        self.extract_and_branch_on_tag(Condition::Equal, input, value::BOOLEAN_TAG, scratch, boolean);
-        self.masm
-            .branch32_imm(Condition::NotEqual, scratch, i32::from(value::INT32_TAG), other);
+        let low_bits = self.masm.new_label();
+        self.emit_truthiness(input, low_bits, true_label, false_label, fallback_label);
+        self.masm.bind(low_bits);
         self.masm.branch_test32(Condition::NonZero, input, u32::MAX, true_label);
-        self.masm.jump(false_label);
-        self.masm.bind(other);
-        self.emit_truthiness_of_other_values(input, true_label, false_label, fallback_label);
-        self.masm.bind(boolean);
-        self.masm.branch_test64(Condition::NonZero, input, 1, true_label);
         self.jump_to(if_false);
     }
 
@@ -3664,10 +3762,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             let index = u32::try_from(self.sites.len()).expect("site count fits in u32");
             self.sites.push((leave_frame.node, SiteKind::Leave));
-            let address = self.local_address(self.locals.exit_index);
-            self.masm.store_imm32(&address, index);
             let leave_tail = self.leave_tail;
-            self.masm.jump(leave_tail);
+            self.masm.jump_passing_index(index, leave_tail);
             return Ok(());
         }
         if !stub.input_outputs.is_empty() {

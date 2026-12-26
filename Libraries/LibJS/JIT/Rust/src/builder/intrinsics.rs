@@ -36,6 +36,7 @@ use crate::snapshot::Intrinsic;
 use crate::snapshot::keyed_feedback_bits;
 use crate::snapshot::value_feedback;
 use ak::ZoneVec;
+use libjs_abi::helper_call::NO_COLLECTION;
 use libjs_abi::number::MAX_SAFE_INTEGER;
 
 /// How the code knows that a call it builds through a runtime helper calls the builtin (see `build_helper_call()`).
@@ -674,7 +675,7 @@ impl<'a> GraphBuilder<'a, '_> {
         // NB: Arrays have a magical length, which is their length. Their elements of these kinds are own data
         //     properties, which a Get reads without running code.
         let kind = ElementsKind::Holey;
-        let object = self.branch_to_slow_path(&mut slow_paths, BranchCondition::ElementsKind(kind), &[object], true);
+        let object = self.branch_unless_elements_kind(&mut slow_paths, object, kind);
         let address = self.cell_address(object);
         let address = self.branch_to_slow_path(&mut slow_paths, BranchCondition::MagicalLength, &[address], true);
         let length = self.emit(Op::LoadElementsLength, &[address], Some(Repr::Int32));
@@ -870,7 +871,8 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         self.embed(self.runtime.array_prototype);
         self.embed(self.runtime.object_prototype);
-        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver], Some(Repr::Tagged));
+        let address = self.cell_address(receiver);
+        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver, address], Some(Repr::Tagged));
         let array = self.cell_address(receiver);
         let length = self.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
         let capacity = self.emit(Op::LoadElementsCapacity, &[array], Some(Repr::Int32));
@@ -945,7 +947,8 @@ impl<'a> GraphBuilder<'a, '_> {
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         self.embed(self.runtime.array_prototype);
         self.embed(self.runtime.object_prototype);
-        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver], Some(Repr::Tagged));
+        let address = self.cell_address(receiver);
+        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver, address], Some(Repr::Tagged));
         let array = self.cell_address(receiver);
         let length = self.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
         let zero = self.int32_constant(0);
@@ -2543,10 +2546,16 @@ impl<'a> GraphBuilder<'a, '_> {
         } else {
             (Some(*this_value), &arguments[..])
         };
+        // NB: Map.prototype.get and has call the same helper, so that check elimination finds that they look up the same.
+        let called = match intrinsic {
+            Intrinsic::MapPrototypeGet | Intrinsic::MapPrototypeHas => Intrinsic::MapLookup,
+            Intrinsic::WeakMapPrototypeGet | Intrinsic::WeakMapPrototypeHas => Intrinsic::WeakMapLookup,
+            other => other,
+        };
         assert_ne!(
-            (self.runtime.helper_calls.0)(intrinsic),
+            (self.runtime.helper_calls.0)(called),
             0,
-            "{intrinsic:?} has a HelperCall but no runtime helper"
+            "{called:?} has a HelperCall but no runtime helper"
         );
         if call.extra_arguments_are_observable && arguments.len() > call.arguments.len() {
             return Ok(None);
@@ -2629,13 +2638,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 }
                 (Some(operand), HelperOperand::PackedElements) => {
                     let value = self.read(operand)?;
-                    let condition = BranchCondition::ElementsKind(ElementsKind::Packed);
-                    self.branch_to_slow_path(&mut slow_paths, condition, &[value], true)
+                    self.branch_unless_elements_kind(&mut slow_paths, value, ElementsKind::Packed)
                 }
                 (Some(operand), HelperOperand::PackedArrayWithoutNamedProperties) => {
                     let value = self.read(operand)?;
-                    let condition = BranchCondition::ElementsKind(ElementsKind::Packed);
-                    let object = self.branch_to_slow_path(&mut slow_paths, condition, &[value], true);
+                    let object = self.branch_unless_elements_kind(&mut slow_paths, value, ElementsKind::Packed);
                     let address = self.cell_address(object);
                     self.embed(self.runtime.array_prototype);
                     self.branch_to_slow_path(
@@ -2660,7 +2667,11 @@ impl<'a> GraphBuilder<'a, '_> {
         let result = if intrinsic == Intrinsic::ObjectIs {
             self.emit(Op::SameValue, &inputs[1..], Some(Repr::Bool))
         } else {
-            self.emit(Op::CallIntrinsic { intrinsic }, &inputs, Some(Repr::from(call.result)))
+            self.emit(
+                Op::CallIntrinsic { intrinsic: called },
+                &inputs,
+                Some(Repr::from(call.result)),
+            )
         };
         self.release_node_list(inputs);
         let result = match call.result {
@@ -2676,6 +2687,19 @@ impl<'a> GraphBuilder<'a, '_> {
             HelperResult::Lookup => {
                 self.exit_instead_of_slow_path(&mut slow_paths);
                 self.branch_if_empty(&mut slow_paths, result)
+            }
+            HelperResult::Entry => {
+                self.exit_instead_of_slow_path(&mut slow_paths);
+                let no_collection = self.constant(NO_COLLECTION);
+                let declined = BranchCondition::TaggedEquals { equal: true };
+                let entry = self.branch_to_slow_path(&mut slow_paths, declined, &[result, no_collection], false);
+                if matches!(intrinsic, Intrinsic::MapPrototypeHas | Intrinsic::WeakMapPrototypeHas) {
+                    let empty = self.constant(value::EMPTY);
+                    let found = self.emit(Op::TaggedEquals { equal: false }, &[entry, empty], Some(Repr::Bool));
+                    self.emit(Op::BoxBool, &[found], Some(Repr::Tagged))
+                } else {
+                    self.emit(Op::EmptyToUndefined, &[entry], Some(Repr::Tagged))
+                }
             }
         };
         let result = self

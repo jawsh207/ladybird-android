@@ -261,6 +261,7 @@ pub extern "C" fn web_rust_shut_down_agent() {
     MessagePort::shut_down_ports_of_agent(vm);
     crate::html::broadcast_channel::forget_broadcast_channels_of_agent();
     crate::html::event_source::forget_event_sources_of_agent();
+    crate::html::window::forget_windows_of_agent();
     crate::web_gl::context_loss::forget_contexts_of_agent();
     crate::web_sockets::web_socket::forget_web_sockets_of_agent();
     crate::service_worker::shut_down_service_workers_of_agent();
@@ -305,13 +306,6 @@ pub unsafe extern "C" fn web_rust_broadcast_channel_deliver_message_locally(
         },
     });
     BroadcastChannel::deliver_message_locally(vm, message, None);
-}
-
-/// Loads the map of the Storage object now rather than on first access, so changes other processes make start
-/// arriving.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_storage_connect(storage: &InterfaceCell) {
-    storage.implementation::<Storage>().map().connect();
 }
 
 /// Calls `on_item` with each key of the map of the Storage object and its value, raw AK::Utf16Strings that Rust lends

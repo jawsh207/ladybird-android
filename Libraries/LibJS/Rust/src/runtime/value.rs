@@ -32,6 +32,7 @@ use crate::runtime::boolean_object::BooleanObject;
 use crate::runtime::bound_function::BoundFunction;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::date::Date;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::number_object::NumberObject;
@@ -42,7 +43,7 @@ use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::string_object::StringObject;
 use crate::runtime::symbol::Symbol;
 use crate::runtime::symbol_object::SymbolObject;
-use crate::runtime::value_conversions::{self, string_to_number};
+use crate::runtime::value_conversions::{self, string_view_to_number};
 use crate::utf16::{Utf16Display, Utf16StringBuilder, Utf16View};
 use libjs_abi::Builtin;
 use libjs_abi::value as nan_box;
@@ -427,6 +428,12 @@ impl Value {
             if let Some(string) = StringObject::string_data_if_it_converts_to_it(vm, &object) {
                 return Ok(Value::from_string(string));
             }
+            // OPTIMIZATION: A Date with the builtin conversion methods converts to its [[DateValue]] as a number.
+            if preferred_type == PreferredType::Number
+                && let Some(time) = Date::time_value_if_it_converts_to_it(vm, &object)
+            {
+                return Ok(Value::from_f64(time));
+            }
 
             // a. Let exoticToPrim be ? GetMethod(input, @@toPrimitive).
             let exotic_to_primitive = Self::finish_get_method(
@@ -568,11 +575,9 @@ impl Value {
             // 5. If argument is true, return 1𝔽.
             nan_box::BOOLEAN_TAG => Ok(Value::from_i32(i32::from(self.as_bool()))),
             // 6. If argument is a String, return StringToNumber(argument).
-            nan_box::STRING_TAG => Ok(Value::from_f64(
-                self.as_string()
-                    .utf16_string_view()
-                    .with_utf16_code_units(string_to_number),
-            )),
+            nan_box::STRING_TAG => Ok(Value::from_f64(string_view_to_number(
+                self.as_string().utf16_string_view(),
+            ))),
             // 7. Assert: argument is an Object.
             nan_box::OBJECT_TAG => {
                 // 8. Let primValue be ? ToPrimitive(argument, number).
@@ -699,7 +704,19 @@ impl Value {
         Ok(big_int_algorithms::to_u64(bigint.big_integer()))
     }
 
+    #[inline]
     pub fn to_double(self, vm: &Vm) -> ThrowCompletionOr<f64> {
+        if self.is_int32() {
+            return Ok(f64::from(self.as_i32()));
+        }
+        if self.is_double() {
+            return Ok(f64::from_bits(self.0));
+        }
+        self.to_double_slow_case(vm)
+    }
+
+    #[cold]
+    fn to_double_slow_case(self, vm: &Vm) -> ThrowCompletionOr<f64> {
         Ok(self.to_number(vm)?.as_f64())
     }
 
@@ -713,6 +730,25 @@ impl Value {
         // OPTIMIZATION: If this is already a string, we can skip all the ceremony.
         if self.is_string() {
             return Ok(self.as_string().property_key(vm));
+        }
+        self.to_property_key_slow_case(vm)
+    }
+
+    #[inline(never)]
+    fn to_property_key_slow_case(self, vm: &Vm) -> ThrowCompletionOr<PropertyKey> {
+        // OPTIMIZATION: The names of these values are constant strings, so there is no string to make and intern.
+        if self.is_undefined() {
+            return Ok(NAMES.undefined.clone());
+        }
+        if self.is_null() {
+            return Ok(PropertyKey::from_constant_string("null"));
+        }
+        if self.is_boolean() {
+            return Ok(if self.as_bool() {
+                PropertyKey::from_constant_string("true")
+            } else {
+                PropertyKey::from_constant_string("false")
+            });
         }
 
         // 1. Let key be ? ToPrimitive(argument, string).
@@ -932,19 +968,26 @@ impl Value {
 
     // 7.1.17 ToString ( argument ), https://tc39.es/ecma262/#sec-tostring
     pub fn to_utf16_string(self, vm: &Vm) -> ThrowCompletionOr<Utf16String> {
+        // 1. If argument is a String, return argument.
+        if self.is_string() {
+            return Ok(self.as_string().utf16_string());
+        }
+        self.to_utf16_string_slow_case(vm)
+    }
+
+    #[inline(never)]
+    fn to_utf16_string_slow_case(self, vm: &Vm) -> ThrowCompletionOr<Utf16String> {
         if self.is_double() {
             return Ok(number_to_ascii_utf16_string(self.as_f64()));
         }
 
         match self.tag() {
-            // 1. If argument is a String, return argument.
-            nan_box::STRING_TAG => Ok(self.as_string().utf16_string()),
             // 2. If argument is a Symbol, throw a TypeError exception.
             nan_box::SYMBOL_TAG => {
                 vm.throw_completion(ErrorKind::TypeError, ErrorType::Convert, &[&"symbol", &"string"])
             }
             // 3. If argument is undefined, return "undefined".
-            nan_box::UNDEFINED_TAG => Ok(Utf16String::from_utf8("undefined")),
+            nan_box::UNDEFINED_TAG => Ok(Utf16String::from(NAMES.undefined.as_string())),
             // 4. If argument is null, return "null".
             nan_box::NULL_TAG => Ok(Utf16String::from_utf8("null")),
             // 5. If argument is true, return "true".
