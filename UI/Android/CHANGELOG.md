@@ -10,6 +10,10 @@ explains how releases are made.
 ### Changed
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
 
+### Fixed
+- YouTube videos in full screen go on in the small window when you leave the app. They stopped, and the window showed the
+  address bar.
+
 ## 0.4.4.3 (2026-12-27)
 
 ### Changed
