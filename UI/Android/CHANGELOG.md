@@ -11,6 +11,9 @@ explains how releases are made.
 - Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
   background give way to the one on screen, unless they play sound.
 
+### Fixed
+- The process that draws the pages no longer crashes now and then as the app starts it.
+
 ## 0.4.4.1 (2026-12-26)
 
 ### Changed
