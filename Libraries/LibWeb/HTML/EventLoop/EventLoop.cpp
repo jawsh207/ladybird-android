@@ -1721,6 +1721,13 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
 Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document& document) const
 {
     using Blocker = Layout::RustFFI::FfiFlightBlocker;
+#if defined(AK_OS_ANDROID)
+    (void)document;
+    // OPTIMIZATION: What runs beside a frame often reads its layout, and waits for it. Between two threads that sleep in
+    //               turns, a phone runs both on slower cores and at low clock speeds, which costs more than running
+    //               beside the frame saves.
+    return Blocker::CostlyHandOff;
+#else
     // A rendering update inside a nested event loop finishes before the task that spins it goes on.
     if (m_running_synchronous_rendering_update || m_spin_depth > 0)
         return Blocker::NotInRenderingUpdate;
@@ -1735,6 +1742,7 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
     if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))
         return Blocker::ScrollTimeline;
     return Blocker::None;
+#endif
 }
 
 // The sizes the windows took as the update flew become the sizes of their traversables now that it ended.
