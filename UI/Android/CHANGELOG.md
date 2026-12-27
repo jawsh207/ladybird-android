@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.4.2 (2026-12-27)
+
 ### Changed
 - Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
