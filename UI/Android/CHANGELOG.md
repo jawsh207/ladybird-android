@@ -9,6 +9,7 @@ explains how releases are made.
 
 ### Changed
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
+- Pages that read their layout right after they change, such as many news sites, respond faster.
 - Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
 ### Fixed
