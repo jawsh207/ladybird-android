@@ -10,6 +10,9 @@ explains how releases are made.
 ### Changed
 - Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
+### Fixed
+- The process that draws the pages no longer crashes now and then as the app starts it.
+
 ## 0.4.4.1 (2026-12-26)
 
 ### Changed
