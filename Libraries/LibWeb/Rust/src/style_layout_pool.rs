@@ -18,6 +18,19 @@ pub(crate) const MAX_THREAD_COUNT: usize = 16;
 /// keeps a stack and an allocator heap.
 const DEFAULT_MAX_THREAD_COUNT: usize = 8;
 
+/// How much a pass has to do at least before it hands work to other threads, where `elsewhere` is enough on a computer.
+///
+/// On a phone, the threads sleep between passes and wake up on a slow core or at a low clock speed. On one, passes
+/// over a few hundred elements took about twice as long with them. On another, they halved the time over thousands.
+pub(crate) const fn least_work_for_threads(elsewhere: usize) -> usize {
+    const ON_A_PHONE: usize = 2048;
+    if cfg!(target_os = "android") {
+        ON_A_PHONE
+    } else {
+        elsewhere
+    }
+}
+
 /// How many threads a pass runs on where none are asked for: three of every four logical
 /// processors, leaving the others to the main thread and the rest of the process, and at least one. On a phone with one
 /// core much faster than its others, a pass runs on the calling thread alone.

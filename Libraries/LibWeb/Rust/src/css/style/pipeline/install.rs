@@ -300,7 +300,7 @@ impl RetainedState {
                     .or_insert_with(|| self.element_record_damage_to(facts, entry.old, entry.new));
             }
         };
-        if moving.len() > ELEMENTS_PER_TASK
+        if moving.len() > crate::style_layout_pool::least_work_for_threads(ELEMENTS_PER_TASK)
             && let Some(pool) = self.style_layout_pool.as_ref().and_then(|pool| pool.started())
         {
             use rayon::prelude::*;
