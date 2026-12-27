@@ -19,11 +19,16 @@ pub(crate) const MAX_THREAD_COUNT: usize = 16;
 const DEFAULT_MAX_THREAD_COUNT: usize = 8;
 
 /// How many threads a pass runs on where none are asked for: three of every four logical
-/// processors, leaving the others to the main thread and the rest of the process, and at least one.
+/// processors, leaving the others to the main thread and the rest of the process, and at least one. On Android, a pass
+/// runs on the calling thread alone: on a phone, passes with more threads took about twice as long, over a few hundred
+/// elements as well as over thousands.
 pub(crate) fn default_thread_count() -> usize {
     // NB: Each pass asks, and the answer takes system calls and reading files of the control groups.
     static THREAD_COUNT: OnceLock<usize> = OnceLock::new();
     *THREAD_COUNT.get_or_init(|| {
+        if cfg!(target_os = "android") {
+            return 1;
+        }
         std::thread::available_parallelism().map_or(1, |count| (count.get() * 3 / 4).clamp(1, DEFAULT_MAX_THREAD_COUNT))
     })
 }
