@@ -92,8 +92,7 @@ StyleNodeID StyleEngine::mint_style_node()
 
 void StyleEngine::note_element_awaiting_preparation_for_style_computation(DOM::Element& element)
 {
-    if (element.needs_preparation_for_style_computation())
-        StyleEngineFFI::style_engine_note_element_awaiting_preparation(host(), element.style_node_id().value());
+    StyleEngineFFI::style_engine_note_element_awaiting_preparation(host(), element.style_node_id().value());
 }
 
 Vector<StyleNodeID> StyleEngine::take_elements_awaiting_preparation_for_style_computation()
@@ -125,27 +124,6 @@ void StyleEngine::set_element_presentational_hint_properties(StyleNodeID node, S
     }
     if (StyleEngineFFI::style_engine_set_element_presentational_hint_properties(host(), node.value(), kind, declarations.data(), declarations.size()))
         note_css_transitions_may_observe_style_changes();
-}
-
-StyleRecordID StyleEngine::install_host_style_record(Layout::BegunRead const& read, ReadonlySpan<void const*> payloads, ComputedValuesFFI::InheritedSetValues inherited, ComputedValuesFFI::ResetBits reset, u64 custom_property_environment, u64 counter_style_environment_identity, void const* source_record, void const* custom_property_store)
-{
-    return StyleRecordID { StyleEngineFFI::style_engine_install_host_style_record(host(), &read, payloads.data(), payloads.size(), inherited.bits, inherited.effective_zoom_bits, reset, custom_property_environment, counter_style_environment_identity, source_record, custom_property_store) };
-}
-
-ParkedRandomBaseValues StyleEngine::park_element_random_base_values(StyleNodeID node)
-{
-    return ParkedRandomBaseValues { StyleEngineFFI::style_engine_park_element_random_base_values(host(), node.value()) };
-}
-
-void StyleEngine::unpark_element_random_base_values(StyleNodeID node, ParkedRandomBaseValues values)
-{
-    StyleEngineFFI::style_engine_unpark_element_random_base_values(host(), node.value(), values.leak_slot());
-}
-
-ParkedRandomBaseValues::~ParkedRandomBaseValues()
-{
-    if (m_slot)
-        StyleEngineFFI::style_engine_release_random_base_values(m_slot);
 }
 
 #define ASSERT_DEMANDED_PSEUDO_ELEMENT_KIND(name) \
@@ -201,7 +179,7 @@ bool StyleEngine::has_starting_style_rules()
         };
         check_scope(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            check_scope(shadow_root.style_scope());
+            check_scope(StyleScope { shadow_root });
         });
     }
     return m_document_has_starting_style_rules;
@@ -321,8 +299,6 @@ bool StyleEngineFFI::web_css_element_matches_state_fact(DOM::Node const* node, u
         return element.is_target();
     case FfiStateFact::PictureInPicture:
         return element.is_picture_in_picture_element();
-    case FfiStateFact::FocusVisible:
-        return element.should_indicate_focus();
     default:
         break;
     }
@@ -331,19 +307,19 @@ bool StyleEngineFFI::web_css_element_matches_state_fact(DOM::Node const* node, u
         return false;
     switch (static_cast<FfiStateFact>(fact)) {
     case FfiStateFact::Buffering:
-        return media->blocked();
+        return HTML::is_media_blocked(*media);
     case FfiStateFact::Muted:
-        return media->muted();
+        return HTML::is_media_muted(*media);
     case FfiStateFact::Paused:
-        return media->paused();
+        return HTML::is_media_paused(*media);
     // :playing tracks the paused attribute alone: it flips synchronously on play() and load(), and does not require a
     // playable media resource.
     case FfiStateFact::Playing:
-        return !media->paused();
+        return !HTML::is_media_paused(*media);
     case FfiStateFact::Seeking:
-        return media->seeking();
+        return HTML::is_media_seeking(*media);
     case FfiStateFact::Stalled:
-        return media->stalled();
+        return HTML::is_media_stalled(*media);
     default:
         VERIFY_NOT_REACHED();
     }
@@ -367,13 +343,6 @@ void StyleEngine::note_staged_first_input()
     request_frame_for_staged_first_input(*this, m_style_computer, true);
 }
 
-void StyleEngine::record_hover(Optional<StyleNodeID> target)
-{
-    if (!StyleEngineFFI::style_engine_request_hover(host(), target.value_or(StyleNodeID {}).value()))
-        return;
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-}
-
 void StyleEngine::record_element_declaration_delta(StyleEngineFFI::FfiElementDeclarationDelta const& delta)
 {
     flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
@@ -388,21 +357,6 @@ void StyleEngine::record_derived_element_style_input_change(StyleNodeID style_no
         request_frame_for_first_recorded_input(*this, m_style_computer);
         StyleEngineFFI::style_engine_record_derived_element_style_input(host(), style_node, reaction, inherited_style_groups);
     }
-}
-
-void StyleEngine::set_highlight_observing_elements(PseudoElement pseudo_element, ReadonlySpan<StyleNodeID> style_nodes)
-{
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_highlight_observing_elements(host(), to_underlying(pseudo_element), style_nodes);
-}
-
-void StyleEngine::set_custom_highlight_observing_elements(ReadonlySpan<StyleNodeID> style_nodes, ReadonlySpan<StyleAtomID> names)
-{
-    VERIFY(style_nodes.size() == names.size());
-    flush_deferred_geometry_transaction_before_non_replayable_input(*this, m_style_computer);
-    request_frame_for_first_recorded_input(*this, m_style_computer);
-    StyleEngineFFI::style_engine_set_custom_highlight_observing_elements(host(), style_nodes, names);
 }
 
 void StyleEngine::set_view_transition_classes(StyleNodeID document_element, ReadonlySpan<StyleAtomID> names, ReadonlySpan<StyleAtomID> classes)
@@ -474,7 +428,7 @@ void StyleEngine::record_deferred_validity_states()
 void StyleEngine::submit_recorded_input()
 {
     if (m_style_computer) {
-        m_style_computer->document().assign_slottables_if_needed();
+        DOM::RustFFI::rust_dom_document_assign_slottables_if_needed(&m_style_computer->document());
         record_deferred_validity_states();
     }
     Layout::ForcedReadScope read { render_document() };
@@ -564,7 +518,7 @@ Vector<CollectedStyleSheetResourceContext> collect_style_sheet_resource_contexts
     for (auto origin : { CascadeOrigin::UserAgent, CascadeOrigin::User, CascadeOrigin::Author })
         document.style_scope().for_each_stylesheet(origin, collect);
     document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-        shadow_root.style_scope().for_each_stylesheet(CascadeOrigin::Author, collect);
+        StyleScope { shadow_root }.for_each_stylesheet(CascadeOrigin::Author, collect);
     });
     return move(collection.contexts);
 }
@@ -577,7 +531,6 @@ struct StyleEngine::LentComputationInputs {
     ~LentComputationInputs() { StyleEngineFFI::style_engine_lent_custom_functions_release(custom_functions); }
 
     StyleEngineFFI::FfiDocumentStyleComputationInputs inputs {};
-    String document_base_url;
     StyleEngineFFI::LentCustomFunctions* custom_functions { nullptr };
 };
 
@@ -586,8 +539,8 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
     if (!m_style_computer)
         return;
     auto& document = m_style_computer->document();
-    document.publish_animation_keyframes_for_style_update();
-    lent.document_base_url = document.serialized_base_url();
+    StyleEngineFFI::rust_style_scope_publish_rule_caches_of_document(&document);
+    auto document_base_url = document.serialized_base_url();
     auto document_api_base_url = HTML::relevant_settings_object(document).api_base_url();
     if (!m_style_sheet_resource_contexts.has_value()
         || m_style_sheet_resource_contexts->style_sheet_set_generation != document.style_sheet_set_generation()
@@ -624,7 +577,7 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         auto has_function_rules = [](StyleScope const& scope) { return StyleEngineFFI::style_engine_rule_cache_has_functions(scope.rule_cache()); };
         m_document_has_function_rules = has_function_rules(document.style_scope());
         document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) {
-            m_document_has_function_rules = m_document_has_function_rules || has_function_rules(shadow_root.style_scope());
+            m_document_has_function_rules = m_document_has_function_rules || has_function_rules(StyleScope { shadow_root });
         });
     }
     if (m_document_has_function_rules) {
@@ -636,8 +589,9 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
                 bit_cast<FlatPtr>(parent), scope.style_engine_tree_scope().value());
         };
         publish_scope(document.style_scope());
-        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(shadow_root.style_scope()); });
+        document.for_each_shadow_root([&](DOM::ShadowRoot& shadow_root) { publish_scope(StyleScope { shadow_root }); });
     }
+    m_last_style_update_has_starting_style_rules = has_starting_style_rules();
     lent.inputs = {
         .in_quirks_mode = m_style_computer->document().in_quirks_mode(),
         .viewport_width = viewport_rect.width().to_double(),
@@ -652,15 +606,15 @@ void StyleEngine::gather_computation_inputs(LentComputationInputs& lent)
         .document_supported_scheme_codes = {},
         .custom_property_registry = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(m_style_computer->document().rust_custom_property_registry()),
         .custom_property_registration_generation = m_style_computer->document().custom_property_registration_generation(),
-        .document_base_url = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(lent.document_base_url.bytes().data()),
-        .document_base_url_length = lent.document_base_url.bytes().size(),
+        .document_base_url = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(document_base_url.bytes().data()),
+        .document_base_url_length = document_base_url.bytes().size(),
         .style_sheet_resource_contexts = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(m_style_sheet_resource_contexts->entries.data()),
         .style_sheet_resource_context_count = m_style_sheet_resource_contexts->entries.size(),
         .style_sheet_resource_contexts_version = m_style_sheet_resource_contexts->version,
         .media_features = reinterpret_cast<StyleEngineFFI::FfiHostHandle>(media_environment.features),
         .custom_functions = lent.custom_functions ? reinterpret_cast<StyleEngineFFI::FfiHostHandle>(StyleEngineFFI::style_engine_lent_custom_functions_entries(lent.custom_functions)) : StyleEngineFFI::FfiHostHandle {},
         .custom_function_count = lent.custom_functions ? StyleEngineFFI::style_engine_lent_custom_functions_count(lent.custom_functions) : 0,
-        .has_starting_style_rules = has_starting_style_rules(),
+        .has_starting_style_rules = m_last_style_update_has_starting_style_rules,
     };
     if (auto supported = m_style_computer->document().supported_color_schemes(); supported.has_value()) {
         lent.inputs.has_document_supported_schemes = true;
@@ -716,7 +670,22 @@ StyleEngine::StyleUpdateTimings StyleEngine::drain_flown_style_update(Layout::Be
 
 void StyleEngine::end_flown_style_drain()
 {
-    StyleEngineFFI::style_engine_end_flown_style_drain(m_render_document->host());
+    // NB: Where the host set its writes aside, those made beside the transaction are queued only once it queues them again.
+    if (!StyleEngineFFI::style_engine_end_flown_style_drain(m_render_document->host())) {
+        m_changes_wait_for_writes_set_aside = true;
+        return;
+    }
+    queue_changes_that_waited_for_flown_style_drain();
+}
+
+void StyleEngine::did_queue_writes_set_aside()
+{
+    if (exchange(m_changes_wait_for_writes_set_aside, false))
+        queue_changes_that_waited_for_flown_style_drain();
+}
+
+void StyleEngine::queue_changes_that_waited_for_flown_style_drain()
+{
     // Behind the writes made beside the transaction, the children it counted whose siblings changed beside it are
     // counted again.
     for (auto parent : exchange(m_parents_whose_children_changed_beside_flown_transaction, {})) {
@@ -809,88 +778,6 @@ bool StyleEngine::begin_deferred_geometry_transaction_flush(Layout::BegunRead co
 {
     submit_recorded_input();
     return StyleEngineFFI::style_engine_begin_deferred_geometry_transaction_flush(m_render_document->host(), &read);
-}
-
-bool StyleEngine::matched_rules(Layout::BegunRead const& read, StyleNodeID node, Vector<MatchedRule>& matches)
-{
-    // A synchronous match is an observation boundary. Most matching follows a published style
-    // transaction, but detached-document style reads can arrive directly while mutation facts are
-    // still staged. Settle those facts before asking the committed arrangement.
-    if (has_pending_transaction(read))
-        flush();
-    auto raw_node = node.value();
-    matches.resize(64);
-    auto match = [&] {
-        return StyleEngineFFI::style_engine_matched_rules(host(), &read, { &raw_node, 1 }, matches.span(), true);
-    };
-    auto count = match();
-    if (count > matches.size()) {
-        // Nothing was written, so grow and ask again rather than reporting a truncated answer.
-        matches.resize(count);
-        count = match();
-        VERIFY(count <= matches.size());
-    }
-    matches.shrink(count);
-    // An element that could not be matched is reported with a rule of zero.
-    return !(count == 1 && matches[0].rule == 0);
-}
-
-bool StyleEngine::counter(Layout::BegunRead const& read, size_t index, StringView& out_name, u64& out_value) const
-{
-    size_t name_length = 0;
-    auto const* name = StyleEngineFFI::style_engine_counter(m_render_document->host(), &read, index, &out_value, &name_length);
-    if (!name)
-        return false;
-    out_name = StringView { name, name_length };
-    return true;
-}
-
-// Resolves the children's environments over what the element hands down, and substitutes the element's own values under
-// what its animations sampled, laid over what its style resolves to: name the environment the element holds, and the
-// one its animation overlay lies over, with what each hands down under the registrations as they are now.
-void StyleEngine::note_element_custom_property_environments(Layout::BegunRead const& read, DOM::Element const& element, CustomPropertyData const& data, IsAnimationOverlay is_animation_overlay)
-{
-    auto note = [&](CustomPropertyData const& environment) {
-        // NB: Many elements of an installation take one environment, which the render side keeps by identity.
-        if (!element.document().style_computer().custom_property_environment_needs_note(environment))
-            return;
-        auto inheritable = environment.inheritable(read, element.document());
-        StyleEngineFFI::style_engine_note_custom_property_environment(host(), environment.identity(), environment.rust_store(),
-            inheritable ? inheritable->identity() : 0, inheritable ? inheritable->rust_store() : nullptr);
-    };
-    if (is_animation_overlay == IsAnimationOverlay::Yes) {
-        if (auto base = data.parent())
-            note(*base);
-    }
-    note(data);
-}
-
-void StyleEngine::set_element_custom_property_data(Layout::BegunRead const& read, DOM::Element const& element, CustomPropertyData const* data, IsAnimationOverlay is_animation_overlay)
-{
-    auto const* base = is_animation_overlay == IsAnimationOverlay::Yes ? data->parent().ptr() : data;
-    if (data)
-        note_element_custom_property_environments(read, element, *data, is_animation_overlay);
-    StyleEngineFFI::style_engine_set_element_custom_property_data(m_render_document->host(), element.style_node_id().value(), data, data ? data->identity() : 0, is_animation_overlay == IsAnimationOverlay::Yes,
-        base ? base->identity() : 0);
-}
-
-// The registrations decide what an environment hands down, and the engine resolves a child's environment over what
-// its parent's hands down as the host last named it. Once the registrations change, name it again for every
-// environment an element holds, so a child the engine styles from here on gets an environment the host can install.
-void StyleEngine::republish_element_custom_property_environments(Layout::BegunRead const& read, DOM::Document& document)
-{
-    struct Context {
-        StyleEngine& style_engine;
-        Layout::BegunRead const& read;
-        GC::Ref<DOM::Document> document;
-    } context { *this, read, document };
-    StyleEngineFFI::style_engine_for_each_element_custom_property_environment(host(), &read, &context, [](void* context_pointer, u32 style_node, void const* data) {
-        auto& context = *static_cast<Context*>(context_pointer);
-        auto element = context.document->style_computer().element_for_style_node(StyleNodeID { style_node });
-        if (!element)
-            return;
-        context.style_engine.note_element_custom_property_environments(context.read, *element, *static_cast<CustomPropertyData const*>(data), element->custom_property_data_is_animation_overlay({}) ? IsAnimationOverlay::Yes : IsAnimationOverlay::No);
-    });
 }
 
 static_assert(to_underlying(PseudoElement::KnownPseudoElementCount) <= 64);

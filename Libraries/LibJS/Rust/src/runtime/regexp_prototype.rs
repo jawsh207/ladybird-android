@@ -26,8 +26,8 @@ use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
     TemplateMatch, append_replacement_part, append_substitution_with_captures, call_function_object,
-    call_native_function_with_steps, construct, length_of_array_like, max_js_string_length, replace_with_template,
-    species_constructor,
+    call_native_function_with_steps, checked_js_string_length_sum, construct, length_of_array_like,
+    max_js_string_length, replace_with_template, species_constructor,
 };
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
@@ -45,14 +45,14 @@ use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
 use crate::runtime::regexp_constructor::{RegExpConstructor, is_raw_native_function_running};
 use crate::runtime::regexp_legacy_static_properties::{
-    LegacyCaptureSlots, invalidate_legacy_regexp_static_properties, update_legacy_regexp_static_properties_lazy,
+    LegacyCaptureSlots, invalidate_legacy_regexp_static_properties, update_legacy_regexp_static_properties,
 };
 use crate::runtime::regexp_object::{
     NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, REGEXP_FLAGS_WITH_CHARACTERS, RegExpFlags, RegExpObject, compile_flags_for,
     parse_regex_pattern, regexp_create_of_strings,
 };
 use crate::runtime::regexp_string_iterator::RegExpStringIterator;
-use crate::runtime::string_prototype::code_point_at;
+use crate::runtime::string_prototype::{SubstringList, code_point_at};
 use crate::runtime::symbol::Symbol;
 use crate::runtime::value::same_value;
 use crate::u32_from_usize;
@@ -227,9 +227,9 @@ fn increment_last_index(
     )
 }
 
-struct RegexCacheKey {
-    pattern: Utf16String,
-    flags: RegExpFlags,
+pub(crate) struct RegexCacheKey {
+    pub(crate) pattern: Utf16String,
+    pub(crate) flags: RegExpFlags,
 }
 
 impl PartialEq for RegexCacheKey {
@@ -255,6 +255,14 @@ pub struct RegexCache {
 }
 
 impl RegexCache {
+    pub(crate) fn get(&self, key: &RegexCacheKey) -> Option<Rc<EcmaScriptRegex>> {
+        self.regexes.borrow().get(key).cloned()
+    }
+
+    pub(crate) fn insert(&self, key: RegexCacheKey, regex: Rc<EcmaScriptRegex>) {
+        self.regexes.borrow_mut().insert(key, regex);
+    }
+
     /// Lets go of every regex, for a process that is short of memory.
     pub(crate) fn clear(&self) {
         let mut regexes = self.regexes.borrow_mut();
@@ -270,43 +278,37 @@ impl RegexCache {
 }
 
 /// get_or_compile_regex(): the compiled regex of a RegExp object, which is compiled the first time it is asked for.
-/// Returns None for a pattern the regex engine cannot compile.
+/// Returns None if there is too little stack left to compile it. Its pattern is valid, so nothing else can go wrong.
 fn get_or_compile_regex(vm: &Vm, regexp_object: &RegExpObject) -> Option<Rc<EcmaScriptRegex>> {
     // Fast path: check the inline cache on the RegExpObject.
     if let Some(cached) = regexp_object.cached_regex() {
         return Some(cached);
     }
 
-    let pattern = regexp_object.pattern();
     let flag_bits = regexp_object.flag_bits();
-
-    let cache_key = RegexCacheKey {
-        pattern,
+    let key = RegexCacheKey {
+        pattern: regexp_object.pattern(),
         flags: flag_bits,
     };
 
-    if let Some(cached) = vm.regex_cache().regexes.borrow().get(&cache_key).cloned() {
+    if let Some(cached) = vm.regex_cache().get(&key) {
         regexp_object.set_cached_regex(Some(Rc::clone(&cached)));
         return Some(cached);
     }
-    let pattern = &cache_key.pattern;
 
     let unicode = flag_bits.has(RegExpFlags::UNICODE);
     let unicode_sets = flag_bits.has(RegExpFlags::UNICODE_SETS);
 
     // Normalize non-ASCII code units to ASCII escapes before compiling the pattern.
     let mut pattern_code_units = Vector::new();
-    Utf16View::of_string(pattern).append_to(&mut pattern_code_units);
+    Utf16View::of_string(&key.pattern).append_to(&mut pattern_code_units);
     let normalized_pattern = parse_regex_pattern(&pattern_code_units, unicode, unicode_sets).ok()?;
 
     let compiled =
         EcmaScriptRegex::compile(Utf16View::Utf16(&normalized_pattern), compile_flags_for(flag_bits)).ok()?;
 
     let compiled = Rc::new(compiled);
-    vm.regex_cache()
-        .regexes
-        .borrow_mut()
-        .insert(cache_key, Rc::clone(&compiled));
+    vm.regex_cache().insert(key, Rc::clone(&compiled));
     regexp_object.set_cached_regex(Some(Rc::clone(&compiled)));
     Some(compiled)
 }
@@ -414,6 +416,24 @@ struct BuiltinMatch {
 /// Matching that ran into the backtracking limit, where RegExpBuiltinExec throws an InternalError.
 pub(crate) struct BacktrackLimitExceeded;
 
+/// Why RegExpBuiltinExec throws an InternalError instead of matching to the end. The error is not made yet, and nothing
+/// has changed.
+enum MatchFailure {
+    BacktrackLimitExceeded,
+    /// There was too little stack left to compile the pattern.
+    OutOfStack,
+}
+
+impl MatchFailure {
+    #[cold]
+    fn throw<T>(self, vm: &Vm) -> ThrowCompletionOr<T> {
+        match self {
+            Self::BacktrackLimitExceeded => throw_backtrack_limit_exceeded(vm),
+            Self::OutOfStack => vm.throw_completion(ErrorKind::InternalError, ErrorType::CallStackSizeExceeded, &[]),
+        }
+    }
+}
+
 /// Why the fast path of RegExp.prototype[@@replace] or [@@split] stops short of its result: the steps throw, or matching
 /// ran into the backtracking limit, where they throw an InternalError, which is not made yet. What the steps have
 /// changed before that is left to throw() (see `StateAtLimit`), so that a helper of JIT code that stops there has
@@ -447,7 +467,7 @@ pub(crate) enum LegacyMatch {
 }
 
 impl LegacyMatch {
-    fn update(&self, vm: &Vm) {
+    fn update(&self) {
         match self {
             Self::Update {
                 constructor,
@@ -455,14 +475,9 @@ impl LegacyMatch {
                 start,
                 end,
                 captures,
-            } => update_legacy_regexp_static_properties_lazy(
-                vm,
-                *constructor,
-                *string,
-                *start as usize,
-                *end as usize,
-                captures,
-            ),
+            } => {
+                update_legacy_regexp_static_properties(*constructor, *string, *start as usize, *end as usize, captures);
+            }
             Self::Invalidate(constructor) => invalidate_legacy_regexp_static_properties(*constructor),
         }
     }
@@ -485,7 +500,7 @@ impl Stop {
                 last_index,
             }) => {
                 if let Some(legacy_match) = legacy_match {
-                    legacy_match.update(vm);
+                    legacy_match.update();
                 }
                 if let Some(last_index) = last_index {
                     regexp_object.replace_direct(
@@ -681,20 +696,19 @@ fn regexp_builtin_match(
     regexp_object: Gc<RegExpObject>,
     string: Gc<PrimitiveString>,
 ) -> ThrowCompletionOr<Option<BuiltinMatch>> {
-    regexp_builtin_match_within_backtrack_limit(vm, regexp_object, string)?
-        .or_else(|BacktrackLimitExceeded| throw_backtrack_limit_exceeded(vm))
+    regexp_builtin_match_or_failure(vm, regexp_object, string)?.or_else(|failure| failure.throw(vm))
 }
 
-/// regexp_builtin_match(), which gives BacktrackLimitExceeded where matching runs into the backtracking limit, before
-/// it has changed anything: the steps throw an InternalError there.
+/// regexp_builtin_match(), which gives a MatchFailure where the steps throw an InternalError, before it has changed
+/// anything.
 // 22.2.7.2 RegExpBuiltinExec ( regexp, string ), https://tc39.es/ecma262/#sec-regexpbuiltinexec
 // NB: Inlined into regexp_builtin_match(), which is the common caller.
 #[inline(always)]
-fn regexp_builtin_match_within_backtrack_limit(
+fn regexp_builtin_match_or_failure(
     vm: &Vm,
     regexp_object: Gc<RegExpObject>,
     string: Gc<PrimitiveString>,
-) -> ThrowCompletionOr<Result<Option<BuiltinMatch>, BacktrackLimitExceeded>> {
+) -> ThrowCompletionOr<Result<Option<BuiltinMatch>, MatchFailure>> {
     let realm = vm.current_realm().expect("RegExpBuiltinExec runs in a realm");
     let regexp_as_object: Gc<Object> = regexp_object.upcast();
 
@@ -769,14 +783,14 @@ fn regexp_builtin_match_within_backtrack_limit(
     let last_index = last_index as usize;
 
     let Some(compiled_regex) = get_or_compile_regex(vm, &regexp_object) else {
-        return Ok(Ok(None));
+        return Ok(Err(MatchFailure::OutOfStack));
     };
 
     // 13.c. Let result be matcher(input, inputIndex).
     let utf16_view = string.utf16_string_view();
     let exec_result = exec_with_unicode_last_index(&compiled_regex, utf16_view, last_index, full_unicode);
     if exec_result.result == MatchResult::LimitExceeded {
-        return Ok(Err(BacktrackLimitExceeded));
+        return Ok(Err(MatchFailure::BacktrackLimitExceeded));
     }
     let mut matched = exec_result.result == MatchResult::Match;
 
@@ -825,8 +839,7 @@ fn regexp_builtin_match_within_backtrack_limit(
     let needs_legacy = regexp_object.legacy_features_enabled() && realm == regexp_object.realm();
     if needs_legacy {
         let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-        update_legacy_regexp_static_properties_lazy(
-            vm,
+        update_legacy_regexp_static_properties(
             realm.intrinsics().regexp_constructor(vm),
             string,
             match_index,
@@ -944,9 +957,13 @@ pub(crate) enum HandOver {
     BacktrackLimitExceeded,
 }
 
-impl From<BacktrackLimitExceeded> for HandOver {
-    fn from(_: BacktrackLimitExceeded) -> Self {
-        Self::BacktrackLimitExceeded
+impl From<MatchFailure> for HandOver {
+    fn from(failure: MatchFailure) -> Self {
+        match failure {
+            MatchFailure::BacktrackLimitExceeded => Self::BacktrackLimitExceeded,
+            // NB: The steps try to compile the pattern again, and throw if that fails there too.
+            MatchFailure::OutOfStack => Self::Steps,
+        }
     }
 }
 
@@ -1330,7 +1347,7 @@ impl RegExpPrototype {
             if !Self::reading_last_index_is_unobservable(&typed_regexp_object) {
                 return Err(HandOver::BuiltinExec(typed_regexp));
             }
-            let builtin_match = regexp_builtin_match_within_backtrack_limit(vm, typed_regexp, string).must()?;
+            let builtin_match = regexp_builtin_match_or_failure(vm, typed_regexp, string).must()?;
             return Ok(regexp_builtin_exec_result(vm, typed_regexp, string, builtin_match));
         }
         if flag_bits.has(RegExpFlags::STICKY)
@@ -1357,14 +1374,14 @@ impl RegExpPrototype {
         let last_match_start = last_match.start();
         let last_match_end = last_match.end();
 
-        let matches: MarkedVec<'_, Value> = MarkedVec::with_capacity(vm, found_matches.len());
+        let mut matches = SubstringList::new(vm);
         for found_match in found_matches.iter() {
-            matches.push(Value::from_string(PrimitiveString::create_from_substring(
+            matches.push(PrimitiveString::create_from_substring(
                 vm,
                 string,
                 found_match.start(),
                 found_match.length(),
-            )));
+            ));
         }
 
         if typed_regexp.legacy_features_enabled() && realm == typed_regexp.realm() {
@@ -1374,8 +1391,7 @@ impl RegExpPrototype {
                 return Err(HandOver::Steps);
             }
             let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-            update_legacy_regexp_static_properties_lazy(
-                vm,
+            update_legacy_regexp_static_properties(
                 realm.intrinsics().regexp_constructor(vm),
                 string,
                 last_match_start,
@@ -1387,7 +1403,7 @@ impl RegExpPrototype {
         }
 
         typed_regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, Value::from_i32(0));
-        Ok(Value::from_object(Array::create_from_list(vm, realm, &matches)))
+        Ok(matches.into_array(vm, realm))
     }
 
     // 22.2.6.8 RegExp.prototype [ @@match ] ( string ), https://tc39.es/ecma262/#sec-regexp.prototype-@@match
@@ -1510,9 +1526,7 @@ impl RegExpPrototype {
         if !Self::reading_last_index_is_unobservable(&regexp_object) {
             return None;
         }
-        let builtin_match = regexp_builtin_match_within_backtrack_limit(vm, typed_regexp, string)
-            .must()
-            .ok()?;
+        let builtin_match = regexp_builtin_match_or_failure(vm, typed_regexp, string).must().ok()?;
         Some(regexp_builtin_exec_result(vm, typed_regexp, string, builtin_match))
     }
 
@@ -1976,8 +1990,7 @@ impl RegExpPrototype {
                 }
             }
             let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-            update_legacy_regexp_static_properties_lazy(
-                vm,
+            update_legacy_regexp_static_properties(
                 realm.intrinsics().regexp_constructor(vm),
                 string,
                 last_match_start,
@@ -2091,7 +2104,7 @@ impl RegExpPrototype {
         if let Some(legacy_match) =
             Self::legacy_match_of_slots(vm, realm, typed_regexp, string, &slots, slots_per_match)
         {
-            legacy_match.update(vm);
+            legacy_match.update();
         }
 
         Ok(Some(NativeReplaceMatches { slots, slots_per_match }))
@@ -2466,13 +2479,16 @@ impl RegExpPrototype {
             regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, Value::from_i32(0));
         }
         // NB: lastIndex is 0 now, which RegExpBuiltinExec reads without running code.
-        let Ok(builtin_match) = regexp_builtin_match_within_backtrack_limit(vm, typed_regexp, string).must() else {
-            // NB: The steps set lastIndex to 0 before they throw, which they do again from the previous value.
-            if !same_value(previous_last_index, Value::from_i32(0)) {
-                regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, previous_last_index);
-                return Err(HandOver::Steps);
+        let builtin_match = match regexp_builtin_match_or_failure(vm, typed_regexp, string).must() {
+            Ok(builtin_match) => builtin_match,
+            Err(failure) => {
+                // NB: The steps set lastIndex to 0 before they throw, which they do again from the previous value.
+                if !same_value(previous_last_index, Value::from_i32(0)) {
+                    regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, previous_last_index);
+                    return Err(HandOver::Steps);
+                }
+                return Err(failure.into());
             }
-            return Err(HandOver::BacktrackLimitExceeded);
         };
         let current_last_index = regexp_object.get_direct(NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET);
         if !same_value(current_last_index, previous_last_index) {
@@ -2593,10 +2609,10 @@ impl RegExpPrototype {
         // 5. Let src be R.[[OriginalSource]].
         // 6. Let flags be R.[[OriginalFlags]].
         // 7. Return EscapeRegExpPattern(src, flags).
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            typed_regexp_object.escape_regexp_pattern(),
-        )))
+        let Some(source) = typed_regexp_object.escape_regexp_pattern() else {
+            return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
+        };
+        Ok(Value::from_string(PrimitiveString::create(vm, source)))
     }
 
     // 22.2.6.14 RegExp.prototype [ @@split ] ( string, limit ), https://tc39.es/ecma262/#sec-regexp.prototype-@@split
@@ -2639,10 +2655,8 @@ impl RegExpPrototype {
             limit = limit_value.to_u32(vm)?;
         }
 
-        let array = Array::create(vm, realm, 0, None).must();
-
         if limit == 0 {
-            return Ok(Some(Value::from_object(array)));
+            return Ok(Some(SubstringList::new(vm).into_array(vm, realm)));
         }
 
         let string_data = string.utf16_string();
@@ -2655,13 +2669,13 @@ impl RegExpPrototype {
             if empty_result == MatchResult::LimitExceeded {
                 return Err(Stop::BacktrackLimitExceeded(StateAtLimit::default()));
             }
+            let mut substrings = SubstringList::new(vm);
             if empty_result != MatchResult::Match {
-                array.indexed_put(0, Value::from_string(string), DEFAULT_ATTRIBUTES);
+                substrings.push(string);
             }
-            return Ok(Some(Value::from_object(array)));
+            return Ok(Some(substrings.into_array(vm, realm)));
         }
 
-        let mut array_length: u32 = 0;
         let mut last_match_end: usize = 0;
         let mut next_search_from: usize = 0;
         let n_capture_groups = compiled_regex.capture_count();
@@ -2677,6 +2691,7 @@ impl RegExpPrototype {
             && size <= 2 * 1024 * 1024
             && let Some(matches) = compiled_regex.find_all(utf16_view, 0)
         {
+            let mut substrings = SubstringList::new(vm);
             let mut last_match = None;
             for matched in matches.iter() {
                 // Split never searches at the end of the string. Other empty matches still affect
@@ -2688,17 +2703,16 @@ impl RegExpPrototype {
                 if matched.end() == last_match_end {
                     continue;
                 }
-                array.indexed_put(
-                    array_length,
-                    substring(vm, string, last_match_end, matched.start() - last_match_end),
-                    DEFAULT_ATTRIBUTES,
-                );
-                array_length += 1;
+                substrings.push(PrimitiveString::create_from_substring(
+                    vm,
+                    string,
+                    last_match_end,
+                    matched.start() - last_match_end,
+                ));
                 last_match_end = matched.end();
             }
             if need_legacy && let Some(matched) = last_match {
-                update_legacy_regexp_static_properties_lazy(
-                    vm,
+                update_legacy_regexp_static_properties(
                     realm.intrinsics().regexp_constructor(vm),
                     string,
                     matched.start(),
@@ -2706,20 +2720,24 @@ impl RegExpPrototype {
                     &legacy_capture_slots(&compiled_regex, 0),
                 );
             }
-            array.indexed_put(
-                array_length,
-                substring(vm, string, last_match_end, size - last_match_end),
-                DEFAULT_ATTRIBUTES,
-            );
-            return Ok(Some(Value::from_object(array)));
+            substrings.push(PrimitiveString::create_from_substring(
+                vm,
+                string,
+                last_match_end,
+                size - last_match_end,
+            ));
+            return Ok(Some(substrings.into_array(vm, realm)));
         }
+
+        let array = Array::create(vm, realm, 0, None).must();
+        let mut array_length: u32 = 0;
 
         // NB: The steps set the legacy static properties at each match. Only those of the last match can be seen, so they
         //     are set once matching can no longer stop, and left to Stop::throw() where it does (see `LegacyMatch`).
         let mut legacy_match = None;
         let finish = |legacy_match: Option<LegacyMatch>| {
             if let Some(legacy_match) = legacy_match {
-                legacy_match.update(vm);
+                legacy_match.update();
             }
             Ok(Some(Value::from_object(array)))
         };
@@ -2777,8 +2795,7 @@ impl RegExpPrototype {
             }
 
             // Add substring before this match.
-            array.indexed_put(
-                array_length,
+            array.indexed_append(
                 substring(vm, string, last_match_end, next_search_from - last_match_end),
                 DEFAULT_ATTRIBUTES,
             );
@@ -2795,7 +2812,7 @@ impl RegExpPrototype {
                     Some(capture) => substring(vm, string, capture.start, capture.length()),
                     None => Value::UNDEFINED,
                 };
-                array.indexed_put(array_length, captured_value, DEFAULT_ATTRIBUTES);
+                array.indexed_append(captured_value, DEFAULT_ATTRIBUTES);
                 array_length += 1;
                 if array_length == limit {
                     return finish(legacy_match);
@@ -2806,8 +2823,7 @@ impl RegExpPrototype {
         }
 
         // Add trailing substring.
-        array.indexed_put(
-            array_length,
+        array.indexed_append(
             substring(vm, string, last_match_end, size - last_match_end),
             DEFAULT_ATTRIBUTES,
         );
@@ -3099,8 +3115,7 @@ impl RegExpPrototype {
                         end: match_end,
                     } = compiled_regex.whole_match();
                     let legacy_captures = legacy_capture_slots(&compiled_regex, n_capture_groups);
-                    update_legacy_regexp_static_properties_lazy(
-                        vm,
+                    update_legacy_regexp_static_properties(
                         realm.intrinsics().regexp_constructor(vm),
                         string,
                         match_start,
@@ -3129,22 +3144,28 @@ impl RegExpPrototype {
         // 3. Let pattern be ? ToString(? Get(R, "source")).
         let source_attribute =
             regexp_object.get_with_cache(vm, &NAMES.source, cache(vm, CacheSite::RegExpPrototypeToStringSource))?;
-        let pattern = source_attribute.to_utf16_string(vm)?;
+        let pattern = source_attribute.to_primitive_string(vm)?;
 
         // 4. Let flags be ? ToString(? Get(R, "flags")).
         let flags_attribute =
             regexp_object.get_with_cache(vm, &NAMES.flags, cache(vm, CacheSite::RegExpPrototypeToStringFlags))?;
-        let flags = flags_attribute.to_utf16_string(vm)?;
+        let flags = flags_attribute.to_primitive_string(vm)?;
 
         // 5. Let result be the string-concatenation of "/", pattern, "/", and flags.
+        checked_js_string_length_sum(
+            vm,
+            pattern.length_in_utf16_code_units() + 2,
+            flags.length_in_utf16_code_units(),
+            ErrorType::StringSizeMustNotOverflow,
+        )?;
         // 6. Return result.
         Ok(Value::from_string(PrimitiveString::create(
             vm,
             concatenate(&[
                 Utf16View::Ascii(b"/"),
-                Utf16View::of_string(&pattern),
+                pattern.utf16_string_view(),
                 Utf16View::Ascii(b"/"),
-                Utf16View::of_string(&flags),
+                flags.utf16_string_view(),
             ]),
         )))
     }

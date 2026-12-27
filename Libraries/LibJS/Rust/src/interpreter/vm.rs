@@ -52,6 +52,7 @@ use crate::layout::function_object::{
     FunctionObject, NATIVE_FUNCTION_TABLE_CAPACITY, NATIVE_FUNCTION_TABLE_INDEX_MASK, NativeFunctionTableEntry,
     NativeFunctionType,
 };
+use crate::layout::member::{Member, NullableMember};
 use crate::layout::object::Object;
 use crate::layout::realm::Realm;
 use crate::layout::value::Value;
@@ -378,7 +379,8 @@ pub(crate) fn default_host_system_utc_epoch_nanoseconds(_: &Vm, _: &Object) -> S
     nanoseconds.clamp(NANOSECONDS_MIN_INSTANT.clone(), NANOSECONDS_MAX_INSTANT.clone())
 }
 
-/// The VM's promise jobs, cleanup jobs, standalone timer tasks, and pending async waits, in a cell the VM roots.
+/// The VM's promise jobs, cleanup jobs, standalone timer tasks, pending async waits, and the objects kept alive for the
+/// rest of the job, in a cell the VM roots.
 #[repr(C)]
 #[derive(Trace)]
 pub struct JobQueues {
@@ -388,6 +390,8 @@ pub struct JobQueues {
     // Ephemerons must be visited during marking, not by the VM's root-gathering visitor.
     async_waits: GcRefCell<Vec<crate::runtime::async_wait::PendingWait>>,
     timeout_jobs: GcRefCell<Vec<crate::runtime::async_wait::TimeoutJob>>,
+    /// The [[KeptAlive]] of the Agent Record, https://tc39.es/ecma262/#sec-agents
+    kept_objects: GcRefCell<Vec<Value>>,
 }
 
 define_cell!(JobQueues, Other);
@@ -610,6 +614,26 @@ fn key_concatenation_cache_index(lhs: u64, rhs: u64) -> usize {
     (((lhs >> 4) ^ (rhs >> 4).wrapping_mul(33)) as usize) & (KEY_CONCATENATION_CACHE_SIZE - 1)
 }
 
+/// The source, search string, replacement and result of a literal string replacement.
+/// All four references are weak. Discard them on every collection, before cells can
+/// move or their storage can be reused.
+#[derive(Default)]
+pub(crate) struct StringReplacementSlot {
+    pub(crate) key: Cell<[u32; 3]>,
+    pub(crate) result: NullableMember<PrimitiveString>,
+}
+
+const _: () = assert!(size_of::<StringReplacementSlot>() == 16);
+
+impl StringReplacementSlot {
+    pub(crate) fn compressed_key(strings: [Gc<PrimitiveString>; 3]) -> [u32; 3] {
+        strings.map(|string| Member::new(string).compressed())
+    }
+}
+
+// SAFETY: The VM clears all slots in remove_dead_strings_from_weak_caches().
+unsafe impl crate::gc::weak::SweptAfterCollection for StringReplacementSlot {}
+
 pub struct NumericStringCacheEntry {
     pub number: Cell<u64>,
     pub string: Cell<Option<Gc<PrimitiveString>>>,
@@ -752,6 +776,8 @@ pub struct Vm {
     /// How many run_executable() calls are running: the outermost one runs the promise jobs its code queued.
     run_executable_depth: Cell<u32>,
     running_promise_jobs: Cell<bool>,
+    /// Whether the embedder calls clear_kept_objects() itself.
+    embedder_clears_kept_objects: Cell<bool>,
     /// The cells that hold others weakly, LibGC's list of weak containers. The list is weak: the sweep callback drops
     /// the containers that die, and has the others forget the cells that died.
     weak_containers: RefCell<Vec<WeakContainer>>,
@@ -803,6 +829,7 @@ pub struct Vm {
     host_classes: RefCell<HostClassRegistry>,
     pub jit: JitState,
     pub code_flushing: CodeFlushing,
+    string_replacements: OnceCell<Box<[StringReplacementSlot]>>,
 }
 
 const _: () = assert!(core::mem::offset_of!(Vm, head) == 0);
@@ -948,6 +975,7 @@ impl Vm {
             job_queues: OnceCell::new(),
             run_executable_depth: Cell::new(0),
             running_promise_jobs: Cell::new(false),
+            embedder_clears_kept_objects: Cell::new(false),
             weak_containers: RefCell::new(Vec::new()),
             finalization_registries_with_dead_cells: GcRefCell::new(VecDeque::new()),
             host_resize_array_buffer: Cell::new(default_host_resize_array_buffer),
@@ -977,6 +1005,7 @@ impl Vm {
             host_classes: RefCell::new(HostClassRegistry::default()),
             jit: JitState::new(JitOptions::from_environment()),
             code_flushing: CodeFlushing::new(CodeFlushingOptions::from_environment()),
+            string_replacements: OnceCell::new(),
         };
         // SAFETY: The caller provides storage for a Vm.
         unsafe { storage.write(vm) };
@@ -1065,6 +1094,7 @@ impl Vm {
             finalization_registry_cleanup_jobs: GcRefCell::new(Vec::new()),
             async_waits: GcRefCell::new(Vec::new()),
             timeout_jobs: GcRefCell::new(Vec::new()),
+            kept_objects: GcRefCell::new(Vec::new()),
         }));
         let _ = self.loaded_modules.set(self.heap().allocate(|_| LoadedModules {
             header: CellHeader::for_class(LoadedModules::CLASS),
@@ -1181,11 +1211,43 @@ impl Vm {
         self.interrupt_requested.load(Ordering::Relaxed)
     }
 
-    /// VM::finish_execution_generation(): performs ClearKeptObjects(), which an embedder does at the end of each
-    /// synchronous run of code, https://tc39.es/ecma262/#sec-clear-kept-objects
-    #[inline]
-    pub fn finish_execution_generation(&self) {
-        self.head.finish_execution_generation();
+    // 9.11 ClearKeptObjects ( ), https://tc39.es/ecma262/#sec-clear-kept-objects
+    /// The VM does this at the end of a synchronous run of code, unless set_embedder_clears_kept_objects() says that the
+    /// embedder does, whenever a synchronous sequence of executions of ECMAScript code completes.
+    pub fn clear_kept_objects(&self) {
+        // 1. Let agentRecord be the Agent Record of the surrounding agent.
+        // 2. Set agentRecord.[[KeptAlive]] to a new empty List.
+        let job_queues = self.job_queues();
+        if job_queues.kept_objects.borrow().is_empty() {
+            return;
+        }
+        // NB: Later jobs rarely keep as many objects as one that kept many did.
+        const MAXIMUM_CAPACITY_TO_RETAIN: usize = 64;
+        let mut kept_objects = job_queues.kept_objects.borrow_mut(self);
+        kept_objects.clear();
+        kept_objects.shrink_to(MAXIMUM_CAPACITY_TO_RETAIN);
+        self.head
+            .execution_generation
+            .set(self.head.execution_generation.get() + 1);
+    }
+
+    /// Leaves ClearKeptObjects() to the embedder, which knows when a job ends if it runs the promise jobs itself.
+    pub fn set_embedder_clears_kept_objects(&self) {
+        self.embedder_clears_kept_objects.set(true);
+    }
+
+    /// ClearKeptObjects() at the end of a synchronous run of code, unless the embedder does it.
+    pub(crate) fn clear_kept_objects_after_synchronous_run(&self) {
+        if !self.embedder_clears_kept_objects.get() {
+            self.clear_kept_objects();
+        }
+    }
+
+    // 9.12 AddToKeptObjects ( value ), https://tc39.es/ecma262/#sec-addtokeptobjects
+    pub(crate) fn add_to_kept_objects(&self, value: Value) {
+        // 1. Let agentRecord be the Agent Record of the surrounding agent.
+        // 2. Append value to agentRecord.[[KeptAlive]].
+        self.job_queues().kept_objects.borrow_mut(self).push(value);
     }
 
     /// What an interrupted VM throws.
@@ -1854,12 +1916,18 @@ impl Vm {
         self.head.type_error_realm_override_depth.set(previous.depth);
     }
 
-    /// Remembers that the running executable's instruction at `program_counter` threw `value`.
+    /// Remembers that the running executable's instruction at `program_counter` threw `value`. If that executable is of a
+    /// builtin written in JavaScript, the code that called the builtin counts as what threw it, as for other builtins.
     pub fn did_throw(&self, value: Value, program_counter: u32) {
-        *self.last_throw.borrow_mut() = Some(ThrowSite {
-            value,
-            source_range: self.current_executable().source_range_at(program_counter),
-        });
+        let runs_builtin = self
+            .active_function_object()
+            .is_some_and(|function| function.is::<NativeJavaScriptBackedFunction>());
+        let source_range = if runs_builtin {
+            self.innermost_source_range()
+        } else {
+            self.current_executable().source_range_at(program_counter)
+        };
+        *self.last_throw.borrow_mut() = Some(ThrowSite { value, source_range });
     }
 
     /// Whether `value` is the last exception thrown.
@@ -1888,6 +1956,15 @@ impl Vm {
             .and_then(|throw_site| throw_site.source_range.clone())
     }
 
+    /// Runs the steps, and then remembers the last throw from before them again, for an exception that is reported only
+    /// after they have run other code.
+    pub fn preserving_last_throw<R>(&self, steps: impl FnOnce() -> R) -> R {
+        let last_throw = self.last_throw.take();
+        let result = steps();
+        *self.last_throw.borrow_mut() = last_throw;
+        result
+    }
+
     /// The frames of every execution context, from the running one down, with where each is in its executable.
     pub fn stack_trace(&self) -> MarkedVec<'_, StackTraceElement> {
         let stack_trace = MarkedVec::new(self);
@@ -1914,6 +1991,22 @@ impl Vm {
             ControlFlow::Continue(())
         });
         source_range
+    }
+
+    /// Whether the errors of the code that is running are muted (see SourceCode::has_muted_errors()).
+    pub fn is_running_code_with_muted_errors(&self) -> bool {
+        let mut has_muted_errors = false;
+        self.for_each_stack_frame_top_to_bottom(|frame| {
+            let Some(executable) = frame.executable_with_source() else {
+                return ControlFlow::Continue(());
+            };
+            has_muted_errors = executable
+                .source_code
+                .as_ref()
+                .is_some_and(|source_code| source_code.has_muted_errors());
+            ControlFlow::Break(())
+        });
+        has_muted_errors
     }
 
     /// Calls `callback` with each frame from the running one down, until it breaks, like
@@ -2032,6 +2125,12 @@ impl Vm {
             .borrow_mut()
             .fill_with(CharactersToAtomCacheEntry::default);
         self.json_parse_cache.remove_dead_strings(sweep);
+        if let Some(slots) = self.string_replacements.get() {
+            for slot in slots {
+                slot.key.set([0; 3]);
+                slot.result.set(None);
+            }
+        }
         for entry in self.key_concatenation_cache.iter() {
             entry.lhs.set(0);
             entry.rhs.set(0);
@@ -2265,10 +2364,7 @@ impl Vm {
     pub fn run_queued_promise_jobs(&self) {
         // A reaction must finish settling its result promise before another job starts, even if its callback runs
         // bytecode that would otherwise trigger another checkpoint.
-        if self.running_promise_jobs.get()
-            || self.job_queues().promise_jobs.borrow().is_empty()
-            || self.interrupt_requested()
-        {
+        if self.running_promise_jobs.get() || self.interrupt_requested() {
             return;
         }
         self.running_promise_jobs.set(true);
@@ -2280,6 +2376,10 @@ impl Vm {
             let _ = job.run(self);
         }
         self.running_promise_jobs.set(false);
+        // NB: A caller that runs code still is in the job that called this.
+        if self.run_executable_depth.get() == 0 {
+            self.clear_kept_objects_after_synchronous_run();
+        }
     }
 
     // 9.5.4 HostEnqueuePromiseJob ( job, realm ), https://tc39.es/ecma262/#sec-hostenqueuepromisejob
@@ -2507,6 +2607,29 @@ impl Vm {
 
     pub fn json_parse_cache(&self) -> &JsonParseCache {
         &self.json_parse_cache
+    }
+
+    /// Reuse literal substitutions in long strings. The table is lazy and cleared at every collection.
+    pub(crate) fn string_replacement_slots(
+        &self,
+        string: Gc<PrimitiveString>,
+        search: Gc<PrimitiveString>,
+        replacement: Gc<PrimitiveString>,
+    ) -> &[StringReplacementSlot] {
+        const SLOT_COUNT: usize = 1024;
+        const WAYS: usize = 4;
+        let slots = self.string_replacements.get_or_init(|| {
+            let mut slots = Vec::with_capacity(SLOT_COUNT);
+            slots.resize_with(SLOT_COUNT, StringReplacementSlot::default);
+            slots.into_boxed_slice()
+        });
+        let hash = crate::runtime::primitive_string::u64_hash(
+            (string.as_ptr().addr() as u64)
+                ^ (search.as_ptr().addr() as u64).rotate_left(21)
+                ^ (replacement.as_ptr().addr() as u64).rotate_left(42),
+        );
+        let first = hash as usize % (SLOT_COUNT / WAYS) * WAYS;
+        &slots[first..first + WAYS]
     }
 
     pub fn json_stringify_cache(&self) -> &JsonStringifyCache {
@@ -2948,14 +3071,18 @@ pub struct StackFrame<'a> {
 }
 
 impl StackFrame<'_> {
-    /// Where the frame is in the source of its executable, which is nowhere for a frame that runs no bytecode.
-    pub fn source_range(&self) -> Option<SourceRange> {
+    /// The executable whose source the frame is in, or none for a frame that runs no bytecode.
+    fn executable_with_source(&self) -> Option<Gc<Executable>> {
         // NB: Builtins written in JavaScript show up like other builtins, without a position in their source.
         let runs_builtin = self
             .function
             .is_some_and(|function| function.is::<NativeJavaScriptBackedFunction>());
-        self.executable
-            .filter(|_| !runs_builtin)
+        self.executable.filter(|_| !runs_builtin)
+    }
+
+    /// Where the frame is in the source of its executable, which is nowhere for a frame that runs no bytecode.
+    pub fn source_range(&self) -> Option<SourceRange> {
+        self.executable_with_source()
             .map(|executable| executable.get_source_range(self.program_counter))
     }
 }
@@ -3196,7 +3323,7 @@ impl Vm {
         }
 
         let module_type = module_request
-            .attributes
+            .attributes()
             .iter()
             .find(|attribute| Utf16View::of_string(&attribute.key).to_utf8() == "type")
             .map(|attribute| Utf16View::of_string(&attribute.value).to_utf8())

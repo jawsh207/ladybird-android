@@ -68,7 +68,9 @@ interface WebViewClient {
     fun onRequestDatePicker(type: String, value: String, minimum: String, maximum: String)
     fun onRequestPermission(answerId: Long, permission: Int, origin: String, systemDenied: Boolean)
     /** The prompt of [onRequestPermission] is no longer wanted, as when the page went away. */
-    fun onCancelPermissionPrompt()
+    fun onCancelPermissionPrompt(answerId: Long)
+    /** The page no longer waits for the answer to a question, one of WebViewImplementation's QUESTION_* kinds. */
+    fun onWithdrawQuestion(question: Int)
     /** A passkey sign-in or sign-up asks the user to choose one of the options, answered with the index or -1. */
     fun onRequestPasskeyChoice(answerId: Long, kind: Int, rpId: String, options: Array<String>)
     /** The prompt of [onRequestPasskeyChoice] is no longer wanted. */

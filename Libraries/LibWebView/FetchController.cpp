@@ -28,6 +28,7 @@
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibHTTP/Cache/Utilities.h>
+#include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibHTTP/HSTSPreloadData.h>
 #include <LibHTTP/Header.h>
 #include <LibRequests/Request.h>
@@ -63,7 +64,7 @@ public:
 
     virtual Optional<bool> known_answer(String const& host) const override
     {
-        if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase()))
+        if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(HTTP::HSTS::canonicalize_domain_name(host)))
             return true;
         auto session = m_session.strong_ref();
         if (!session)
@@ -446,7 +447,7 @@ void NetworkLoader::load_local_file(Web::Fetch::Engine::NetworkLoadRequest& requ
                 on_complete(false, {}, error, {});
                 return;
             }
-            auto headers = Web::response_headers_for_file(path, local_file.value().contents.size(), local_file.value().modified_time);
+            auto headers = Web::response_headers_for_file(path, local_file.value().contents.bytes(), local_file.value().modified_time);
             on_headers_received(nullptr, *headers, {}, {}, Requests::CacheState::NotCached);
             on_data_received(nullptr, Requests::ResponseData::from_bytes(local_file.value().contents));
             on_complete(true, {}, {}, {});

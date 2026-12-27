@@ -16,6 +16,8 @@ use super::Locations;
 use super::Op;
 use crate::code::ExitKind;
 use crate::code::Repr;
+use crate::snapshot::CellId;
+use crate::snapshot::DirectGetter;
 use crate::snapshot::HelperResult;
 use crate::snapshot::Intrinsic;
 
@@ -129,8 +131,6 @@ impl Inputs {
     const INT32_2: Self = Self::Exactly(&[Repr::Int32, Repr::Int32]);
     const FLOAT64: Self = Self::Exactly(&[Repr::Float64]);
     const FLOAT64_2: Self = Self::Exactly(&[Repr::Float64, Repr::Float64]);
-    const FLOAT64_3: Self = Self::Exactly(&[Repr::Float64, Repr::Float64, Repr::Float64]);
-    const FLOAT64_4: Self = Self::Exactly(&[Repr::Float64, Repr::Float64, Repr::Float64, Repr::Float64]);
     const BOOL: Self = Self::Exactly(&[Repr::Bool]);
     const POINTER: Self = Self::Exactly(&[Repr::Pointer]);
     const POINTER_2: Self = Self::Exactly(&[Repr::Pointer, Repr::Pointer]);
@@ -186,12 +186,9 @@ impl Inputs {
             Inputs::HelperCall(intrinsic) => {
                 let call = intrinsic.helper_call().expect("the intrinsic has a helper call");
                 match index {
-                    0 => call.receiver.repr(),
+                    0 => Repr::from(call.receiver),
                     // NB: Inputs past the operands are those of a last `HelperOperand::Values`.
-                    _ => call
-                        .arguments
-                        .get(index - 1)
-                        .map_or(Repr::Tagged, |operand| operand.repr()),
+                    _ => call.arguments.get(index - 1).copied().map_or(Repr::Tagged, Repr::from),
                 }
             }
             Inputs::Unchecked => unreachable!("unchecked inputs have no representations"),
@@ -384,12 +381,12 @@ impl Op<'_> {
             // NB: The elements kind of a typed array never changes.
             Op::CheckElements {
                 kind: ElementsKind::TypedArray(_),
-            } => OpInfo::check(ExitKind::BadElements, I::TAGGED),
+            } => OpInfo::check(ExitKind::BadElements, I::OBJECT),
             Op::CheckElements { .. } => {
-                OpInfo::check(ExitKind::BadElements, I::TAGGED).with_properties(P::reading(Locations::ELEMENT_COUNTS))
+                OpInfo::check(ExitKind::BadElements, I::OBJECT).with_properties(P::reading(Locations::ELEMENT_COUNTS))
             }
             Op::CheckTypedArray => OpInfo::check(ExitKind::BadElements, I::TAGGED),
-            Op::CheckArray => OpInfo::check(ExitKind::BadType, I::TAGGED),
+            Op::CheckArray => OpInfo::check(ExitKind::BadType, I::OBJECT),
             // NB: The class of an object never changes.
             Op::CheckDate => OpInfo::check(ExitKind::BadType, I::TAGGED),
             Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
@@ -413,7 +410,7 @@ impl Op<'_> {
                     ElementsKind::TypedArray(_) => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Pointer]),
                     _ => I::POINTER_INT32,
                 };
-                OpInfo::pure(inputs).with_properties(P::reading(Locations::ELEMENTS))
+                OpInfo::pure(inputs).with_properties(P::reading(kind.locations()))
             }
             // NB: Stores within the bounds change no element count.
             Op::StoreElementAt { kind } => {
@@ -426,13 +423,12 @@ impl Op<'_> {
                     }
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Tagged]),
                 };
-                OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
+                OpInfo::pure(inputs).with_properties(P::writing(kind.locations()))
             }
-            // NB: DataViews and typed arrays may share their buffers, whose
-            //     bytes are all ELEMENTS.
+            // NB: DataViews and typed arrays may share their buffers.
             Op::LoadDataViewValue { .. } => {
                 OpInfo::pure(I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Pointer]))
-                    .with_properties(P::reading(Locations::ELEMENTS))
+                    .with_properties(P::reading(Locations::BUFFER_BYTES))
             }
             Op::StoreDataViewValue { element } => {
                 let inputs = if element.is_float() {
@@ -440,7 +436,7 @@ impl Op<'_> {
                 } else {
                     I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer])
                 };
-                OpInfo::pure(inputs).with_properties(P::writing(Locations::ELEMENTS))
+                OpInfo::pure(inputs).with_properties(P::writing(Locations::BUFFER_BYTES))
             }
             Op::AtomicsAccess { op, .. } => {
                 let inputs = match op.operand_count() {
@@ -449,7 +445,7 @@ impl Op<'_> {
                     _ => I::Exactly(&[Repr::Pointer, Repr::Int32, Repr::Int32, Repr::Int32, Repr::Pointer]),
                 };
                 OpInfo::pure(inputs).with_properties(P {
-                    reads: Locations::ELEMENTS,
+                    reads: Locations::BUFFER_BYTES,
                     writes: Locations::SYNCHRONIZED,
                     ..P::PURE
                 })
@@ -466,7 +462,10 @@ impl Op<'_> {
                     ..P::PURE
                 })
                 .never_empty(),
-            Op::InitializeNamed { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::writing(Locations::NAMED_SLOTS)),
+            Op::InitializeNamed { .. } => {
+                OpInfo::pure(I::WithOptional(&[Repr::Tagged, Repr::Tagged], &[Repr::Pointer]))
+                    .with_properties(P::writing(Locations::NAMED_SLOTS))
+            }
             // NB: Virtual objects are in no block, so the verifier sees no inputs of theirs.
             Op::VirtualObject { .. } => OpInfo::pure(I::Unchecked),
             Op::AllocateArray { .. } => OpInfo::pure(I::NONE)
@@ -609,11 +608,7 @@ impl Op<'_> {
             Op::CallFloat64Function { function } => {
                 let inputs = match function {
                     Float64Function::Random => I::POINTER,
-                    Float64Function::DateNow => I::NONE,
-                    Float64Function::Pow | Float64Function::Atan2 | Float64Function::Hypot2 => I::FLOAT64_2,
-                    Float64Function::Hypot3 => I::FLOAT64_3,
-                    Float64Function::Hypot4 => I::FLOAT64_4,
-                    _ => I::FLOAT64,
+                    _ => I::Exactly(&[Repr::Float64; 4][..function.argument_count()]),
                 };
                 let properties = match function {
                     Float64Function::Random => P {
@@ -653,7 +648,7 @@ impl Op<'_> {
             // NB: It reads the shapes and the indexed properties of the
             //     prototypes too.
             Op::CheckAppendableArray => {
-                OpInfo::check(ExitKind::SlowPath, I::TAGGED).with_properties(P::reading(Locations::ALL))
+                OpInfo::check(ExitKind::SlowPath, I::OBJECT).with_properties(P::reading(Locations::ALL))
             }
             Op::LoadElementsLength | Op::LoadElementsCapacity => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::ELEMENT_COUNTS))
@@ -704,16 +699,24 @@ impl Op<'_> {
             //     them, so it stays right after the call (which the verifier
             //     checks). Its input, the call, ties it there.
             Op::SlowPathOutput { .. } => OpInfo::pure(I::TAGGED),
-            Op::ProbePropertyCache { direct_getters, .. } => {
-                let mut reads = Locations::NAMED;
-                if !direct_getters.is_empty() {
-                    reads = reads.union(Locations::HOST_FIELDS);
-                }
-                OpInfo::pure(I::TAGGED).with_properties(P::reading(reads))
+            Op::ProbePropertyCache { native_getters, .. } => {
+                OpInfo::pure(I::TAGGED).with_properties(P::reading(probe_reads(native_getters)))
             }
-            Op::ProbeKeyedCache { .. } => OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(Locations::NAMED)),
-            Op::ProbeDirectIndexedGetter => OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32]))
-                .with_properties(P::reading(Locations::HOST_FIELDS)),
+            Op::ProbeKeyedCache { native_getters, .. } => {
+                OpInfo::pure(I::OBJECT_KEY).with_properties(P::reading(probe_reads(native_getters)))
+            }
+            // NB: A read past the end looks at the prototype chain: which
+            //     prototypes there are, and whether they have indexed properties.
+            Op::ProbeDirectIndexedGetter { reads_past_end } => {
+                let reads = if *reads_past_end {
+                    Locations::HOST_FIELDS
+                        .union(Locations::SHAPES)
+                        .union(Locations::ELEMENT_COUNTS)
+                } else {
+                    Locations::HOST_FIELDS
+                };
+                OpInfo::pure(I::Exactly(&[Repr::Tagged, Repr::Int32])).with_properties(P::reading(reads))
+            }
             // NB: Additions may grow the object's storage.
             Op::ProbePropertyStore { .. } => OpInfo::pure(I::TAGGED_2).with_properties(P::STORE_PROBE),
             Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => {
@@ -781,6 +784,16 @@ impl Op<'_> {
     }
 }
 
+/// What a property probe reads: named properties, and the fields of host
+/// objects where it reads them for direct getters among `native_getters`.
+fn probe_reads(native_getters: &[(CellId, Option<&DirectGetter>)]) -> Locations {
+    if native_getters.iter().any(|(_, descriptor)| descriptor.is_some()) {
+        Locations::NAMED.union(Locations::HOST_FIELDS)
+    } else {
+        Locations::NAMED
+    }
+}
+
 impl BranchCondition {
     /// The representations of the inputs a branch on the condition (and a `Refine` of it) takes.
     pub fn input_reprs(self) -> &'static [Repr] {
@@ -790,13 +803,13 @@ impl BranchCondition {
             | BranchCondition::Undefined
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
-            | BranchCondition::ElementsKind(_)
             | BranchCondition::Int32Value
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
             | BranchCondition::Date
-            | BranchCondition::Builtin(_) => &[Repr::Tagged],
+            | BranchCondition::Builtin(_)
+            | BranchCondition::Accessor { .. } => &[Repr::Tagged],
             BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible
@@ -811,7 +824,9 @@ impl BranchCondition {
             | BranchCondition::ArrayWithRealmArrayPrototypeAndNoNamedProperties
             | BranchCondition::HoldsValidWatchpointSet
             | BranchCondition::ResolvedString => &[Repr::Pointer],
-            BranchCondition::Shape(_) | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
+            BranchCondition::ElementsKind(_)
+            | BranchCondition::Shape(_)
+            | BranchCondition::PropertyIteratorCacheValid => &[Repr::Tagged, Repr::Pointer],
             BranchCondition::Float64(_) => &[Repr::Float64, Repr::Float64],
             BranchCondition::TaggedEquals { .. } | BranchCondition::IdentityComparable => &[Repr::Tagged, Repr::Tagged],
         }

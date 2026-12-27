@@ -371,12 +371,16 @@ pub(crate) fn ellipse(
         clippy::cast_possible_truncation,
         reason = "the angles of an arc of a path are floats"
     )]
-    let (start_angle, end_angle) = ((start_angle as f32) % tau, (end_angle as f32) % tau);
+    let angle_within_full_turn = |angle: f64| {
+        let angle = angle as f32;
+        // OPTIMIZATION: Most angles are within a full turn already, which the remainder takes many instructions to tell.
+        if angle.abs() < tau { angle } else { angle % tau }
+    };
+    let start_angle = angle_within_full_turn(start_angle);
 
     // Then, figure out where the ends of the arc are.
     // To do so, we can pretend that the center of this ellipse is at (0, 0), and the whole coordinate system is
-    // rotated `rotation` radians around the x axis, centered on `center`. The sign of the resulting relative
-    // positions is just whether our angle is on one of the left quadrants.
+    // rotated `rotation` radians around the x axis, centered on `center`.
     // NB: The C++ took the sine and the cosine of the rotation with the x87 instruction, in extended precision. Taken
     //     in double precision, they round to the same floats but in rare cases.
     // OPTIMIZATION: Most arcs are of an ellipse that is not rotated, and the sine and the cosine of zero are exact.
@@ -392,23 +396,12 @@ pub(crate) fn ellipse(
     let (sin_rotation, cos_rotation) = (sin_rotation as f32, cos_rotation as f32);
 
     let resolve_point_with_angle = |angle: f32| {
-        let tan_relative = math::tan(angle);
-        let tan2 = tan_relative * tan_relative;
-
-        let ab = radius_x * radius_y;
-        let a2 = radius_x * radius_x;
-        let b2 = radius_y * radius_y;
-        let sqrt = (b2 + a2 * tan2).sqrt();
-
-        let mut relative_x_position = ab / sqrt;
-        let mut relative_y_position = ab * tan_relative / sqrt;
-
-        // Make sure to set the correct sign
-        // -1 if 0 ≤ θ < 90° or 270°< θ ≤ 360°
-        //  1 if 90° < θ< 270°
-        let sn = if math::cos(angle) >= 0.0 { 1.0 } else { -1.0 };
-        relative_x_position *= sn;
-        relative_y_position *= sn;
+        // https://html.spec.whatwg.org/multipage/canvas.html#determine-the-point-on-an-ellipse-steps
+        // NB: The angle is that on the circle which the ellipse is a stretched copy of, and not the direction from the
+        //     center to the point.
+        let (sine, cosine) = math::sincos(angle);
+        let relative_x_position = radius_x * cosine;
+        let relative_y_position = radius_y * sine;
 
         // Now rotate it (back) around the center point by 'rotation' radians, then move it back to our actual origin.
         let relative_rotated_x_position = relative_x_position * cos_rotation - relative_y_position * sin_rotation;
@@ -446,6 +439,7 @@ pub(crate) fn ellipse(
         return Ok(());
     }
 
+    let end_angle = angle_within_full_turn(end_angle);
     let end_point = resolve_point_with_angle(end_angle);
 
     // NB: Both angles are within a full turn of zero, on either side of it, so they can differ by almost two turns.

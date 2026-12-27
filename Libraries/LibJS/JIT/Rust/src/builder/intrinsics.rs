@@ -36,6 +36,7 @@ use crate::snapshot::Intrinsic;
 use crate::snapshot::keyed_feedback_bits;
 use crate::snapshot::value_feedback;
 use ak::ZoneVec;
+use libjs_abi::helper_call::NO_COLLECTION;
 use libjs_abi::number::MAX_SAFE_INTEGER;
 
 /// How the code knows that a call it builds through a runtime helper calls the builtin (see `build_helper_call()`).
@@ -100,33 +101,6 @@ const MATH_UNARY_OPS: [(Builtin, Float64UnaryOp); 9] = [
     (Builtin::MathFround, Float64UnaryOp::Fround),
     (Builtin::MathF16round, Float64UnaryOp::F16round),
     (Builtin::MathSqrt, Float64UnaryOp::Sqrt),
-];
-
-/// The functions of `Math` that compiled code calls the runtime's function of
-/// doubles for, as a `CallFloat64Function`.
-const MATH_FUNCTIONS: [(Builtin, Float64Function); 22] = [
-    (Builtin::MathExp, Float64Function::Exp),
-    (Builtin::MathLog, Float64Function::Log),
-    (Builtin::MathSin, Float64Function::Sin),
-    (Builtin::MathCos, Float64Function::Cos),
-    (Builtin::MathTan, Float64Function::Tan),
-    (Builtin::MathPow, Float64Function::Pow),
-    (Builtin::MathAcos, Float64Function::Acos),
-    (Builtin::MathAcosh, Float64Function::Acosh),
-    (Builtin::MathAsin, Float64Function::Asin),
-    (Builtin::MathAsinh, Float64Function::Asinh),
-    (Builtin::MathAtan, Float64Function::Atan),
-    (Builtin::MathAtanh, Float64Function::Atanh),
-    (Builtin::MathAtan2, Float64Function::Atan2),
-    (Builtin::MathCbrt, Float64Function::Cbrt),
-    (Builtin::MathCosh, Float64Function::Cosh),
-    (Builtin::MathExpm1, Float64Function::Expm1),
-    (Builtin::MathLog1p, Float64Function::Log1p),
-    (Builtin::MathLog10, Float64Function::Log10),
-    (Builtin::MathLog2, Float64Function::Log2),
-    (Builtin::MathSinh, Float64Function::Sinh),
-    (Builtin::MathTanh, Float64Function::Tanh),
-    (Builtin::MathRandom, Float64Function::Random),
 ];
 
 /// What the functions of `String.prototype` that read a character return.
@@ -242,7 +216,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let Some(builtin) = feedback.target_builtin else {
             return Ok(None);
         };
-        if let Some(&(_, function)) = MATH_FUNCTIONS.iter().find(|(id, _)| *id == builtin) {
+        if let Some(function) = Float64Function::of_math_builtin(builtin) {
             if arguments.len() != function.argument_count() {
                 return Ok(None);
             }
@@ -701,7 +675,7 @@ impl<'a> GraphBuilder<'a, '_> {
         // NB: Arrays have a magical length, which is their length. Their elements of these kinds are own data
         //     properties, which a Get reads without running code.
         let kind = ElementsKind::Holey;
-        let object = self.branch_to_slow_path(&mut slow_paths, BranchCondition::ElementsKind(kind), &[object], true);
+        let object = self.branch_unless_elements_kind(&mut slow_paths, object, kind);
         let address = self.cell_address(object);
         let address = self.branch_to_slow_path(&mut slow_paths, BranchCondition::MagicalLength, &[address], true);
         let length = self.emit(Op::LoadElementsLength, &[address], Some(Repr::Int32));
@@ -897,7 +871,8 @@ impl<'a> GraphBuilder<'a, '_> {
         }
         self.embed(self.runtime.array_prototype);
         self.embed(self.runtime.object_prototype);
-        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver], Some(Repr::Tagged));
+        let address = self.cell_address(receiver);
+        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver, address], Some(Repr::Tagged));
         let array = self.cell_address(receiver);
         let length = self.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
         let capacity = self.emit(Op::LoadElementsCapacity, &[array], Some(Repr::Int32));
@@ -972,7 +947,8 @@ impl<'a> GraphBuilder<'a, '_> {
         let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
         self.embed(self.runtime.array_prototype);
         self.embed(self.runtime.object_prototype);
-        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver], Some(Repr::Tagged));
+        let address = self.cell_address(receiver);
+        let receiver = self.emit_checked(Op::CheckAppendableArray, &[receiver, address], Some(Repr::Tagged));
         let array = self.cell_address(receiver);
         let length = self.emit(Op::LoadElementsLength, &[array], Some(Repr::Int32));
         let zero = self.int32_constant(0);
@@ -2462,7 +2438,8 @@ impl<'a> GraphBuilder<'a, '_> {
             self.end_hot_path(&mut slow_paths, &[string]);
             self.block = other;
             let primitive = self.branch_to_slow_path(&mut slow_paths, BranchCondition::Object, &[value], false);
-            self.emit(Op::PrimitiveToString, &[primitive], Some(Repr::Tagged))
+            let string = self.emit(Op::PrimitiveToString, &[primitive], Some(Repr::Tagged));
+            self.branch_if_empty(&mut slow_paths, string)
         } else {
             // 20.1.1.1 Object ( [ value ] ), https://tc39.es/ecma262/#sec-object-value
             let (object, other) = self.branch_both_ways(BranchCondition::Object, &[value]);
@@ -2569,26 +2546,18 @@ impl<'a> GraphBuilder<'a, '_> {
         } else {
             (Some(*this_value), &arguments[..])
         };
+        // NB: Map.prototype.get and has call the same helper, so that check elimination finds that they look up the same.
+        let called = match intrinsic {
+            Intrinsic::MapPrototypeGet | Intrinsic::MapPrototypeHas => Intrinsic::MapLookup,
+            Intrinsic::WeakMapPrototypeGet | Intrinsic::WeakMapPrototypeHas => Intrinsic::WeakMapLookup,
+            other => other,
+        };
         assert_ne!(
-            (self.runtime.helper_calls.0)(intrinsic),
+            (self.runtime.helper_calls.0)(called),
             0,
-            "{intrinsic:?} has a HelperCall but no runtime helper"
+            "{called:?} has a HelperCall but no runtime helper"
         );
-        // The helpers concatenate two arrays, create objects without
-        // defining properties, assign at most one source, unshift one item,
-        // and compare strings and map their case without locales and
-        // options. Extra arguments are observable.
-        if matches!(
-            intrinsic,
-            Intrinsic::ArrayPrototypeConcat
-                | Intrinsic::ObjectCreate
-                | Intrinsic::ObjectAssign
-                | Intrinsic::ArrayPrototypeUnshift
-                | Intrinsic::StringPrototypeLocaleCompare
-                | Intrinsic::StringPrototypeToLocaleLowerCase
-                | Intrinsic::StringPrototypeToLocaleUpperCase
-        ) && arguments.len() > call.arguments.len()
-        {
+        if call.extra_arguments_are_observable && arguments.len() > call.arguments.len() {
             return Ok(None);
         }
         // NB: Calls without a required argument pass undefined, which the
@@ -2613,17 +2582,18 @@ impl<'a> GraphBuilder<'a, '_> {
         {
             return Ok(None);
         }
-        // NB: These helpers decline for whole kinds of arguments, a proxy, a
-        //     source with an accessor, a target with a setter or an array of a
-        //     subclass, for which their slow path costs more than a native
-        //     call. Their declines exit, and the call stays native once one
-        //     did. The exit of a site in an inlined builtin is kept for the
-        //     function it was inlined into.
-        let exits_where_declined = matches!(
-            intrinsic,
-            Intrinsic::ObjectAssign | Intrinsic::ObjectGetOwnPropertyDescriptor | Intrinsic::ArraySpeciesCreate
-        );
+        // NB: The declines of helpers that decline for whole kinds of
+        //     arguments exit, and the call stays native once one did. The exit
+        //     of a site in an inlined builtin is kept for the function it was
+        //     inlined into.
+        let exits_where_declined = call.declines_for_whole_kinds;
         if exits_where_declined && !self.may_speculate(ExitKind::SlowPath) {
+            return Ok(None);
+        }
+        if call.reads_stack_frames
+            && self.function.inline.is_some()
+            && !self.inlined_frames_run_in_compiled_function_script()
+        {
             return Ok(None);
         }
         match callee_check {
@@ -2668,13 +2638,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 }
                 (Some(operand), HelperOperand::PackedElements) => {
                     let value = self.read(operand)?;
-                    let condition = BranchCondition::ElementsKind(ElementsKind::Packed);
-                    self.branch_to_slow_path(&mut slow_paths, condition, &[value], true)
+                    self.branch_unless_elements_kind(&mut slow_paths, value, ElementsKind::Packed)
                 }
                 (Some(operand), HelperOperand::PackedArrayWithoutNamedProperties) => {
                     let value = self.read(operand)?;
-                    let condition = BranchCondition::ElementsKind(ElementsKind::Packed);
-                    let object = self.branch_to_slow_path(&mut slow_paths, condition, &[value], true);
+                    let object = self.branch_unless_elements_kind(&mut slow_paths, value, ElementsKind::Packed);
                     let address = self.cell_address(object);
                     self.embed(self.runtime.array_prototype);
                     self.branch_to_slow_path(
@@ -2699,7 +2667,11 @@ impl<'a> GraphBuilder<'a, '_> {
         let result = if intrinsic == Intrinsic::ObjectIs {
             self.emit(Op::SameValue, &inputs[1..], Some(Repr::Bool))
         } else {
-            self.emit(Op::CallIntrinsic { intrinsic }, &inputs, Some(call.result.repr()))
+            self.emit(
+                Op::CallIntrinsic { intrinsic: called },
+                &inputs,
+                Some(Repr::from(call.result)),
+            )
         };
         self.release_node_list(inputs);
         let result = match call.result {
@@ -2715,6 +2687,19 @@ impl<'a> GraphBuilder<'a, '_> {
             HelperResult::Lookup => {
                 self.exit_instead_of_slow_path(&mut slow_paths);
                 self.branch_if_empty(&mut slow_paths, result)
+            }
+            HelperResult::Entry => {
+                self.exit_instead_of_slow_path(&mut slow_paths);
+                let no_collection = self.constant(NO_COLLECTION);
+                let declined = BranchCondition::TaggedEquals { equal: true };
+                let entry = self.branch_to_slow_path(&mut slow_paths, declined, &[result, no_collection], false);
+                if matches!(intrinsic, Intrinsic::MapPrototypeHas | Intrinsic::WeakMapPrototypeHas) {
+                    let empty = self.constant(value::EMPTY);
+                    let found = self.emit(Op::TaggedEquals { equal: false }, &[entry, empty], Some(Repr::Bool));
+                    self.emit(Op::BoxBool, &[found], Some(Repr::Tagged))
+                } else {
+                    self.emit(Op::EmptyToUndefined, &[entry], Some(Repr::Tagged))
+                }
             }
         };
         let result = self

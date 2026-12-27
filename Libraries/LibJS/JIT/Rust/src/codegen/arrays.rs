@@ -16,6 +16,7 @@ use crate::asm::Gpr;
 use crate::asm::Label;
 use crate::asm::PortableMacroAssembler;
 use crate::asm::Scale;
+use crate::asm::StoreAddress;
 use crate::code::Repr;
 use crate::ir::NodeId;
 use crate::ir::value;
@@ -55,7 +56,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: Spill slots and locals are addressed from the stack pointer, which is `bytes` lower now.
         let below = bytes as i32;
         for index in 0..count {
-            let address = Address::new(M::STACK_POINTER, (index * 8) as i32);
+            let address = StoreAddress::outside_heap(Address::new(M::STACK_POINTER, (index * 8) as i32));
             let input = self.graph.node(node).inputs[index + first];
             debug_assert_eq!(
                 self.graph.node(input).repr.unwrap_or(Repr::Tagged),
@@ -101,10 +102,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let exit = self.exit_site(node);
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
-        let receiver = self.input(node, 0);
-        let (array, prototype) = (self.temp(node, 0), self.temp(node, 1));
+        let (array, prototype) = (self.input(node, 1), self.temp(node, 0));
 
-        self.unbox_object_or_branch(array, receiver, exit);
+        self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
         self.branch_unless_plain_array(array, prototype, exit);
         self.masm
             .load8(scratch, &Address::new(array, layout.array_flags as i32));
@@ -248,32 +248,38 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
         self.masm.branch_test64(Condition::Zero, elements, u64::MAX, none);
+        // NB: The runtime allocates no storage whose capacity is not an int32.
         self.masm
             .load32(output, &Address::new(elements, layout.indexed_elements_capacity));
-        // NB: The new number of elements must be an int32 too.
-        self.masm.branch32_imm(Condition::GreaterThanOrEqual, output, 0, done);
-        self.masm.move_imm32(output, i32::MAX as u32);
-        self.masm.jump(done);
-        self.masm.bind(none);
-        self.masm.move_imm32(output, 0);
         self.masm.bind(done);
+        self.deferred_missing_elements.push((node, none, done));
+    }
+
+    /// The capacities of objects without storage, which few arrays that code
+    /// reads elements of are.
+    pub(super) fn emit_deferred_missing_elements(&mut self) {
+        for (node, none, done) in self.deferred_missing_elements.take() {
+            self.annotate(super::CodeAnnotation::Deferred(node));
+            self.masm.bind(none);
+            self.masm.move_imm32(self.output(node), 0);
+            self.masm.jump(done);
+        }
     }
 
     /// `AppendElement`: stores the value at the index of the object's
     /// number of elements, below their capacity, and counts it, which makes
     /// the new number the output.
     pub(in crate::codegen) fn emit_append_element_node(&mut self, node: NodeId) {
-        let (object, index, value) = (self.input(node, 0), self.input(node, 1), self.input(node, 2));
-        let (elements, output, scratch) = (self.temp(node, 0), self.output(node), self.pinned.scratch);
+        let (object, index) = (self.input(node, 0), self.input(node, 1));
+        let (elements, output) = (self.temp(node, 0), self.output(node));
         let layout = self.runtime.layout;
-        let size = Address::new(object, layout.object_indexed_array_like_size as i32);
-        self.masm.move32(output, index);
-        self.masm.add32_imm(output, output, 1);
+        let size = StoreAddress::without_cells(Address::new(object, layout.object_indexed_array_like_size as i32));
+        self.masm.add32_imm(output, index, 1);
         self.masm.store32(&size, output);
         self.masm
             .load64(elements, &Address::new(object, layout.object_indexed_elements as i32));
-        self.masm.move32(scratch, index);
-        self.store_value_in_cell(&Address::indexed(elements, scratch, Scale::Eight, 0), value);
+        let slot = M::address_with_extended_index32(elements, index, Scale::Eight, 0);
+        self.store_input_in_cell(&slot, node, 2);
     }
 
     /// `PopElement`: loads the element at the index of the object's new
@@ -285,17 +291,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let layout = self.runtime.layout;
         self.masm
             .load64(element, &Address::new(object, layout.object_indexed_elements as i32));
-        // NB: The output, which is in no input, holds the zero-extended index.
-        self.masm.move32(output, new_size);
-        self.masm
-            .load_effective_address(element, &Address::indexed(element, output, Scale::Eight, 0));
+        let address = M::address_with_extended_index32(element, new_size, Scale::Eight, 0);
+        self.masm.load_effective_address(element, &address);
         self.masm.store32(
-            &Address::new(object, layout.object_indexed_array_like_size as i32),
+            &StoreAddress::without_cells(Address::new(object, layout.object_indexed_array_like_size as i32)),
             new_size,
         );
         self.masm.load64(output, &Address::new(element, 0));
-        // NB: The empty value is no cell, which needs no write barrier.
-        self.masm.store_imm64(&Address::new(element, 0), value::EMPTY);
+        self.store_constant_value_in_cell(&Address::new(element, 0), value::EMPTY);
     }
 
     /// Puts the prototype of `object` in `dst`, or branches to `fail`
@@ -313,19 +316,47 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             fail,
         );
         self.move_cell(dst, expected);
-        self.masm.load32(
-            scratch,
-            &Address::new(dst, layout.object_indexed_array_like_size as i32),
-        );
-        self.masm.branch_test32(Condition::NonZero, scratch, u32::MAX, fail);
+        self.branch_unless_plain_indexed_object(dst, fail);
+    }
+
+    /// Branches to `fail` unless the object at `object` has a prototype
+    /// that has no indexed properties and does not interfere with indexed
+    /// property access, which it leaves in `dst`.
+    pub(super) fn branch_unless_any_plain_prototype(&mut self, object: Gpr, dst: Gpr, fail: Label) {
+        let offsets = self.runtime.offsets;
+        let layout = self.runtime.layout;
+        self.emit_load_compressed_cell(dst, &Address::new(object, offsets.object_shape as i32));
+        self.emit_load_compressed_cell_or_branch(dst, &Address::new(dst, layout.shape_prototype as i32), fail);
+        self.branch_unless_plain_indexed_object(dst, fail);
+    }
+
+    /// Branches to `fail` if the object at `object` has indexed properties
+    /// or may interfere with indexed property access.
+    fn branch_unless_plain_indexed_object(&mut self, object: Gpr, fail: Label) {
+        let scratch = self.pinned.scratch;
+        let offsets = self.runtime.offsets;
+        let layout = self.runtime.layout;
+        self.branch_if_indexed_properties(object, fail);
         self.masm
-            .load16(scratch, &Address::new(dst, offsets.object_flags as i32));
+            .load16(scratch, &Address::new(object, offsets.object_flags as i32));
         self.masm.branch_test32(
             Condition::NonZero,
             scratch,
             u32::from(layout.object_flag_may_interfere),
             fail,
         );
+    }
+
+    /// Branches to `fail` if the object at `object` has indexed properties
+    /// in its own storage.
+    pub(super) fn branch_if_indexed_properties(&mut self, object: Gpr, fail: Label) {
+        let scratch = self.pinned.scratch;
+        let layout = self.runtime.layout;
+        self.masm.load32(
+            scratch,
+            &Address::new(object, layout.object_indexed_array_like_size as i32),
+        );
+        self.masm.branch_test32(Condition::NonZero, scratch, u32::MAX, fail);
     }
 
     /// `CallArrayPush`: calls `RuntimeInfo::array_push`, which grows the

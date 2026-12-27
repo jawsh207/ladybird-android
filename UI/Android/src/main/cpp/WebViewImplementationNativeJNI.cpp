@@ -16,6 +16,7 @@
 #include <LibURL/URL.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/SearchEngine.h>
+#include <LibWebView/Settings.h>
 #include <LibWebView/URL.h>
 #include <android/bitmap.h>
 #include <android/native_window_jni.h>
@@ -38,9 +39,16 @@ static String string_from_jstring(JNIEnv* env, jstring string)
     return result;
 }
 
+// The engines that every browser has, as settings with nothing set list them.
+static ReadonlySpan<WebView::SearchEngine> builtin_search_engines()
+{
+    static auto const& settings = *new WebView::Settings(WebView::Settings::create_from_json("{}"sv));
+    return settings.search_engines();
+}
+
 static Optional<WebView::SearchEngine> find_search_engine(StringView name)
 {
-    for (auto const& engine : WebView::builtin_search_engines()) {
+    for (auto const& engine : builtin_search_engines()) {
         if (engine.name == name)
             return engine;
     }
@@ -131,7 +139,7 @@ LADYBIRD_JNI_STATIC(jstring, nativeSanitizeURL, JNIEnv* env, jobject, jstring te
 
 LADYBIRD_JNI_STATIC(jobjectArray, nativeSearchEngineNames, JNIEnv* env, jobject)
 {
-    auto engines = WebView::builtin_search_engines();
+    auto engines = builtin_search_engines();
     auto string_class = env->FindClass("java/lang/String");
     auto result = env->NewObjectArray(engines.size(), string_class, nullptr);
     JavaEnvironment jenv(global_vm);
@@ -447,6 +455,18 @@ LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)
     view_from(instance).select_all();
 }
 
+// NB: Not through UTF-8, as JNI's form of it differs from the standard one.
+static Utf16String utf16_string_from_jstring(JNIEnv* env, jstring string)
+{
+    auto length = env->GetStringLength(string);
+    if (length == 0)
+        return {};
+    Vector<char16_t> code_units;
+    code_units.resize(length);
+    env->GetStringRegion(string, 0, length, reinterpret_cast<jchar*>(code_units.data()));
+    return Utf16String::from_utf16({ code_units.data(), code_units.size() });
+}
+
 LADYBIRD_JNI(void, nativeAutofill, JNIEnv* env, jobject, jlong instance, jlong document_namespace_id, jlong document_local_id, jlongArray field_ids, jobjectArray texts)
 {
     auto count = env->GetArrayLength(field_ids);
@@ -457,14 +477,9 @@ LADYBIRD_JNI(void, nativeAutofill, JNIEnv* env, jobject, jlong instance, jlong d
 
     Vector<Web::HTML::AutofillValue> values;
     for (jsize i = 0; i < count; ++i) {
-        // NB: Not through UTF-8, as JNI's form of it differs from the standard one.
         auto text = static_cast<jstring>(env->GetObjectArrayElement(texts, i));
-        auto length = env->GetStringLength(text);
-        Vector<char16_t> code_units;
-        code_units.resize(length);
-        env->GetStringRegion(text, 0, length, reinterpret_cast<jchar*>(code_units.data()));
+        values.append({ ids[i], utf16_string_from_jstring(env, text) });
         env->DeleteLocalRef(text);
-        values.append({ ids[i], Utf16String::from_utf16({ code_units.data(), code_units.size() }) });
     }
     view_from(instance).autofill({ static_cast<u64>(document_namespace_id), static_cast<u64>(document_local_id) }, move(values));
 }
@@ -493,16 +508,6 @@ LADYBIRD_JNI(void, nativeSelectDropdownClosed, JNIEnv*, jobject, jlong instance,
     if (selected_id >= 0)
         value = static_cast<u32>(selected_id);
     view_from(instance).select_dropdown_closed(value);
-}
-
-// NB: Not through UTF-8, as JNI's form of it differs from the standard one.
-static Utf16String utf16_string_from_jstring(JNIEnv* env, jstring string)
-{
-    auto length = env->GetStringLength(string);
-    Vector<char16_t> code_units;
-    code_units.resize(length);
-    env->GetStringRegion(string, 0, length, reinterpret_cast<jchar*>(code_units.data()));
-    return Utf16String::from_utf16({ code_units.data(), code_units.size() });
 }
 
 // The files' names and their file descriptors, which this takes over. The Hub reads them.

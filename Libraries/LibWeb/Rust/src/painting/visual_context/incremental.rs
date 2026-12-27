@@ -64,6 +64,9 @@ struct SvgResourceUsers {
 impl SvgResourceUsers {
     /// The user of the resource `slot` is inside of, or none when `slot` is inside of no resource.
     fn of(&mut self, layout_arena: &impl PaintableRowsRead, slot: NodeSlotId) -> Option<SvgResourceUser> {
+        if !cfg!(debug_assertions) && !layout_arena.may_have_svg_resource_boxes() {
+            return None;
+        }
         let mut outermost_resource = None;
         let mut known_user = None;
         let mut node = Some(slot);
@@ -85,6 +88,7 @@ impl SvgResourceUsers {
         }
         let end = node;
         let user = known_user.or_else(|| outermost_resource.map(|resource| Self::user_of(layout_arena, resource)));
+        debug_assert!(user.is_none() || layout_arena.may_have_svg_resource_boxes());
         // NB: Every box from `slot` up to where the walk ended, or up to the outermost resource, has the same answer,
         //     so a walk from a box below any of them ends there.
         let mut node = Some(slot);
@@ -179,53 +183,7 @@ fn expand_dirty_entries(
             revalidate_children_of.insert(removed.former_paint_parent);
         }
     }
-    // Only style and tree changes can change a stacking context's blending descendants.
-    // A dirty box is already rebuilt. Start at its parent since the box's own blend, or a change in whether it
-    // establishes a stacking context, can change its enclosing group's isolation too.
-    let changed: Vec<_> = work
-        .iter()
-        .filter_map(|(slot, bits)| {
-            (bits.contains(VisualContextBoxDirtyKind::NewRow)
-                || bits.contains(VisualContextBoxDirtyKind::RecommittedInPlace)
-                || bits.contains(VisualContextBoxDirtyKind::ReattachedInLayoutTree)
-                || bits.contains(VisualContextBoxDirtyKind::StyleValueChange)
-                || bits.contains(VisualContextBoxDirtyKind::StyleStructuralChange))
-            .then(|| layout_arena.node_parent_if_live(*slot))
-            .flatten()
-        })
-        .chain(revalidate_children_of.iter().copied())
-        .collect();
-    let mut visited = HashSet::default();
-    let mut visited_for_backdrop_root = HashSet::default();
-    for slot in changed {
-        let mut ancestor = Some(slot);
-        while let Some(parent) = ancestor {
-            if !visited.insert(parent) {
-                break;
-            }
-            if crate::painting::style_queries::establishes_stacking_context(layout_arena, parent) {
-                work.entry(parent)
-                    .or_default()
-                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
-                // A backdrop-filter reads the backdrop up to the nearest Backdrop Root, which isolates itself while it
-                // has one below. That root can lie past this stacking context.
-                mark_enclosing_backdrop_root(layout_arena, &mut work, &mut visited_for_backdrop_root, parent);
-                break;
-            }
-            // A blended box that isn't a stacking context (an SVG group, e.g.) can be isolated under force-dark for
-            // the blending inside it.
-            if force_dark
-                && layout_arena.node_style_if_live(parent).is_some_and(|style| {
-                    style.effects().mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
-                })
-            {
-                work.entry(parent)
-                    .or_default()
-                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
-            }
-            ancestor = layout_arena.node_parent_if_live(parent);
-        }
-    }
+    mark_ancestors_for_isolation(layout_arena, &mut work, &revalidate_children_of, force_dark);
     // The offset transform of a box with an offset path depends on the geometry and style of its containing block,
     // so the box is rebuilt whenever its containing block is.
     let offset_path_boxes_to_rebuild: Vec<_> = state
@@ -270,6 +228,15 @@ fn expand_dirty_entries(
                     .insert(VisualContextBoxDirtyKind::RecommittedInPlace);
             }
         }
+    }
+    // OPTIMIZATION: Now that other users of the geometry are marked, skip paths to boxes whose
+    //               visual contexts cannot change, unless a later pass needs the dirty paths.
+    if !CHECKS_BOXES_THAT_KEEP_NO_NODE
+        && revalidate_children_of.is_empty()
+        && state.positioned_descendants.is_empty()
+        && !layout_arena.may_have_default_scroll_shift_anchor()
+    {
+        work.retain(|&slot, bits| !can_skip_geometry_change(layout_arena, slot, *bits));
     }
     let mut plan = WorkPlan {
         work,
@@ -343,6 +310,64 @@ impl WorkPlan {
             if !added_any {
                 break;
             }
+        }
+    }
+}
+
+fn mark_ancestors_for_isolation(
+    layout_arena: &impl PaintableRowsRead,
+    work: &mut HashMap<NodeSlotId, BoxDirtyBits>,
+    revalidate_children_of: &HashSet<NodeSlotId>,
+    force_dark: bool,
+) {
+    if !layout_arena.may_have_blending_or_backdrop_filters() {
+        return;
+    }
+    // Only style and tree changes can change a stacking context's blending descendants.
+    // A dirty box is already rebuilt. Start at its parent since the box's own blend, or a change in whether it
+    // establishes a stacking context, can change its enclosing group's isolation too.
+    let changed: Vec<_> = work
+        .iter()
+        .filter_map(|(slot, bits)| {
+            (bits.contains(VisualContextBoxDirtyKind::NewRow)
+                || bits.contains(VisualContextBoxDirtyKind::RecommittedInPlace)
+                || bits.contains(VisualContextBoxDirtyKind::ReattachedInLayoutTree)
+                || bits.contains(VisualContextBoxDirtyKind::StyleValueChange)
+                || bits.contains(VisualContextBoxDirtyKind::StyleStructuralChange))
+            .then(|| layout_arena.node_parent_if_live(*slot))
+            .flatten()
+        })
+        .chain(revalidate_children_of.iter().copied())
+        .collect();
+    let mut visited = HashSet::default();
+    let mut visited_for_backdrop_root = HashSet::default();
+    for slot in changed {
+        let mut ancestor = Some(slot);
+        while let Some(parent) = ancestor {
+            if !visited.insert(parent) {
+                break;
+            }
+            if crate::painting::style_queries::establishes_stacking_context(layout_arena, parent) {
+                work.entry(parent)
+                    .or_default()
+                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
+                // A backdrop-filter reads the backdrop up to the nearest Backdrop Root, which isolates itself while it
+                // has one below. That root can lie past this stacking context.
+                mark_enclosing_backdrop_root(layout_arena, work, &mut visited_for_backdrop_root, parent);
+                break;
+            }
+            // A blended box that isn't a stacking context (an SVG group, e.g.) can be isolated under force-dark for
+            // the blending inside it.
+            if force_dark
+                && layout_arena.node_style_if_live(parent).is_some_and(|style| {
+                    style.effects().mix_blend_mode != crate::css::css_enums::mix_blend_mode::NORMAL
+                })
+            {
+                work.entry(parent)
+                    .or_default()
+                    .insert(VisualContextBoxDirtyKind::StyleValueChange);
+            }
+            ancestor = layout_arena.node_parent_if_live(parent);
         }
     }
 }
@@ -582,6 +607,26 @@ fn box_keeps_no_node_whatever_its_geometry(layout_arena: &impl PaintableRowsRead
     layout_arena.with_committed_fragment_link(slot, |link| {
         link.is_some_and(|link| link.placement.clip_decided_by_parent().is_none() && link.fragment.svg().is_none())
     })
+}
+
+fn can_skip_geometry_change(layout_arena: &impl PaintableRowsRead, slot: NodeSlotId, bits: BoxDirtyBits) -> bool {
+    if !bits.changes_geometry_only() {
+        return false;
+    }
+    let Some(record) = layout_arena.paintable_visual_context_record(slot) else {
+        return false;
+    };
+    // Moving a box also moves descendants whose nodes depend on their absolute geometry.
+    if bits.moves_descendants() && record.subtree_may_own_geometry_dependent_nodes {
+        return false;
+    }
+    if !bits.is_move_only() && !box_keeps_no_node_whatever_its_geometry(layout_arena, slot) {
+        return false;
+    }
+    // A later change to the parent's output visits every child, whether on a dirty path or not.
+    paint_order::paint_parent(layout_arena, slot)
+        .and_then(|parent| layout_arena.paintable_visual_context_record(parent))
+        .is_some_and(|parent| record.inherited_input == parent.output_for_descendants)
 }
 
 /// Whether the update builds a box that keeps no node anyway, to assert that the build changes nothing.

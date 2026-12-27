@@ -22,6 +22,7 @@
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibGC/Function.h>
 #include <LibHTTP/Cookie/Cookie.h>
+#include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibHTTP/HSTSPreloadData.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
@@ -39,7 +40,8 @@
 namespace Web {
 
 extern "C" {
-// Called by Bindings/Rust/src/html/html_link_element.rs.
+// Called by Bindings/Rust/src/loader/resource_loader.rs.
+bool web_loader_may_make_speculative_request();
 void web_loader_prefetch_dns(DOM::Document&, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
 void web_loader_preconnect(DOM::Document*, URL::FFI::RustUrl const*, URL::FFI::RustUrl const* source_url);
 }
@@ -108,6 +110,10 @@ void ResourceLoader::stop_all_requests()
     auto active_requests = m_active_requests;
     for (auto const& request : active_requests)
         request->stop();
+
+    // Releasing a client queues its unanswered lookups. Drain those callbacks while the agent's heap is alive.
+    m_site_request_clients.clear();
+    m_request_client = nullptr;
 }
 
 bool ResourceLoader::is_initialized()
@@ -230,6 +236,11 @@ void ResourceLoader::prefetch_dns(GC::Ptr<DOM::Document> document, URL::URL cons
         request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
 }
 
+bool web_loader_may_make_speculative_request()
+{
+    return ResourceLoader::may_make_speculative_request();
+}
+
 void web_loader_prefetch_dns(DOM::Document& document, URL::FFI::RustUrl const* rust_url, URL::FFI::RustUrl const* rust_source_url)
 {
     if (!ResourceLoader::is_initialized())
@@ -287,7 +298,7 @@ static ByteString sanitized_url_for_logging(URL::URL const& url)
 
 bool ResourceLoader::is_preloaded_hsts_host(String const& host)
 {
-    return HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(host.to_ascii_lowercase());
+    return HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(HTTP::HSTS::canonicalize_domain_name(host));
 }
 
 void ResourceLoader::look_up_known_hsts_host(Optional<HTTP::NetworkIsolationKey> const& network_isolation_key, String const& host, Function<void(bool is_known)> on_answer)
@@ -479,7 +490,7 @@ void ResourceLoader::handle_file_load_request(Fetch::Engine::NetworkLoadRequest&
 
         FileLoadResult load_result {
             .data = maybe_data.value().bytes(),
-            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().size(), st_or_error.value().st_mtime),
+            .response_headers = response_headers_for_file(request.url()->file_path(), maybe_data.value().bytes(), st_or_error.value().st_mtime),
         };
         on_file(load_result);
     });

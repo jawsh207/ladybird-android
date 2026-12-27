@@ -487,9 +487,9 @@ impl StyleEngine {
     /// `composed_beside` holds the elements of the hover's earlier waves whose transitions the render owner composes,
     /// each with the non-inherited style groups they animate, which the wave adds its own to. `scroll_snaps` says whether
     /// a scroll container of the document may snap, `at` is the time of the hover in the document timeline's
-    /// milliseconds, `reference_box` answers the transform reference box of an element's box, which the transitions
-    /// of a transform interpolate against, and `lane_transitions` the transitions a lane's hover started on an element,
-    /// which a step decides over in place of those the host runs on it.
+    /// milliseconds, `reference_box` answers the size of the transform reference box of an element's box, which the
+    /// transitions of a transform interpolate against, and `lane_transitions` the transitions a lane's hover started on
+    /// an element, which a step decides over in place of those the host runs on it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn take_hover_wave<'lane>(
         &mut self,
@@ -498,7 +498,7 @@ impl StyleEngine {
         composed_beside: &mut HashMap<StyleNodeID, u32>,
         scroll_snaps: bool,
         at: f64,
-        reference_box: impl Fn(StyleNodeID) -> Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: impl Fn(StyleNodeID) -> Option<crate::css::css_pixels::CssPixelSize>,
         lane_transitions: impl Fn(StyleNodeID) -> Option<crate::css::transition::LaneTransitions<'lane>>,
     ) -> HoverWave {
         self.defer_atom_sweep(true);
@@ -891,12 +891,10 @@ impl StyleEngine {
     }
 }
 
-/// Takes the element the style node `target` names, or none for 0, as the element the hover of `host`'s document
+/// Takes the element the style node `target` names, or none, as the element the hover of `host`'s document
 /// targets, as the events of a mouse move hover it, and moves the engine's hover to it behind what the host wrote
 /// before, where it moves. Answers whether it does.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_request_hover(host: &crate::render_state::DocumentHost, target: u32) -> bool {
-    let target = StyleNodeID::from_raw(target);
+pub(crate) fn request_hover(host: &crate::render_state::DocumentHost, target: Option<StyleNodeID>) -> bool {
     let moves = host.request_hover(target);
     if moves {
         // NB: The hover's chain reads the tree as the host wrote it.

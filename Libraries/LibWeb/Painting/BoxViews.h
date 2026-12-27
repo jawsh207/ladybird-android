@@ -30,7 +30,6 @@ WEB_API bool has_committed_box(Layout::Node const&);
 WEB_API Layout::Node* layout_node_for_committed_slot(Layout::BegunRead const&, Layout::NodeArena&, Compositing::RustFFI::NodeSlotId);
 
 WEB_API CSSPixelRect absolute_rect(Layout::Node const&);
-WEB_API CSSPixelRect absolute_padding_box_rect(Layout::Node const&);
 WEB_API CSSPixelRect absolute_border_box_rect(Layout::Node const&);
 WEB_API CSSPixelPoint absolute_position(Layout::Node const&);
 WEB_API CSSPixelSize content_size(Layout::Node const&);
@@ -41,7 +40,6 @@ WEB_API CSSPixelRect transform_reference_box(Layout::Node const&);
 WEB_API Optional<CSSPixelRect> scrollable_overflow_rect(Layout::Node const&);
 
 WEB_API bool is_visible(Layout::Node const&);
-WEB_API bool visible_for_hit_testing(Layout::Node const&);
 WEB_API bool has_stacking_context(Layout::Node const&);
 WEB_API CSS::Display display(Layout::Node const&);
 WEB_API bool is_navigable_container_viewport_paintable(Layout::Node const&);
@@ -56,10 +54,8 @@ WEB_API CSSPixelRect visible_rect_in_containing_blocks(Layout::Node const&, CSSP
 // The point mapped into the space the box is painted in, past any clips, or the point itself where the box's transforms
 // hide it.
 WEB_API CSSPixelPoint point_to_local(Layout::Node const&, CSSPixelPoint, Layout::RustFFI::ViewportSpace);
-WEB_API CSSPixelPoint mouse_event_offset(Layout::Node const&, CSSPixelPoint viewport_position);
 
 WEB_API Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const&);
-WEB_API CSS::RustStyleValueHandle used_value_for_grid_template(Layout::Node const&, CSS::PropertyID);
 WEB_API Optional<String> grid_layout_json(Layout::Node const&, UniqueNodeID);
 WEB_API Optional<String> flex_layout_json(Layout::Node const&, UniqueNodeID);
 
@@ -68,7 +64,6 @@ WEB_API Layout::RustFFI::FfiCaret caret_at_position(Layout::BegunRead const&, DO
 
 // Per-document paint facts the recording inputs carry, resolved once per recording.
 WEB_API Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead const&, DOM::Document&);
-WEB_API void push_highlight_pseudo_styles(DOM::Element const&);
 
 // The node a layout row stands for, as the arena names it.
 WEB_API DOM::NodeIdentity node_identity_of(Layout::RustFFI::FfiNodeIdentity);

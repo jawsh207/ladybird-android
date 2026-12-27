@@ -1,0 +1,2 @@
+- The list of Certificate Transparency's logs, which the app checks sites' certificates with, is up to date. Otherwise the
+  app works as in 0.4.3.1.

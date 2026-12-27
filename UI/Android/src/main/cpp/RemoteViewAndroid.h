@@ -118,15 +118,16 @@ public:
     void did_request_activation();
     void did_request_close();
     void did_request_context_menu(WebView::ContextMenuRequest const&);
-    void did_request_alert(Utf16String const&);
-    void did_request_confirm(Utf16String const&);
-    void did_request_prompt(Utf16String const&, Utf16String const& default_value);
-    void did_request_select_dropdown(u64 request_id, Vector<Web::HTML::SelectItem> const&);
-    void did_request_file_picker(Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles);
+    void did_request_alert(Utf16String const&, IPC::Reply<>);
+    void did_request_confirm(Utf16String const&, IPC::Reply<bool>);
+    void did_request_prompt(Utf16String const&, Utf16String const& default_value, IPC::Reply<Optional<Utf16String>>);
+    void did_request_select_dropdown(Vector<Web::HTML::SelectItem> const&, IPC::Reply<Optional<u32>>);
+    void did_update_select_dropdown(Vector<Web::HTML::SelectItem> const&);
+    void did_request_file_picker(Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>);
     void did_request_color_picker(Color current_color);
-    void did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum);
+    void did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum, IPC::Reply<Optional<Utf16String>>);
     void did_request_permission(u64 answer_id, WebView::PermissionPromptRequest const&);
-    void did_cancel_permission_prompt();
+    void did_cancel_permission_prompt(u64 answer_id);
     void did_request_passkey_choice(u64 answer_id, WebView::PasskeyChoiceKind, String const& rp_id, Vector<Utf16String> const& options);
     void did_dismiss_passkey_prompt();
     void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count);
@@ -152,6 +153,19 @@ public:
     void decline_discard();
 
 private:
+    // What a page asks the user for, mirrored in WebViewImplementation.kt.
+    enum class Question : int {
+        Dialog,
+        SelectDropdown,
+        FilePicker,
+        DatePicker,
+    };
+    // Keeps the reply until the user answered. The Hub takes a question back when the page goes away or asks anew, and
+    // then Kotlin stops asking.
+    template<typename... Values>
+    void keep_reply(Question, Optional<IPC::Reply<Values...>>& kept, IPC::Reply<Values...>);
+    void show_select_dropdown(Vector<Web::HTML::SelectItem> const&);
+
     void present();
     void update_window_size();
     void copy_frame_into_window();
@@ -164,7 +178,12 @@ private:
 
     jobject m_java_instance { nullptr };
     u64 m_view_id { 0 };
-    u64 m_select_dropdown_request_id { 0 };
+    Optional<IPC::Reply<>> m_alert_reply;
+    Optional<IPC::Reply<bool>> m_confirm_reply;
+    Optional<IPC::Reply<Optional<Utf16String>>> m_prompt_reply;
+    Optional<IPC::Reply<Optional<u32>>> m_select_dropdown_reply;
+    Optional<IPC::Reply<Vector<Web::HTML::SelectedFile>>> m_file_picker_reply;
+    Optional<IPC::Reply<Optional<Utf16String>>> m_date_picker_reply;
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     Hub::ViewState m_state;
 

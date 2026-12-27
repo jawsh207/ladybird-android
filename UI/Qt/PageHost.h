@@ -183,7 +183,7 @@ private:
     // The Compositor commits the page's frames into a remote layer, which the page layer shows by the ID of its context.
     void* m_remote_layer_host { nullptr };
     u32 m_remote_layer_context_id { 0 };
-    Optional<u64> m_synchronized_resize_token;
+    bool m_synchronizing_resize { false };
     MonotonicTime m_last_resize_time { MonotonicTime::now_coarse() };
     bool m_page_lags_behind_resize { false };
 #endif
@@ -233,11 +233,7 @@ private:
 
 #    ifdef LADYBIRD_HAS_WAYLAND_GPU_QUERY
     bool create_page_surface();
-    enum class PageSurfaceContent {
-        Unchanged,
-        MayHaveChanged,
-    };
-    void update_page_surface(PageSurfaceContent);
+    void update_page_surface();
     void hide_page_surface();
     bool page_surface_can_show_frames() const;
     void give_up_on_page_surface();

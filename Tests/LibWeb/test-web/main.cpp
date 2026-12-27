@@ -927,16 +927,14 @@ static void run_screenshot_test(TestWebView& view, TestRunContext& context, Test
         // Try to load and compare against existing expected PNG first.
         auto expectation_file_or_error = Core::MappedFile::map(test.expectation_path);
         if (!expectation_file_or_error.is_error()) {
-            auto decoder = TRY(Gfx::ImageDecoder::try_create_for_raw_bytes(expectation_file_or_error.value()->bytes()));
-            if (decoder) {
-                auto frame = TRY(decoder->frame(0));
-                test.expectation_screenshot = move(frame.image);
+            auto decoder = TRY(Gfx::ImageDecoder::create(expectation_file_or_error.value()->bytes()));
+            auto frame = TRY(decoder->frame(0));
+            test.expectation_screenshot = move(frame.image);
 
-                auto const& expected = *test.expectation_screenshot;
-                auto screenshot_matches = fuzzy_screenshot_match(url, url, actual, expected, test.fuzzy_matches, true);
-                if (screenshot_matches)
-                    return TestResult::Pass;
-            }
+            auto const& expected = *test.expectation_screenshot;
+            auto screenshot_matches = fuzzy_screenshot_match(url, url, actual, expected, test.fuzzy_matches, true);
+            if (screenshot_matches)
+                return TestResult::Pass;
         }
 
         // Screenshots don't match (or expected file doesn't exist yet).
@@ -1150,6 +1148,9 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
                         add_cpp_files = true;
                     if (extension.value == "bin"sv)
                         add_bin_files = true;
+                    if (extension.value.is_one_of("mov"sv, "docx"sv, "sql"sv, "ini"sv)
+                        && (selected_files.is_empty() || allow_multiple_files == Web::HTML::AllowMultipleFiles::Yes))
+                        selected_files.empend(Utf16String::formatted("sample.{}", extension.value), MUST(ByteBuffer::copy("plain text"sv.bytes())));
                 });
         }
 
@@ -1201,7 +1202,7 @@ static void set_ui_callbacks_for_tests(TestWebView& view, TestRunContext& contex
         view.color_picker_update({}, Web::HTML::ColorPickerUpdateState::Closed);
     };
 
-    view.on_request_alert = [&](auto const&) {
+    view.on_request_alert = [&](auto const&, auto const&) {
         // For tests, just close the alert right away to unblock JS execution.
         view.alert_closed();
     };

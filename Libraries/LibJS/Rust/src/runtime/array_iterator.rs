@@ -11,11 +11,13 @@ use libgc_api::Trace;
 use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
-use crate::layout::object::Object;
+use crate::layout::member::RecordedCell;
+use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::length_of_array_like;
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::Order;
+use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
@@ -28,13 +30,31 @@ use crate::runtime::object::{
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::realm_watchpoints;
+use crate::runtime::regexp_constructor::is_raw_native_function_running;
 use crate::runtime::typed_array::{
-    is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record, typed_array_length,
-    typed_array_of_object,
+    is_typed_array_out_of_bounds, make_typed_array_with_buffer_witness_record, typed_array_get_element,
+    typed_array_length, typed_array_of_object, typed_array_record_if_valid,
 };
+use crate::runtime::typed_array_prototype;
 
 pub(crate) fn uses_builtin_array_iterator(vm: &Vm, realm: Gc<Realm>, method: Gc<FunctionObject>) -> bool {
     method == realm.array_prototype_values_function() && realm_watchpoints::array_iterators_have_builtin_next(vm, realm)
+}
+
+/// Whether calling `method`, the iterator method of `object`, cannot be observed, and makes an array iterator of the
+/// values of `object` with the builtin next method: %Array.prototype.values% does for any object, and
+/// %TypedArray%.prototype.values for a typed array that is in bounds.
+pub(crate) fn makes_builtin_array_iterator(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    object: &Object,
+    method: Gc<FunctionObject>,
+) -> bool {
+    uses_builtin_array_iterator(vm, realm, method)
+        || (typed_array_record_if_valid(object, Order::SeqCst).is_some()
+            && method.realm() == Some(realm)
+            && is_raw_native_function_running(vm, method, typed_array_prototype::VALUES_FUNCTION)
+            && realm_watchpoints::array_iterators_have_builtin_next(vm, realm))
 }
 
 /// Returns true if iterating `array` with `iterator_method` cannot be observed: `iterator_method` is this realm's
@@ -53,7 +73,7 @@ pub fn packed_array_iteration_is_unobservable(
 #[derive(Trace)]
 pub struct ArrayIterator {
     base: Object,
-    pub(crate) array: Cell<Value>, // [[IteratedArrayLike]]
+    pub(crate) array: RecordedCell<Value>, // [[IteratedArrayLike]]
     #[gc(untraced)]
     pub(crate) iteration_kind: PropertyKind, // [[ArrayLikeIterationKind]]
     #[gc(untraced)]
@@ -100,7 +120,7 @@ impl ArrayIterator {
                 Some(realm.intrinsics().array_iterator_prototype()),
                 MayInterfereWithIndexedPropertyAccess::No,
             ),
-            array: Cell::new(array),
+            array: RecordedCell::new(array),
             iteration_kind,
             index: Cell::new(0),
         })
@@ -212,6 +232,11 @@ pub fn iterated_array_like_length(vm: &Vm, array: &Object) -> ThrowCompletionOr<
     if array.is_typed_array() {
         let typed_array = typed_array_of_object(array);
 
+        // OPTIMIZATION: An array that caches the offset of its data is in bounds and has a fixed length.
+        if typed_array.cached_data_offset() != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID {
+            return Ok(typed_array.array_length().length() as u64);
+        }
+
         // a. Let taRecord be MakeTypedArrayWithBufferWitnessRecord(array, SEQ-CST).
         let typed_array_record = make_typed_array_with_buffer_witness_record(typed_array, Order::SeqCst);
 
@@ -251,6 +276,14 @@ pub fn iterated_array_like_element(vm: &Vm, array: &Object, index: u64) -> Throw
         {
             return Ok(Value::UNDEFINED);
         }
+    }
+
+    // OPTIMIZATION: [[Get]] of a typed array goes right to TypedArrayGetElement for an integer index.
+    if array.is_typed_array()
+        && let Ok(index) = u32::try_from(index)
+    {
+        let index = CanonicalIndex::new(CanonicalIndexType::Index, index);
+        return Ok(typed_array_get_element(vm, typed_array_of_object(array), index));
     }
 
     array.get(vm, &PropertyKey::from_number(index))

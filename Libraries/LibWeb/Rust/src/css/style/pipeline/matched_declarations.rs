@@ -12,8 +12,9 @@
 //! An element looks first by what it matched, which saves its cascade, and then by what its cascade
 //! picked, which finds elements that matched other rules losing to the same declarations.
 //!
-//! On the second lookup we know which SVG presentation attributes won. Shapes that
-//! differ only in geometry can take the same record with those fields replaced.
+//! Keep which SVG presentation attributes won with both entries. Shapes that
+//! differ only in absolute geometry can take the same record with those fields
+//! replaced, without cascading the same declarations again.
 //!
 //! The cache is the document's: every thread of a pass reads what any of them stored, and it stays
 //! from one pass to the next, which is what finds the elements a small restyle adds to a list. A
@@ -26,6 +27,7 @@
 //! neither the key nor the conditions name is not stored at all.
 
 use super::super::animations::DeclarationScope;
+use super::super::container_queries::ContainerRecords;
 use super::super::*;
 use super::cascade::Winner;
 use super::compute::RootFontInputs;
@@ -91,7 +93,8 @@ pub(super) struct MatchedContext {
 /// cascade, or what its cascade picked.
 #[derive(Clone, Copy)]
 pub(super) enum Declared<'d> {
-    Matched(&'d [ElementMatch]),
+    /// The winners are needed only when storing a record.
+    Matched(&'d [ElementMatch], &'d [Winner]),
     Picked {
         winners: &'d [Winner],
         custom_winners: &'d [(CustomDeclaration, RetainedStyleValueData)],
@@ -117,6 +120,9 @@ pub(super) struct MatchedKey<'a> {
 pub(super) struct MatchedConditions {
     /// The font of the document element, where the computation resolved a length against it.
     pub(super) root_font: Option<Option<RootFontInputs>>,
+    /// The container sizes used to resolve lengths, if any. Changes to the viewport already
+    /// clear the cache. Installation tracks each subject's own containers, even for a hit.
+    pub(super) container_sizes: Option<[Option<f64>; 2]>,
     /// Whether the computation read the parent's value of a property that does not inherit, which
     /// only the same parent's record tells.
     pub(super) reads_parent_reset_values: bool,
@@ -140,6 +146,47 @@ fn is_reusable_svg_geometry(property: u16, value: &RetainedStyleValueData) -> bo
             prop::R | prop::WIDTH | prop::HEIGHT => *value >= 0.0,
             _ => false,
         }
+}
+
+fn can_reuse_geometry(
+    kind: ElementDeclarationKind,
+    index: usize,
+    declared: &DeclarationEntry,
+    written: &RetainedStyleValueData,
+    winners: &[Winner],
+) -> bool {
+    use crate::css::property_metadata::property_id as prop;
+    let id = declared.property();
+    if kind != ElementDeclarationKind::SvgPresentationAttribute
+        || declared.operator() != CascadeOperator::Declared
+        || winners.is_empty()
+        || !is_reusable_svg_geometry(id, written)
+    {
+        return false;
+    }
+    if !winners
+        .iter()
+        .any(|winner| winner.property == id && winner.source == WinnerSource::Element(kind) && winner.index == index)
+    {
+        // A preliminary winner such as revert-layer can roll back to this attribute.
+        return false;
+    }
+    // Logical sizes may still win over width and height.
+    if matches!(id, prop::WIDTH | prop::HEIGHT)
+        && winners
+            .iter()
+            .any(|winner| matches!(winner.property, prop::INLINE_SIZE | prop::BLOCK_SIZE))
+    {
+        return false;
+    }
+    true
+}
+
+struct OwnDeclaration {
+    kind: ElementDeclarationKind,
+    declared: DeclarationEntry,
+    written: RetainedStyleValueData,
+    reusable_geometry: bool,
 }
 
 enum EntryDeclarations {
@@ -166,7 +213,7 @@ struct Entry {
     declarations: EntryDeclarations,
     /// What the element declared. An element declaring values equal to these declares the same, as an inline style
     /// set through script holds values of its own.
-    declared: Box<[(ElementDeclarationKind, DeclarationEntry, RetainedStyleValueData)]>,
+    declared: Box<[OwnDeclaration]>,
     custom_declared: Box<[(CustomDeclaration, RetainedStyleValueData)]>,
     record: Arc<Record>,
     /// The parent's record, which holds the groups and custom properties the context names.
@@ -213,6 +260,17 @@ fn custom_declared_by(
 }
 
 impl<'a> MatchedKey<'a> {
+    pub(super) fn container_sizes(
+        &self,
+        state: &RetainedState,
+        records: &impl ContainerRecords,
+        node: StyleNodeID,
+    ) -> [Option<f64>; 2] {
+        state
+            .container_unit_bases_with(records, node, self.context.pseudo_kind != u8::MAX)
+            .length_inputs()
+    }
+
     /// The key of `node`, which matched `matches`, under the parent whose record is `parent`.
     pub(super) fn new(
         state: &RetainedState,
@@ -223,21 +281,18 @@ impl<'a> MatchedKey<'a> {
         declares_own: bool,
     ) -> Self {
         let mut hasher = crate::fast_hash::fast_hasher();
-        // Only the first lookup needs an exact match on geometry. Keep these
-        // values out of the hash that for_picked() starts from.
-        let mut geometry = None;
         if declares_own {
             for (kind, _, declared, written) in declared_by(state, node) {
                 (kind as u8).hash(&mut hasher);
                 declared.hash(&mut hasher);
-                let hash = crate::css::style_value::style_value_content_hash(written.optional_data());
+                // Changing a pixel length or a path cannot change which declaration
+                // wins. Check the actual geometry when taking the record.
                 if kind == ElementDeclarationKind::SvgPresentationAttribute
                     && is_reusable_svg_geometry(declared.property(), written)
                 {
-                    hash.hash(geometry.get_or_insert_with(crate::fast_hash::fast_hasher));
-                } else {
-                    hash.hash(&mut hasher);
+                    continue;
                 }
+                crate::css::style_value::style_value_content_hash(written.optional_data()).hash(&mut hasher);
             }
             for (declared, written) in custom_declared_by(state, node) {
                 declared.hash(&mut hasher);
@@ -253,9 +308,6 @@ impl<'a> MatchedKey<'a> {
         context.adjustment_facts.hash(&mut hasher);
         context.pseudo_kind.hash(&mut hasher);
         let context_hash = hasher.finish();
-        if let Some(fields) = geometry {
-            fields.finish().hash(&mut hasher);
-        }
         for matched in matches
             .iter()
             .filter(|matched| matched.pseudo_kind == context.pseudo_kind)
@@ -424,11 +476,15 @@ impl MatchedDeclarationsCache {
         declared: Declared<'_>,
         key: &MatchedKey<'_>,
         root_font: Option<RootFontInputs>,
+        records: &impl ContainerRecords,
     ) -> Option<(Arc<Record>, MatchedConditions)> {
         let buckets = self.buckets.get()?;
+        let mut container_sizes = None;
         for bucket in probe(buckets, key.hash) {
             for entry in bucket.tagged(key.tag()) {
-                if let Some(record) = entry.answer(state, node, declared, key, root_font) {
+                if let Some(record) = entry.answer(state, node, declared, key, root_font, || {
+                    *container_sizes.get_or_insert_with(|| key.container_sizes(state, records, node))
+                }) {
                     return Some((record, entry.conditions));
                 }
             }
@@ -467,10 +523,18 @@ impl MatchedDeclarationsCache {
                 break bucket;
             }
         };
+        let winners = match declared_by_cascade {
+            Declared::Matched(_, winners) | Declared::Picked { winners, .. } => winners,
+        };
         let (declared, custom_declared) = match key.declares_own {
             true => (
                 declared_by(state, node)
-                    .map(|(kind, _, declared, written)| (kind, *declared, written.clone()))
+                    .map(|(kind, index, declared, written)| OwnDeclaration {
+                        kind,
+                        declared: *declared,
+                        written: written.clone(),
+                        reusable_geometry: can_reuse_geometry(kind, index, declared, written, winners),
+                    })
                     .collect(),
                 custom_declared_by(state, node)
                     .map(|(declared, written)| (*declared, written.clone()))
@@ -483,7 +547,7 @@ impl MatchedDeclarationsCache {
             context: key.context,
             conditions,
             declarations: match declared_by_cascade {
-                Declared::Matched(matches) => EntryDeclarations::Matched {
+                Declared::Matched(matches, _) => EntryDeclarations::Matched {
                     matches: matches
                         .iter()
                         .filter(|matched| matched.pseudo_kind == key.context.pseudo_kind)
@@ -618,7 +682,7 @@ impl EntryDeclarations {
                     matches: held,
                     in_one_tree,
                 },
-                Declared::Matched(matches),
+                Declared::Matched(matches, _),
             ) => {
                 let in_tree = |matched: &ElementMatch| (matched.in_any_tree(), in_one_tree.then_some(matched.scope));
                 held.iter().map(in_tree).eq(matches
@@ -692,10 +756,15 @@ impl Entry {
         declared: Declared<'_>,
         key: &MatchedKey<'_>,
         root_font: Option<RootFontInputs>,
+        container_sizes: impl FnOnce() -> [Option<f64>; 2],
     ) -> Option<Arc<Record>> {
         if !self.is_of(declared, key)
             || self.conditions.root_font.is_some_and(|read| read != root_font)
             || (self.conditions.reads_parent_reset_values && !Arc::ptr_eq(&self.parent, key.parent))
+            || self
+                .conditions
+                .container_sizes
+                .is_some_and(|sizes| sizes != container_sizes())
         {
             return None;
         }
@@ -705,39 +774,24 @@ impl Entry {
         self.record_for_element_declarations(state, node)
     }
 
-    /// The first lookup requires an exact match. After the cascade we can also
-    /// reuse a record if only SVG geometry differs and we know which fields won.
+    /// Matching declarations in the same order pick the same winners when
+    /// only the values of ordinary SVG geometry declarations differ.
     fn record_for_element_declarations(&self, state: &RetainedState, node: StyleNodeID) -> Option<Arc<Record>> {
         let mut changes = smallvec::SmallVec::<[_; 4]>::new();
         let mut own = declared_by(state, node);
-        for (kind, declared, old) in &self.declared {
-            let (source, index, property, value) = own.next()?;
-            if *kind != source || declared != property {
+        for held in &self.declared {
+            let (source, _, property, value) = own.next()?;
+            if held.kind != source || &held.declared != property {
                 return None;
             }
-            if old == value {
+            if &held.written == value {
                 continue;
             }
-            if source != ElementDeclarationKind::SvgPresentationAttribute {
-                return None;
-            }
-            let EntryDeclarations::Picked { winners, .. } = &self.declarations else {
-                return None;
-            };
-            let id = declared.property();
-            if declared.operator() != CascadeOperator::Declared
-                || !is_reusable_svg_geometry(id, old)
+            let id = held.declared.property();
+            if !held.reusable_geometry
                 || !is_reusable_svg_geometry(id, value)
+                || !self.can_replace_geometry(id, &held.written)
             {
-                return None;
-            }
-            let won = winners.iter().any(|winner| {
-                winner.property == id && winner.source == WinnerSource::Element(source) && winner.index == index
-            });
-            if !won {
-                continue;
-            }
-            if !self.can_replace_geometry(id, old, winners) {
                 return None;
             }
             changes.push((id, value));
@@ -762,16 +816,8 @@ impl Entry {
     }
 
     /// Only patch a winning attribute when the record holds its value directly in the
-    /// group we can replace. Logical sizes can still win over width and height.
-    fn can_replace_geometry(&self, property: u16, old: &RetainedStyleValueData, winners: &[Winner]) -> bool {
-        use crate::css::property_metadata::property_id as prop;
-        if matches!(property, prop::WIDTH | prop::HEIGHT)
-            && winners
-                .iter()
-                .any(|winner| matches!(winner.property, prop::INLINE_SIZE | prop::BLOCK_SIZE))
-        {
-            return false;
-        }
+    /// group we can replace.
+    fn can_replace_geometry(&self, property: u16, old: &RetainedStyleValueData) -> bool {
         let rare = self.record.rare();
         self.context.adjustment_facts & bridge::element_adjustment_fact::IS_SVG_ELEMENT != 0
             && matches!(rare.longhand_home, super::records::LonghandHome::Groups)
@@ -865,7 +911,7 @@ mod tests {
         add_rules(
             &mut engine,
             sheet,
-            ".fixed { width: 7px; } .logical { inline-size: 1px; }",
+            ".fixed { width: 1px; } .logical { inline-size: 1px; }",
         );
         for (index, &node) in nodes.iter().enumerate().skip(1) {
             engine.set_element_adjustment_facts(node, bridge::element_adjustment_fact::IS_SVG_ELEMENT);
@@ -883,6 +929,8 @@ mod tests {
         }
         start_live(&mut engine, nodes[0]);
         assert!(reused(&engine) > 0);
+        // Distinct coordinates should not each leave a matched entry behind.
+        assert!(matched_declarations(&engine).entry_count() < nodes.len() - 1);
         let length = |engine: &StyleEngine, node: StyleNodeID, property: u16| {
             let record = live_record(engine, node);
             let Some(StyleValueData::Length { value, .. }) = record.effective_value(property).optional_data() else {
@@ -898,13 +946,28 @@ mod tests {
         run_style_update(&mut engine, nodes[0]);
         for (index, &node) in nodes.iter().enumerate().skip(1) {
             assert_eq!(length(&engine, node, prop::X), index as f64);
-            assert_eq!(length(&engine, node, prop::WIDTH), 7.0);
+            assert_eq!(length(&engine, node, prop::WIDTH), 1.0);
             remove_class(&mut engine, node, "fixed");
             add_class(&mut engine, node, "logical");
         }
         run_style_update(&mut engine, nodes[0]);
         for &node in &nodes[1..] {
             assert_eq!(length(&engine, node, prop::WIDTH), 1.0);
+        }
+        assert_live_matches_cold(&mut engine, nodes[0]);
+        let rules = super::super::test_support::parse_rules("rect { width: revert-layer; }");
+        for &node in &nodes[1..] {
+            remove_class(&mut engine, node, "logical");
+            engine.element_declarations.set_inline_for_test(
+                node,
+                super::super::super::specified_value::element_declared_properties(
+                    rules[0].declarations.properties().iter(),
+                ),
+            );
+        }
+        run_style_update(&mut engine, nodes[0]);
+        for (index, &node) in nodes.iter().enumerate().skip(1) {
+            assert_eq!(length(&engine, node, prop::WIDTH), index as f64);
         }
         assert_live_matches_cold(&mut engine, nodes[0]);
     }
@@ -996,6 +1059,42 @@ mod tests {
         add_class(&mut engine, nodes[4], "child");
         run_style_update(&mut engine, nodes[0]);
         assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[3]),
+            &live_record(&engine, nodes[4])
+        ));
+        assert_live_matches_cold(&mut engine, nodes[0]);
+    }
+
+    #[test]
+    fn container_units_reuse_a_record_until_one_container_resizes() {
+        use crate::css::css_pixels::CssPixels;
+        use crate::layout::style_snapshot::CommittedGeometry;
+
+        let (mut engine, nodes) =
+            two_parents(".container { display: block; container-type: inline-size; } .child { width: 50cqw; }");
+        let geometry = |node, width| CommittedGeometry {
+            node,
+            content_width_raw: CssPixels::from_integer(width).raw_value(),
+            content_height_raw: 0,
+            has_committed_box: true,
+        };
+        add_class(&mut engine, nodes[1], "container");
+        add_class(&mut engine, nodes[2], "container");
+        engine.apply_layout_style_snapshot_commit(&[geometry(nodes[1], 200), geometry(nodes[2], 200)]);
+        add_class(&mut engine, nodes[3], "child");
+        start_live(&mut engine, nodes[0]);
+        add_class(&mut engine, nodes[4], "child");
+        run_style_update(&mut engine, nodes[0]);
+        assert!(Arc::ptr_eq(
+            &live_record(&engine, nodes[3]),
+            &live_record(&engine, nodes[4])
+        ));
+
+        engine.apply_layout_style_snapshot_commit(&[geometry(nodes[2], 300)]);
+        // This test runs the style pass without the host that notifies the container's dependents.
+        engine.record_container_query_input(nodes[4]);
+        run_style_update(&mut engine, nodes[0]);
+        assert!(!Arc::ptr_eq(
             &live_record(&engine, nodes[3]),
             &live_record(&engine, nodes[4])
         ));
@@ -1198,10 +1297,11 @@ mod tests {
                             table.insert(
                                 state,
                                 node,
-                                Declared::Matched(&[]),
+                                Declared::Matched(&[], &[]),
                                 key,
                                 MatchedConditions {
                                     root_font: None,
+                                    container_sizes: None,
                                     reads_parent_reset_values: false,
                                 },
                                 record_of(index).clone(),
@@ -1225,7 +1325,9 @@ mod tests {
                                 }
                                 index = (index + 1) % KEYS;
                                 let (node, key) = key_of(index);
-                                if let Some((record, _)) = table.find(state, node, Declared::Matched(&[]), &key, None) {
+                                if let Some((record, _)) =
+                                    table.find(state, node, Declared::Matched(&[], &[]), &key, None, state)
+                                {
                                     assert!(
                                         Arc::ptr_eq(&record, record_of(index)),
                                         "key {index} found another's record"
@@ -1290,9 +1392,10 @@ mod tests {
         let record = live_record(&engine, nodes[1]);
         let state = &engine.retained;
         let mut cache = MatchedDeclarationsCache::default();
-        let declared = Declared::Matched(&[]);
+        let declared = Declared::Matched(&[], &[]);
         let conditions = MatchedConditions {
             root_font: None,
+            container_sizes: None,
             reads_parent_reset_values: false,
         };
         let keys = (0..=WAYS)
@@ -1310,7 +1413,7 @@ mod tests {
         for elements in [0, 1000] {
             cache.prepare(elements);
             for key in &keys {
-                assert!(cache.find(state, nodes[1], declared, key, None).is_some());
+                assert!(cache.find(state, nodes[1], declared, key, None, state).is_some());
             }
         }
     }
@@ -1337,9 +1440,17 @@ mod tests {
             );
             let conditions = MatchedConditions {
                 root_font,
+                container_sizes: None,
                 reads_parent_reset_values: false,
             };
-            cache.insert(state, nodes[2], Declared::Matched(&[]), key, conditions, record.clone());
+            cache.insert(
+                state,
+                nodes[2],
+                Declared::Matched(&[], &[]),
+                key,
+                conditions,
+                record.clone(),
+            );
             cache.entry_count()
         };
         assert_eq!(insert(0, None), 1);

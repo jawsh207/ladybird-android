@@ -484,6 +484,11 @@ pub(crate) fn disconnect_font_faces_in_rule(vm: &Vm, sheet: &NativeStyleSheet, r
     disconnect_font_rules(vm, sheet, font_rules_of_rule(sheet, rule));
 }
 
+/// Disconnects the font faces of every rule of `sheet`.
+pub(crate) fn disconnect_font_faces_in_sheet(vm: &Vm, sheet: &NativeStyleSheet) {
+    disconnect_font_rules(vm, sheet, font_rules(sheet));
+}
+
 /// A new font computer of `document`, whose relevant settings object is `settings_object`.
 #[unsafe(no_mangle)]
 pub extern "C" fn web_css_font_computer_create(
@@ -567,6 +572,13 @@ pub extern "C" fn web_css_font_computer_set_fonts_are_pending_on_the_environment
     font_computer.fonts.set_is_pending_on_the_environment(vm, is_pending);
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn web_css_font_computer_did_change_environment(font_computer: &EmbedderCell<FontComputer>) {
+    // SAFETY: The cell is live.
+    let vm = unsafe { vm_of_cell(core::ptr::from_ref(font_computer).cast()) };
+    font_computer.fonts.did_change_environment(vm);
+}
+
 fn main_thread() -> OnMainThreadByContract {
     // SAFETY: The font computer of a document is used on the main thread only.
     unsafe { OnMainThreadByContract::new() }
@@ -588,7 +600,6 @@ fn sheet_fonts_changed(sheet: Option<&NativeStyleSheet>, document: Option<&NodeC
     match change {
         FfiSheetFontsChange::Rules => synchronize_fonts_after_rule_change(vm, sheet),
         FfiSheetFontsChange::MediaQueries => reload_fonts_after_media_query_change(vm, sheet),
-        FfiSheetFontsChange::RulesRemoved => disconnect_font_rules(vm, sheet, font_rules(sheet)),
         FfiSheetFontsChange::Enabled | FfiSheetFontsChange::Disabled => {
             if document.is_some() && sheet.is_owned_by_a_document(on_main_thread(vm)) {
                 let font_computer = font_computer();
@@ -612,10 +623,4 @@ fn sheet_fonts_changed(sheet: Option<&NativeStyleSheet>, document: Option<&NodeC
         FfiSheetFontsChange::OwnersChanged => forget_font_feature_values(vm, sheet),
         FfiSheetFontsChange::ConnectedFontOrder => unreachable!("handled above"),
     }
-}
-
-/// Disconnects the font faces of a rule that leaves `sheet`.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_sheet_disconnect_font_faces_in_rule(sheet: &NativeStyleSheet, rule: &NativeRule) {
-    disconnect_font_faces_in_rule(Vm::of_this_thread(), sheet, rule);
 }

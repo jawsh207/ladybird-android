@@ -8,6 +8,7 @@
 // of the test's thread makes, which the test speaks through.
 
 use crate::client::Client;
+use crate::connection::ServerEnd;
 use crate::ipc_types::{screen_capture_client, screen_capture_server};
 use libipc_rust::Attachment;
 use libipc_rust::transport::Transport;
@@ -17,8 +18,8 @@ use std::sync::Arc;
 
 #[derive(Default)]
 struct ScriptedPeer {
-    // The error that the transport factory fails with, if it does.
-    factory_error: Option<String>,
+    // Whether Hub drops the clients it is handed.
+    drops_clients: bool,
     connections_made: usize,
     // The server's end of the latest connection.
     server: Option<Arc<Transport>>,
@@ -28,25 +29,23 @@ thread_local! {
     static PEER: RefCell<ScriptedPeer> = RefCell::new(ScriptedPeer::default());
 }
 
-pub(crate) fn request_transport() -> Result<Transport, String> {
+pub(crate) fn connect_to_server(client: ServerEnd) -> bool {
     PEER.with_borrow_mut(|peer| {
-        if let Some(error) = &peer.factory_error {
-            return Err(error.clone());
+        if !peer.drops_clients {
+            peer.server = Some(Arc::new(client.into_transport().unwrap()));
+            peer.connections_made += 1;
         }
-        let (server, handle) = Transport::create_paired().unwrap();
-        peer.server = Some(Arc::new(server));
-        peer.connections_made += 1;
-        Ok(Transport::from_handle(handle).unwrap())
-    })
+    });
+    true
 }
 
-// Hub has no server to connect, or hands out none for the one there is.
-pub(crate) fn fail_to_connect_with(error: &str) {
-    PEER.with_borrow_mut(|peer| peer.factory_error = Some(error.to_string()));
+// Hub has no server, or the one there is has a client already.
+pub(crate) fn drop_clients() {
+    PEER.with_borrow_mut(|peer| peer.drops_clients = true);
 }
 
 pub(crate) fn connect_again() {
-    PEER.with_borrow_mut(|peer| peer.factory_error = None);
+    PEER.with_borrow_mut(|peer| peer.drops_clients = false);
 }
 
 pub(crate) fn connections_made() -> usize {
@@ -59,6 +58,14 @@ fn server() -> Arc<Transport> {
 
 pub(crate) fn send_from_server<M: EndpointMessage<Endpoint = screen_capture_client::Endpoint>>(message: M) {
     let (bytes, attachments) = message.encode_message().unwrap();
+    server().post_message(bytes, attachments).unwrap();
+}
+
+pub(crate) fn answer_open(request_id: u64, result: crate::ipc_types::ScreenCapture_OpenResult) {
+    let (mut bytes, attachments) = screen_capture_server::messages::OpenStreamResponse { result }
+        .encode_message()
+        .unwrap();
+    libipc_rust::wire::set_request_id(&mut bytes, request_id);
     server().post_message(bytes, attachments).unwrap();
 }
 

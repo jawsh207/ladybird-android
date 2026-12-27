@@ -67,7 +67,7 @@ pub(crate) use property_access::{
     get_by_id_with_this, get_by_value, get_by_value_from_jit, get_by_value_uncached, get_by_value_with_this,
     get_length, get_method, get_object_property_iterator, get_private_by_id, has_private_id,
     init_object_literal_property, new_object, new_object_with_no_prototype, object_property_iterator_next, put_by_id,
-    put_by_id_with_this, put_by_spread, put_by_value, put_by_value_from_jit, put_by_value_uncached,
+    put_by_id_from_jit, put_by_id_with_this, put_by_spread, put_by_value, put_by_value_from_jit, put_by_value_uncached,
     put_by_value_with_this, put_private_by_id, try_get_by_id_cache_on_primitive, try_get_by_value_cache,
     try_get_by_value_typed_array, try_put_by_id_cache, try_put_by_value_cache, try_put_by_value_holey_array,
     try_put_by_value_typed_array,
@@ -199,14 +199,6 @@ pub(crate) fn try_add_own_property(encoded_base: u64, entry_address: u64) -> u64
         .expose_provenance() as u64
 }
 
-pub(crate) fn can_cache_property_absence(encoded_base: u64) -> u64 {
-    u64::from(
-        Value::from_bits(encoded_base)
-            .as_object()
-            .is_cacheable_for_property_absence(),
-    )
-}
-
 pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 {
     // SAFETY: The interpreter passes the address of one of the running executable's property lookup caches.
     let cache = unsafe { &*core::ptr::with_exposed_provenance::<PropertyLookupCache>(cache_address as usize) };
@@ -215,10 +207,10 @@ pub(crate) fn try_get_by_id_cache(encoded_base: u64, cache_address: u64) -> u64 
 
 pub(crate) fn helper_return_promise_to_caller(vm: u64, encoded_value: u64) -> u64 {
     let vm = vm_from_helper_argument(vm);
-    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).0 as u64
+    control::return_promise_to_caller(vm, Value::from_bits(encoded_value)).to_bits() as u64
 }
 
 pub(crate) fn helper_handle_raw_native_exception(vm: u64, encoded_exception: u64) -> u64 {
     let vm = vm_from_helper_argument(vm);
-    calls::handle_raw_native_exception(vm, Value::from_bits(encoded_exception)).0 as u64
+    calls::handle_raw_native_exception(vm, Value::from_bits(encoded_exception)).to_bits() as u64
 }

@@ -7,6 +7,37 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.4.1 (2026-12-26)
+
+### Changed
+- The Ladybird engine as of 26 December 2026, with faster scripts and many fixes to how pages are laid out.
+
+### Fixed
+- Pages leave more room on phones that give apps little address space, where they might have crashed.
+- A page that opens with a playing video could stay blank until something else on it changed.
+
+## 0.4.4 (2026-12-26)
+
+### Changed
+- The Ladybird engine as of 25 December 2026, with many crashes fixed. A site that answers with an error and no page shows
+  an error page now.
+- When a page goes away or asks something else, its open dialog, menu or date picker closes with it.
+
+### Fixed
+- The app no longer stops when you clear a date or a time in its picker.
+
+## 0.4.3.3 (2026-12-25)
+
+### Changed
+- The list of Certificate Transparency's logs, which the app checks sites' certificates with, is up to date. Otherwise the
+  app works as in 0.4.3.1.
+
+## 0.4.3.2 (2026-12-25)
+
+### Changed
+- GitHub builds and signs this version, after an approval, instead of the maintainer's computer. The app itself works as in
+  0.4.3.1.
+
 ## 0.4.3.1 (2026-12-24)
 
 ### Added

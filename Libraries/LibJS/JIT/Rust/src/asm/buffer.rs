@@ -22,6 +22,9 @@ pub enum AsmError {
     TooLarge,
     /// The code holds a cell it embeds as plain bits (see `PortableMacroAssembler::forbid_untyped_cells()`).
     UntypedCell,
+    /// The code stores into a new cell without a write barrier after a call or a label, before which the code may have collected garbage (see
+    /// `NewCell`).
+    StaleNewCell,
     /// A place where the code holds a cell holds none of the cells it embeds.
     UnknownCell,
 }
@@ -214,6 +217,22 @@ impl<'a> CodeBuffer<'a> {
 
     pub fn write_u32(&mut self, at: usize, value: u32) {
         self.bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// The 4 bytes emitted last, if there are any and the column had room for them.
+    pub fn last_u32(&self) -> Option<u32> {
+        if self.lost != 0 {
+            return None;
+        }
+        self.bytes.last_chunk().map(|bytes| u32::from_le_bytes(*bytes))
+    }
+
+    /// Puts `value` in place of the 4 bytes emitted last.
+    pub fn replace_last_u32(&mut self, value: u32) {
+        // NB: The code that the column had no room for is not there to replace, and the code is not finished.
+        if self.lost == 0 {
+            self.write_u32(self.bytes.len() - 4, value);
+        }
     }
 
     /// Records an error to be reported by `finish()`. The first one wins.

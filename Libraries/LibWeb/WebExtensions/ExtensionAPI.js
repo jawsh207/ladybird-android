@@ -145,9 +145,6 @@
         return encoded === undefined ? undefined : decodeMessage(encoded);
     }
 
-    // Requests that wait for their response, by ID.
-    const pendingRequests = new MapConstructor();
-
     function request(namespaceName, functionName, args) {
         return requestWithJSON(namespaceName, functionName, () => serialize(args));
     }
@@ -157,21 +154,15 @@
     function requestWithJSON(namespaceName, functionName, argumentsJSON) {
         return new PromiseConstructor((resolve, reject) => {
             const json = typeof argumentsJSON === "function" ? argumentsJSON() : argumentsJSON;
-            const requestId = send(namespaceName, functionName, json);
             const site = isContentScript ? new ErrorConstructor() : null;
-            call(MapPrototypeSet, pendingRequests, requestId, { resolve, reject, site });
+            send(namespaceName, functionName, json, (error, resultJSON) => {
+                if (error !== null) {
+                    const reason = new ErrorConstructor(error);
+                    if (site) call(WeakMapPrototypeSet, requestSites, reason, site);
+                    reject(reason);
+                } else resolve(resultJSON === null ? undefined : JSONParse(resultJSON));
+            });
         });
-    }
-
-    function settleRequest(requestId, error, resultJSON) {
-        const pendingRequest = call(MapPrototypeGet, pendingRequests, requestId);
-        if (pendingRequest === undefined) return;
-        call(MapPrototypeDelete, pendingRequests, requestId);
-        if (error !== null) {
-            const reason = new ErrorConstructor(error);
-            if (pendingRequest.site) call(WeakMapPrototypeSet, requestSites, reason, pendingRequest.site);
-            pendingRequest.reject(reason);
-        } else pendingRequest.resolve(resultJSON === null ? undefined : JSONParse(resultJSON));
     }
 
     // An event of the API, whose listeners run in the order they were added.
@@ -208,6 +199,8 @@
 
     const onMessage = makeEvent();
     const onConnect = makeEvent();
+    const onUserScriptMessage = makeEvent();
+    const onUserScriptConnect = makeEvent();
     const onInstalled = makeEvent();
     const onStartup = makeEvent();
     const onStorageChanged = makeEvent();
@@ -1115,8 +1108,8 @@
 
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onConnect
     // NB: The document tells the Hub whether it has listeners, as the opener learns that nothing listens.
-    function dispatchConnect(token, id, name, sender) {
-        if (call(MapPrototypeGetSize, onConnect.snapshot()) === 0) {
+    function dispatchConnect(event, token, id, name, sender) {
+        if (call(MapPrototypeGetSize, event.snapshot()) === 0) {
             reply(token, false, false, null, null);
             return;
         }
@@ -1124,7 +1117,7 @@
         state.id = id;
         call(MapPrototypeSet, ports, id, state);
         reply(token, true, false, null, null);
-        dispatchEvent(onConnect, [state.port]);
+        dispatchEvent(event, [state.port]);
     }
 
     // NB: The error may come from the page, whose getters can throw.
@@ -1141,8 +1134,8 @@
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/onMessage
     // The first listener that answers decides the answer: with sendResponse(), with a promise that it returns, or with
     // a later sendResponse() after it returned true.
-    function dispatchMessage(token, message, sender) {
-        const listeners = onMessage.snapshot();
+    function dispatchMessage(event, token, message, sender) {
+        const listeners = event.snapshot();
         let isAnswered = false;
         const answer = (responseJSON, error) => {
             if (isAnswered) return;
@@ -1404,10 +1397,6 @@
             ]);
             return;
         }
-        if (kind === "response") {
-            settleRequest(id, text, json);
-            return;
-        }
         if (kind === "filterData" || kind === "filterEnd") {
             const state = call(MapPrototypeGet, responseFilters, id);
             if (state === undefined) return;
@@ -1437,9 +1426,15 @@
             }
             return;
         }
-        if (text === "runtime.onConnect") {
+        if (text === "runtime.onConnect" || text === "runtime.onUserScriptConnect") {
             const portAndSender = JSONParse(json);
-            dispatchConnect(id, portAndSender[0], portAndSender[1], portAndSender[2]);
+            dispatchConnect(
+                text === "runtime.onConnect" ? onConnect : onUserScriptConnect,
+                id,
+                portAndSender[0],
+                portAndSender[1],
+                portAndSender[2]
+            );
             return;
         }
         if (text === "runtime.onPortMessage") {
@@ -1558,7 +1553,7 @@
             if (tabsEvent !== undefined) dispatchEvent(tabsEvent, JSONParse(json));
             return;
         }
-        if (text !== "runtime.onMessage") {
+        if (text !== "runtime.onMessage" && text !== "runtime.onUserScriptMessage") {
             reply(id, false, false, null, null);
             return;
         }
@@ -1570,7 +1565,12 @@
             reply(id, false, false, null, null);
             return;
         }
-        dispatchMessage(id, message, messageAndSender[1]);
+        dispatchMessage(
+            text === "runtime.onMessage" ? onMessage : onUserScriptMessage,
+            id,
+            message,
+            messageAndSender[1]
+        );
     });
 
     let lastError = null;
@@ -2630,12 +2630,32 @@
     }
 
     function buildAPI(isChrome, previousNames = []) {
+        if (bootstrap.userScriptWorld && !bootstrap.userScriptWorld.messaging) return { runtime: { id: bootstrap.id } };
         const runtimeFunction = hubFunctions("runtime");
         const tabsFunction = hubFunctions("tabs");
         const windowsFunction = hubFunctions("windows");
         const permissionsFunction = hubFunctions("permissions");
-        const runtime = {
+        const messaging = {
             id: bootstrap.id,
+            sendMessage: messageFunction("runtime", takesCallbacks, normalizeSendMessageArguments),
+            onMessage: onMessage.event,
+            connect: (...args) => connectToExtension(args, isChrome),
+            onConnect: onConnect.event,
+        };
+        const lastErrorDescriptor = {
+            get() {
+                lastErrorWasChecked = true;
+                return lastError === null ? undefined : lastError;
+            },
+            enumerable: true,
+            configurable: true,
+        };
+        if (bootstrap.userScriptWorld) {
+            ObjectDefineProperty(messaging, "lastError", lastErrorDescriptor);
+            return { runtime: messaging };
+        }
+        const runtime = {
+            ...messaging,
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getURL
             // INTEROP: The path goes after the base of the extension's URLs, less one leading "/". It never replaces
             //          the base, so that even an absolute URL gives a URL of the extension.
@@ -2644,16 +2664,12 @@
                 if (call(StringPrototypeStartsWith, path, "/")) path = call(StringPrototypeSlice, path, 1);
                 return new URLConstructor(bootstrap.baseURL + path).href;
             },
-            sendMessage: messageFunction("runtime", takesCallbacks, normalizeSendMessageArguments),
-            onMessage: onMessage.event,
             getManifest(...args) {
                 if (args.length !== 0) throw new TypeErrorConstructor("runtime.getManifest() takes no arguments");
                 return JSONParse(manifestJSON);
             },
             // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/getVersion
             getVersion: () => bootstrap.manifest.version,
-            connect: (...args) => connectToExtension(args, isChrome),
-            onConnect: onConnect.event,
         };
         if (!isContentScript) {
             runtime.getPlatformInfo = runtimeFunction("getPlatformInfo", args => args);
@@ -2704,14 +2720,6 @@
                 runtime.onConnectNative = makeEvent().event;
             }
         }
-        const lastErrorDescriptor = {
-            get() {
-                lastErrorWasChecked = true;
-                return lastError === null ? undefined : lastError;
-            },
-            enumerable: true,
-            configurable: true,
-        };
         ObjectDefineProperty(runtime, "lastError", lastErrorDescriptor);
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/extension
         const extension = { inIncognitoContext: bootstrap.incognito === true };
@@ -2762,7 +2770,7 @@
             TAB_ID_NONE: -1,
             query: tabsFunction("query", normalizeTabQuery),
             get: tabsFunction("get"),
-            getCurrent: tabsFunction("getCurrent", () => []),
+            getCurrent: tabsFunction("getCurrent", () => [], undefinedForNull),
             create: tabsFunction("create"),
             update: tabsFunction("update", normalizeTabArguments),
             remove: tabsFunction("remove"),
@@ -2898,10 +2906,20 @@
         // NB: Only an extension with the scripting permission has the scripting API.
         if (hasPermission("scripting")) api.scripting = buildScripting();
         if (bootstrap.manifest.manifest_version === 2) api.contentScripts = buildContentScripts(isChrome);
-        // NB: Only an extension of Manifest V2 whose manifest has the user_scripts key has the API.
         const userScriptsKey = bootstrap.manifest.user_scripts;
         if (bootstrap.manifest.manifest_version === 2 && typeof userScriptsKey === "object" && userScriptsKey !== null)
             api.userScripts = buildUserScripts(isChrome);
+        if (bootstrap.manifest.manifest_version === 3 && hasPermission("userScripts")) {
+            runtime.onUserScriptMessage = onUserScriptMessage.event;
+            runtime.onUserScriptConnect = onUserScriptConnect.event;
+            const userScriptFunction = hubFunctions("userScripts");
+            api.userScripts = {
+                configureWorld: userScriptFunction("configureWorld", firstArgument, nothing),
+                register: userScriptFunction("register", firstArgument, nothing),
+                unregister: userScriptFunction("unregister", firstArgument, nothing),
+                getScripts: userScriptFunction("getScripts"),
+            };
+        }
         // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/cookies
         if (hasPermission("cookies")) {
             const cookiesFunction = hubFunctions("cookies");

@@ -158,6 +158,7 @@ impl<'a> Utf16View<'a> {
         Self::from_units(string.as_units())
     }
 
+    #[inline]
     pub fn of_fly_string(string: &'a Utf16FlyString) -> Self {
         Self::from_units(string.as_units())
     }
@@ -462,26 +463,26 @@ impl<'a> Utf16View<'a> {
 
     /// The text in lowercase, with ICU's full case mapping in the root locale, which no language tailors.
     #[cfg(not(test))]
-    pub fn to_lowercase(self) -> Utf16String {
+    pub fn to_lowercase(self) -> Option<Utf16String> {
         if let Self::Ascii(units) = self {
-            return Utf16String::from_ascii_with(units.len(), |storage| {
+            return Some(Utf16String::from_ascii_with(units.len(), |storage| {
                 for (byte, unit) in storage.iter_mut().zip(units) {
                     *byte = unit.to_ascii_lowercase();
                 }
-            });
+            }));
         }
         crate::unicode::apply_case_mapping(self, crate::unicode::CaseMapping::Lowercase, None, false)
     }
 
     /// The text in uppercase, with ICU's full case mapping in the root locale, which no language tailors.
     #[cfg(not(test))]
-    pub fn to_uppercase(self) -> Utf16String {
+    pub fn to_uppercase(self) -> Option<Utf16String> {
         if let Self::Ascii(units) = self {
-            return Utf16String::from_ascii_with(units.len(), |storage| {
+            return Some(Utf16String::from_ascii_with(units.len(), |storage| {
                 for (byte, unit) in storage.iter_mut().zip(units) {
                     *byte = unit.to_ascii_uppercase();
                 }
-            });
+            }));
         }
         crate::unicode::apply_case_mapping(self, crate::unicode::CaseMapping::Uppercase, None, false)
     }
@@ -653,12 +654,16 @@ fn extend_from_short_slice<T: Element + Copy + From<u8>>(units: &mut Vector<T>, 
         }
     }
 
-    let length = source.len();
-    if length > 16 {
+    // NB: Nothing follows the call, so that the short copy needs no stack frame to keep values across it.
+    #[inline(never)]
+    fn extend_with_any_slice<T: Element + Copy + From<u8>>(units: &mut Vector<T>, source: &[u8]) {
         units.extend(source.iter().copied().map(T::from));
-        return;
     }
-    units.reserve(length);
+
+    let length = source.len();
+    if length > 16 || length > units.capacity() - units.len() {
+        return extend_with_any_slice(units, source);
+    }
     let source = source.as_ptr();
     // SAFETY: The vector has room for `length` more elements and each arm initializes exactly those
     //         from the corresponding source bytes.
@@ -760,20 +765,31 @@ impl Utf16StringBuilder {
             (BuilderStorage::Latin1(bytes), Utf16View::Ascii(units) | Utf16View::Latin1(units)) => {
                 extend_from_short_slice(bytes, units);
             }
-            (BuilderStorage::Latin1(bytes), Utf16View::Utf16(units)) if units.iter().all(|&unit| unit <= 0xff) => {
-                bytes.extend(units.iter().map(|&unit| unit as u8));
+            (BuilderStorage::Utf16(code_units), Utf16View::Ascii(units) | Utf16View::Latin1(units)) => {
+                extend_from_short_slice(code_units, units);
             }
-            (BuilderStorage::Utf16(code_units), _) => view.append_to(code_units),
-            (BuilderStorage::Latin1(_), Utf16View::Utf16(units)) => {
-                self.utf16_code_units(units.len()).extend_from_slice(units);
-            }
+            (_, Utf16View::Utf16(units)) => self.append_utf16(units),
         }
     }
 
+    // NB: This is not inlined, so that appending text with one byte per code unit needs no stack frame.
+    #[inline(never)]
+    fn append_utf16(&mut self, units: &[u16]) {
+        match &mut self.storage {
+            BuilderStorage::Latin1(bytes) if units.iter().all(|&unit| unit <= 0xff) => {
+                bytes.extend(units.iter().map(|&unit| unit as u8));
+            }
+            BuilderStorage::Latin1(_) => self.utf16_code_units(units.len()).extend_from_slice(units),
+            BuilderStorage::Utf16(code_units) => code_units.extend_from_slice(units),
+        }
+    }
+
+    #[inline]
     pub fn append_ascii(&mut self, ascii: &str) {
         self.append_ascii_bytes(ascii.as_bytes());
     }
 
+    #[inline]
     pub fn append_ascii_bytes(&mut self, ascii: &[u8]) {
         debug_assert!(ascii.is_ascii());
         match &mut self.storage {

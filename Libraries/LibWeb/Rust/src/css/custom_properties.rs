@@ -29,8 +29,9 @@ use crate::css::css_tokenizer::{CssNumberType, ParserString, ParserTokenKind, To
 use crate::css::ffi_support::{ArcRef, FfiUtf16View, OwnedArc};
 use crate::css::function_signature::FunctionSignature;
 use crate::css::parser::arbitrary_substitution::{
-    arbitrary_substitution_function, arguments_are_valid, collect_arbitrary_substitution_function_presence,
-    contains_arbitrary_substitution_function, declaration_value_is_valid,
+    AttrSyntax, AttrSyntaxParseFailure, ENVIRONMENT_VARIABLES, arbitrary_substitution_function, arguments_are_valid,
+    collect_arbitrary_substitution_function_presence, contains_arbitrary_substitution_function,
+    declaration_value_is_valid, parse_attr_syntax, single_css_wide_keyword,
 };
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList, ComponentValueSlice,
@@ -40,7 +41,7 @@ use crate::css::parser::query_parser::{
     FeatureComparison, FfiMediaEnvironment, MatchResult, StyleFeature, StyleRangeValue as ParsedStyleRangeValue,
     parse_and_evaluate_media_if_condition, parse_and_evaluate_supports_if_condition, parse_style_range,
 };
-use crate::css::parser::syntax::{SyntaxNode, SyntaxType, parse_syntax_values, parse_with_syntax_component_values};
+use crate::css::parser::syntax::{SyntaxNode, SyntaxType, parse_with_syntax_component_values};
 use crate::css::parser::value_parser::{
     FfiValueParsingContext, FfiValueParsingContextKind, ParseContext, RandomFunctionIndex, is_css_wide_keyword,
     is_valid_custom_ident,
@@ -55,13 +56,6 @@ use crate::css::style_value::RetainedStyleValueData;
 use crate::css::style_value::StyleValueData;
 use crate::fast_hash::FastMap;
 
-include!(concat!(env!("OUT_DIR"), "/environment_variables_generated.rs"));
-
-pub(crate) fn environment_variable_is_known(name: &[u16]) -> bool {
-    ENVIRONMENT_VARIABLES
-        .iter()
-        .any(|(known_name, _, _)| name.eq_ignore_ascii_case(known_name))
-}
 // Keep these structural-sharing limits aligned with CustomPropertyData.cpp.
 const MAX_ANCESTOR_COUNT: u8 = 32;
 const ABSORB_THRESHOLD: usize = 8;
@@ -99,13 +93,6 @@ impl Utf16SliceExt for [u16] {
                         .is_some_and(|(left, right)| left.eq_ignore_ascii_case(&right))
             })
     }
-}
-
-#[repr(C)]
-pub struct FfiCustomPropertyStoreEntry {
-    pub name_raw: usize,
-    pub important: bool,
-    pub data: *const c_void,
 }
 
 #[derive(Clone)]
@@ -252,6 +239,18 @@ thread_local! {
         const { RefCell::new([const { None }; COMPARED_STORE_SLOTS]) };
 }
 
+/// What a store holds beside the environments an element's style resolves to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    /// It is such an environment, and no overlay.
+    None,
+    /// The values an element's animations sample.
+    Sampled,
+    /// The values that follow the font an element's animations set. They lie over the sampled ones where there are any,
+    /// and over the environment otherwise.
+    FollowingAnimatedFont,
+}
+
 pub struct CustomPropertyStore {
     /// The values the store holds itself: those it declares, each knowing where among its
     /// declarations, and those it took in from the chain above it.
@@ -261,6 +260,8 @@ pub struct CustomPropertyStore {
     /// For the values an element's animations sample, the store of the environment they lie over,
     /// whose values this one copies.
     animation_overlay_base: Option<Arc<CustomPropertyStore>>,
+    /// NB: An overlay may lie over no environment at all, so `animation_overlay_base` does not tell what it is.
+    overlay_kind: OverlayKind,
     ancestor_count: u8,
 }
 
@@ -354,6 +355,8 @@ struct RegisteredCustomProperty {
     /// computes it, memoizes it on the registration for every reader, and publishes it with the
     /// registration. The guaranteed-invalid value for a registration without one.
     computed_initial: RetainedStyleValueData,
+    /// The initial value as the registration specified it.
+    specified_initial: Option<RetainedStyleValueData>,
 }
 
 type CustomFunctionIdentity = u64;
@@ -413,6 +416,8 @@ pub struct FfiCustomPropertyRegistration<'a> {
     pub initial_value: FfiUtf16View<'a>,
     /// The initial value as the host computed it against the document, borrowed for the call.
     pub computed_initial_value: *const c_void,
+    /// The initial value as the registration specified it, borrowed for the call, or null.
+    pub specified_initial_value: *const c_void,
 }
 
 #[repr(C)]
@@ -498,6 +503,41 @@ impl CustomPropertyRegistry {
     /// Whether the custom property `name` names is registered.
     pub(crate) fn is_registered(&self, name: &Utf16FlyString) -> bool {
         self.registrations.contains_key(name)
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &Utf16FlyString> {
+        self.registrations.keys()
+    }
+
+    /// The names whose registered initial value is not the guaranteed-invalid value.
+    pub(crate) fn names_with_initial_values(&self) -> impl Iterator<Item = &Utf16FlyString> {
+        self.registrations
+            .iter()
+            .filter(|(_, registration)| {
+                registration
+                    .specified_initial
+                    .as_ref()
+                    .is_some_and(|value| !matches!(value.data(), StyleValueData::GuaranteedInvalid))
+            })
+            .map(|(name, _)| name)
+    }
+
+    /// The computed initial value of the custom property `name` names, if it is registered with an initial value.
+    pub(crate) fn computed_initial_value(&self, name: &Utf16FlyString) -> Option<RetainedStyleValueData> {
+        let registration = self.registrations.get(name)?;
+        registration.specified_initial.as_ref()?;
+        Some(registration.computed_initial.clone())
+    }
+
+    pub(crate) fn specified_initial_value(&self, name: &Utf16FlyString) -> Option<RetainedStyleValueData> {
+        self.registrations.get(name)?.specified_initial.clone()
+    }
+
+    /// Whether `value` is a list of values by the syntax the custom property `name` names is registered with.
+    pub(crate) fn value_is_list(&self, name: &Utf16FlyString, value: &StyleValueData) -> bool {
+        self.registrations
+            .get(name)
+            .is_some_and(|registration| crate::css::parser::syntax::syntax_value_is_list(&registration.syntax, value))
     }
 
     /// Whether a name has the same effective registration in two document registries.
@@ -944,13 +984,133 @@ impl CustomPropertyStore {
             parent,
             inheritance_parent,
             animation_overlay_base: base,
+            overlay_kind: OverlayKind::Sampled,
         }
+    }
+
+    /// The values of an element's own custom properties that follow the font its animations set, laid over `base`: the
+    /// overlay of the custom properties those animations sample, or the element's own environment.
+    pub(crate) fn overlay_following_animated_font(
+        following: impl ExactSizeIterator<Item = (usize, CustomPropertyEntry)>,
+        base: Option<Arc<Self>>,
+    ) -> Self {
+        Self {
+            overlay_kind: OverlayKind::FollowingAnimatedFont,
+            ..Self::animation_overlay(following, base)
+        }
+    }
+
+    pub(crate) fn follows_animated_font(&self) -> bool {
+        self.overlay_kind == OverlayKind::FollowingAnimatedFont
+    }
+
+    /// The store without the values that follow the font the element's animations set. Keyframes and the element's own
+    /// style read this one, since what they compute decides that font.
+    ///
+    /// # Safety
+    /// `store` must be null or a live store.
+    pub(crate) unsafe fn beneath_animated_font_of(store: *const c_void) -> *const c_void {
+        // SAFETY: Guaranteed by the caller.
+        match unsafe { store.cast::<Self>().as_ref() } {
+            Some(held) if held.follows_animated_font() => held
+                .animation_overlay_base
+                .as_ref()
+                .map_or(std::ptr::null(), |beneath| Arc::as_ptr(beneath).cast()),
+            _ => store,
+        }
+    }
+
+    /// The overlay of the custom properties the element's animations sample that this one, of those following the font
+    /// they set, lies over.
+    pub(crate) fn sampled_beneath_animated_font(&self) -> Option<&Arc<Self>> {
+        self.animation_overlay_base
+            .as_ref()
+            .filter(|base| self.follows_animated_font() && base.overlay_kind == OverlayKind::Sampled)
+    }
+
+    /// The environment the values an element's animations sample lie over, for an animation overlay.
+    fn environment_beneath_animations(&self) -> Option<&Arc<Self>> {
+        self.sampled_beneath_animated_font()
+            .map_or(self.animation_overlay_base.as_ref(), |sampled| {
+                sampled.animation_overlay_base.as_ref()
+            })
+    }
+
+    /// For the values an element's animations sample, the store of the environment they lie over.
+    pub(crate) fn chain_parent(&self) -> Option<&Arc<Self>> {
+        self.environment_beneath_animations().or(self.parent.as_ref())
+    }
+
+    pub(crate) fn declarations_over(&self, parent: Option<Arc<Self>>) -> Arc<Self> {
+        Self::child(parent, self.declared_entries().into_vec())
+    }
+
+    /// What a child inherits of the store, over `inheritable_parent`, what it inherits of the store's parent.
+    pub(crate) fn inheritable_over(
+        self: &Arc<Self>,
+        inheritable_parent: Option<Arc<Self>>,
+        registry: &CustomPropertyRegistry,
+    ) -> Option<Arc<Self>> {
+        let mut inheritable_own_values = self.declared_entries().into_vec();
+        inheritable_own_values.extend(
+            self.own_values
+                .iter()
+                .filter(|(_, entry)| entry.declared.is_none())
+                .map(|(name_raw, entry)| (name_raw, entry.clone())),
+        );
+        inheritable_own_values.retain(|(_, entry)| registry.name_inherits(&entry.name));
+
+        // Filtering only non-inherited properties leaves the parent's environment unchanged.
+        // Preserve its identity instead of inserting an empty layer into the chain.
+        if inheritable_own_values.is_empty() {
+            return inheritable_parent;
+        }
+
+        if inheritable_own_values.len() == self.own_values.len()
+            && inheritable_parent.as_ref().map(Arc::as_ptr) == self.chain_parent().map(Arc::as_ptr)
+        {
+            return Some(self.clone());
+        }
+
+        Some(Self::child(inheritable_parent, inheritable_own_values))
+    }
+
+    /// The entries the store declares itself, in declaration order.
+    fn declared_entries(&self) -> SmallVec<[(usize, CustomPropertyEntry); 8]> {
+        let mut declared: SmallVec<[(usize, CustomPropertyEntry); 8]> = self
+            .own_values
+            .iter()
+            .filter(|(_, entry)| entry.declared.is_some())
+            .map(|(name_raw, entry)| (name_raw, entry.clone()))
+            .collect();
+        declared.sort_unstable_by_key(|(_, entry)| entry.declared);
+        declared
+    }
+
+    /// The values this animation overlay declares, laid over `base` in place of the environment beneath them.
+    pub(crate) fn laid_over(&self, base: Option<Arc<Self>>) -> Arc<Self> {
+        let declared = self.declared_entries().into_iter();
+        if !self.follows_animated_font() {
+            return Arc::new(Self::animation_overlay(declared, base));
+        }
+        let base = match self.sampled_beneath_animated_font() {
+            Some(sampled) => Some(sampled.laid_over(base)),
+            None => base,
+        };
+        Arc::new(Self::overlay_following_animated_font(declared, base))
     }
 
     /// This animation overlay's animated values over `base`, the custom properties a pass resolved
     /// beneath the element's animations, which the host sampled over the ones before: the names the
-    /// element inherits read what the pass resolved.
+    /// element inherits read what the pass resolved. The values that follow an animated font are left out, as the
+    /// element's style computes against the font beneath its animations.
     pub(crate) fn animation_overlay_over(self: &Arc<Self>, base: Option<&Arc<Self>>) -> Arc<Self> {
+        if self.follows_animated_font() {
+            return match self.sampled_beneath_animated_font() {
+                Some(sampled) => sampled.animation_overlay_over(base),
+                None => Arc::new(Self::animation_overlay(std::iter::empty(), base.cloned())),
+            };
+        }
         let sampled_over = self.animation_overlay_base.as_ref();
         if Self::absent_or_holding_the_same_values(sampled_over, base) {
             return self.clone();
@@ -1059,6 +1219,7 @@ impl CustomPropertyStore {
             parent: self.parent.clone(),
             inheritance_parent: self.inheritance_parent.clone(),
             animation_overlay_base: None,
+            overlay_kind: OverlayKind::None,
             ancestor_count: self.ancestor_count,
         }))
     }
@@ -1206,6 +1367,7 @@ impl CustomPropertyStore {
             inheritance_parent,
             parent,
             animation_overlay_base: None,
+            overlay_kind: OverlayKind::None,
             ancestor_count,
         })
     }
@@ -1400,7 +1562,8 @@ struct ASFResolutionContext<'a> {
 
 /// A property a value is substituted for.
 #[derive(Clone)]
-enum SubstitutedProperty {
+pub(crate) enum SubstitutedProperty {
+    /// A longhand, or a shorthand substituted for its longhands.
     Longhand(u16),
     Custom(Utf16FlyString),
 }
@@ -1456,20 +1619,6 @@ fn source_ends_with_comment(source: crate::css::css_tokenizer::TokenizerInput<'_
             .rposition(|unit| !matches!(*unit, 0x09 | 0x0a | 0x0c | 0x0d | 0x20))
             .is_some_and(|end| end > 0 && source[end - 1..=end] == [u16::from(b'*'), u16::from(b'/')]),
     }
-}
-
-pub(crate) fn single_css_wide_keyword(tokens: &[ComponentValue]) -> Option<&[u16]> {
-    let [value] = trim_whitespace(tokens) else {
-        return None;
-    };
-    let keyword = value.ident()?;
-    (keyword.eq_ignore_ascii_case("inherit")
-        || keyword.eq_ignore_ascii_case("initial")
-        || keyword.eq_ignore_ascii_case("unset")
-        || keyword.eq_ignore_ascii_case("revert")
-        || keyword.eq_ignore_ascii_case("revert-layer")
-        || keyword.eq_ignore_ascii_case("revert-rule"))
-    .then_some(keyword)
 }
 
 /// The tokens of an unresolved custom property value as one read has them.
@@ -2548,7 +2697,26 @@ fn registered_style_query_values_are_equal(
     ) {
         return computed.kind == query.kind && computed.value == query.value;
     }
-    computed == query
+    if computed == query {
+        return true;
+    }
+    let Some(lengths) = resolution_context.style_query_length_resolution_context else {
+        return false;
+    };
+    let absolutize = |value| {
+        let tree_counting = resolution_context.style_query_tree_counting;
+        match crate::css::calc::absolutize_calculation_value(&value, lengths, tree_counting, &[]) {
+            Some(crate::css::calc::AbsolutizedCalculation::Value(absolutized)) => absolutized,
+            _ => value,
+        }
+    };
+    let computed = absolutize(computed);
+    let query = absolutize(query);
+    let terms = |value: &StyleValueData| match value {
+        StyleValueData::Calculated(calculated) => calculated.rust_calculation.node().px_and_percentage(),
+        _ => None,
+    };
+    computed == query || terms(&computed).is_some_and(|computed| Some(computed) == terms(&query))
 }
 
 /// A `<style-range-value>` as a range compares it: its type, and its value in that type's
@@ -2627,7 +2795,10 @@ impl StyleRangeValue {
                         crate::css::calc::absolutize_calculation_value(value, context, Some(tree_counting), &[])
                     }) {
                     Some(crate::css::calc::AbsolutizedCalculation::Value(resolved)) => {
-                        return Self::of(&resolved, context);
+                        if !matches!(resolved, StyleValueData::Calculated { .. }) {
+                            return Self::of(&resolved, context);
+                        }
+                        crate::css::calc::resolve_calculated_canonically(&resolved, length_resolution_context)?
                     }
                     Some(crate::css::calc::AbsolutizedCalculation::Percentage(value)) => {
                         (CanonicalNumericType::Percentage, value)
@@ -3758,102 +3929,6 @@ fn replace_if_function(
     TokenResolution::Resolved(ComponentValueList::default())
 }
 
-enum AttrSyntax {
-    Omitted,
-    RawString,
-    Number,
-    Unit(Vec<u16>),
-    Syntax(SyntaxNode),
-}
-
-enum AttrSyntaxParseFailure {
-    SyntaxOmitted,
-    SyntaxSpecified,
-}
-
-fn parse_attr_syntax(tokens: &[ComponentValue]) -> Result<(Vec<u16>, AttrSyntax), AttrSyntaxParseFailure> {
-    let tokens = trim_whitespace(tokens);
-    let Some(name) = tokens.first().and_then(ComponentValue::ident) else {
-        return Err(AttrSyntaxParseFailure::SyntaxOmitted);
-    };
-    Ok((name.to_vec(), parse_attr_type(trim_whitespace(&tokens[1..]))?))
-}
-
-fn parse_attr_type(rest: &[ComponentValue]) -> Result<AttrSyntax, AttrSyntaxParseFailure> {
-    if rest.is_empty() {
-        return Ok(AttrSyntax::Omitted);
-    }
-    // https://drafts.csswg.org/css-values-5/#replace-an-attr-function
-    // NB: A type that is written but invalid is not omitted, so with no fallback the attr() is invalid rather than an
-    //     empty string.
-    if let Some(syntax) = rest[0].ident() {
-        let syntax = if syntax.eq_ignore_ascii_case("raw-string") {
-            AttrSyntax::RawString
-        } else if syntax.eq_ignore_ascii_case("number") {
-            AttrSyntax::Number
-        } else if crate::css::parser::value_parser::is_dimension_unit(syntax) {
-            AttrSyntax::Unit(syntax.to_vec())
-        } else {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        };
-        if rest.len() != 1 {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        }
-        return Ok(syntax);
-    }
-    if rest[0].is_delim(b'%') {
-        if rest.len() != 1 {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        }
-        return Ok(AttrSyntax::Unit(vec![u16::from(b'%')]));
-    }
-    if let Some((function, values)) = rest[0].function()
-        && function.eq_ignore_ascii_case("type")
-    {
-        let Some(syntax) = parse_syntax_values(values, false) else {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        };
-        if rest.len() != 1 {
-            return Err(AttrSyntaxParseFailure::SyntaxSpecified);
-        }
-        return Ok(AttrSyntax::Syntax(syntax));
-    }
-    Err(AttrSyntaxParseFailure::SyntaxSpecified)
-}
-
-pub(crate) fn literal_attr_arguments_are_valid(values: &[ComponentValue]) -> bool {
-    let comma = values.iter().position(ComponentValue::is_comma).unwrap_or(values.len());
-    let first_argument = trim_whitespace(&values[..comma]);
-    if contains_arbitrary_substitution_function(first_argument) {
-        return true;
-    }
-    // https://drafts.csswg.org/css-values-5/#attr-notation
-    // INTEROP: Chrome and Firefox reject malformed literal names and types at parse time,
-    //          rather than using the replacement algorithm's fallback. Defer substituted arguments.
-    // NB: Namespace components cannot contain intervening whitespace.
-    let name_end = if first_argument.first().is_some_and(|value| value.is_delim(b'|')) {
-        2
-    } else if first_argument.first().and_then(ComponentValue::ident).is_some() {
-        if first_argument.get(1).is_some_and(|value| value.is_delim(b'|')) {
-            3
-        } else {
-            1
-        }
-    } else {
-        return false;
-    };
-    if first_argument
-        .get(name_end - 1)
-        .and_then(ComponentValue::ident)
-        .is_none()
-    {
-        return false;
-    }
-    let attr_type = trim_whitespace(&first_argument[name_end..]);
-    // NB: An unknown unit identifier is grammatically valid and uses the computed-value fallback.
-    (attr_type.len() == 1 && attr_type[0].ident().is_some()) || parse_attr_type(attr_type).is_ok()
-}
-
 fn parse_attr_value_with_syntax(
     registry: Option<&CustomPropertyRegistry>,
     values: &[ComponentValue],
@@ -4232,12 +4307,12 @@ pub(crate) struct VarResolutionInputs<'a> {
     pub(crate) random_base_value: Option<&'a DrawRandomBaseValue<'a>>,
 }
 
-/// The custom properties of the element that substituting `value`, as the custom property `name`, looks up with the
+/// The custom properties of the element that substituting `value`, as the property `property`, looks up with the
 /// values `inputs` holds: what its `var()` functions and `if()` conditions name, wherever a function, a branch, a
 /// fallback or an attribute's value takes that, and only where they do.
 pub(crate) fn custom_properties_a_substitution_reads(
     inputs: &VarResolutionInputs,
-    name: &Utf16FlyString,
+    property: SubstitutedProperty,
     value: &UnresolvedPayload,
     environment: &mut VarResolutionEnvironment<'_>,
 ) -> HashSet<Utf16FlyString> {
@@ -4246,6 +4321,10 @@ pub(crate) fn custom_properties_a_substitution_reads(
         custom_functions,
         token_cache,
     } = environment;
+    let own_context = match &property {
+        SubstitutedProperty::Longhand(_) => None,
+        SubstitutedProperty::Custom(name) => Some(SubstitutionContextDependency::Property(name.clone(), None)),
+    };
     let mut reads = HashSet::new();
     let mut context = ASFResolutionContext {
         attributes: Some(attributes),
@@ -4260,7 +4339,7 @@ pub(crate) fn custom_properties_a_substitution_reads(
         token_cache: Some(token_cache),
         element_property_reads: Some(&mut reads),
         random_base_value: inputs.random_base_value,
-        random_item_property: Some(SubstitutedProperty::Custom(name.clone())),
+        random_item_property: Some(property),
         ..Default::default()
     };
     let tokens = value.components();
@@ -4271,7 +4350,7 @@ pub(crate) fn custom_properties_a_substitution_reads(
         tokens.as_ref(),
         &mut context,
         0,
-        Some(SubstitutionContextDependency::Property(name.clone(), None)),
+        own_context,
     );
     drop(context);
     reads
@@ -5030,6 +5109,12 @@ pub unsafe extern "C" fn rust_custom_property_registry_update(
                 registration.computed_initial_value.cast(),
             ))
         };
+        // SAFETY: As above.
+        let specified_initial = (!registration.specified_initial_value.is_null()).then(|| unsafe {
+            RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(
+                registration.specified_initial_value.cast(),
+            ))
+        });
         registry.registrations.insert(
             Utf16FlyString::from_utf16(&name),
             RegisteredCustomProperty {
@@ -5037,6 +5122,7 @@ pub unsafe extern "C" fn rust_custom_property_registry_update(
                 inherits: registration.inherits,
                 initial_source,
                 computed_initial,
+                specified_initial,
             },
         );
     }
@@ -5066,109 +5152,6 @@ pub(crate) unsafe fn retain_custom_property_registry(registry: *const c_void) ->
     }
 }
 
-/// Creates one Rust store node. Each entry transfers a leaked fly-string reference and a
-/// strong style value data handle. The structural and inheritance parents are other Arc raw
-/// pointers; they can differ when the C++ store has compacted its structural chain.
-///
-/// # Safety
-/// `entries` must point at `entry_count` valid entries. Both parent pointers must be null or
-/// pointers returned by this function that remain live for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_custom_property_store_create(
-    entries: *const FfiCustomPropertyStoreEntry,
-    entry_count: usize,
-    declared_count: usize,
-    parent: *const c_void,
-    inheritance_parent: *const c_void,
-) -> *const c_void {
-    let entries = if entry_count == 0 {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(entries, entry_count) }
-    };
-    assert!(declared_count <= entries.len());
-    let parent = if parent.is_null() {
-        None
-    } else {
-        let parent = parent.cast::<CustomPropertyStore>();
-        unsafe { Arc::increment_strong_count(parent) };
-        Some(unsafe { Arc::from_raw(parent) })
-    };
-    let inheritance_parent = if inheritance_parent.is_null() {
-        None
-    } else {
-        let inheritance_parent = inheritance_parent.cast::<CustomPropertyStore>();
-        unsafe { Arc::increment_strong_count(inheritance_parent) };
-        Some(unsafe { Arc::from_raw(inheritance_parent) })
-    };
-    let entry_of = |entry: &FfiCustomPropertyStoreEntry| {
-        (
-            entry.name_raw,
-            CustomPropertyEntry {
-                name: unsafe { Utf16FlyString::from_raw_owned(entry.name_raw) },
-                value: unsafe { RetainedStyleValueData::from_retained_pointer(entry.data.cast()) },
-                important: entry.important,
-                declared: None,
-            },
-        )
-    };
-    let (declared, taken_in) = entries.split_at(declared_count);
-    let mut own_values = CustomPropertyEntriesBuilder::default();
-    own_values.declare(declared.iter().map(entry_of));
-    for (name_raw, entry) in taken_in.iter().map(entry_of) {
-        own_values.insert(name_raw, entry);
-    }
-    Arc::into_raw(Arc::new(CustomPropertyStore {
-        own_values: own_values.finished(),
-        ancestor_count: parent.as_ref().map_or(0, |parent| parent.ancestor_count + 1),
-        parent,
-        inheritance_parent,
-        animation_overlay_base: None,
-    }))
-    .cast()
-}
-
-/// Creates a store holding an element's animated custom property values on top of the element's
-/// own environment store. Transfers one strong reference per entry value and returns one strong
-/// store reference.
-///
-/// # Safety
-/// `entries` must point to `entry_count` valid entries whose `data` pointers are retained
-/// style value references. `base` must be null or a live store reference.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_custom_property_store_create_animation_overlay(
-    entries: *const FfiCustomPropertyStoreEntry,
-    entry_count: usize,
-    base: *const c_void,
-) -> *const c_void {
-    let entries = if entry_count == 0 {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(entries, entry_count) }
-    };
-    let base = (!base.is_null()).then(|| {
-        let base = base.cast::<CustomPropertyStore>();
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            Arc::increment_strong_count(base);
-            Arc::from_raw(base)
-        }
-    });
-    let animated = entries.iter().map(|entry| {
-        (
-            entry.name_raw,
-            CustomPropertyEntry {
-                name: unsafe { Utf16FlyString::from_raw_owned(entry.name_raw) },
-                value: unsafe { RetainedStyleValueData::from_retained_pointer(entry.data.cast()) },
-                important: entry.important,
-                declared: None,
-            },
-        )
-    });
-    Arc::into_raw(Arc::new(CustomPropertyStore::animation_overlay(animated, base))).cast()
-}
-
-/// Releases one store reference returned by `rust_custom_property_store_create`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_custom_property_store_destroy(store: OwnedArc<CustomPropertyStore>) {
     drop(store);
@@ -5180,27 +5163,12 @@ pub extern "C" fn rust_custom_property_store_retain(store: ArcRef<'_, CustomProp
     let _ = Arc::into_raw(store.to_arc());
 }
 
-/// How many references to `store` there are.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_reference_count(store: ArcRef<'_, CustomPropertyStore>) -> usize {
-    // NB: The reference this takes is not one of those it counts.
-    Arc::strong_count(&store.to_arc()) - 1
-}
-
-/// How many stores `store` lies over, as its chain counts them.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_ancestor_count(store: &CustomPropertyStore) -> u8 {
-    store.ancestor_count
-}
-
 /// The store `store` lies over in its chain, or, for the values an element's animations sample,
 /// the store of the environment they lie over; borrowed, or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_custom_property_store_chain_parent(store: &CustomPropertyStore) -> *const c_void {
     store
-        .animation_overlay_base
-        .as_ref()
-        .or(store.parent.as_ref())
+        .chain_parent()
         .map_or(std::ptr::null(), |parent| Arc::as_ptr(parent).cast())
 }
 
@@ -5225,7 +5193,7 @@ pub extern "C" fn rust_custom_property_store_get(
 /// to `callback`, each name once with the value the nearest store holds.
 ///
 /// # Safety
-/// As for [`rust_custom_property_store_for_each_own_entry`].
+/// `callback` must not retain the value past the call without retaining it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_custom_property_store_for_each_entry(
     store: &CustomPropertyStore,
@@ -5244,52 +5212,12 @@ pub unsafe extern "C" fn rust_custom_property_store_for_each_entry(
     }
 }
 
-/// Hands every custom property `store` holds a value of itself to `callback`: the ones it
-/// declares in declaration order, then the ones it took in from the stores it lies over.
-///
-/// # Safety
-/// As for [`rust_custom_property_store_for_each_own_entry`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_custom_property_store_for_each_own_value(
-    store: &CustomPropertyStore,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, usize, bool, *const c_void),
-) {
-    unsafe { rust_custom_property_store_for_each_own_entry(store, context, callback) };
-    for (name_raw, entry) in store.own_values.iter() {
-        if entry.declared.is_none() {
-            unsafe { callback(context, name_raw, entry.important, entry.value.pointer().cast()) };
-        }
-    }
-}
-
-/// How many custom properties `store` declares itself.
+/// How many custom properties `store` declares itself, for an animation overlay both those the animations sample and
+/// those that follow the font they set.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_custom_property_store_declared_count(store: &CustomPropertyStore) -> usize {
     store.declared_count()
-}
-
-/// How many custom properties `store` holds a value of itself.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_own_count(store: &CustomPropertyStore) -> usize {
-    store.own_values.len()
-}
-
-/// Hands every custom property a store declares itself to `callback`, in declaration order, with
-/// the fly string it is named by and a borrowed value.
-///
-/// # Safety
-/// `callback` must not retain the value past the call without retaining it.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_custom_property_store_for_each_own_entry(
-    store: &CustomPropertyStore,
-    context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, usize, bool, *const c_void),
-) {
-    for name_raw in store.declared_names() {
-        let entry = &store.own_values[&name_raw];
-        unsafe {
-            callback(context, name_raw, entry.important, entry.value.pointer().cast());
-        }
-    }
+        + store
+            .sampled_beneath_animated_font()
+            .map_or(0, |sampled| sampled.declared_count())
 }

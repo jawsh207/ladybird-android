@@ -9,7 +9,7 @@ use crate::ipc_types::hub_client::messages as events;
 use crate::ipc_types::hub_server::{Handler, messages};
 use crate::view::{CppView, View};
 use crate::windows;
-use libipc_rust::Misbehavior;
+use libipc_rust::{Misbehavior, Reply};
 use std::rc::Rc;
 
 unsafe extern "C" {
@@ -23,17 +23,6 @@ macro_rules! application_commands {
         $(
             fn $method(&mut self, message: messages::$message) -> Result<(), Misbehavior> {
                 message.apply();
-                Ok(())
-            }
-        )*
-    };
-}
-
-macro_rules! replies {
-    ($($method:ident => $message:ident),* $(,)?) => {
-        $(
-            fn $method(&mut self, message: messages::$message) -> Result<(), Misbehavior> {
-                message.apply(&self.replies);
                 Ok(())
             }
         )*
@@ -128,30 +117,18 @@ impl Handler for Rc<Service> {
     fn page_host_await_synchronized_resize_frame(
         &mut self,
         message: messages::PageHostAwaitSynchronizedResizeFrame,
+        reply: Reply<messages::PageHostAwaitSynchronizedResizeFrameResponse>,
     ) -> Result<(), Misbehavior> {
-        let messages::PageHostAwaitSynchronizedResizeFrame {
-            page_host_id,
-            token,
-            size,
-        } = message;
-        // SAFETY: Page hosts are accessed only on the browser thread.
-        if !unsafe {
-            windows::hub_page_host_await_synchronized_resize_frame(page_host_id, token, size.width, size.height)
-        } {
-            windows::hub_resize_frame_held(self, page_host_id, token);
-        }
+        message.apply(reply);
         Ok(())
     }
 
     fn page_host_commit_synchronized_resize(
         &mut self,
         message: messages::PageHostCommitSynchronizedResize,
+        reply: Reply<messages::PageHostCommitSynchronizedResizeResponse>,
     ) -> Result<(), Misbehavior> {
-        let messages::PageHostCommitSynchronizedResize { page_host_id, token } = message;
-        // SAFETY: Page hosts are accessed only on the browser thread.
-        if !unsafe { windows::hub_page_host_commit_synchronized_resize(page_host_id, token) } {
-            windows::hub_resize_committed(self, page_host_id, token);
-        }
+        message.apply(reply);
         Ok(())
     }
 
@@ -177,34 +154,31 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
-    fn default_browser_make_default_finished(
+    fn fetch_search_suggestions(
         &mut self,
-        message: messages::DefaultBrowserMakeDefaultFinished,
+        message: messages::FetchSearchSuggestions,
+        reply: Reply<messages::FetchSearchSuggestionsResponse>,
     ) -> Result<(), Misbehavior> {
-        self.finish_making_default(message);
-        Ok(())
-    }
-
-    fn fetch_search_suggestions(&mut self, message: messages::FetchSearchSuggestions) -> Result<(), Misbehavior> {
         self.start_request(
-            message.request_id,
             crate::requests::RequestOptions::suggestions(),
             |options| message.apply(options),
+            reply,
+            |response| messages::FetchSearchSuggestionsResponse { response },
         );
         Ok(())
     }
 
-    fn post_report(&mut self, message: messages::PostReport) -> Result<(), Misbehavior> {
+    fn post_report(
+        &mut self,
+        message: messages::PostReport,
+        reply: Reply<messages::PostReportResponse>,
+    ) -> Result<(), Misbehavior> {
         self.start_request(
-            message.request_id,
             crate::requests::RequestOptions::report(),
             |options| message.apply(options),
+            reply,
+            |response| messages::PostReportResponse { response },
         );
-        Ok(())
-    }
-
-    fn stop_request(&mut self, message: messages::StopRequest) -> Result<(), Misbehavior> {
-        self.requests.stop(message.request_id);
         Ok(())
     }
 
@@ -285,28 +259,24 @@ impl Handler for Rc<Service> {
         Ok(())
     }
 
-    fn view_take_frame_snapshot(&mut self, message: messages::ViewTakeFrameSnapshot) -> Result<(), Misbehavior> {
+    fn view_request_selected_text(
+        &mut self,
+        message: messages::ViewRequestSelectedText,
+        reply: Reply<messages::ViewRequestSelectedTextResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewDidTakeFrameSnapshot {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                snapshot: None,
-            });
+            message.apply(view, reply);
         }
         Ok(())
     }
 
-    fn view_request_selected_text(&mut self, message: messages::ViewRequestSelectedText) -> Result<(), Misbehavior> {
+    fn view_request_page_dumps(
+        &mut self,
+        message: messages::ViewRequestPageDumps,
+        reply: Reply<messages::ViewRequestPageDumpsResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewSelectedText {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                text: None,
-            });
+            message.apply(view, reply);
         }
         Ok(())
     }
@@ -314,29 +284,42 @@ impl Handler for Rc<Service> {
     fn view_request_close_preflight(
         &mut self,
         message: messages::ViewRequestClosePreflight,
+        reply: Reply<messages::ViewRequestClosePreflightResponse>,
     ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewClosePreflightFinished {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                may_close: true,
-            });
+            message.apply(view, reply);
         }
         Ok(())
     }
 
-    fn view_request_page_dumps(&mut self, message: messages::ViewRequestPageDumps) -> Result<(), Misbehavior> {
+    fn view_take_frame_snapshot(
+        &mut self,
+        message: messages::ViewTakeFrameSnapshot,
+        reply: Reply<messages::ViewTakeFrameSnapshotResponse>,
+    ) -> Result<(), Misbehavior> {
         if let Some(view) = self.browser.find(message.view_id) {
-            message.apply(view);
-        } else {
-            self.post(events::ViewPageDumps {
-                view_id: message.view_id,
-                request_id: message.request_id,
-                dumps: None,
-            });
+            message.apply(view, reply);
         }
+        Ok(())
+    }
+
+    fn view_check_single_word_search(
+        &mut self,
+        message: messages::ViewCheckSingleWordSearch,
+        reply: Reply<messages::ViewCheckSingleWordSearchResponse>,
+    ) -> Result<(), Misbehavior> {
+        if let Some(view) = self.browser.find(message.view_id) {
+            message.apply(view, reply);
+        }
+        Ok(())
+    }
+
+    fn request_platform_features_description(
+        &mut self,
+        message: messages::RequestPlatformFeaturesDescription,
+        reply: Reply<messages::RequestPlatformFeaturesDescriptionResponse>,
+    ) -> Result<(), Misbehavior> {
+        message.apply(reply);
         Ok(())
     }
 
@@ -501,21 +484,6 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
-    replies! {
-        answer_download_path => AnswerDownloadPath,
-        answer_clipboard_text => AnswerClipboardText,
-        answer_clipboard_item => AnswerClipboardItem,
-        external_url_handler_resolved => ExternalUrlHandlerResolved,
-        external_url_launched => ExternalUrlLaunched,
-        translator_language_detected => TranslatorLanguageDetected,
-        translator_target_languages_ready => TranslatorTargetLanguagesReady,
-        translator_translation_finished => TranslatorTranslationFinished,
-        spell_checker_checked => SpellCheckerChecked,
-        spell_checker_guessed => SpellCheckerGuessed,
-        spell_checker_suggested => SpellCheckerSuggested,
-        spell_checker_found_text_replacement => SpellCheckerFoundTextReplacement,
-    }
-
     // What the Android port added.
     application_commands! {
         set_site_permission_decision => SetSitePermissionDecision,
@@ -556,14 +524,11 @@ impl Handler for Rc<Service> {
         ui_info_changed => UiInfoChanged,
         forget_state_of_discarded_tab => ForgetStateOfDiscardedTab,
         release_held_navigation => ReleaseHeldNavigation,
-        request_platform_features_description => RequestPlatformFeaturesDescription,
         extension_sidebar_opened => ExtensionSidebarOpened,
         set_extension_pinned => SetExtensionPinned,
         extension_popup_did_show => ExtensionPopupDidShow,
         extension_popup_dismissed => ExtensionPopupDismissed,
         install_extension_from_file => InstallExtensionFromFile,
-        answer_extension_install => AnswerExtensionInstall,
-        answer_extension_permission_prompt => AnswerExtensionPermissionPrompt,
         notification_shown => NotificationShown,
         notification_failed => NotificationFailed,
         notification_clicked => NotificationClicked,
@@ -585,13 +550,8 @@ impl Handler for Rc<Service> {
         pause_active_downloads => PauseActiveDownloads,
         cancel_unresumable_downloads => CancelUnresumableDownloads,
         window_did_report => WindowDidReport,
-        window_request_done => WindowRequestDone,
-        extension_history_search_done => ExtensionHistorySearchDone,
         history_page_visited => HistoryPageVisited,
         history_pages_removed => HistoryPagesRemoved,
-        extension_bookmarks_read => ExtensionBookmarksRead,
-        extension_closed_tabs_read => ExtensionClosedTabsRead,
-        extension_closed_tab_restored => ExtensionClosedTabRestored,
         closed_tabs_changed => ClosedTabsChanged,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
@@ -610,7 +570,6 @@ impl Handler for Rc<Service> {
         view_did_choose_permission_prompt_device => ViewDidChoosePermissionPromptDevice,
         view_traverse_the_history_to_step => ViewTraverseTheHistoryToStep,
         view_traverse_the_history_by_delta => ViewTraverseTheHistoryByDelta,
-        view_check_single_word_search => ViewCheckSingleWordSearch,
         view_inspect_context_menu_element => ViewInspectContextMenuElement,
         view_ignore_misspelling => ViewIgnoreMisspelling,
         view_learn_misspelling => ViewLearnMisspelling,
@@ -622,10 +581,7 @@ impl Handler for Rc<Service> {
         view_show_only_compositor_layers => ViewShowOnlyCompositorLayers,
         view_show_all_compositor_layers => ViewShowAllCompositorLayers,
         view_reset_compositor_layer_raster_counts => ViewResetCompositorLayerRasterCounts,
-        view_file_picker_closed => ViewFilePickerClosed,
         view_save_screenshot => ViewSaveScreenshot,
-        view_answer_passkey_choice => ViewAnswerPasskeyChoice,
-        view_answer_pin => ViewAnswerPin,
         view_set_viewport => ViewSetViewport,
         view_set_system_theme => ViewSetSystemTheme,
         view_set_screen_rects => ViewSetScreenRects,
@@ -638,13 +594,10 @@ impl Handler for Rc<Service> {
         view_exit_pointer_lock => ViewExitPointerLock,
         view_did_capture_pointer => ViewDidCapturePointer,
         view_stop_sharing_display => ViewStopSharingDisplay,
-        view_answer_display_capture_choice => ViewAnswerDisplayCaptureChoice,
     }}
 
     view_commands! { find, push_state {
         view_set_site_permission => ViewSetSitePermission,
-        view_answer => ViewAnswer,
-        view_answer_permission_request => ViewAnswerPermissionRequest,
         view_set_page_background_color_to_system_canvas => ViewSetPageBackgroundColorToSystemCanvas,
         view_load => ViewLoad,
         view_load_html => ViewLoadHtml,
@@ -676,13 +629,7 @@ impl Handler for Rc<Service> {
         view_node_picker_pick => ViewNodePickerPick,
         view_node_picker_preview => ViewNodePickerPreview,
         view_node_picker_cancel => ViewNodePickerCancel,
-        view_alert_closed => ViewAlertClosed,
-        view_confirm_closed => ViewConfirmClosed,
-        view_prompt_closed => ViewPromptClosed,
-        view_authentication_closed => ViewAuthenticationClosed,
         view_color_picker_update => ViewColorPickerUpdate,
-        view_date_picker_closed => ViewDatePickerClosed,
-        view_select_dropdown_closed => ViewSelectDropdownClosed,
         view_toggle_page_mute_state => ViewTogglePageMuteState,
         view_take_and_save_screenshot => ViewTakeAndSaveScreenshot,
         view_request_close => ViewRequestClose,

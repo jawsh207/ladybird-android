@@ -16,6 +16,7 @@ use super::Gpr;
 use super::GprSet;
 use super::PortableMacroAssembler;
 use super::Scale;
+use super::StoreAddress;
 use super::Width;
 use super::executable_code::ExecutableCode;
 use super::x86_64::*;
@@ -306,7 +307,7 @@ fn integer_operations_with_immediates() {
 fn overflow_checking_arithmetic() {
     type Emit = fn(&mut MacroAssembler, Gpr, Gpr, Gpr, super::Label);
     type Reference = fn(u64, u64) -> Option<u64>;
-    let operations: [(&str, Emit, Reference); 5] = [
+    let operations: [(&str, Emit, Reference); 7] = [
         (
             "branch_add32_overflow",
             |m, d, l, r, o| m.branch_add32_overflow(d, l, r, o),
@@ -333,6 +334,16 @@ fn overflow_checking_arithmetic() {
                     .checked_mul(low32(b) as i32)
                     .map(|v| u64::from(v as u32))
             },
+        ),
+        (
+            "branch_mul32_imm_overflow(4)",
+            |m, d, l, _, o| m.branch_mul32_imm_overflow(d, l, 4, o),
+            |a, _| (low32(a) as i32).checked_mul(4).map(|v| u64::from(v as u32)),
+        ),
+        (
+            "branch_mul32_imm_overflow(-1000)",
+            |m, d, l, _, o| m.branch_mul32_imm_overflow(d, l, -1000, o),
+            |a, _| (low32(a) as i32).checked_mul(-1000).map(|v| u64::from(v as u32)),
         ),
         (
             "branch_add32_imm_overflow(-7)",
@@ -451,7 +462,7 @@ fn evaluate_comparison(condition: Condition, width: Width, lhs: u64, rhs: u64) -
 #[test]
 fn branches_on_the_high_word() {
     for condition in [Condition::Equal, Condition::NotEqual] {
-        for tag in [0u16, 0x7ff9, 0xfffa, 0xffff] {
+        for tag in [0u16, 0x7ff9, 0xff7f, 0xff80, 0xfff9, 0xfffa, 0xffff] {
             for temp in [RAX, RDI] {
                 let code = assemble(|masm| {
                     let taken = masm.new_label();
@@ -661,8 +672,8 @@ fn additions_to_memory() {
     type Add = extern "sysv64" fn(*mut u64);
     for imm in IMMEDIATES.map(|imm| imm as i32) {
         let code = assemble(|masm| {
-            masm.add32_to_memory_imm(&Address::new(RDI, 8), imm);
-            masm.add64_to_memory_imm(&Address::new(RDI, 16), imm);
+            masm.add32_to_memory_imm(&StoreAddress::outside_heap(Address::new(RDI, 8)), imm);
+            masm.add64_to_memory_imm(&StoreAddress::outside_heap(Address::new(RDI, 16)), imm);
             masm.ret();
         });
         // SAFETY: The code implements `Add`.
@@ -683,18 +694,55 @@ fn additions_to_memory() {
 }
 
 #[test]
+fn sums_stored_to_memory() {
+    type Store = extern "sysv64" fn(*mut u64, u64, u64);
+    let code = assemble(|masm| {
+        masm.store_sum64(&StoreAddress::outside_heap(Address::new(RDI, 8)), RSI, RDX);
+        masm.ret();
+    });
+    // SAFETY: The code implements `Store`.
+    let function: Store = unsafe { code.function() };
+    for lhs in VALUES {
+        for rhs in VALUES {
+            let mut memory = [1u64, 2, 3];
+            function(memory.as_mut_ptr(), lhs, rhs);
+            assert_eq!(memory, [1, lhs.wrapping_add(rhs), 3], "{lhs:#x} {rhs:#x}");
+        }
+    }
+}
+
+#[test]
+fn flipped_bits_of_48_bit_values() {
+    type Flip = extern "sysv64" fn(u64) -> u64;
+    for imm in [0xfff9_0100_0000_0000, 0xfff9 << 48, 0xfff9_0500_0000_0000, 0] {
+        for output in [RAX, RDI] {
+            let code = assemble(|masm| {
+                masm.xor64_imm_of_u48(output, RDI, imm);
+                masm.move64(RAX, output);
+                masm.ret();
+            });
+            // SAFETY: The code implements `Flip`.
+            let function: Flip = unsafe { code.function() };
+            for value in VALUES.map(|value| value & 0xffff_ffff_ffff) {
+                assert_eq!(function(value), value ^ imm, "{value:#x} {imm:#x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn loads_and_stores_of_128_bit_constants() {
     type Store = extern "sysv64" fn(*mut u64);
     let first = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
     let second = u128::MAX - 7;
     let code = assemble(|masm| {
         masm.load_imm128(XMM0, first);
-        masm.store128(&Address::new(RDI, 8), XMM0);
+        masm.store128(&StoreAddress::outside_heap(Address::new(RDI, 8)), XMM0);
         masm.load_imm128(XMM15, second);
-        masm.store128(&Address::new(RDI, 24), XMM15);
+        masm.store128(&StoreAddress::outside_heap(Address::new(RDI, 24)), XMM15);
         // The same constant again, from the same pool entry.
         masm.load_imm128(XMM1, first);
-        masm.store128(&Address::new(RDI, 40), XMM1);
+        masm.store128(&StoreAddress::outside_heap(Address::new(RDI, 40)), XMM1);
         masm.ret();
     });
     // SAFETY: The code implements `Store`.
@@ -857,8 +905,9 @@ fn loads_and_stores() {
                     let offset = (16 + index as i64 * scale_bytes + i64::from(displacement)) as usize;
                     let mut expected = read(&memory, offset, size);
                     if sign_extend {
-                        let shift = 64 - 8 * size;
-                        expected = (((expected << shift) as i64) >> shift) as u64;
+                        // NB: These loads extend to 32 bits, with zeros above.
+                        let shift = 32 - 8 * size;
+                        expected = u64::from((((expected as u32) << shift).cast_signed() >> shift).cast_unsigned());
                     }
                     // SAFETY: Offsets stay inside `memory`.
                     let base = unsafe { memory.as_mut_ptr().add(16) };
@@ -872,7 +921,7 @@ fn loads_and_stores() {
         }
     }
 
-    type Store = fn(&mut MacroAssembler, &Address, Gpr);
+    type Store = fn(&mut MacroAssembler, &StoreAddress, Gpr);
     let stores: [(Store, usize); 4] = [
         (|m, a, s| m.store8(a, s), 1),
         (|m, a, s| m.store16(a, s), 2),
@@ -883,7 +932,7 @@ fn loads_and_stores() {
         // Use a value register that needs a REX prefix for byte stores.
         let code = assemble(|masm| {
             masm.move64(RSI, RSI);
-            store(masm, &Address::new(RDI, 5), RSI);
+            store(masm, &StoreAddress::outside_heap(Address::new(RDI, 5)), RSI);
             masm.ret();
         });
         // SAFETY: The code implements `Access`.
@@ -897,10 +946,10 @@ fn loads_and_stores() {
 
     for imm in [0u64, 7, 0xffff_ffff_ffff_fff0, 0x1234_5678_9abc_def0] {
         let code = assemble(|masm| {
-            masm.store_imm64(&Address::new(RDI, 0), imm);
-            masm.store_imm32(&Address::new(RDI, 8), imm as u32);
-            masm.store_imm16(&Address::new(RDI, 12), imm as u16);
-            masm.store_imm8(&Address::new(RDI, 14), imm as u8);
+            masm.store_imm64(&StoreAddress::outside_heap(Address::new(RDI, 0)), imm);
+            masm.store_imm32(&StoreAddress::outside_heap(Address::new(RDI, 8)), imm as u32);
+            masm.store_imm16(&StoreAddress::outside_heap(Address::new(RDI, 12)), imm as u16);
+            masm.store_imm8(&StoreAddress::outside_heap(Address::new(RDI, 14)), imm as u8);
             masm.ret();
         });
         // SAFETY: The code implements `Access`.
@@ -917,7 +966,7 @@ fn loads_and_stores() {
     let code = assemble(|masm| {
         masm.load_double(XMM3, &Address::indexed(RDI, RSI, Scale::Eight, 0));
         masm.add_double(XMM3, XMM3, XMM3);
-        masm.store_double(&Address::new(RDI, 0), XMM3);
+        masm.store_double(&StoreAddress::outside_heap(Address::new(RDI, 0)), XMM3);
         masm.ret();
     });
     // SAFETY: The code implements `Access`.
@@ -929,9 +978,9 @@ fn loads_and_stores() {
     // Floats widened to doubles and doubles rounded to floats.
     let code = assemble(|masm| {
         masm.load_float_as_double(XMM3, &Address::indexed(RDI, RSI, Scale::Four, 0));
-        masm.store_double(&Address::new(RDI, 8), XMM3);
+        masm.store_double(&StoreAddress::outside_heap(Address::new(RDI, 8)), XMM3);
         masm.move_double_imm(XMM4, 0.1);
-        masm.store_double_as_float(&Address::new(RDI, 0), XMM4);
+        masm.store_double_as_float(&StoreAddress::outside_heap(Address::new(RDI, 0)), XMM4);
         masm.ret();
     });
     // SAFETY: The code implements `Access`.
@@ -1201,6 +1250,40 @@ fn double_conversions() {
         }
     }
 
+    let code = assemble(|masm| {
+        let large = masm.new_label();
+        let may_branch = masm.branch_double_to_int32_modular(RAX, XMM0, large);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        assert!(may_branch);
+        masm.bind(large);
+        masm.move_imm64(RAX, 0);
+        masm.move_imm64(RDX, 1);
+        masm.ret();
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let to_int32: FromDoublePair = unsafe { code.function() };
+    let int64_end = 2f64.powi(63);
+    let ends = [
+        int64_end,
+        -int64_end,
+        int64_end.next_down(),
+        -int64_end.next_down(),
+        int64_end * 2.0,
+    ];
+    for value in DOUBLES.iter().copied().chain(ends) {
+        let result = to_int32(value);
+        if value.abs() < int64_end {
+            assert_eq!(
+                (result.value, result.status),
+                (u64::from(value as i64 as u32), 0),
+                "{value}"
+            );
+        } else {
+            assert_eq!(result.status, 1, "{value}");
+        }
+    }
+
     let from_float_bits = assemble(|masm| {
         masm.move_float_bits_to_double(XMM3, RDI);
         masm.move_double(XMM0, XMM3);
@@ -1240,6 +1323,32 @@ fn double_conversions() {
         } else {
             assert_eq!(bits, u64::from(expected.to_bits()), "{value}");
         }
+    }
+
+    let code = assemble(|masm| {
+        let (fail, nan) = (masm.new_label(), masm.new_label());
+        masm.branch_convert_double_to_int32_or_nan(RAX, XMM0, fail, nan);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        for (label, status) in [(fail, 1), (nan, 2)] {
+            masm.bind(label);
+            masm.move_imm64(RAX, 0);
+            masm.move_imm64(RDX, status);
+            masm.ret();
+        }
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let function: FromDoublePair = unsafe { code.function() };
+    for (value, status) in [
+        (7.0, 0),
+        (0.0, 0),
+        (-0.0, 1),
+        (0.5, 1),
+        (4e9, 1),
+        (f64::NAN, 2),
+        (-f64::NAN, 2),
+    ] {
+        assert_eq!(function(value).status, status, "{value}");
     }
 
     let code = assemble(|masm| {
@@ -1339,7 +1448,7 @@ fn calls_with_frames() {
         masm.emit_prologue(&frame);
         // Keep the argument in a callee-saved register across the call.
         masm.move64(RBX, RDI);
-        masm.store64(&frame.local(RSP, 8), RDI);
+        masm.store64(&StoreAddress::outside_heap(frame.local(RSP, 8)), RDI);
         let arguments = <MacroAssembler as PortableMacroAssembler>::ARGUMENT_GPRS;
         for (i, register) in arguments.iter().enumerate() {
             masm.move_imm64(*register, i as u64 + 1);
@@ -1434,8 +1543,11 @@ fn prologue_and_epilogue_preserve_callee_saved_registers() {
                     masm.move_double_imm(register, 13.0);
                 }
                 if locals > 0 {
-                    masm.store_imm64(&frame.local(RSP, 0), 0xbad);
-                    masm.store_imm64(&frame.local(RSP, frame.locals_size - 8), 0xbad);
+                    masm.store_imm64(&StoreAddress::outside_heap(frame.local(RSP, 0)), 0xbad);
+                    masm.store_imm64(
+                        &StoreAddress::outside_heap(frame.local(RSP, frame.locals_size - 8)),
+                        0xbad,
+                    );
                 }
                 masm.move64(RAX, RSP);
                 masm.and64_imm(RAX, RAX, 15);
@@ -1538,7 +1650,7 @@ fn atomic_accesses() {
                     masm.move_imm32(index, 1);
                     masm.move64(operand, R11);
                     masm.move64(replacement, R11);
-                    let address = Address::indexed(base, index, scale, 0);
+                    let address = StoreAddress::outside_heap(Address::indexed(base, index, scale, 0));
                     match op {
                         Some(op) => masm.atomic_rmw32(op, size, old, &address, operand, index),
                         None => masm.atomic_compare_exchange32(size, old, &address, expected, replacement, index),

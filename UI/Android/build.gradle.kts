@@ -71,6 +71,9 @@ android {
 
     buildTypes {
         debug {
+            // An app of its own, next to the released one: their keys differ, so Android wouldn't install one over the
+            // other. src/debug has its name and the color of its icon.
+            applicationIdSuffix = ".debug"
             versionNameSuffix = "-dev"
             if (prebuiltNativeBuildDir == null) externalNativeBuild {
                 cmake {
@@ -162,7 +165,8 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.browser:browser:1.8.0")
     testImplementation("junit:junit:4.13.2")
-    androidTestImplementation("androidx.test.ext:junit:1.1.5")
-    androidTestImplementation("androidx.test.ext:junit-ktx:1.1.5")
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test.ext:junit-ktx:1.3.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation("androidx.test.espresso:espresso-contrib:3.7.0")
 }

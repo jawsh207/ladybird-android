@@ -178,11 +178,6 @@ static NO_PROPERTY_CACHES: [u64; 16] = [0; 16];
 /// `cell_block_mask`).
 const PLAIN_OBJECT_CLASS: u64 = 0x7000;
 
-/// Word 0 of fake String objects and of the fake `%String.prototype%`, like
-/// the classes of real ones.
-const STRING_OBJECT_CLASS: u64 = 0x7200;
-const STRING_PROTOTYPE_CLASS: u64 = 0x7300;
-
 /// Word 0 of fake Date objects, whose time value is word 2 (see `date_class`
 /// and `date_value` in the test layout).
 const DATE_CLASS: u64 = 0x7400;
@@ -1305,6 +1300,7 @@ const FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY: u16 = 1 << 8;
 const FLAG_IS_ECMASCRIPT_FUNCTION: u16 = 1 << 6;
 const FLAG_IS_PLATFORM_OBJECT: u16 = 1 << 9;
 const FLAG_IS_GLOBAL_OBJECT: u16 = 1 << 10;
+const FLAG_HAS_PROPERTIES_BEYOND_SHAPE: u16 = 1 << 15;
 const PACKED: u8 = 1;
 const HOLEY: u8 = 2;
 
@@ -1321,8 +1317,6 @@ fn fake_object_layout() -> RuntimeLayout {
         object_flag_is_extensible: FLAG_IS_EXTENSIBLE,
         object_flag_has_magical_length: FLAG_HAS_MAGICAL_LENGTH,
         object_class: PLAIN_OBJECT_CLASS,
-        string_object_class: STRING_OBJECT_CLASS,
-        string_prototype_class: STRING_PROTOTYPE_CLASS,
         object_flag_may_interfere: FLAG_MAY_INTERFERE,
         array_flags: 0,
         array_flag_length_not_writable: 1,
@@ -1332,8 +1326,10 @@ fn fake_object_layout() -> RuntimeLayout {
         object_flag_is_htmldda: HTMLDDA_FLAG,
         object_flag_is_platform_object: FLAG_IS_PLATFORM_OBJECT,
         host_object_host_class: 72,
+        host_object_wrappable: 80,
         host_class_parent: 0,
         object_flag_is_global_object: FLAG_IS_GLOBAL_OBJECT,
+        object_flag_has_properties_beyond_shape: FLAG_HAS_PROPERTIES_BEYOND_SHAPE,
         object_flag_requires_slow_add_own_property: FLAG_REQUIRES_SLOW_ADD_OWN_PROPERTY,
         named_properties_capacity: -8,
         shape_property_count: 80,
@@ -1446,7 +1442,6 @@ fn fake_object_layout() -> RuntimeLayout {
         class_object_methods: 8,
         object_methods_get_prototype_of: 0,
         object_methods_is_extensible: 0,
-        object_methods_is_cacheable_for_property_absence: 0,
         // NB: Tests that look in the VM's keyed lookup cache set its entries.
         keyed_lookup_cache_entries: 0,
         keyed_store_cache_entries: 0,
@@ -2615,6 +2610,7 @@ fn instance_of_global_functions_walks_prototype_chains() {
                     has_instance: Some(OrdinaryHasInstanceSnapshot {
                         shape: CellId::from_address(shape),
                         dictionary_generation: None,
+                        prototype_chain_validity: None,
                         prototype_offset: 1,
                     }),
                 }),
@@ -2958,7 +2954,7 @@ impl FakeCachedObject {
         fake.object[7] = fake.properties[1..].as_ptr() as u64;
         fake.shape[10] = 5 << 32;
         fake.caches[1] = fake.entry.as_ptr() as u64 | 1;
-        fake.set_entry(2, 1, true);
+        fake.set_entry(3, 1, true);
         fake
     }
 
@@ -3097,7 +3093,7 @@ fn compiled_get_by_id_follows_changes_to_the_cache_word() {
     fake.caches[1] = 0;
     assert_eq!(get(&fake), MARKER);
     let mut replacement = fake.entry.clone();
-    replacement[0] = 2; // Own property at offset 0.
+    replacement[0] = 3; // Own property at offset 0.
     fake.caches[1] = replacement.as_ptr() as u64;
     assert_eq!(get(&fake), value::int32(10));
 }
@@ -3109,18 +3105,18 @@ fn get_by_id_through_property_caches() {
     assert_eq!(fake.get(fake.value()), value::int32(11));
     assert_eq!(fake.get_length(), value::int32(11));
     // Accessors are called by the slow path.
-    fake.set_entry(2, 2, false);
+    fake.set_entry(3, 2, false);
     assert_eq!(fake.get(fake.value()), MARKER);
     assert_eq!(fake.get_length(), MARKER);
-    // Missing properties, other shapes and generations go to the probe, and
-    // to the slow path if it misses.
+    // Missing properties are undefined. Other shapes and generations go to
+    // the probe, and to the slow path if it misses.
     fake.set_entry(6, 0, false);
-    assert_eq!(fake.get(fake.value()), MARKER);
-    fake.set_entry(2, 0, false);
+    assert_eq!(fake.get(fake.value()), value::UNDEFINED);
+    fake.set_entry(3, 0, false);
     fake.entry[3] = 8;
     assert_eq!(fake.get(fake.value()), MARKER);
     assert_eq!(fake.get_length(), MARKER);
-    fake.set_entry(2, 0, false);
+    fake.set_entry(3, 0, false);
     fake.shape[10] = 6 << 32;
     assert_eq!(fake.get(fake.value()), MARKER);
     fake.object[0] = 1;
@@ -3134,11 +3130,21 @@ fn get_by_id_through_property_caches() {
     // Properties of a prototype, while its chain is valid.
     let prototype = FakeCachedObject::new(&[value::TRUE]);
     let mut validity = vec![1u64];
-    fake.set_entry(3, 0, false);
+    fake.set_entry(5, 0, false);
     fake.entry[4] = prototype.object.as_ptr() as u64;
     fake.entry[5] = validity.as_ptr() as u64;
     assert_eq!(fake.get(fake.value()), value::TRUE);
     assert_eq!(fake.get_length(), value::TRUE);
+    validity[0] = 0;
+    std::hint::black_box(&validity);
+    assert_eq!(fake.get(fake.value()), MARKER);
+
+    // Values an accessor of the chain keeps on the object, while the chain
+    // is valid: entries of the chain without a prototype.
+    validity[0] = 1;
+    std::hint::black_box(&validity);
+    fake.entry[4] = 0;
+    assert_eq!(fake.get(fake.value()), value::int32(10));
     validity[0] = 0;
     std::hint::black_box(&validity);
     assert_eq!(fake.get(fake.value()), MARKER);
@@ -3221,13 +3227,14 @@ fn run_direct_getter(
                     function,
                     intrinsic: None,
                     inline_executable: None,
-                    cached_value_offset: None,
                     native: Some(NativeCallTarget {
                         function,
                         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
                         entry: core::num::NonZeroU64::new(fake_native_getter as *const () as u64),
                         direct_getter: Some(crate::test_zone().alloc(fields)),
+                        host_member: None,
                     }),
+                    direct_call: None,
                 });
                 entries.push(entry);
             }
@@ -3815,6 +3822,7 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
         entry: core::num::NonZeroU64::new(fake_native_setter as *const () as u64),
         direct_getter: None,
+        host_member: None,
     };
     let mut entry = own(
         PropertyCacheEntryType::ChangePropertyInPrototypeChain,
@@ -3829,8 +3837,8 @@ fn put_by_id_calls_native_setters_of_prototypes() {
         function: target.function,
         intrinsic: None,
         inline_executable: None,
-        cached_value_offset: None,
         native: Some(target),
+        direct_call: None,
     });
     let program = assemble(|_| {
         vec![
@@ -3947,7 +3955,7 @@ fn get_by_id_through_megamorphic_property_caches() {
         let mut data = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
         let entry_at = |data: &mut Vec<u64>, index: usize, offset: u32| {
             let entry = &mut data[index * ENTRY_WORDS..(index + 1) * ENTRY_WORDS];
-            entry[0] = 2 | u64::from(offset) << 32;
+            entry[0] = 3 | u64::from(offset) << 32;
             entry[1] = 5;
             entry[3] = shape;
         };
@@ -5325,7 +5333,7 @@ fn get_by_value_through_megamorphic_property_caches() {
         let primary = 1 + primary_index;
         let secondary = 1 + 16 + secondary_index;
         let entry = &mut data[secondary * ENTRY_WORDS..(secondary + 1) * ENTRY_WORDS];
-        entry[0] = 2 | 1 << 32;
+        entry[0] = 3 | 1 << 32;
         entry[1] = 5;
         entry[3] = shape;
         entry[6] = key;
@@ -5357,27 +5365,57 @@ fn get_by_value_through_megamorphic_property_caches() {
 }
 
 #[test]
+fn get_by_value_of_numbers_and_booleans_through_property_caches() {
+    // One fake prototype for both, whose cache entry is for `key`.
+    let mut prototype = FakeCachedObject::new(&[value::int32(6), value::int32(7)]);
+    let key = u64::from(STRING_TAG) << 48 | 0x5000;
+    prototype.entry.resize(8, 0);
+    prototype.entry[6] = key;
+    prototype.caches[1] = prototype.entry.as_ptr() as u64;
+    let address = prototype.object.as_ptr() as u64;
+    let get = |base: u64, prototypes: PrimitivePrototypes| {
+        let (result, _) = prototype.run_with_prototypes(
+            Instruction::GetByValue {
+                keyed_feedback: 0,
+                dst: r(5),
+                base: argument(0),
+                property: argument(1),
+                cache: 1,
+            },
+            &[base, key],
+            prototypes,
+        );
+        assert_eq!(result.status, RETURNED);
+        result.value
+    };
+    let both = PrimitivePrototypes {
+        number: Some(address),
+        boolean: Some(address),
+        string: Some(address),
+    };
+    assert_eq!(get(value::int32(-3), both), value::int32(7));
+    assert_eq!(get(1.5f64.to_bits(), both), value::int32(7));
+    assert_eq!(get(value::TRUE, both), value::int32(7));
+    assert_eq!(get(prototype.value(), both), value::int32(7));
+    // Strings have own properties, which the caches do not know.
+    assert_eq!(get(fake_string(true), both), MARKER);
+    assert_eq!(get(value::UNDEFINED, both), MARKER);
+    assert_eq!(get(value::NULL, both), MARKER);
+    assert_eq!(get(value::int32(1), PrimitivePrototypes::default()), MARKER);
+    assert_eq!(get(value::FALSE, PrimitivePrototypes::default()), MARKER);
+}
+
+#[test]
 fn get_by_id_of_missing_properties_through_property_caches() {
     let mut fake = FakeCachedObject::new(&[value::int32(10)]);
     fake.set_entry(6, 0, false);
-    fake.object[0] = PLAIN_OBJECT_CLASS;
     assert_eq!(fake.get(fake.value()), value::UNDEFINED);
-    // Objects of other classes may have properties their shapes do not
-    // describe: the probe, then the slow path. ECMAScript functions, arrays
-    // and String objects only do for names whose absence is never cached.
-    fake.object[0] = 0;
+    // Objects with properties their shapes do not describe take the probe,
+    // then the slow path.
+    fake.object[1] = u64::from(FLAG_HAS_PROPERTIES_BEYOND_SHAPE);
     assert_eq!(fake.get(fake.value()), MARKER);
-    for flag in [FLAG_IS_ECMASCRIPT_FUNCTION, FLAG_HAS_MAGICAL_LENGTH] {
-        fake.object[1] = u64::from(flag);
-        assert_eq!(fake.get(fake.value()), value::UNDEFINED);
-    }
     fake.object[1] = 0;
-    for class in [STRING_OBJECT_CLASS, STRING_PROTOTYPE_CLASS] {
-        fake.object[0] = class;
-        assert_eq!(fake.get(fake.value()), value::UNDEFINED);
-    }
     // Shapes with a prototype need a valid prototype chain.
-    fake.object[0] = PLAIN_OBJECT_CLASS;
     fake.shape[0] = 0x8000;
     assert_eq!(fake.get(fake.value()), MARKER);
     let mut validity = vec![1u64];
@@ -5467,7 +5505,7 @@ fn get_by_id_of_strings_through_megamorphic_property_caches() {
     let mut data = vec![0u64; ENTRY_WORDS * (1 + 2 * 16)];
     let primary = 1 + megamorphic_indices(shape, 0).0;
     data[3] = 8;
-    data[primary * ENTRY_WORDS] = 2 | 1 << 32;
+    data[primary * ENTRY_WORDS] = 3 | 1 << 32;
     data[primary * ENTRY_WORDS + 1] = 5;
     data[primary * ENTRY_WORDS + 3] = shape;
     string_prototype.caches[1] = data.as_ptr() as u64 | 2;
@@ -5543,9 +5581,9 @@ fn keyed_accesses_of_missing_and_added_properties_through_property_caches() {
     set_entry(&mut data, 6, 0, 0, shape);
     assert_eq!(get(&fake, key), value::UNDEFINED);
     assert_eq!(get(&fake, other_key), MARKER);
-    fake.object[0] = 0;
+    fake.object[1] = u64::from(FLAG_HAS_PROPERTIES_BEYOND_SHAPE);
     assert_eq!(get(&fake, key), MARKER);
-    fake.object[0] = PLAIN_OBJECT_CLASS;
+    fake.object[1] = 0;
 
     // Changes of existing properties.
     set_entry(&mut data, 2, 1, 0, shape);
@@ -5576,6 +5614,7 @@ fn keyed_accesses_of_missing_and_added_properties_through_property_caches() {
 fn put_by_id_through_property_caches() {
     let accessor = u64::from(0xFFFC_u16) << 48 | 0x1000;
     let mut fake = FakeCachedObject::new(&[value::int32(10), value::int32(11), accessor]);
+    fake.set_entry(2, 1, true);
     assert_eq!(fake.put(fake.value(), value::NULL), 0);
     assert_eq!(fake.properties[2], value::NULL);
     // Entries that do not write data properties, accessors, prototypes,
@@ -5644,10 +5683,10 @@ const ROPE_FROM_RUNTIME: u64 = 0x7654_3210;
 
 #[test]
 fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
-    // A fake heap (allocated, threshold and total bytes), and a block whose
+    // A fake heap (allocated bytes and threshold), and a block whose
     // one cell is free if `free`.
     let concatenate = |lhs: u64, rhs: u64, threshold: u64, free: bool| {
-        let mut heap = vec![100u64, threshold, 1000];
+        let mut heap = vec![100u64, threshold];
         let block = FakeBlock::new(8, 0);
         let address = block.cell().as_ptr() as u64;
         let mut free_list = if free {
@@ -5687,7 +5726,6 @@ fn rope_strings_come_from_the_runtime_without_a_local_free_cell() {
                 allocation.heap = heap.as_mut_ptr() as u64;
                 allocation.heap_allocated_bytes_offset = 0;
                 allocation.heap_threshold_offset = 8;
-                allocation.heap_total_allocated_bytes_offset = 16;
                 allocation.local_cursor_offset = 0;
                 allocation.local_end_offset = 8;
                 allocation.local_stride_offset = 16;
@@ -5739,7 +5777,7 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
     // A concatenation, which is the key of a keyed access if `key`, with a
     // local free cell for a rope string.
     let concatenate = |cache: &[u64], lhs: u64, rhs: u64, key: bool| {
-        let mut heap = vec![100u64, 10_000, 1000];
+        let mut heap = vec![100u64, 10_000];
         let block = FakeBlock::new(8, 0);
         let address = block.cell().as_ptr() as u64;
         let mut free_list = vec![address, address + 64, 64];
@@ -5791,7 +5829,6 @@ fn concatenations_that_are_keys_take_the_strings_the_vm_remembers() {
                 allocation.heap = heap.as_mut_ptr() as u64;
                 allocation.heap_allocated_bytes_offset = 0;
                 allocation.heap_threshold_offset = 8;
-                allocation.heap_total_allocated_bytes_offset = 16;
                 allocation.local_cursor_offset = 0;
                 allocation.local_end_offset = 8;
                 allocation.local_stride_offset = 16;

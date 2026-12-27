@@ -22,7 +22,7 @@ namespace WebContent {
 // keeps, so it is looked for in the rel attribute.
 static bool has_manifest_keyword(Web::HTML::HTMLLinkElement const& link)
 {
-    auto link_types = link.rel();
+    auto link_types = link.get_attribute_value(Web::HTML::AttributeNames::rel);
     auto view = link_types.utf16_view();
     size_t start = 0;
     for (size_t i = 0; i <= view.length_in_code_units(); ++i) {

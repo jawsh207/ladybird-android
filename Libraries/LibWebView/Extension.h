@@ -464,7 +464,6 @@ public:
     // The JSON list of the items of the extension that a context menu shows, for the context as JSON, see
     // LibWebView/Rust/src/web_extensions/menus.rs.
     String menu_items_json(StringView context_json) const;
-    bool has_selection_menu_items() const;
     // The user clicked the item with the ID, as JSON, in a menu for the context. Returns the JSON of the OnClickData of
     // menus.onClicked, if the item is still there for the menu. The tab shows the page with the URL now.
     Optional<String> click_menu_item(StringView item_id_json, StringView context_json, URL::URL const& tab_url) const;
@@ -574,8 +573,8 @@ public:
     bool keeps_state_of_documents() const;
     // Calls the callback for each of the documents whose webRequest listeners the event of the request goes to, with
     // whether they block the request and the JSON of the event's arguments. The documents are those of the extension
-    // that are active, and it forgets the listeners of any other.
-    void for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
+    // that are active, and it forgets the listeners of any other. Returns whether it forgot any.
+    bool for_each_web_request_recipient(StringView event_name, ExtensionWebRequest const&, ReadonlySpan<Web::HTML::CrossProcessId> documents, Function<void(Web::HTML::CrossProcessId, bool blocking, String arguments_json)> const&);
     // What the JSON answer of a blocking webRequest listener of the extension to the event of the request with the URL
     // asks for.
     ExtensionBlockingResponse parse_blocking_response(StringView json, StringView event_name, URL::URL const& request_url, StringView resource_type, Optional<URL::URL> const& document_url) const;
@@ -615,6 +614,10 @@ public:
     // Tells this load of the extension apart from its other loads, as each load has a greater serial than those before.
     // An extension that loads again keeps its UUID, but not what was given to it before.
     u64 load_serial() const { return m_load_serial; }
+    u64 user_script_serial() const { return m_user_script_serial; }
+    static constexpr auto user_script_prefix = "user-script:"sv;
+    String user_script_context_id() const;
+    Optional<Web::WebExtensions::ContentScriptsOfExtension> user_scripts_of_document(URL::URL const&, bool is_top_level, bool& messaging) const;
     static u64 last_load_serial();
     // Whether any content script of the manifest of the extension goes into the document with the URL.
     bool content_scripts_run_in_document(URL::URL const&, Optional<URL::URL> const& principal_url, bool is_top_level) const;
@@ -660,6 +663,7 @@ private:
     bool m_is_new_to_profile { false };
     bool m_private_browsing_allowed { false };
     Optional<String> m_previous_version;
+    u64 m_user_script_serial { 0 };
     u64 m_load_serial { 0 };
     Optional<URL::URL> m_background_page_url;
     bool m_has_browser_action { false };

@@ -1,6 +1,6 @@
 name: Android build
 
-# Builds the app for arm64-v8a when the daily upstream merge (upstream-merge.yml) pushes the upstream-merge branch, so a
+# Builds the app for arm64-v8a when the upstream merge (upstream-merge.yml) pushes the upstream-merge branch, so a
 # merge that breaks the port's build shows as a failed check on its pull request. It only checks that the app builds:
 # whether it works is for someone to try. The debug APK it builds is kept for a week, as the run's artifact.
 #
@@ -26,9 +26,10 @@ jobs:
     timeout-minutes: 330
     env:
       ABI: arm64-v8a
-      CCACHE_DIR: ${{ github.workspace }}/../ccache
       CCACHE_MAXSIZE: 4G
       CCACHE_BASEDIR: ${{ github.workspace }}
+      # Each run installs the compiler anew, and its date is what ccache would know it by.
+      CCACHE_COMPILERCHECK: '%compiler% -v'
 
     steps:
       # A build with nothing cached needs about 40 GB, more than the runner has free. Its tools for other languages go,
@@ -54,12 +55,16 @@ jobs:
             ln -s /mnt/Build Build
           fi
           mkdir -p Build/caches
+          # Outside the checkout. The cache action takes no path with ".." in it.
+          echo "CCACHE_DIR=$HOME/ccache" >> "$GITHUB_ENV"
 
       - name: Install the tools
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y autoconf autoconf-archive automake ccache libtool nasm pkg-config
+          # The runner's own Make is older than the 4.4 that building vcpkg's packages needs.
+          sudo Meta/install-make.sh
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           # yes ends when the SDK manager stops reading, which pipefail would count as a failure.
           (yes || true) | "$sdkmanager" --licenses > /dev/null

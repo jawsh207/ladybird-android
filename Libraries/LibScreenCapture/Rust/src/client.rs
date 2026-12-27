@@ -15,7 +15,7 @@
 //! The server may be compromised, so it is held to what the renderer asked of it: a stream that the renderer never
 //! opened closes the connection.
 
-use crate::connection::{ServerConnection, ServerDispatcherSlot, request_transport};
+use crate::connection::{ServerConnection, ServerDispatcherSlot, ServerEnd, connect_to_server};
 use crate::event_loop::current_event_loop;
 use crate::ipc_types::{screen_capture_client, screen_capture_server};
 use crate::stream::CaptureStream;
@@ -36,7 +36,7 @@ thread_local! {
 }
 
 pub struct Client {
-    connection: Arc<ServerConnection>,
+    pub(crate) connection: Arc<ServerConnection>,
     dispatcher: ServerDispatcherSlot,
     has_died: Cell<bool>,
     creation_event_loop: EventLoopHandle,
@@ -58,7 +58,11 @@ impl Client {
             client.forget();
         }
 
-        let client = Client::new(request_transport()?);
+        let (transport, server_end) = ServerEnd::with_transport_of_peer().map_err(|error| error.to_string())?;
+        if !connect_to_server(server_end) {
+            return Err("This thread has no way to reach a screen capture server".to_string());
+        }
+        let client = Client::new(transport);
         CLIENT.with(|current_client| *current_client.borrow_mut() = Some(Rc::clone(&client)));
         Ok(client)
     }
@@ -94,7 +98,7 @@ impl Client {
         self.die();
     }
 
-    fn shutdown_from_event_loop(self: &Rc<Self>) {
+    pub(crate) fn shutdown_from_event_loop(self: &Rc<Self>) {
         let client = Rc::downgrade(self);
         self.creation_event_loop.deferred_invoke_local(move || {
             if let Some(client) = client.upgrade() {
@@ -181,29 +185,6 @@ struct MessagesFromServer {
 }
 
 impl screen_capture_client::Handler for MessagesFromServer {
-    fn stream_opened(&mut self, message: screen_capture_client::messages::StreamOpened) -> Result<(), Misbehavior> {
-        let stream = self.client.stream_named_by_server(message.stream_id)?;
-        if !(message.frame_rate.is_finite() && message.frame_rate > 0.0) {
-            return Err(Misbehavior(
-                "The server said a stream has a frame rate that no stream has",
-            ));
-        }
-        if let Some(stream) = stream {
-            stream.server_opened(message.kind, message.frame_rate);
-        }
-        Ok(())
-    }
-
-    fn stream_open_failed(
-        &mut self,
-        message: screen_capture_client::messages::StreamOpenFailed,
-    ) -> Result<(), Misbehavior> {
-        if let Some(stream) = self.client.stream_named_by_server(message.stream_id)? {
-            stream.server_failed_to_open(message.failure.into());
-        }
-        Ok(())
-    }
-
     fn stream_size_changed(
         &mut self,
         message: screen_capture_client::messages::StreamSizeChanged,

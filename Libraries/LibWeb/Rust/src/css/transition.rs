@@ -168,13 +168,19 @@ fn property_values_are_transitionable(
         return true;
     }
 
-    let result = crate::css::animation::interpolate_value(
-        Some(context),
-        property_id,
-        unsafe { &*old_value },
-        unsafe { &*new_value },
-        0.5,
-    );
+    // SAFETY: The transition step keeps both computed values alive for the comparison.
+    let (old_value, new_value) = unsafe { (&*old_value, &*new_value) };
+    if property_id == crate::css::property_metadata::property_id::TRANSFORM
+        && crate::css::animation::can_interpolate_matching_transforms(old_value, new_value)
+    {
+        return true;
+    }
+    // OPTIMIZATION: Two legacy sRGB colors always interpolate.
+    if crate::css::animation::are_legacy_srgb_colors(old_value, new_value) {
+        return true;
+    }
+
+    let result = crate::css::animation::interpolate_value(Some(context), property_id, old_value, new_value, 0.5);
     assert!(result.handled);
     result.value.is_some()
 }
@@ -555,7 +561,7 @@ impl TransitionDecision {
     pub(crate) fn decide(
         &self,
         engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         existing: &[FfiExistingTransition],
     ) -> Vec<FfiTransitionAction> {
         let after_longhands = crate::css::style::StyleRecordView::of_host_record(&self.after).longhands();
@@ -573,7 +579,7 @@ impl TransitionDecision {
     fn animation_context<'a>(
         &'a self,
         engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         after_overlay: Option<&'a crate::css::animated_overlay::AnimatedOverlay>,
     ) -> crate::css::animation::FfiAnimationContext<'a> {
         let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
@@ -608,6 +614,12 @@ impl TransitionDecision {
         let mut decisions = CustomPropertyDecisions::default();
         let existing_for = |name: usize| existing.iter().find(|existing| existing.custom_name == name);
         let has_existing = existing.iter().any(|existing| existing.custom_name != 0);
+        // A shared store gives both sides the same values, including the registry defaults.
+        // Existing transitions may still need to be cancelled or reversed.
+        let shared = same_custom_properties(&self.before, &self.after);
+        if !has_existing && shared {
+            return decisions;
+        }
         let after = crate::css::style::StyleRecordView::of_host_record(&self.after);
         let after_longhands = after.longhands();
         if !has_existing && crate::css::style_compute::transition_delay_and_duration_are_single_zero(after_longhands) {
@@ -622,12 +634,7 @@ impl TransitionDecision {
 
         let mut names: Vec<ak::Utf16FlyString> = entries.named_properties().cloned().collect();
         // A `transition: all` entry names every custom property either style holds.
-        if entries.names_all_properties()
-            && !std::ptr::eq(
-                before_store.map_or(std::ptr::null(), std::sync::Arc::as_ptr),
-                after_store.map_or(std::ptr::null(), std::sync::Arc::as_ptr),
-            )
-        {
+        if entries.names_all_properties() && !shared {
             for store in [before_store, after_store].into_iter().flatten() {
                 names.extend(store.held_names().cloned());
             }
@@ -678,7 +685,7 @@ impl TransitionDecision {
     fn decide_over(
         &self,
         engine: &crate::css::style::StyleEngine,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         after_overlay: Option<&crate::css::animated_overlay::AnimatedOverlay>,
         entries: Option<&[TransitionEntry]>,
         existing: &[FfiExistingTransition],
@@ -997,7 +1004,7 @@ impl RowTransitions {
     fn decide(
         engine: &mut crate::css::style::StyleEngine,
         row: &crate::css::style::bridge::FfiStyleDelta,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         at: Option<f64>,
         lane: Option<LaneTransitions<'_>>,
     ) -> Result<Self, &'static str> {
@@ -1564,7 +1571,7 @@ impl HoverTransitions {
     pub(crate) fn of_row(
         engine: &mut crate::css::style::StyleEngine,
         row: &crate::css::style::bridge::FfiStyleDelta,
-        reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         at: f64,
         lane: Option<LaneTransitions<'_>>,
     ) -> Result<Option<Self>, &'static str> {
@@ -1744,7 +1751,7 @@ impl HoverTransitions {
         &self,
         engine: &mut crate::css::style::StyleEngine,
         elapsed: f64,
-        transform_reference_box: Option<crate::css::css_pixels::CssPixelRect>,
+        transform_reference_box: Option<crate::css::css_pixels::CssPixelSize>,
         scroll_snaps: bool,
     ) -> Result<
         (
@@ -2014,11 +2021,13 @@ mod tests {
         let easing = RetainedStyleValueData::from_owned(StyleValueData::Keyword {
             keyword: crate::css::css_enums::keyword::LINEAR,
         });
+        // NB: Keys are percentages of an iteration, scaled.
+        let key_of = |percentage: f64| percentage * crate::animations::keyframes::KEY_SCALE_FACTOR;
         for (kind, local_time, key, next_key) in [
-            (Kind::None, 600.0, 50_000.0, 75_000.0),
-            (Kind::Start, 0.0, 0.0, 15_000.0),
-            (Kind::RemoveAndStart, 0.0, 0.0, 15_000.0),
-            (Kind::CancelRemoveAndStart, 0.0, 0.0, 15_000.0),
+            (Kind::None, 600.0, key_of(50.0), key_of(75.0)),
+            (Kind::Start, 0.0, 0.0, key_of(15.0)),
+            (Kind::RemoveAndStart, 0.0, 0.0, key_of(15.0)),
+            (Kind::CancelRemoveAndStart, 0.0, 0.0, key_of(15.0)),
         ] {
             let action = FfiTransitionAction {
                 property_id: crate::css::property_metadata::property_id::OPACITY,

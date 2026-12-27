@@ -20,7 +20,7 @@ use crate::backing_stores::{AllocationOutcome, BackingStores, Publication, Store
 use crate::context_scene::ContextScene;
 use crate::core::messages::display_list_timing_enabled;
 use crate::frame_inputs::FrameInputs;
-use crate::host::{ContextTimer, Host, PendingFrame, WebContentClientId};
+use crate::host::{ContextTimer, Host, PendingFrame, PresentationId, WebContentClientId};
 use crate::layer_plan::{LayerPlan, LayerPlanForFrame, PendingLayerPlan, StackPreparationTask};
 use crate::raster_host::{LiveContent, PaintingResources, RasterHost, SurfaceBlend, SurfaceSampling};
 use crate::remote_layers::LayerOfContext;
@@ -41,12 +41,14 @@ use libcompositing_rust::display_list::replay::{
 };
 use libcompositing_rust::host::{FfiRaster, FfiRasterPainter};
 use libcompositing_rust::ipc_types::Compositing_CompositorLayersDescription as CompositorLayersDescription;
+use libcompositing_rust::ipc_types::compositor_presentation_client::messages::{
+    DidAddBackingStores, DidAllocateBackingStores, DidRetireBackingStores,
+};
 use libcompositing_rust::scrolling::DisplayList;
 use libgfx_rust::{
     AffineTransform, Color, FloatMatrix4x4, FloatPoint, FloatRect, FloatSize, IntPoint, IntRect, IntSize,
     enclosing_int_rect,
 };
-use pacing::PacedTickRequest;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
@@ -55,23 +57,6 @@ use tile_keying::{PendingTileKeying, TileKeyingAttempt};
 
 const BACKING_STORE_SHRINK_DELAY: Duration = Duration::from_milliseconds(3000);
 const SURPLUS_STORE_RETIREMENT_DELAY: Duration = Duration::from_milliseconds(3000);
-// A tab the user left is likely to stay in the background for long, and the surfaces of many such tabs add up, so its
-// context soon keeps only the store that holds its latest frame.
-const TIME_HIDDEN_BEFORE_RETIRING_STORES: Duration = Duration::from_milliseconds(300);
-// A store that is still rendered into, shown or read when the hidden context retires its stores is retired this much
-// later.
-const HIDDEN_STORE_RETIREMENT_RETRY_DELAY: Duration = Duration::from_milliseconds(3000);
-// The store that holds the latest frame stays a little longer for a user who comes right back. Until the frame that the
-// context presents once it is shown again after that, whoever shows the tab shows the background color of its page. A
-// remote layer goes on showing the frame of the tab it showed before instead, so the store goes with the others there.
-const TIME_HIDDEN_BEFORE_RETIRING_LAST_STORE: Duration = Duration::from_milliseconds(10_000);
-// The system may purge the tiles once the spare stores go. Tiles it cannot purge are dropped then.
-const TIME_HIDDEN_BEFORE_TILES_MAY_BE_PURGED: Duration = TIME_HIDDEN_BEFORE_RETIRING_STORES;
-// The system purges tiles only when it runs short of memory, so those it left alone are dropped after a while. While the
-// tab that is shown again rasters its tiles anew, the store that is kept shows its latest frame, or the remote layer that
-// shows it goes on showing the frame of the tab it showed before.
-const TIME_HIDDEN_BEFORE_DROPPING_TILES: Duration = Duration::from_milliseconds(10_000);
-
 pub trait NestedContexts: CompositedContexts {
     fn frame_generation_of(&self, child_context_id: CompositorContextId) -> Option<u64>;
 }
@@ -89,11 +74,14 @@ pub struct PresentingEnvironment<'a> {
     /// The remote layer that the context belongs to, if it belongs to one.
     pub remote_layer: Option<LayerOfContext>,
     pub raster: &'a RasterHost,
-    pub raster_caches_of_contexts: &'a RasterCachesOfContexts,
+    pub raster_caches: Rc<RasterCachesOfContext>,
     pub host: &'a Host,
     pub now: MonotonicTime,
     pub has_gpu: bool,
     pub window_server_may_show_high_dynamic_range: bool,
+    pub high_dynamic_range_headroom_of_display: Option<f32>,
+    pub presents_from_cpu_memory: bool,
+    pub scales_frames_to_fit: bool,
     pub nested_contexts: &'a dyn NestedContexts,
 }
 
@@ -108,8 +96,7 @@ impl PresentingEnvironment<'_> {
     fn current_canvas_surface(&self, canvas_id: CanvasId) -> Option<OpaqueSurface> {
         let surface = self
             .raster
-            .canvas_surfaces()
-            .shown(self.web_content_client_id, canvas_id)?;
+            .surface_shown_by_canvas(self.web_content_client_id, canvas_id)?;
         Some(surface)
     }
 
@@ -127,13 +114,7 @@ impl PresentingEnvironment<'_> {
         gain_map_headroom: Option<f32>,
         paint: impl FnOnce(ReplayCanvas<'_, FfiRasterPainter>),
     ) {
-        let key = (self.context_id, resources);
-        let mut raster_caches = self
-            .raster_caches_of_contexts
-            .0
-            .borrow_mut()
-            .remove(&key)
-            .unwrap_or_default();
+        let mut raster_caches = self.raster_caches.borrow_mut().remove(&resources).unwrap_or_default();
         self.raster.paint(
             self.context_id,
             surface,
@@ -142,26 +123,11 @@ impl PresentingEnvironment<'_> {
             gain_map_headroom,
             |painter| paint(ReplayCanvas::new(painter.start, painter, &mut raster_caches)),
         );
-        self.raster_caches_of_contexts.0.borrow_mut().insert(key, raster_caches);
+        self.raster_caches.borrow_mut().insert(resources, raster_caches);
     }
 }
 
-#[derive(Default)]
-pub struct RasterCachesOfContexts(RefCell<HashMap<(CompositorContextId, PaintingResources), RasterCaches<FfiRaster>>>);
-
-impl RasterCachesOfContexts {
-    pub fn forget_context(&self, context_id: CompositorContextId) {
-        self.0
-            .borrow_mut()
-            .retain(|(cached_context_id, _), _| *cached_context_id != context_id);
-    }
-
-    pub fn forget_vector_images_other_than(&self, context_id: CompositorContextId, drawn_vector_image_ids: &[u64]) {
-        if let Some(raster_caches) = self.0.borrow_mut().get_mut(&(context_id, PaintingResources::Page)) {
-            raster_caches.forget_vector_images_other_than(drawn_vector_image_ids);
-        }
-    }
-}
+type RasterCachesOfContext = RefCell<HashMap<PaintingResources, RasterCaches<FfiRaster>>>;
 
 /// A frame drawn into a store, or for a frame that changes only what the window server shows by itself, into nothing.
 pub struct PreparedFrame {
@@ -169,6 +135,7 @@ pub struct PreparedFrame {
     pub bitmap_id: i32,
     pub damage_rect: IntRect,
     pub device_pixel_ratio: f64,
+    pub page_generation: u64,
     /// What the window server shows of the frame by itself, bottom to top.
     pub sublayers: Vec<FrameSublayer>,
     /// Whether the sublayers are all of the frame, so that the window server shows no store below them.
@@ -365,6 +332,13 @@ impl PendingStackPreparation {
     }
 }
 
+/// What becomes of the tiles of a hidden context that the system may take the memory of when it runs short.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PurgeableTiles {
+    Keep,
+    Drop,
+}
+
 pub(crate) enum LayerPlanRequest<'a> {
     Early(&'a dyn Fn(StackPreparationTask)),
     Present(&'a dyn Fn(StackPreparationTask)),
@@ -373,19 +347,8 @@ pub(crate) enum LayerPlanRequest<'a> {
 
 pub struct ContextPresenting {
     pub presents_to_client: bool,
-    pub display_id: Option<u64>,
-    pub display_refresh_rate: f64,
-    /// None on a display that never shows high dynamic range.
-    pub display_high_dynamic_range_headroom: Option<f32>,
-    /// Whether the presentation shows this context's frames from CPU memory for now, as when the UI paints it itself.
-    pub presents_from_cpu_memory: bool,
-    pub scales_frames_to_fit: bool,
     pub belongs_to_remote_layer: bool,
-    /// The viewport size of the frame that the page presented last, which it laid out at.
-    pub size_laid_out_by_page: IntSize,
-    pub rendering_opportunity_request: PacedTickRequest,
-    pub clock_tick_request: PacedTickRequest,
-    pub worker_display_tick_request: PacedTickRequest,
+    pub latest_page_generation: u64,
 
     viewport_size: IntSize,
     device_pixel_ratio: f64,
@@ -408,9 +371,6 @@ pub struct ContextPresenting {
     size_of_latest_rendered_frame: IntSize,
     store_damage: StoreDamage,
     surplus_store_retirement_is_scheduled: bool,
-    // The context was hidden long enough to keep only the store that holds its latest frame, and gets no new stores
-    // until it is shown again.
-    stores_are_retired_while_hidden: bool,
 
     surface_drawn_by_parent: Option<Rc<PaintingSurface>>,
     unbounded_raster_scale_of_embedding: FloatSize,
@@ -424,30 +384,15 @@ pub struct ContextPresenting {
     painted_frame: Option<PaintedFrame>,
     layers: ContextLayers,
     layer_overlay: LayerOverlaySwitch,
+    raster_caches: Rc<RasterCachesOfContext>,
 }
 
 impl ContextPresenting {
-    pub fn quantized_high_dynamic_range_headroom(&self) -> Option<f32> {
-        let headroom = self.display_high_dynamic_range_headroom?;
-        // Round down in sixteenths of a stop so small variations do not invalidate tiles.
-        let stops = (ak::math::log2(headroom) * 16.0).floor() / 16.0;
-        // Some screens report 1.0 until a layer requests extended range.
-        Some(ak::math::exp2(stops).min(headroom).max(1.0625))
-    }
-
     pub fn new(presents_to_client: bool) -> Self {
         Self {
             presents_to_client,
-            display_id: None,
-            display_refresh_rate: 60.0,
-            display_high_dynamic_range_headroom: None,
-            presents_from_cpu_memory: false,
-            scales_frames_to_fit: false,
             belongs_to_remote_layer: false,
-            size_laid_out_by_page: IntSize::default(),
-            rendering_opportunity_request: PacedTickRequest::default(),
-            clock_tick_request: PacedTickRequest::default(),
-            worker_display_tick_request: PacedTickRequest::default(),
+            latest_page_generation: 0,
             viewport_size: IntSize::default(),
             device_pixel_ratio: 1.0,
             window_resize_in_progress: false,
@@ -464,7 +409,6 @@ impl ContextPresenting {
             size_of_latest_rendered_frame: IntSize::default(),
             store_damage: StoreDamage::default(),
             surplus_store_retirement_is_scheduled: false,
-            stores_are_retired_while_hidden: false,
             surface_drawn_by_parent: None,
             unbounded_raster_scale_of_embedding: FloatSize {
                 width: 1.0,
@@ -479,6 +423,17 @@ impl ContextPresenting {
             painted_frame: None,
             layers: ContextLayers::default(),
             layer_overlay: LayerOverlaySwitch::default(),
+            raster_caches: Rc::default(),
+        }
+    }
+
+    pub fn raster_caches(&self) -> &Rc<RasterCachesOfContext> {
+        &self.raster_caches
+    }
+
+    pub fn forget_vector_images_other_than(&self, drawn_vector_image_ids: &[u64]) {
+        if let Some(raster_caches) = self.raster_caches.borrow_mut().get_mut(&PaintingResources::Page) {
+            raster_caches.forget_vector_images_other_than(drawn_vector_image_ids);
         }
     }
 
@@ -495,6 +450,9 @@ impl ContextPresenting {
         self.viewport_size = viewport_size;
         self.device_pixel_ratio = device_pixel_ratio;
         self.window_resize_in_progress = window_resize_in_progress;
+        if !self.presents_to_client {
+            self.fit_surface_drawn_by_parent_to_viewport();
+        }
     }
 
     pub fn window_resize_in_progress(&self) -> bool {
@@ -529,13 +487,9 @@ impl ContextPresenting {
         env: &PresentingEnvironment<'_>,
         publication: StorePublication,
         gpu_sharing_allowed: bool,
-        presentation_id: Option<u64>,
+        presentation_id: Option<PresentationId>,
     ) -> StoreResizeOutcome {
-        if !self.presents_to_client {
-            self.fit_surface_drawn_by_parent_to_viewport();
-            return StoreResizeOutcome::Unchanged;
-        }
-        if self.backing_stores.is_rendering() {
+        if !self.presents_to_client || self.backing_stores.is_rendering() {
             return StoreResizeOutcome::Unchanged;
         }
         let Some(allocation) =
@@ -556,8 +510,14 @@ impl ContextPresenting {
                 AllocationOutcome::ForViewer(stores) => {
                     if publication == StorePublication::Published {
                         let presentation_id = presentation_id.expect("published stores have a presentation");
-                        env.raster
-                            .publish_stores(presentation_id, env.context_id, false, stores);
+                        env.host.post_to_presentation(
+                            presentation_id,
+                            DidAllocateBackingStores {
+                                context_id: env.context_id,
+                                bitmap_ids: stores.bitmap_ids,
+                                backing_stores: stores.shared_images,
+                            },
+                        );
                     }
                     StoreResizeOutcome::ReallocatedForViewer
                 }
@@ -623,28 +583,35 @@ impl ContextPresenting {
     }
 
     fn publish_added_stores(
-        raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        presentation_id: Option<u64>,
+        presentation_id: Option<PresentationId>,
         stores: Publication,
     ) {
         if let Some(presentation_id) = presentation_id
             && !stores.bitmap_ids.is_empty()
         {
-            raster.publish_stores(presentation_id, context_id, true, stores);
+            host.post_to_presentation(
+                presentation_id,
+                DidAddBackingStores {
+                    context_id,
+                    bitmap_ids: stores.bitmap_ids,
+                    backing_stores: stores.shared_images,
+                },
+            );
         }
     }
 
     fn report_retired_stores(
-        raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        presentation_id: Option<u64>,
-        bitmap_ids: &[i32],
+        presentation_id: Option<PresentationId>,
+        bitmap_ids: Vec<i32>,
     ) {
         if let Some(presentation_id) = presentation_id
             && !bitmap_ids.is_empty()
         {
-            raster.retire_published_stores(presentation_id, context_id, bitmap_ids);
+            host.post_to_presentation(presentation_id, DidRetireBackingStores { context_id, bitmap_ids });
         }
     }
 
@@ -652,8 +619,9 @@ impl ContextPresenting {
     pub fn add_store_if_window_server_still_reads_every_released_store(
         &mut self,
         raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
+        publishing_presentation: Option<PresentationId>,
     ) -> bool {
         let Some(stores) = self
             .backing_stores
@@ -663,51 +631,20 @@ impl ContextPresenting {
         else {
             return false;
         };
-        Self::publish_added_stores(raster, context_id, publishing_presentation, stores);
+        Self::publish_added_stores(host, context_id, publishing_presentation, stores);
         true
     }
 
     /// Answers whether surplus stores are left.
     pub fn retire_idle_surplus_stores(
         &mut self,
-        raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
+        publishing_presentation: Option<PresentationId>,
     ) -> bool {
         let retired_bitmap_ids = self.backing_stores.retire_idle_surplus_stores();
-        Self::report_retired_stores(raster, context_id, publishing_presentation, &retired_bitmap_ids);
+        Self::report_retired_stores(host, context_id, publishing_presentation, retired_bitmap_ids);
         self.backing_stores.has_surplus_stores()
-    }
-
-    /// Retires every store but the one that holds the latest frame, and answers whether a store is left that can be
-    /// retired once nothing renders into, shows or reads it.
-    pub fn retire_stores_of_hidden_context(
-        &mut self,
-        raster: &RasterHost,
-        context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
-    ) -> bool {
-        let retired_bitmap_ids = self.backing_stores.retire_stores_except_the_latest_rendered();
-        Self::report_retired_stores(raster, context_id, publishing_presentation, &retired_bitmap_ids);
-        self.backing_stores.has_stores_left_to_retire_while_hidden()
-    }
-
-    /// Answers false where the stores could not be added back to the one kept, so that the context needs a whole new
-    /// allocation.
-    pub fn restore_stores_retired_while_hidden(
-        &mut self,
-        raster: &RasterHost,
-        context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
-    ) -> bool {
-        let Some(stores) = self
-            .backing_stores
-            .add_stores_up_to_initial_count(&mut |kind, size| raster.create_store(context_id, kind, size))
-        else {
-            return false;
-        };
-        Self::publish_added_stores(raster, context_id, publishing_presentation, stores);
-        true
     }
 
     /// Schedules the retirement of the stores added for a burst of frames, unless it is scheduled already.
@@ -727,118 +664,39 @@ impl ContextPresenting {
         self.surplus_store_retirement_is_scheduled = false;
     }
 
-    pub fn schedule_hidden_store_retirement(&self, context_id: CompositorContextId, host: &Host) {
-        host.set_timer(
-            context_id,
-            ContextTimer::HiddenStoreRetirement,
-            TIME_HIDDEN_BEFORE_RETIRING_STORES,
-        );
-    }
-
-    pub fn retry_hidden_store_retirement(&self, context_id: CompositorContextId, host: &Host) {
-        host.set_timer(
-            context_id,
-            ContextTimer::HiddenStoreRetirement,
-            HIDDEN_STORE_RETIREMENT_RETRY_DELAY,
-        );
-    }
-
-    pub fn schedule_hidden_last_store_retirement(&self, context_id: CompositorContextId, host: &Host) {
-        let time_hidden = if self.belongs_to_remote_layer {
-            TIME_HIDDEN_BEFORE_RETIRING_STORES
-        } else {
-            TIME_HIDDEN_BEFORE_RETIRING_LAST_STORE
-        };
-        host.set_timer(context_id, ContextTimer::HiddenLastStoreRetirement, time_hidden);
-    }
-
-    pub fn retry_hidden_last_store_retirement(&self, context_id: CompositorContextId, host: &Host) {
-        host.set_timer(
-            context_id,
-            ContextTimer::HiddenLastStoreRetirement,
-            HIDDEN_STORE_RETIREMENT_RETRY_DELAY,
-        );
-    }
-
-    /// Retires every store, the one that holds the latest frame too, and answers false while one is rendered into.
-    pub fn retire_every_store_of_hidden_context(
+    /// Starts over with the frame that the context presents next, which is painted as its first one was: lets go of every
+    /// surface that its frames were painted into and with, but for tiles that the system may purge, where those are to
+    /// be kept. Answers whether such tiles are left.
+    pub fn start_over(
         &mut self,
         raster: &RasterHost,
+        host: &Host,
         context_id: CompositorContextId,
-        publishing_presentation: Option<u64>,
+        publishing_presentation: Option<PresentationId>,
+        purgeable_tiles: PurgeableTiles,
     ) -> bool {
-        let Some(retired_bitmap_ids) = self.backing_stores.retire_every_store() else {
-            return false;
+        let retired_bitmap_ids = self.backing_stores.retire_every_store();
+        Self::report_retired_stores(host, context_id, publishing_presentation, retired_bitmap_ids);
+        raster.forget_images(context_id);
+        self.layers.discard_pending_stack();
+        let keeps_tiles = purgeable_tiles == PurgeableTiles::Keep && self.layers.tiles.let_system_purge_surfaces();
+        *self = Self {
+            belongs_to_remote_layer: self.belongs_to_remote_layer,
+            latest_page_generation: self.latest_page_generation,
+            viewport_size: self.viewport_size,
+            device_pixel_ratio: self.device_pixel_ratio,
+            pending_present_frame: self.pending_present_frame,
+            presented_frame: self.presented_frame,
+            frame_generation: self.frame_generation,
+            backing_stores: std::mem::take(&mut self.backing_stores),
+            layers: if keeps_tiles {
+                std::mem::take(&mut self.layers)
+            } else {
+                ContextLayers::default()
+            },
+            ..Self::new(self.presents_to_client)
         };
-        Self::report_retired_stores(raster, context_id, publishing_presentation, &retired_bitmap_ids);
-        true
-    }
-
-    pub fn stores_are_retired_while_hidden(&self) -> bool {
-        self.stores_are_retired_while_hidden
-    }
-
-    pub fn schedule_hidden_tile_drop(&self, context_id: CompositorContextId, host: &Host) {
-        host.set_timer(
-            context_id,
-            ContextTimer::HiddenTilePurge,
-            TIME_HIDDEN_BEFORE_TILES_MAY_BE_PURGED,
-        );
-        host.set_timer(
-            context_id,
-            ContextTimer::HiddenTileDrop,
-            TIME_HIDDEN_BEFORE_DROPPING_TILES,
-        );
-    }
-
-    /// Whether the window server shows layers of the latest frame by itself, which it shows from the surfaces of their
-    /// tiles.
-    pub fn window_server_shows_layers_of_latest_frame(&self) -> bool {
-        !self.sublayers_of_latest_frame.is_empty()
-            || self
-                .painted_frame
-                .as_ref()
-                .is_some_and(|painted_frame| painted_frame.layers.shown_by_window_server())
-    }
-
-    /// Lets the system take the memory of the tiles when it runs short, until a frame or a snapshot uses them. Drops them
-    /// where it cannot.
-    pub fn let_system_purge_tiles_or_drop_them(&mut self) {
-        if !self.layers.tiles.let_system_purge_surfaces() {
-            self.drop_tiles_while_hidden();
-        }
-    }
-
-    pub(super) fn keep_system_from_purging_tiles(&mut self) {
-        if !self.layers.tiles.keep_system_from_purging_surfaces()
-            && let Some(painted_frame) = &mut self.painted_frame
-        {
-            painted_frame.tiles_were_dropped_while_hidden = true;
-        }
-    }
-
-    /// Drops the surfaces the context holds besides its stores: the tiles, those it precomposited effects and painted
-    /// overlays into for a window server to show, and the one the parent draws a nested context from. The next frame
-    /// makes each of them again.
-    pub fn drop_tiles_while_hidden(&mut self) {
-        if let Some(painted_frame) = &mut self.painted_frame {
-            painted_frame.tiles_were_dropped_while_hidden = true;
-        }
-        self.layers.tiles = Default::default();
-        self.layers.surfaces_of_precomposited_effects = Default::default();
-        self.layers.window_server = Default::default();
-        // The sublayers hold the surfaces of the tiles they show.
-        self.sublayers_of_latest_frame = Vec::new();
-        self.surface_drawn_by_parent = None;
-    }
-
-    pub fn start_retiring_stores_while_hidden(&mut self) {
-        self.stores_are_retired_while_hidden = true;
-    }
-
-    /// Answers whether the stores were retired while the context was hidden.
-    pub fn stop_retiring_stores_as_shown(&mut self) -> bool {
-        std::mem::take(&mut self.stores_are_retired_while_hidden)
+        keeps_tiles
     }
 
     pub fn did_finish_gpu_present(&mut self, bitmap_id: i32, frame_size: IntSize) {
@@ -1173,11 +1031,11 @@ impl ContextPresenting {
         }
     }
 
+    /// The viewport rect of a frame that shows changed content without the page asking for one. It takes the place of
+    /// any frame queued, so it keeps the rect of that one, which can be of another size than the frame presented last.
     pub fn self_present_rect(&self) -> Option<IntRect> {
-        if self.presented_frame.is_some() {
-            return self.presented_frame;
-        }
-        (!self.viewport_size.is_empty()).then(|| rect_of_size(self.viewport_size))
+        self.frame_rect_to_repaint()
+            .or_else(|| (!self.viewport_size.is_empty()).then(|| rect_of_size(self.viewport_size)))
     }
 
     pub fn draws_canvas(&self, canvas_id: u64) -> bool {
@@ -1394,9 +1252,14 @@ impl ContextPresenting {
             Some((bitmap_id, store, damage_rect))
         };
         let only_media_shown_by_window_server_changed = frame_damage.layers.media_shown_by_window_server_changed;
+        let page_generation = match &self.painted_frame {
+            Some(painted_frame) if draws_live_stack_while_pending => painted_frame.page_generation,
+            _ => self.latest_page_generation,
+        };
         self.remember_painted_frame(
             env,
             pending_frame.viewport_rect,
+            page_generation,
             &display_list,
             frame_inputs,
             frame_damage.layers,
@@ -1440,13 +1303,17 @@ impl ContextPresenting {
         if draws_live_stack_while_pending {
             self.pending_stack.frames_meanwhile += 1;
         }
-        let sublayers_for_frame = sublayers_for_frame(&sublayers, &live_content);
+        let sublayers_for_frame = sublayers_for_frame(&sublayers, &live_content, |canvas_id| {
+            env.raster
+                .presentable_surface_shown_by_canvas(env.web_content_client_id, canvas_id)
+        });
         self.sublayers_of_latest_frame = sublayers;
         Some(PreparedFrame {
             rendered_surface,
             bitmap_id,
             damage_rect,
             device_pixel_ratio: self.device_pixel_ratio,
+            page_generation,
             sublayers: sublayers_for_frame,
             window_server_shows_every_layer,
         })
@@ -1528,6 +1395,7 @@ impl ContextPresenting {
         self.remember_painted_frame(
             env,
             pending_frame.viewport_rect,
+            self.latest_page_generation,
             display_list,
             frame_inputs,
             frame_damage.layers,
@@ -1618,10 +1486,9 @@ impl ContextPresenting {
     /// The surface that holds the frame on screen as a whole, with what the window server shows above the store
     /// composited into it, and the size of the frame in it.
     pub fn presented_frame_for_snapshot(
-        &mut self,
+        &self,
         env: &PresentingEnvironment<'_>,
     ) -> Option<(Rc<PaintingSurface>, IntSize)> {
-        self.keep_system_from_purging_tiles();
         let source = self.surface_of_presented_frame_with_window_server_layers_composited_in(env)?;
         let source_size = source.size();
         let frame_size = IntSize {
@@ -1642,13 +1509,6 @@ impl ContextPresenting {
             .painted_frame
             .as_ref()
             .filter(|painted_frame| painted_frame.layers.shown_by_window_server());
-        // The layers that the window server showed are composited in from their tiles, so without the tiles there is
-        // no frame to snapshot until the next one is painted.
-        if painted_frame_shown_by_window_server
-            .is_some_and(|painted_frame| painted_frame.tiles_were_dropped_while_hidden)
-        {
-            return None;
-        }
         let composite_layers_shown_by_window_server =
             |composited: &Rc<PaintingSurface>, painted_frame: &PaintedFrame| {
                 let frame = FrameToPaint {
@@ -1659,6 +1519,7 @@ impl ContextPresenting {
                 let snapshot_env = PresentingEnvironment {
                     nested_contexts: &NoCompositedContexts,
                     remote_layer: env.remote_layer.clone(),
+                    raster_caches: env.raster_caches.clone(),
                     ..*env
                 };
                 let rect_of_surface = rect_of_size(composited.size());
@@ -1712,11 +1573,11 @@ impl ContextPresenting {
         self.layers.tile_raster_scratch_surface_release_timer_fired();
     }
 
-    fn allows_lcd_text(&self, frame_inputs: &FrameInputs) -> bool {
+    fn allows_lcd_text(&self, env: &PresentingEnvironment<'_>, frame_inputs: &FrameInputs) -> bool {
         let tree = &frame_inputs.visual_context_tree;
         // LCD coverage follows the physical pixel grid.
         self.backing_stores.publication() == StorePublication::Published
-            && !self.scales_frames_to_fit
+            && !env.scales_frames_to_fit
             // A pinch from zoom 1 keeps the tiles it starts with, scaled, until it rasters at another scale.
             && frame_inputs.raster_scale == 1
             && self.device_pixel_ratio.fract() == 0.0
@@ -1846,6 +1707,21 @@ mod tests {
         width: 1.0,
         height: 1.0,
     };
+
+    #[test]
+    fn a_frame_of_changed_content_keeps_the_rect_of_the_queued_frame_it_replaces() {
+        let page_rect = IntRect::new(0, 0, 1080, 1898);
+        let mut presenting = ContextPresenting::new(true);
+        // The page has no size yet when its first frame is presented.
+        presenting.did_submit_prepared_frame(IntRect::default());
+        assert_eq!(presenting.self_present_rect(), Some(IntRect::default()));
+
+        presenting.queue_present_frame(PendingFrame::within(page_rect));
+        // A frame of a video arrives before the next display tick takes the frame of the page.
+        let rect = presenting.self_present_rect().unwrap();
+        presenting.queue_present_frame(PendingFrame::within(rect));
+        assert_eq!(presenting.self_present_rect(), Some(page_rect));
+    }
 
     #[test]
     fn a_wide_viewport_rasters_a_full_height_band_around_the_visible_part() {

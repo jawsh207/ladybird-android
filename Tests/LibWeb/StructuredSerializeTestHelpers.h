@@ -24,14 +24,11 @@
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Message.h>
 #include <LibTest/TestCase.h>
-#include <LibWeb/Bindings/CryptoKey.h>
 #include <LibWeb/Bindings/IntrinsicDefinitions.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/Bindings/PredefinedColorSpace.h>
 #include <LibWeb/Bindings/RustInterface.h>
 #include <LibWeb/Bindings/Testing.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/Crypto/CryptoKey.h>
 #include <LibWeb/Crypto/CryptoKeySerializationTags.h>
 #include <LibWeb/DOM/Document.h>
@@ -46,6 +43,8 @@
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/Platform/FontPlugin.h>
+#include <LibWebCommon/Bindings/CryptoKey.h>
+#include <LibWebCommon/Bindings/PredefinedColorSpace.h>
 
 #include "StructuredSerializeEntryPoints.h"
 
@@ -416,7 +415,7 @@ inline TestWindow& principal_test_window()
 
         auto& window = *principal_test_window->window;
         auto& settings = window.relevant_settings_object();
-        auto document = Web::DOM::Document::create(settings.page(), window, settings.creation_url);
+        auto document = Web::DOM::Document::create(settings.page(), window, settings.creation_url());
         window.set_associated_document(document);
         document->set_window(window);
 

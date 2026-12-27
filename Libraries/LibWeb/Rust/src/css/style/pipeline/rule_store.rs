@@ -35,8 +35,9 @@ mod staging;
 mod user_agent;
 use super::super::element_declarations::ElementDeclarations;
 use crate::css::declaration_block::DeclarationEntry;
-use crate::css::declaration_block::{DeclarationBlockHeader, SharedDeclarationBlock};
+use crate::css::declaration_block::SharedDeclarationBlock;
 pub use identities::*;
+pub use libweb_css_parser::css::style::pipeline::rule_store::*;
 use rule_records::RuleRecordTable;
 use rule_versions::RuleVersionTable;
 pub(in crate::css::style) use sheet_occurrences::ScopeSheetOccurrences;
@@ -228,121 +229,6 @@ impl Hash for Rule {
     }
 }
 
-type WrittenValueChecks = super::pipeline::compute::WrittenValueChecks;
-
-/// What the cascade reads of a declaration block beside its entries and values, in one
-/// allocation the block holds: whether any declaration may move layout geometry, then the checks
-/// of each longhand's written value, parallel to the block's values. It depends on the block's
-/// content alone, so every engine publishing the block shares it.
-#[repr(C)]
-pub struct BlockCascadeData {
-    length: u32,
-    may_affect_layout_geometry: bool,
-}
-
-impl BlockCascadeData {
-    pub(crate) fn may_affect_layout_geometry(&self) -> bool {
-        self.may_affect_layout_geometry
-    }
-}
-
-/// Compile-time layout matching [`BlockCascadeData`] followed by `N` [`WrittenValueChecks`].
-#[repr(C)]
-pub struct StaticBlockCascadeData<const N: usize> {
-    pub(crate) header: BlockCascadeData,
-    #[allow(dead_code, reason = "read through the header, which the checks follow")]
-    checks: [WrittenValueChecks; N],
-}
-
-impl<const N: usize> StaticBlockCascadeData<N> {
-    pub const fn new(may_affect_layout_geometry: bool, checks: [WrittenValueChecks; N]) -> Self {
-        assert!(N <= u32::MAX as usize);
-        Self {
-            header: BlockCascadeData {
-                length: N as u32,
-                may_affect_layout_geometry,
-            },
-            checks,
-        }
-    }
-}
-
-const _: () = assert!(size_of::<BlockCascadeData>() == 8);
-const _: () = assert!(align_of::<WrittenValueChecks>() <= align_of::<BlockCascadeData>());
-const _: () = assert!(size_of::<BlockCascadeData>().is_multiple_of(align_of::<WrittenValueChecks>()));
-
-impl BlockCascadeData {
-    fn layout(length: usize) -> std::alloc::Layout {
-        let too_many = "block declares too many properties";
-        let bytes = length
-            .checked_mul(size_of::<WrittenValueChecks>())
-            .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
-            .expect(too_many);
-        std::alloc::Layout::from_size_align(bytes, align_of::<Self>()).expect(too_many)
-    }
-
-    /// What the cascade reads of `block`.
-    pub(crate) fn new(block: &DeclarationBlockHeader) -> std::ptr::NonNull<Self> {
-        let properties = block.properties();
-        let length = properties.values().len();
-        let may_affect_layout_geometry = !block.custom_properties().is_empty()
-            || properties
-                .entries()
-                .iter()
-                .any(|entry| crate::css::property_metadata::property_may_affect_layout_geometry(entry.property()));
-        let layout = Self::layout(length);
-        // SAFETY: The layout is nonzero, and the header and each check are written once.
-        unsafe {
-            let base = std::alloc::alloc(layout);
-            if base.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            base.cast::<Self>().write(Self {
-                length: u32::try_from(length).expect("block declares too many properties"),
-                may_affect_layout_geometry,
-            });
-            let checks = base.add(size_of::<Self>()).cast::<WrittenValueChecks>();
-            let written = RetainedStyleValueData::slice_from_shared(properties.values());
-            for (index, (entry, value)) in properties.entries().iter().zip(written).enumerate() {
-                checks
-                    .add(index)
-                    .write(WrittenValueChecks::prepare(entry.property(), value));
-            }
-            std::ptr::NonNull::new_unchecked(base.cast())
-        }
-    }
-
-    /// The checks of each longhand's written value.
-    pub(crate) fn checks(&self) -> &[WrittenValueChecks] {
-        // SAFETY: The allocation holds `length` checks after the header.
-        unsafe {
-            ak::slice_from_raw_parts(
-                std::ptr::from_ref(self)
-                    .cast::<u8>()
-                    .add(size_of::<Self>())
-                    .cast::<WrittenValueChecks>(),
-                self.length as usize,
-            )
-        }
-    }
-
-    pub(in crate::css::style) fn heap_bytes(&self) -> usize {
-        Self::layout(self.length as usize).size()
-    }
-
-    /// Frees the data `data` points at.
-    ///
-    /// # Safety
-    /// `data` must come from `new` and be freed once.
-    pub(crate) unsafe fn free(data: std::ptr::NonNull<Self>) {
-        // SAFETY: The data is live until here, and holds nothing that needs dropping.
-        unsafe {
-            let layout = Self::layout(data.as_ref().length as usize);
-            std::alloc::dealloc(data.as_ptr().cast(), layout);
-        }
-    }
-}
-
 /// What a rule declares: its declaration block, whose engine-independent cascade data the block
 /// holds, and the custom properties among its declarations, named in the engine's atoms.
 #[derive(Clone, Default)]
@@ -355,7 +241,7 @@ impl RuleDeclarations {
     /// The declarations of `block`, whose custom properties the engine names `custom_names`, and
     /// whether this made the block's cascade data.
     pub(in crate::css::style) fn of_block(block: SharedDeclarationBlock, custom_names: &[StyleAtomID]) -> (Self, bool) {
-        let made = block.make_cascade_data(BlockCascadeData::new);
+        let made = block.make_cascade_data();
         let custom_declarations = block
             .custom_properties()
             .iter()
@@ -420,6 +306,9 @@ pub struct RuleStore {
     pub(in crate::css::style) native: native::NativeRuleRegistry,
     /// The custom properties each rule declaring any declares, named in the engine's atoms.
     custom_declarations: HashMap<RuleID, Box<[CustomDeclaration]>>,
+    /// The rules that left their sheets in the transaction under way. They keep their declarations until it ends, as
+    /// finding what their departure moves reads them.
+    departed_rules: Vec<RuleID>,
     sheets: Vec<Sheet>,
     rules: RuleRecordTable,
     rule_children: Vec<Vec<RuleID>>,
@@ -1099,7 +988,22 @@ impl RuleStore {
 
             order_axis.remove(order);
         }
+        self.departed_rules.extend_from_slice(&removed);
         removed
+    }
+
+    #[must_use]
+    pub(in crate::css::style) fn has_departed_rules(&self) -> bool {
+        !self.departed_rules.is_empty()
+    }
+
+    /// Let go of what the rules that left their sheets declare. Their identities are never used again, so nothing
+    /// reads it once the transaction they left in ended.
+    pub(in crate::css::style) fn let_go_of_departed_declarations(&mut self) {
+        for rule in std::mem::take(&mut self.departed_rules) {
+            debug_assert!(!self.rules[rule.0 as usize].live);
+            self.set_rule_declarations(rule, RuleDeclarations::default());
+        }
     }
 
     fn collect_subtree(&self, rule: RuleID, out: &mut Vec<RuleID>) {
@@ -1362,7 +1266,7 @@ impl RuleStore {
     /// Whether a match of this rule may move geometry.
     pub(in crate::css::style) fn rule_may_affect_layout_geometry(&self, rule: RuleID) -> bool {
         self.cascade_data_of(rule)
-            .is_some_and(|data| data.may_affect_layout_geometry)
+            .is_some_and(|data| data.may_affect_layout_geometry())
     }
 
     /// The declarations, written values and prepared checks of a rule that supplied a winner.
@@ -1632,6 +1536,38 @@ mod tests {
             second.written_values_of(second_rule)[0].data(),
             crate::css::style_value::StyleValueData::Keyword { keyword: 2 }
         ));
+    }
+
+    #[test]
+    fn a_rule_that_left_its_sheet_keeps_its_declarations_until_they_are_let_go() {
+        let (mut program, sheet) = program_with_sheet();
+        let group = program.append_rule(sheet, None, RuleKind::Media);
+        let leaving = program.append_rule(sheet, Some(group), RuleKind::Style);
+        let staying = program.append_rule(sheet, None, RuleKind::Style);
+        for rule in [leaving, staying] {
+            let block = crate::css::style::pipeline::test_support::declaration_block(&[(
+                crate::css::property_metadata::property_id::COLOR,
+                false,
+                crate::css::style_value::StyleValueData::Keyword { keyword: 1 },
+            )]);
+            let mut declarations = RuleDeclarations::of_block(block, &[]).0;
+            declarations.custom_declarations =
+                Box::new([CustomDeclaration::new(StyleAtomID(1), false, CascadeOperator::Initial)]);
+            program.set_rule_declarations(rule, declarations);
+        }
+        assert!(!program.has_departed_rules());
+
+        program.remove_rule(group);
+        assert!(program.has_departed_rules());
+        assert_eq!(program.declared_properties_of(leaving).len(), 1);
+
+        program.let_go_of_departed_declarations();
+        assert!(!program.has_departed_rules());
+        assert!(program.declared_properties_of(leaving).is_empty());
+        assert!(program.custom_declarations_of(leaving).is_empty());
+        assert_eq!(program.declared_properties_of(staying).len(), 1);
+        assert_eq!(program.custom_declarations_of(staying).len(), 1);
+        assert!(program.any_rule_declares_custom_properties());
     }
 
     fn program_with_sheet() -> (RuleStore, SheetID) {

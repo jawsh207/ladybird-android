@@ -8,7 +8,6 @@
 #pragma once
 
 #include <AK/HashMap.h>
-#include <AK/JsonArray.h>
 #include <AK/Optional.h>
 #include <AK/OwnPtr.h>
 #include <AK/Utf16String.h>
@@ -16,7 +15,6 @@
 #include <AK/WeakPtr.h>
 #include <LibGC/Weak.h>
 #include <LibWeb/Animations/AnimationEffect.h>
-#include <LibWeb/CSS/CSSKeyframesRule.h>
 #include <LibWeb/CSS/CascadeOrigin.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
@@ -56,15 +54,13 @@ public:
 
     // The style of a pseudo-element the element holds no style for, as the style engine derives it for one read alone;
     // null where the engine leaves the read to C++.
-    [[nodiscard]] RefPtr<ComputedValues const> engine_transient_pseudo_element_style(Layout::BegunRead const& read, DOM::Element const&, StyleEngine::DemandedPseudoElement, StyleAtomID name_argument = {});
-    [[nodiscard]] JsonArray collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement, bool include_inherited, bool include_user_agent_styles);
+    [[nodiscard]] JsonValue collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement, bool include_inherited, bool include_user_agent_styles);
 
     // The way back from a StyleEngine rule identity to what that rule contributes to the cascade.
     // Matching in the engine answers with identities; the cascade needs a declaration and the place
     // it sits in. Rust owns the rule data and per-document identities; this side resolves only
     // the source's document/loading state.
     // DevTools resolves native identities to CSSOM wrappers only when requested.
-    [[nodiscard]] Optional<StyleEngineRuleTarget> style_engine_rule_target(Layout::BegunRead const& read, StyleEngineRuleID rule_id) const;
 
     // Computes, for script reading the keyframes of a CSS animation, what the declarations `properties` of
     // `keyframe_count` keyframes from a style sheet with `resource_context` compute to over the style of the element,
@@ -103,37 +99,9 @@ public:
         void visit_edges(GC::Cell::Visitor&) const;
     };
     void publish_sampled_animation_overlays(Layout::BegunRead const& read, ReadonlySpan<SampledAnimationOverlay>, Span<StyleEngineFFI::FfiAnimationOverlayPublication> publications) const;
-    // Give a layout-only variant of an element or pseudo-element style an authoritative record
-    // without replacing the StyleEngine assignment of its DOM target.
-    [[nodiscard]] StyleRecordID intern_computed_style_inputs(Layout::BegunRead const& read, DOM::AbstractElement, ComputedValues const&) const;
-    // Anonymous layout boxes have no style target, but their immutable group tuple is still an
-    // authoritative shared record rather than layout-owned complete computed values.
-    [[nodiscard]] StyleRecordID intern_anonymous_layout_style(Layout::BegunRead const& read, ComputedValues const&) const;
-
     [[nodiscard]] ComputedStyleRecordView computed_style_record_view(InstalledStyle const&) const;
-    // A style installation swaps in the styles the render side noted the elements hold as it published them, so it
-    // tells the render side only of the elements whose styles the installation cleared before swapping theirs in.
-    void begin_style_installation();
-    void end_style_installation();
-    // The generation an element and its ancestors take as a style below them moves: one per installation, so that a
-    // walk up from an element stops at the first ancestor another element's walk reached, and a fresh one otherwise.
-    [[nodiscard]] u64 subtree_style_generation_for_move();
-    // Whether the render side is to be told of the custom-property environment `identity`, which it was not yet in this
-    // installation. Outside of one, it always is.
-    [[nodiscard]] bool custom_property_environment_needs_note(CustomPropertyData const&) const;
     void begin_style_record_view_epoch() const;
     void end_style_record_view_epoch() const;
-
-    void sweep_custom_property_environments() const;
-    // The environment the style engine resolved under `identity`, materialized over the data the
-    // element inherits, which must be the environment the engine resolved it over. Nothing when
-    // the identity is no engine environment or was resolved over another.
-    [[nodiscard]] RefPtr<CustomPropertyData const> engine_custom_property_environment(Layout::BegunRead const& read, u64 identity, RefPtr<CustomPropertyData const> const& inherited) const;
-    // What a child of an element holding `environment` inherits of it, under the registrations as they are now.
-    [[nodiscard]] RefPtr<CustomPropertyData const> inheritable_custom_property_environment(Layout::BegunRead const& read, CustomPropertyData const& environment) const;
-    // The custom properties the engine's environment `identity` declares of its own, over `inherited` rather than the
-    // environment the engine resolved them over. Nothing where `identity` is not an environment the engine resolved.
-    [[nodiscard]] RefPtr<CustomPropertyData const> engine_custom_property_declarations_over(Layout::BegunRead const& read, u64 identity, RefPtr<CustomPropertyData const> const& inherited) const;
 
     void collect_animations_into(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedValuesFFI::AnimationWorkingSet&) const;
     // One element's animations, refreshed over the record it holds as `collect_animations_into()` refreshes them.
@@ -166,10 +134,11 @@ public:
     void record_transition_stabilization_baseline(StyleNodeID, Optional<PseudoElement>, InstalledStyle const& before_change_style) const;
     // Keeps `before_change_style` that way for a later pass of the stabilization epoch, should one run.
     void record_transition_baseline_for_later_passes(StyleNodeID, Optional<PseudoElement>, InstalledStyle const& before_change_style) const;
+    void make_room_for_transition_baselines(size_t count) const;
     void record_first_pass_transition_baselines() const;
+    void forget_first_pass_transition_baselines() const;
     // Decide the transitions over the installed record and return a sample only if it changes the style.
     [[nodiscard]] Optional<SampledAnimationOverlay> sample_transition_step_for_installed_record(Layout::BegunRead const& read, DOM::AbstractElement, InstalledStyle const& before_change_style) const;
-    [[nodiscard]] RequiredInvalidationAfterStyleChange publish_transition_steps(Layout::BegunRead const&, Span<SampledAnimationOverlay>) const;
     void commit_transition_stabilization_epoch();
     // AD-HOC: Runs the transitions the hover of the document's clock lane left elements running beside a task, which
     //         the screen showed, in place of those its steps ended, as the rendering update that takes them in begins.
@@ -181,11 +150,7 @@ public:
 private:
     virtual void visit_edges(Visitor&) override;
 
-    [[nodiscard]] StyleRecordID install_computed_style_inputs(Layout::BegunRead const& read, Optional<DOM::AbstractElement>, ComputedValues const&) const;
-
 private:
-    [[nodiscard]] static RequiredInvalidationAfterStyleChange install_transition_sample(Layout::BegunRead const&, DOM::AbstractElement, StyleEngineFFI::FfiAnimationOverlayPublication const&);
-
     // Samples over the record the element holds, which the working set was created over.
     ComputedValuesFFI::FfiHostAnimationSampleResult collect_animation_effects_into(Layout::BegunRead const& read, DOM::AbstractElement, ReadonlySpan<Animations::EffectRef>, ComputedValuesFFI::AnimationWorkingSet&) const;
     enum class AnimationSamplePurpose {
@@ -209,8 +174,6 @@ public:
     [[nodiscard]] StyleEngine& style_engine() { return m_style_engine; }
     [[nodiscard]] StyleEngine const& style_engine() const { return m_style_engine; }
 
-    [[nodiscard]] StyleEngineRuleID style_engine_rule_id_for(Layout::BegunRead const& read, RustRule const&) const;
-
     // The node a style node identity names, which the document's style engine host keeps.
     [[nodiscard]] GC::Ptr<DOM::Node> node_for_style_node(StyleNodeID style_node_id) const { return StyleEngineFFI::style_engine_node_for_style_node(m_style_engine.host(), style_node_id.value()); }
     [[nodiscard]] GC::Ptr<DOM::Element> element_for_style_node(StyleNodeID style_node_id) const { return as_if<DOM::Element>(node_for_style_node(style_node_id).ptr()); }
@@ -233,29 +196,19 @@ private:
     mutable Optional<MediaEnvironmentSnapshot> m_style_update_media_environment;
     mutable Optional<Parser::ValueParserFFI::FfiMediaEnvironment> m_style_update_ffi_media_environment;
     u64 m_viewport_environment_version { 0 };
-    // What each environment built here hands down, by its identity, under the registrations of the generation below.
-    struct InheritableCustomPropertyEnvironment {
-        NonnullRefPtr<CustomPropertyData const> environment;
-        RefPtr<CustomPropertyData const> inheritable;
-        bool hands_down_itself { false };
-    };
-    mutable HashMap<u64, InheritableCustomPropertyEnvironment> m_inheritable_custom_property_environments;
-    mutable u64 m_inheritable_custom_property_environments_generation { 0 };
-
     // Whether the engine keeps a before-change style the current stabilization epoch recorded.
     mutable bool m_transition_baselines_recorded { false };
-    mutable HashMap<u64, InstalledStyle> m_first_pass_transition_baselines;
-    mutable Vector<u64> m_first_pass_targets_without_style;
+    // The before-change styles of the epoch's first pass in the order it named them, of which the first of a target is
+    // its baseline, and where that one is, for as many as a transition of the pass has had indexed.
+    mutable Vector<TransitionBaseline> m_first_pass_transition_baselines;
+    mutable HashMap<u64, size_t> m_first_pass_transition_baseline_indices;
+    mutable size_t m_indexed_first_pass_transition_baseline_count { 0 };
 
     CSSPixelRect m_viewport_rect;
 
     mutable StyleEngine m_style_engine;
     mutable u64 m_style_change_generation { 0 };
     mutable u32 m_style_record_view_epoch_depth { 0 };
-    u32 m_style_installation_depth { 0 };
-    u64 m_subtree_style_generation { 0 };
-    u64 m_installation_subtree_style_generation { 0 };
-    mutable HashMap<u64, NonnullRefPtr<CustomPropertyData const>> m_custom_property_environments_noted_during_installation;
 };
 
 }

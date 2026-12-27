@@ -15,7 +15,8 @@ upstream engine. This document explains how to build it, how it's put together, 
 - Java 21, for Gradle.
 - Rust through rustup, with the Android target: `rustup target add aarch64-linux-android`.
 - Python 3, Git, and what upstream's [build instructions](BuildInstructionsLadybird.md) list for building Ladybird on
-  Linux, such as autoconf, automake, libtool, nasm and pkg-config, which vcpkg needs to build the dependencies.
+  Linux, such as autoconf, automake, libtool, nasm, pkg-config and GNU Make 4.4, which vcpkg needs to build the
+  dependencies.
 - A phone or emulator with Android 11 or later. Builds are for 64-bit ARM (arm64-v8a). The x86_64 emulator runs them
   through its ARM translation, slowly.
 
@@ -41,20 +42,39 @@ Debug builds are optimized with line tables, so backtraces show functions and li
 
 ## Testing
 
-The smoke test starts the app on an emulator or phone and loads a page in it. The page comes from a server in the test,
-so it needs no internet. The test passes when the page's script has run and its color shows on the screen. On the x86_64
-emulator:
+The tests in [UI/Android/src/androidTest](../UI/Android/src/androidTest/java/org/serenityos/ladybird) use the app as a
+person does: they load pages, open and close tabs, go back and forward, type in a form, copy text, change the theme,
+play a video and restart the app with open tabs. The pages come from a server in the test, so they need no internet. On
+the x86_64 emulator:
 
 ```sh
 UI/Android/build-native.sh x86_64
-cd UI/Android
-./gradlew assembleDebug assembleDebugAndroidTest -PladybirdNativeBuildDir=../../Build/android-x86_64
-adb install -r build/outputs/apk/debug/Ladybird-debug.apk
-adb install -r build/outputs/apk/androidTest/debug/Ladybird-debug-androidTest.apk
-adb shell am instrument -w org.unllock.ladybird.test/androidx.test.runner.AndroidJUnitRunner
+(cd UI/Android && ./gradlew assembleDebug assembleDebugAndroidTest -PladybirdNativeBuildDir=../../Build/android-x86_64)
+UI/Android/run-emulator-tests.sh
 ```
 
-`./gradlew connectedDebugAndroidTest` runs it too, but uninstalls the app afterwards, along with its data.
+`run-emulator-tests.sh` installs the app and runs each test by itself, starting without data. It erases the app's data,
+so it refuses to run on a phone. What a failed test leaves is in `Build/android-test-failures`: a screenshot, logcat,
+the engine's log and the tombstones of crashes. `./gradlew testDebugUnitTest` runs the tests that need no device.
+
+A test also fails when a process of the engine crashed in it, even if the app went on.
+
+The workflow [android-test.yml](../.github/workflows/android-test.yml) does the same on Android 11 and 15 for each pull
+request into `android` and each push to it, and builds arm64-v8a. Its job `android-tests` passes only if all of that
+did. A failed run has the same files as its artifact, and each run keeps the arm64-v8a debug APK for a week.
+
+To try a change on a phone, download `Vedalia-debug-arm64-v8a-…` from its pull request, under Checks, Android tests,
+Artifacts. A debug build is an app of its own, "Vedalia debug" with an orange icon, so it doesn't touch the released
+Vedalia or its data. Each run on GitHub signs it with a new key, so uninstall the one before it first.
+
+The emulator can't show everything. Its OpenGL ES isn't enough for the engine's WebGL, so there the tests only check
+that a page goes on without it. The tests don't cover sound, the camera, the microphone, the location, downloads, a real
+keyboard, picture-in-picture, how fast the app is, phones' GPU drivers, or the arm64-v8a code that phones run.
+
+Upstream's own tests run on the desktop build, in [engine-tests.yml](../.github/workflows/engine-tests.yml), for each push
+to `android` and each pull request that changes more than the app. The run fails for any failure that isn't in
+[known-failures.toml](../.github/engine-tests/known-failures.toml), and its summary says how the known ones did. Add one
+there only for a failure that the port didn't cause, with the reason and a link, and take it out once it passes.
 
 ## How the port works
 
@@ -78,7 +98,7 @@ the `android` branch.
 
 - `adb logcat -s Ladybird Serenity` shows what the native code logs.
 - The helper processes write their output to the app's cache directory:
-  `adb shell run-as org.unllock.ladybird cat cache/ladybird.log` (debug builds only).
+  `adb shell run-as org.unllock.ladybird.debug cat cache/ladybird.log` (debug builds only).
 - `adb logcat -s LadybirdLoad` shows how long pages take to load (debug builds only).
 - Crashes leave tombstones, which `llvm-symbolizer` from the NDK symbolizes against the libraries in
   `Build/android-arm64-v8a/lib` and `UI/Android/build/helpers/arm64-v8a`.
@@ -93,21 +113,37 @@ The version is in [UI/Android/version.properties](../UI/Android/version.properti
 characters, as F-Droid shows 500: when the notes are longer, `release.sh` stops before it changes anything, and asks
 for a shorter one in `UI/Android/fastlane/metadata/android/en-US/changelogs/<version code>.txt`.
 
-To make a release:
+Releases are made on GitHub, and every step that signs or publishes something waits for an approval:
+
+1. `UI/Android/release.sh prepare 0.2.0` makes a commit for a pull request. It needs a clean tree, notes under
+   "Unreleased", and the network: it updates the list of Certificate Transparency's logs with
+   [update-ct-logs.py](../UI/Android/update-ct-logs.py), as the app stops to require Certificate Transparency 70 days
+   after its list was made. It turns the notes into the version's section, and sets the version.
+2. Merging that pull request starts [release.yml](../.github/workflows/release.yml), which builds the APK. The run's
+   summary has the notes, the commits since the last version, and apart from them what changed in the workflows, the
+   release scripts, the dependencies, the sandbox and the networking.
+3. Approving `sign-draft` signs the APK, checks that its key is the one of the version before it, and attaches it to a
+   draft release. A draft isn't public. The run's summary links to its APK, to try on a phone.
+4. Approving `publish-prerelease` tags the commit and publishes that same APK as a prerelease. Rejecting it deletes the
+   draft. The next version then needs a higher number, as Android doesn't install a lower one over the draft's. Its
+   notes include those of the rejected one.
+5. [weekly-release.yml](../.github/workflows/weekly-release.yml) runs on Sundays, and can be run by hand. It takes the
+   newest prerelease that is at least 24 hours old, newer than the latest release, and whose commit passed
+   `android-tests`. Approving `publish-release` turns it into the release, and the F-Droid repository gets it.
+
+The next version's run waits until the one before it is published or rejected. An approval can wait for 30 days, and
+counts as rejected after that.
+
+`release.sh` can also build a release on a computer, without publishing it:
 
 ```sh
-UI/Android/release.sh 0.2.0                       # Builds Build/release/Vedalia-0.2.0-arm64-v8a.apk
-UI/Android/release.sh 0.2.0 --publish             # Also pushes it, and makes a GitHub release
-UI/Android/release.sh 0.2.0 --publish-prerelease  # Makes a GitHub prerelease instead, which F-Droid doesn't offer
+UI/Android/release.sh 0.2.0  # Builds Build/release/Vedalia-0.2.0-arm64-v8a.apk
 ```
 
-The script needs a clean tree, notes under "Unreleased", and the network: it updates the list of Certificate
-Transparency's logs with [update-ct-logs.py](../UI/Android/update-ct-logs.py), as the app stops to require Certificate
-Transparency 70 days after its list was made. It turns the notes into the version's section, sets the version, commits
-and tags all of this as `v0.2.0`, and builds and signs the APK. With `--publish`, it pushes the commit and the
-tag and makes a GitHub release with the APK, its SHA-256 and the notes.
+This makes the same commit as `prepare`, tags it as `v0.2.0`, and builds and signs the APK. The commit and the tag stay
+on the computer, as `android` only takes commits from pull requests.
 
-To turn a prerelease into a release, run `gh release edit v0.2.0 --prerelease=false --latest` and then
+To turn a prerelease into a release by hand, run `gh release edit v0.2.0 --prerelease=false --latest` and then
 `UI/Android/fdroid-repo.sh --publish`.
 
 Releases are signed with the key in the keystore that `LADYBIRD_KEYSTORE` names, with `LADYBIRD_KEY_ALIAS`,
@@ -125,12 +161,24 @@ export LADYBIRD_KEY_PASSWORD="..."
 Without a key, the script signs with the Android SDK's development key. Android only installs a new release over an old
 one signed with the same key, so a project's releases should always be signed with the same one.
 
+The workflows take the keys from GitHub environments that only the branch `android` can use:
+
+| Environment | Has | Waits for an approval |
+|-|-|-|
+| `sign-draft` | The key that signs the app | Yes |
+| `publish-prerelease` | A deploy key that pushes the versions' tags | Yes |
+| `publish-release` | Nothing | Yes |
+| `fdroid` | The key that signs the F-Droid repository's index, and a deploy key for that repository | No, but it runs after `publish-release` |
+
+[UI/Android/upload-signing-secrets.sh](../UI/Android/upload-signing-secrets.sh) copies them there from a computer that has
+them. GitHub doesn't give them back, so keep a copy that isn't online.
+
 ### The F-Droid repository
 
 The project's own F-Droid repository, https://kleops9.github.io/ladybird-android-fdroid/repo, offers the APKs of the
 newest three GitHub releases that aren't prereleases. The store listing it shows is in
-[UI/Android/fastlane](../UI/Android/fastlane/metadata/android/en-US). `release.sh --publish` updates it, and it can be
-updated by itself:
+[UI/Android/fastlane](../UI/Android/fastlane/metadata/android/en-US). weekly-release.yml updates it, and it can be
+updated by hand:
 
 ```sh
 UI/Android/fdroid-repo.sh            # Builds it in ~/.config/ladybird-android/fdroid
@@ -143,23 +191,38 @@ This needs [fdroidserver](https://f-droid.org/docs/Installing_the_Server_and_Rep
 added the repository only accept an index signed with that key. GitHub doesn't take files over 100 MB, which is a limit
 on the size of the APK.
 
+## How `android` is protected
+
+Two rulesets on GitHub guard the branch `android`:
+
+- It only takes commits through pull requests, merged with a merge commit, and nobody can delete it or rewrite its
+  history. A pull request needs the approval of the port's owner. GitHub doesn't let anyone approve their own, so for
+  those the owner can merge without waiting for an approval.
+- `android-tests` has to pass on every pull request. Nobody can go around this one, the owner included.
+
+A pull request doesn't have to be up to date with `android`. The tests run again on `android` after the merge.
+
 ## Following upstream
 
 `master` mirrors upstream, and upstream is merged into `android`, which is published and released from, so it isn't
-rebased. A merge's message says what the port had to change for it, such as an API that upstream changed. The engine
-changes are commits of their own, which keeps conflicts small.
+rebased. A merge's pull request says what the port had to change for it, such as an API that upstream changed. The
+engine changes are commits of their own, which keeps conflicts small.
 
-The workflow [upstream-merge.yml](../.github/workflows/upstream-merge.yml) does this once a day, and can be run by hand
-from the Actions tab:
+The workflow [upstream-merge.yml](../.github/workflows/upstream-merge.yml) does this on Sundays, Tuesdays and Thursdays,
+and can be run by hand from the Actions tab:
 
 - It moves `master` to upstream's `master`, only ever as a fast-forward.
 - It merges `master` into `android` on the `upstream-merge` branch, and opens a pull request for it. While the pull
   request is open, newer upstream changes are merged on top of the branch, along with any fixes pushed to it.
 - If git can't make the merge on its own, it opens the issue "Upstream merge has conflicts", which lists the files and
   how to merge by hand: push the merge to `upstream-merge`, and the next run opens the pull request.
-- It never pushes to `android`: a merge without conflicts can still break the build. Build the app from the branch and
-  try it, say in the merge's message what the port had to change, and fast-forward `android` to it, as the pull request
-  describes. Once `android` has the branch's upstream changes, the next run deletes the branch.
+- It never pushes to `android`: a merge without conflicts can still break the build. Once the checks pass, try the debug
+  APK that they built, say in the pull request what the port had to change, and merge it with "Create a merge commit".
+  Squashing or rebasing it would lose upstream's commits, and with them the point that the next merge starts from.
+
+On the days after it, Claude's scheduled task [upstream.md](../.claude/automation/upstream.md) goes on from there: it
+resolves conflicts, fixes what broke, waits for the tests, and prepares the next version on the same branch. It can't
+merge the pull request.
 
 Each push to `upstream-merge` runs [android-build.yml](../.github/workflows/android-build.yml), which builds the app for
 arm64-v8a, so a merge that breaks the build shows as a failed check on the pull request. It keeps the debug APK for a

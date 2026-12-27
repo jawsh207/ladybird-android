@@ -5,7 +5,6 @@
  */
 
 use core::cell::RefCell;
-use liballocator::Vector;
 use std::collections::HashSet;
 
 use ak::Utf16String;
@@ -333,7 +332,8 @@ impl ArrayPrototype {
                 total_length += u64::from(argument_array.indexed_array_like_size());
             }
 
-            if all_fast_path_arguments && total_length <= u64::from(u32::MAX) {
+            if all_fast_path_arguments && let Ok(total_length) = u32::try_from(total_length) {
+                result_array.reserve_packed_elements(total_length);
                 let append_array = |source: &Array| {
                     if source.indexed_storage_kind() == IndexedStorageKind::Packed {
                         result_array.indexed_append_packed_elements_of(source);
@@ -638,6 +638,9 @@ impl ArrayPrototype {
         if let Some(result) = packed_array_includes(this_object, length, value_to_find, from_index) {
             return Ok(result);
         }
+        if let Some(index) = host_object_index_of(this_object, length, value_to_find, from_index) {
+            return Ok(Value::from_bool(index != Value::from_i32(-1)));
+        }
         for i in from_index..length {
             let element = this_object.get(vm, &property_key(i))?;
             if same_value_zero(element, value_to_find) {
@@ -677,6 +680,9 @@ impl ArrayPrototype {
 
         if let Some(result) = packed_array_index_of(object, length, search_element, k) {
             return Ok(result);
+        }
+        if let Some(index) = host_object_index_of(object, length, search_element, k) {
+            return Ok(index);
         }
 
         // 10. Repeat, while k < len,
@@ -1407,7 +1413,7 @@ impl ArrayPrototype {
         let separator = Utf16View::Ascii(b",");
 
         // 4. Let R be the empty String.
-        let mut builder = Vector::new();
+        let mut builder = Utf16StringBuilder::new();
 
         // 5. Let k be 0.
         // 6. Repeat, while k < len,
@@ -1415,7 +1421,13 @@ impl ArrayPrototype {
             // a. If k > 0, then
             if i > 0 {
                 // i. Set R to the string-concatenation of R and separator.
-                separator.append_to(&mut builder);
+                checked_js_string_length_sum(
+                    vm,
+                    builder.len(),
+                    separator.length_in_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(separator);
             }
 
             // b. Let nextElement be ? Get(array, ! ToString(k)).
@@ -1427,8 +1439,14 @@ impl ArrayPrototype {
                 let locale_string_result = value.invoke(vm, &NAMES.toLocaleString, &[locales, options])?;
 
                 // ii. Set R to the string-concatenation of R and S.
-                let string = locale_string_result.to_utf16_string(vm)?;
-                Utf16View::of_string(&string).append_to(&mut builder);
+                let string = locale_string_result.to_primitive_string(vm)?;
+                checked_js_string_length_sum(
+                    vm,
+                    builder.len(),
+                    string.length_in_utf16_code_units(),
+                    ErrorType::StringSizeMustNotOverflow,
+                )?;
+                builder.append(string.utf16_string_view());
             }
 
             // d. Increase k by 1.
@@ -1437,7 +1455,7 @@ impl ArrayPrototype {
         // 7. Return R.
         Ok(Value::from_string(PrimitiveString::create(
             vm,
-            Utf16String::from_utf16(&builder),
+            builder.to_utf16_string(),
         )))
     }
 
@@ -2010,7 +2028,8 @@ pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Op
     let packed = |array: &Gc<Array>| array.shape() == shape && is_simple_packed_or_empty_array(array);
     let left = receiver.as_object().downcast::<Array>().filter(packed)?;
     let right = argument.as_object().downcast::<Array>().filter(packed)?;
-    left.indexed_array_like_size()
+    let total_length = left
+        .indexed_array_like_size()
         .checked_add(right.indexed_array_like_size())?;
     if !realm_watchpoints::array_species_is_unchanged(vm, realm)
         || !realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
@@ -2019,6 +2038,7 @@ pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Op
     }
 
     let result = Array::create(vm, realm, 0, None).must();
+    result.reserve_packed_elements(total_length);
     for source in [left, right] {
         if source.indexed_storage_kind() == IndexedStorageKind::Packed {
             result.indexed_append_packed_elements_of(&source);
@@ -2084,6 +2104,16 @@ fn packed_array_includes(object: Gc<Object>, length: u64, search_element: Value,
             .indexed_packed_index_of(search_element, k as u32, same_value_zero)
             .is_some(),
     ))
+}
+
+/// Array.prototype.indexOf of a host object of `length` elements from `k` on, if it knows where it has the object
+/// `search_element`, or `None` for other objects and values.
+fn host_object_index_of(object: Gc<Object>, length: u64, search_element: Value, k: u64) -> Option<Value> {
+    if !search_element.is_object() {
+        return None;
+    }
+    let indices = u32::try_from(k).ok()?..u32::try_from(length).ok()?;
+    object.index_of_object_without_reading(search_element.as_object(), indices)
 }
 
 /// `array.indexOf(search_element, from_index)` (with `includes` set, `array.includes(...)`) of an empty array or of a

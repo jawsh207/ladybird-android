@@ -34,12 +34,13 @@ pub use crate::jit_options as options;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use libgc_api::Trace;
 
 use crate::bytecode::executable::Executable;
+use crate::fast_hash::HashMap;
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::gc_ref_cell::ref_cell_for_trace;
 use crate::gc::visitor::Visitor;
@@ -93,9 +94,8 @@ fn visit_frames_above(
 }
 
 /// What calls of an executable without JIT code enter through its slot in the JIT entry table.
-pub fn not_compiled_call_entry() -> *const core::ffi::c_void {
-    libjs_runtime_macros::jit_function_address!(entry_exit::libjs_jit_not_compiled_call_entry)
-        as *const core::ffi::c_void
+pub fn not_compiled_call_entry() -> code::JitEntry {
+    entry_exit::libjs_jit_not_compiled_call_entry
 }
 
 /// Which interpreter handlers an executable's frames run with. Each tier's value is the index of its dispatch table
