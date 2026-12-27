@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
+
 ### Fixed
 - The process that draws the pages no longer crashes now and then as the app starts it.
 
