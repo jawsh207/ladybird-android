@@ -487,8 +487,12 @@ impl DocumentHost {
 
     /// Whether the render state may apply the writes the host queued now: no job runs, as a host callback of one does,
     /// no frame flies or waits to be taken in, and the host reads the state as of its writes.
+    ///
+    /// On Android, writes always wait for the host's next job. Between two threads that sleep in turns, a phone runs both
+    /// on slower cores and at low clock speeds, which costs far more than applying the writes beside the host saves.
     fn may_stream_writes(&self) -> bool {
-        if self.in_job.get()
+        if cfg!(target_os = "android")
+            || self.in_job.get()
             || self.away.borrow().is_some()
             || self.waits_for_frame.get()
             || self.flown_style.borrow().is_some()
@@ -1456,14 +1460,14 @@ impl DocumentHost {
     }
 
     /// How deep the document's style tree may be once a job applies `changes`: as deep as its deepest element ever was,
-    /// and a level deeper for each element whose links the engine wrote since it last released a transaction, and for
-    /// each tree delta of `changes`.
+    /// and deeper by the levels that the links the engine wrote since it last released a transaction may add, and those
+    /// of `changes`.
     pub(super) fn tree_depth_bound(&self, changes: &[ArenaChange]) -> u32 {
-        let queued_tree_deltas = changes
+        let queued_levels = changes
             .iter()
             .map(|change| match change {
                 ArenaChange::Engine(crate::css::style::engine_calls::EngineWrite::Publish(publication)) => {
-                    publication.link_rows_written()
+                    publication.levels_added()
                 }
                 _ => 0,
             })
@@ -1471,8 +1475,8 @@ impl DocumentHost {
         self.shared
             .deepest_element
             .load(Ordering::Relaxed)
-            .saturating_add(self.shared.link_rows_written.load(Ordering::Relaxed))
-            .saturating_add(u32::try_from(queued_tree_deltas).unwrap_or(u32::MAX))
+            .saturating_add(self.shared.levels_added.load(Ordering::Relaxed))
+            .saturating_add(u32::try_from(queued_levels).unwrap_or(u32::MAX))
     }
 
     /// Answers `read` of the document's render state, spending `wait`, as of every write the host queued. A read leaves

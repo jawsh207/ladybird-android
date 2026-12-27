@@ -10,6 +10,7 @@ explains how releases are made.
 ### Changed
 - Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
   background give way to the one on screen, unless they play sound.
+- Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
 ### Fixed
 - The process that draws the pages no longer crashes now and then as the app starts it.
