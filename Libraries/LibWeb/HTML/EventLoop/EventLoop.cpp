@@ -1272,12 +1272,15 @@ void EventLoop::update_the_rendering()
         document->run_the_video_frame_request_callbacks(relative_frame_timestamp_for(*document));
 
     // 14. For each doc of docs, run the animation frame callbacks for doc, passing in the relative high resolution time given frameTimestamp and doc's relevant global object as the timestamp.
+    bool script_asked_for_next_frame = false;
     for (auto& document : docs) {
         // FIXME: Bring this closer to the spec.
         set_rendering_pending(*document, RenderingPendingReason::ScheduledAnimationFrameCallbacks, 0);
         auto callback_count = web_html_global_scope_run_the_animation_frame_callbacks(*document->window(), relative_frame_timestamp_for(*document));
         set_rendering_pending(*document, RenderingPendingReason::ScheduledAnimationFrameCallbacks, callback_count);
+        script_asked_for_next_frame |= callback_count > 0;
     }
+    m_consecutive_frames_script_asked_for_next_in = script_asked_for_next_frame ? m_consecutive_frames_script_asked_for_next_in + 1 : 0;
 
     // AD-HOC: Captures in this update's video frame and animation frame callbacks draw the frame that the video frame
     //         callbacks' metadata described. Later captures draw whatever frame is presented then.
@@ -1722,12 +1725,14 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
 {
     using Blocker = Layout::RustFFI::FfiFlightBlocker;
 #if defined(AK_OS_ANDROID)
-    (void)document;
     // OPTIMIZATION: What runs beside a frame often reads its layout, and waits for it. Between two threads that sleep in
     //               turns, a phone runs both on slower cores and at low clock speeds, which costs more than running
-    //               beside the frame saves.
-    return Blocker::CostlyHandOff;
-#else
+    //               beside the frame saves. An animation that script keeps going gives both threads work in every
+    //               frame, and makes more of them where they work side by side.
+    static constexpr u64 frames_of_steady_animation = 10;
+    if (m_consecutive_frames_script_asked_for_next_in < frames_of_steady_animation)
+        return Blocker::CostlyHandOff;
+#endif
     // A rendering update inside a nested event loop finishes before the task that spins it goes on.
     if (m_running_synchronous_rendering_update || m_spin_depth > 0)
         return Blocker::NotInRenderingUpdate;
@@ -1742,7 +1747,6 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
     if (Animations::RustFFI::animations_document_animations_query(&document.document_animations(), Animations::RustFFI::DocumentAnimationsQuery::AnyScrollTimeline))
         return Blocker::ScrollTimeline;
     return Blocker::None;
-#endif
 }
 
 // The sizes the windows took as the update flew become the sizes of their traversables now that it ended.
