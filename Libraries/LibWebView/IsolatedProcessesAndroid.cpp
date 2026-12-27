@@ -34,6 +34,8 @@ enum MessageType : u32 {
     Spawned = 3,
     // Launcher to Hub: the helper's i32 wait status.
     Exited = 4,
+    // Hub to launcher: an i32 that is 1 when the helper can give way to those of the page on screen, and 0 when not.
+    Background = 5,
 };
 
 struct [[gnu::packed]] MessageHeader {
@@ -47,6 +49,7 @@ static constexpr int spawn_timeout_ms = 10'000;
 struct RunningHelper {
     int fd { -1 };
     RefPtr<Core::Notifier> notifier;
+    bool runs_in_background { false };
 };
 
 static Vector<int>& spare_launchers()
@@ -85,6 +88,19 @@ static Optional<ErrorOr<void>> terminate(pid_t pid, Core::Process::TerminationMo
     if (::send(helper->fd, &message, sizeof(message), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(message)))
         return ErrorOr<void> { Error::from_errno(ESRCH) };
     return ErrorOr<void> {};
+}
+
+void set_runs_in_background(pid_t pid, bool runs_in_background)
+{
+    auto helper = running_helpers().find(pid);
+    if (helper == running_helpers().end() || helper->value.runs_in_background == runs_in_background)
+        return;
+    struct [[gnu::packed]] {
+        MessageHeader header;
+        i32 runs_in_background;
+    } message { { Background, sizeof(i32) }, runs_in_background ? 1 : 0 };
+    if (::send(helper->value.fd, &message, sizeof(message), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(message)))
+        helper->value.runs_in_background = runs_in_background;
 }
 
 // A helper that finds no process ready isn't started, so this allows for a phone that is slow to start them, such as
@@ -413,7 +429,7 @@ ErrorOr<Core::Process> spawn(Core::ProcessSpawnOptions const& options)
     close_launcher.disarm();
     auto notifier = Core::Notifier::construct(fd, Core::Notifier::Type::Read);
     notifier->on_activation = [pid, fd] { read_from_launcher(pid, fd); };
-    running_helpers().set(pid, RunningHelper { fd, move(notifier) });
+    running_helpers().set(pid, RunningHelper { .fd = fd, .notifier = move(notifier) });
     return Core::Process::adopt_started_elsewhere(pid);
 }
 
