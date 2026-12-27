@@ -91,7 +91,7 @@ public:
     // the color of a pixel of its snapshot.
     Optional<Gfx::FloatRect> drag_image_for_testing(Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color);
     void viewport_size_updated(Gfx::IntSize, double device_pixel_ratio, Compositing::WindowResizingInProgress);
-    bool request_rendering_opportunity(double maximum_frames_per_second);
+    bool request_rendering_opportunity(u64 request_id, double maximum_frames_per_second);
     void hurry_rendering_opportunity();
     void prepare_remote_descendants_for_screenshot(Compositing::ScreenshotRequestId, Function<void()>&& callback);
     [[nodiscard]] bool name_screenshot_frame(Compositing::ScreenshotRequestId, Gfx::IntSize, Gfx::IntPoint origin);

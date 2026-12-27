@@ -1438,8 +1438,12 @@ impl compositor_web_content_server::Handler for MessagesFromWebContent<'_> {
         if !message.maximum_frames_per_second.is_finite() || message.maximum_frames_per_second <= 0.0 {
             return Err(Misbehavior("WebContent sent an invalid maximum frame rate"));
         }
-        self.core
-            .request_rendering_opportunity(message.context_id, message.maximum_frames_per_second, self.now);
+        self.core.request_rendering_opportunity(
+            message.context_id,
+            message.request_id,
+            message.maximum_frames_per_second,
+            self.now,
+        );
         Ok(())
     }
 

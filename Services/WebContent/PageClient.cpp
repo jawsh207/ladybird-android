@@ -616,6 +616,8 @@ void PageClient::compositor_process_lost()
 
     m_compositor_rendering_opportunity_outstanding = false;
     m_compositor_watchdog_deadline = 0;
+    m_backed_off_compositor_watchdog_delay.clear();
+    m_compositor_watchdog_fired_since_answer = false;
     m_frame_timer->stop();
     m_frame_timer_purpose = FrameTimerPurpose::Inactive;
     request_rendering_opportunity_if_needed();
@@ -642,6 +644,8 @@ void PageClient::compositor_process_reconnected(bool replaced_another_connection
     page().restore_all_media_element_video_sinks();
     m_compositor_rendering_opportunity_outstanding = false;
     m_compositor_watchdog_deadline = 0;
+    m_backed_off_compositor_watchdog_delay.clear();
+    m_compositor_watchdog_fired_since_answer = false;
     m_frame_timer->stop();
     m_frame_timer_purpose = FrameTimerPurpose::Inactive;
     request_frame();
@@ -863,7 +867,7 @@ void PageClient::request_rendering_opportunity_if_needed()
         return;
     }
 
-    if (auto context = rendering_opportunity_context(); context.has_value() && context->request_rendering_opportunity(m_maximum_frames_per_second)) {
+    if (auto context = rendering_opportunity_context(); context.has_value() && context->request_rendering_opportunity(++m_latest_rendering_opportunity_request_id, m_maximum_frames_per_second)) {
         m_compositor_rendering_opportunity_outstanding = true;
         schedule_compositor_watchdog();
         return;
@@ -891,10 +895,15 @@ void PageClient::schedule_local_rendering_opportunity()
     m_frame_timer->restart(AK::Duration::from_seconds_f64(delay / 1000));
 }
 
+double PageClient::shortest_compositor_watchdog_delay() const
+{
+    return 4.0 * m_last_rendering_opportunity_frame_interval;
+}
+
 void PageClient::schedule_compositor_watchdog()
 {
     VERIFY(!m_frame_timer->is_active());
-    auto delay = 4.0 * m_last_rendering_opportunity_frame_interval;
+    auto delay = max(m_backed_off_compositor_watchdog_delay.value_or(0), shortest_compositor_watchdog_delay());
     m_compositor_watchdog_deadline = Web::HighResolutionTime::unsafe_shared_current_time() + delay;
     m_frame_timer_purpose = FrameTimerPurpose::CompositorWatchdog;
     m_frame_timer->restart(AK::Duration::from_seconds_f64(delay / 1000));
@@ -942,6 +951,14 @@ void PageClient::frame_timer_fired()
             }
             page_client->m_compositor_rendering_opportunity_outstanding = false;
             page_client->m_compositor_watchdog_deadline = 0;
+
+            // NB: The Compositor takes messages in order, so an answer that is late can mean that it is still working
+            //     off the frames sent before the request. Each frame started here adds to that work, so the next one
+            //     waits longer.
+            static constexpr double longest_delay_in_milliseconds = 1000;
+            auto delay = max(page_client->m_backed_off_compositor_watchdog_delay.value_or(0), page_client->shortest_compositor_watchdog_delay());
+            page_client->m_backed_off_compositor_watchdog_delay = min(2 * delay, longest_delay_in_milliseconds);
+            page_client->m_compositor_watchdog_fired_since_answer = true;
             page_client->grant_rendering_opportunity(Web::HighResolutionTime::unsafe_shared_current_time(), Web::HTML::EventLoop::RenderingOpportunitySource::Watchdog, {}, false);
         }));
         return;
@@ -954,10 +971,23 @@ void PageClient::frame_timer_fired()
     }
 }
 
-void PageClient::rendering_opportunity(i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind)
+void PageClient::rendering_opportunity(u64 request_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind)
 {
     if (!m_compositor_rendering_opportunity_outstanding)
         return;
+
+    // The Compositor answers a request that the watchdog gave up on, and has yet to take the frame sent since.
+    if (request_id != m_latest_rendering_opportunity_request_id)
+        return;
+
+    // A Compositor that keeps up again gets the shorter delays back step by step, as it would fall behind again if its
+    // frames take longer than the shortest one.
+    if (!m_compositor_watchdog_fired_since_answer && m_backed_off_compositor_watchdog_delay.has_value()) {
+        *m_backed_off_compositor_watchdog_delay /= 2;
+        if (*m_backed_off_compositor_watchdog_delay <= shortest_compositor_watchdog_delay())
+            m_backed_off_compositor_watchdog_delay.clear();
+    }
+    m_compositor_watchdog_fired_since_answer = false;
 
     m_compositor_rendering_opportunity_outstanding = false;
     m_compositor_watchdog_deadline = 0;

@@ -477,6 +477,8 @@ pub struct ContextState {
     /// The viewport size of the frame that the page presented last, which it laid out at.
     pub size_laid_out_by_page: IntSize,
     pub rendering_opportunity_request: PacedTickRequest,
+    /// The rendering opportunity answers this request, and any before it that got none.
+    pub latest_rendering_opportunity_request_id: u64,
     pub clock_tick_request: PacedTickRequest,
     pub worker_display_tick_request: PacedTickRequest,
     pub worker_display_tick_reply: Option<libipc_rust::Reply<RequestWorkerDisplayTickResponse>>,
@@ -596,6 +598,7 @@ impl ContextState {
             scales_frames_to_fit: false,
             size_laid_out_by_page: IntSize::default(),
             rendering_opportunity_request: PacedTickRequest::default(),
+            latest_rendering_opportunity_request_id: 0,
             clock_tick_request: PacedTickRequest::default(),
             worker_display_tick_request: PacedTickRequest::default(),
             worker_display_tick_reply: None,

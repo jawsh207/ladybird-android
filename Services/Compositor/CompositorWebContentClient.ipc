@@ -9,7 +9,7 @@ endpoint CompositorWebContentClient
     did_finish_keyboard_scroll(u64 dispatch_id, bool performed_default_action, Optional<u64> user_input_scroll_count_with_nothing_to_scroll) =|
     pinch_event(u64 page_id, Web::PinchEvent event) =|
     request_rendering_update() =|
-    rendering_opportunity(Web::CompositorContextId context_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind) =|
+    rendering_opportunity(Web::CompositorContextId context_id, u64 request_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind) =|
     async_scroll_updates(Web::CompositorContextId context_id, Compositing::PendingAsyncScrollUpdates updates) =|
     // A frame of a transform animation the compositor runs moved content under the pointer at rest, or away from it,
     // as of the frame's time.

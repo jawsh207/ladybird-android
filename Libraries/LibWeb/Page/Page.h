@@ -797,7 +797,7 @@ public:
     // A frame request on behalf of one document, for a client whose page shows many documents.
     virtual void request_frame_for(DOM::Document const&) { request_frame(); }
     virtual double rendering_frame_interval_in_milliseconds() const { return 1000.0 / 60.0; }
-    virtual void rendering_opportunity([[maybe_unused]] i64 frame_time_nanoseconds, [[maybe_unused]] double frame_interval_milliseconds, [[maybe_unused]] double display_interval_milliseconds, [[maybe_unused]] Compositing::RenderingOpportunityFrameTime frame_time_kind) { }
+    virtual void rendering_opportunity([[maybe_unused]] u64 request_id, [[maybe_unused]] i64 frame_time_nanoseconds, [[maybe_unused]] double frame_interval_milliseconds, [[maybe_unused]] double display_interval_milliseconds, [[maybe_unused]] Compositing::RenderingOpportunityFrameTime frame_time_kind) { }
     virtual void will_begin_rendering_update() { }
     virtual bool has_rendering_opportunity() const { return true; }
     virtual void did_finish_rendering_update() { }

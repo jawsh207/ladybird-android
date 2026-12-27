@@ -200,6 +200,7 @@ private:
     bool hosted_documents_are_hidden() const;
     void schedule_local_rendering_opportunity();
     void schedule_compositor_watchdog();
+    double shortest_compositor_watchdog_delay() const;
     void frame_timer_fired();
     void grant_rendering_opportunity(double frame_time, Web::HTML::EventLoop::RenderingOpportunitySource, Optional<double> cadence, bool is_display_tick);
     bool rendered_display_tick_already(double frame_time, double display_interval) const;
@@ -246,7 +247,7 @@ private:
     virtual Web::CSS::PreferredContrast preferred_contrast() const override { return m_preferred_contrast; }
     virtual Web::CSS::PreferredMotion preferred_motion() const override { return m_preferred_motion; }
     virtual void request_frame() override;
-    virtual void rendering_opportunity(i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind) override;
+    virtual void rendering_opportunity(u64 request_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind) override;
     virtual double rendering_frame_interval_in_milliseconds() const override { return m_last_rendering_opportunity_frame_interval; }
     virtual void will_begin_rendering_update() override;
     virtual bool has_rendering_opportunity() const override;
@@ -502,6 +503,10 @@ private:
     Optional<double> m_last_scheduled_frame_dispatch_time;
     double m_last_rendering_opportunity_frame_interval { 1000.0 / 60.0 };
     double m_compositor_watchdog_deadline { 0 };
+    // How long to wait for the Compositor, where it takes longer to answer than the shortest delay.
+    Optional<double> m_backed_off_compositor_watchdog_delay;
+    u64 m_latest_rendering_opportunity_request_id { 0 };
+    bool m_compositor_watchdog_fired_since_answer { false };
     bool m_rendering_update_requested { false };
     bool m_compositor_rendering_opportunity_outstanding { false };
     bool m_rendering_opportunity_granted { false };

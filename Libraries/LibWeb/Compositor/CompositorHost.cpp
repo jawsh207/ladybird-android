@@ -169,10 +169,10 @@ void CompositorContextHandle::viewport_size_updated(Gfx::IntSize viewport_size, 
         RustFFI::compositor_connection_viewport_size_updated(connection, m_context_id.value(), viewport_size, device_pixel_ratio, window_resize_in_progress == Compositing::WindowResizingInProgress::Yes);
 }
 
-bool CompositorContextHandle::request_rendering_opportunity(double maximum_frames_per_second)
+bool CompositorContextHandle::request_rendering_opportunity(u64 request_id, double maximum_frames_per_second)
 {
     auto* connection = m_host.compositor_connection();
-    return connection && RustFFI::compositor_connection_request_rendering_opportunity(connection, m_context_id.value(), maximum_frames_per_second);
+    return connection && RustFFI::compositor_connection_request_rendering_opportunity(connection, m_context_id.value(), request_id, maximum_frames_per_second);
 }
 
 void CompositorContextHandle::hurry_rendering_opportunity()

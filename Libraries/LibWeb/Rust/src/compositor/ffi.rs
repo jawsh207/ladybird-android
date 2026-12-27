@@ -49,6 +49,7 @@ pub struct FfiCompositorConnectionHost {
     pub request_rendering_update: extern "C" fn(),
     pub rendering_opportunity: extern "C" fn(
         context_id: u64,
+        request_id: u64,
         frame_time_nanoseconds: i64,
         frame_interval_milliseconds: f64,
         display_interval_milliseconds: f64,
@@ -209,11 +210,13 @@ pub extern "C" fn compositor_connection_viewport_size_updated(
 pub extern "C" fn compositor_connection_request_rendering_opportunity(
     connection: &CompositorConnection,
     context_id: u64,
+    request_id: u64,
     maximum_frames_per_second: f64,
 ) -> bool {
     let is_reachable = connection.can_reach_compositor();
     connection.post(RequestRenderingOpportunity {
         context_id: CompositorContextId(context_id),
+        request_id,
         maximum_frames_per_second,
     });
     is_reachable

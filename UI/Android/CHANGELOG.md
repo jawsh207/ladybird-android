@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- After a game or an animation that takes long to draw, scrolling no longer gets stuck for seconds.
+
 ## 0.4.4.2 (2026-12-27)
 
 ### Changed

@@ -340,6 +340,7 @@ impl compositor_web_content_client::Handler for MessagesFromCompositor {
         self.tell(|host| {
             (host.rendering_opportunity)(
                 message.context_id.0,
+                message.request_id,
                 message.frame_time_nanoseconds,
                 message.frame_interval_milliseconds,
                 message.display_interval_milliseconds,

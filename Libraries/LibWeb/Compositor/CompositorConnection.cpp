@@ -55,10 +55,10 @@ static void request_rendering_update()
     }
 }
 
-static void rendering_opportunity(u64 context_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, u8 frame_time_kind)
+static void rendering_opportunity(u64 context_id, u64 request_id, i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, u8 frame_time_kind)
 {
     if (auto* navigable = navigable_of_context(context_id); navigable && navigable->is_local_root())
-        navigable->page().client().rendering_opportunity(frame_time_nanoseconds, frame_interval_milliseconds, display_interval_milliseconds, static_cast<Compositing::RenderingOpportunityFrameTime>(frame_time_kind));
+        navigable->page().client().rendering_opportunity(request_id, frame_time_nanoseconds, frame_interval_milliseconds, display_interval_milliseconds, static_cast<Compositing::RenderingOpportunityFrameTime>(frame_time_kind));
 }
 
 static void animated_content_moved_under_pointer(u64 context_id, i64 frame_time_nanoseconds)

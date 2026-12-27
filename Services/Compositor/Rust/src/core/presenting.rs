@@ -1248,11 +1248,18 @@ impl CompositorCore {
         display_refresh_rate: f64,
         frame_time_kind: RenderingOpportunityFrameTime,
     ) {
-        let web_content_client_id = context.borrow().web_content_client_id();
+        let (web_content_client_id, request_id) = {
+            let context = context.borrow();
+            (
+                context.web_content_client_id(),
+                context.latest_rendering_opportunity_request_id,
+            )
+        };
         self.host.post_to_web_content(
             web_content_client_id,
             compositor_web_content_client::messages::RenderingOpportunity {
                 context_id,
+                request_id,
                 frame_time_nanoseconds: frame_time.nanoseconds(),
                 frame_interval_milliseconds: frame_interval,
                 display_interval_milliseconds: 1000.0 / display_refresh_rate,
@@ -1264,6 +1271,7 @@ impl CompositorCore {
     pub fn request_rendering_opportunity(
         &self,
         context_id: CompositorContextId,
+        request_id: u64,
         maximum_frames_per_second: f64,
         now: MonotonicTime,
     ) {
@@ -1272,6 +1280,7 @@ impl CompositorCore {
         let Some(context) = self.context_if_present(context_id) else {
             return;
         };
+        context.borrow_mut().latest_rendering_opportunity_request_id = request_id;
         if !context
             .borrow_mut()
             .rendering_opportunity_request
