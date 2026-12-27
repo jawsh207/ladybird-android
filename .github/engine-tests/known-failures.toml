@@ -27,6 +27,14 @@ its next answer until it times out."""
 link = "https://github.com/kleops9/ladybird-android/issues/32"
 
 [[failure]]
+test = "LibWeb"
+case = "Text/input/ServiceWorker/service-worker-stopped-worker-no-longer-delays-clearing-registration.html"
+sometimes = true
+reason = """Most likely the same race of upstream's as in the test above, seen once in 111 runs. This one, too, calls \
+unregister() once the worker has answered, and then waits for its next answer until it times out."""
+link = "https://github.com/kleops9/ladybird-android/issues/32"
+
+[[failure]]
 test = "Rust/mediaserver_service/lib-mediaserver_service"
 case = "remote_video_decoder::tests::a_server_that_reports_more_failures_than_frames_submitted_is_treated_as_lost"
 sometimes = true
