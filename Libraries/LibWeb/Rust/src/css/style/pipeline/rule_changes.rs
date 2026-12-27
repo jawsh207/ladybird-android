@@ -442,7 +442,7 @@ impl RuleIndexChanges {
             .collect();
         let walk = || RestyleWalk::new(self, state, index, records);
         let found: Vec<Vec<(StyleNodeID, Restyled)>> = match pool {
-            Some(pool) if elements.len() > ELEMENTS_PER_TASK => {
+            Some(pool) if elements.len() > crate::style_layout_pool::least_work_for_threads(ELEMENTS_PER_TASK) => {
                 use rayon::prelude::*;
                 pool.install(|| {
                     elements

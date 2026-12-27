@@ -467,7 +467,7 @@ fn follow_in_tasks<T: Sync>(
     follow: impl Fn(&[T]) -> (u64, u64) + Sync,
 ) -> (u64, u64) {
     use rayon::prelude::*;
-    const VISITS_AND_TESTS_WORTH_THE_POOL: u64 = 128;
+    const VISITS_AND_TESTS_WORTH_THE_POOL: u64 = crate::style_layout_pool::least_work_for_threads(128) as u64;
 
     let add = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
     let mut followed = (0, 0);

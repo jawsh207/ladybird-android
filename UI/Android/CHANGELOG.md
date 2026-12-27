@@ -8,7 +8,7 @@ explains how releases are made.
 ## Unreleased
 
 ### Changed
-- Pages are laid out on one thread, which is faster on phones than waking others for it.
+- Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
 
 ### Fixed
 - The process that draws the pages no longer crashes now and then as the app starts it.
