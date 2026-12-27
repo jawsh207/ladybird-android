@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - allocator: nolayers
+          - allocator: lto
             options: ''
     env:
       LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=OFF ${{ matrix.options }}
@@ -99,7 +99,7 @@ jobs:
           key: ccache-${{ env.ABI }}-${{ matrix.allocator }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ env.ABI }}-${{ matrix.allocator }}-
-            ccache-${{ env.ABI }}-adaptive-
+            ccache-${{ env.ABI }}-fastcore-
 
       - name: Build the native code
         id: native
@@ -110,7 +110,9 @@ jobs:
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
           grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_ENABLE_RUST_LTO|ENABLE_JS_JIT' "Build/android-$ABI/CMakeCache.txt" || true
-          echo "Rust commands with LTO: $(grep -c 'CARGO_PROFILE_RELEASE_LTO=thin.*--crate-type staticlib' "Build/android-$ABI/build.ninja" || true)"
+          R="Build/android-$ABI/cargo/replay/records.jsonl"
+          echo "Recorded rustc commands: $(grep -c '"kind": "rustc"' "$R" || true), with lto=thin: $(grep -c '"lto=thin"' "$R" || true)"
+          grep '"lto=thin"' "$R" | grep -o '"--crate-name", "[^"]*"' | sort | uniq -c || true
 
       # Kept when the build fails too, as what was built still makes the next try quicker.
       - uses: actions/cache/save@v6.1.0
