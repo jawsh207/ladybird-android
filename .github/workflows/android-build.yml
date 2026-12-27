@@ -91,6 +91,15 @@ jobs:
           key: ccache-${{ env.ABI }}-${{ github.sha }}
           restore-keys: ccache-${{ env.ABI }}-
 
+      # The libraries that Gradle downloads, which android-test.yml saves.
+      - uses: actions/cache/restore@v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: gradle-${{ hashFiles('UI/Android/*.gradle.kts', 'UI/Android/gradle.properties', 'UI/Android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
       - name: Build the native code
         id: native
         run: |
