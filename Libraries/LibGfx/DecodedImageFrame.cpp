@@ -5,6 +5,7 @@
  */
 
 #include <AK/Checked.h>
+#include <AK/Math.h>
 #include <AK/MemoryStream.h>
 #include <AK/Queue.h>
 #include <LibGfx/DecodedImageFrame.h>
@@ -19,8 +20,14 @@ extern "C" {
 void* ladybird_gfx_decoded_image_frame_retain(void const*, Gfx::FFI::FfiImageFrameSnapshot*);
 void ladybird_gfx_decoded_image_frame_release(void*);
 void* ladybird_gfx_decoded_image_frame_receive(ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>, u64 id);
+void ladybird_gfx_decoded_image_frame_send(void const*, void* receiver, void (*receive)(void*, ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>));
+u64 ladybird_gfx_decoded_image_frame_allocate_id();
+void ladybird_gfx_decoded_image_frame_set_destruction_observer(void (*)(u64 id, void const* identity));
 }
 
+static_assert(to_underlying(Gfx::BitmapFormat::BGRx8888) == 1);
+static_assert(to_underlying(Gfx::BitmapFormat::BGRA8888) == 2);
+static_assert(to_underlying(Gfx::BitmapFormat::RGBx8888) == 3);
 static_assert(to_underlying(Gfx::BitmapFormat::RGBA8888) == 4);
 static_assert(to_underlying(Gfx::AlphaType::Unpremultiplied) == 1);
 
@@ -29,14 +36,18 @@ extern "C" void* ladybird_gfx_decoded_image_frame_retain(void const* frame, Gfx:
     VERIFY(frame);
     VERIFY(out_snapshot);
     auto const& typed_frame = *static_cast<Gfx::DecodedImageFrame const*>(frame);
+    auto const* gain_map = typed_frame.gain_map();
+    bool brightens = gain_map && gain_map->metadata.base_hdr_headroom < gain_map->metadata.alternate_hdr_headroom;
     *out_snapshot = {
         .id = typed_frame.id(),
+        .identity = &typed_frame.identity(),
         .width = typed_frame.width(),
         .height = typed_frame.height(),
         .bitmap_format_value = to_underlying(typed_frame.format()),
         .alpha_type_value = to_underlying(typed_frame.alpha_type()),
         .pixels = typed_frame.pixels().data(),
         .pitch = typed_frame.pitch(),
+        .gain_map_headroom = brightens ? AK::exp2(gain_map->metadata.alternate_hdr_headroom) : 1.f,
     };
     return new Gfx::DecodedImageFrame(typed_frame);
 }
@@ -56,19 +67,32 @@ extern "C" void* ladybird_gfx_decoded_image_frame_receive(ReadonlyBytes bytes, R
     return new Gfx::DecodedImageFrame(id != 0 ? frame.value().with_id(id) : frame.release_value());
 }
 
-namespace Gfx {
-
-static Atomic<DecodedImageFrame::IdentityDestructionObserver> s_identity_destruction_observer { nullptr };
-
-void DecodedImageFrame::set_identity_destruction_observer(IdentityDestructionObserver observer)
+extern "C" void ladybird_gfx_decoded_image_frame_send(void const* frame, void* receiver, void (*receive)(void*, ReadonlyBytes, ReadonlySpan<IPC::RawAttachment>))
 {
-    s_identity_destruction_observer.store(observer, AK::MemoryOrder::memory_order_release);
+    IPC::MessageBuffer buffer;
+    IPC::Encoder encoder { buffer };
+    MUST(encoder.encode(*static_cast<Gfx::DecodedImageFrame const*>(frame)));
+    receive(receiver, buffer.data(), IPC::release_raw_attachments(buffer.take_attachments()));
 }
+
+extern "C" u64 ladybird_gfx_decoded_image_frame_allocate_id()
+{
+    return Gfx::DecodedImageFrame::allocate_id();
+}
+
+static Atomic<void (*)(u64 id, void const* identity)> s_destruction_observer { nullptr };
+
+extern "C" void ladybird_gfx_decoded_image_frame_set_destruction_observer(void (*observer)(u64 id, void const* identity))
+{
+    s_destruction_observer.store(observer, AK::MemoryOrder::memory_order_release);
+}
+
+namespace Gfx {
 
 DecodedImageFrame::SharedIdentity::~SharedIdentity()
 {
-    if (auto observer = s_identity_destruction_observer.load(AK::MemoryOrder::memory_order_acquire))
-        observer(*this);
+    if (auto observer = s_destruction_observer.load(AK::MemoryOrder::memory_order_acquire))
+        observer(m_id, this);
 }
 
 u64 DecodedImageFrame::allocate_id()

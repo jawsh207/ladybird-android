@@ -27,6 +27,7 @@ use crate::dom::collection;
 use crate::dom::collection::CollectionCell;
 use crate::dom::collection::CollectionFilter;
 use crate::dom::collection::cached_collection;
+use crate::dom::document::serialized_document_url;
 use crate::dom::element::as_element;
 use crate::dom::element_core::FORM_CONSTRUCTING_ENTRY_LIST;
 use crate::dom::element_core::FORM_FIRING_SUBMISSION_EVENTS;
@@ -53,7 +54,6 @@ use crate::dom::element_steps;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
 use crate::dom::hooks::FormStep;
-use crate::dom::hooks::FormString;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::hooks::TokenListAttribute;
 use crate::dom::node_class::NodeClassId;
@@ -524,7 +524,7 @@ pub(crate) fn submit_form(
     user_involvement: UserNavigationInvolvement,
 ) {
     // 1. If form cannot navigate, then return.
-    if cannot_navigate(main_thread, form) {
+    if cannot_navigate(form) {
         return;
     }
 
@@ -606,7 +606,7 @@ pub(crate) fn submit_form(
 
         // 9. If form cannot navigate, then return.
         // NOTE: Cannot navigate is run again as dispatching the submit event could have changed the outcome.
-        if cannot_navigate(main_thread, form) {
+        if cannot_navigate(form) {
             return;
         }
     } else {
@@ -624,7 +624,7 @@ pub(crate) fn submit_form(
     // 9. If form cannot navigate, then return.
     // NOTE: Cannot navigate is run again as dispatching the formdata event in constructing the entry list could have
     //       changed the outcome.
-    if cannot_navigate(main_thread, form) {
+    if cannot_navigate(form) {
         return;
     }
 
@@ -670,7 +670,7 @@ pub(crate) fn submit_form(
 
     // 13. If action is the empty string, let action be the URL of the form document.
     if action.is_empty() {
-        action = hooks::form_string(main_thread, form_document, FormString::DocumentUrl).unwrap_or_default();
+        action = serialized_document_url(form_document);
     }
 
     let encoding_type = encoding_type_of(main_thread, form, submitter);
@@ -926,7 +926,7 @@ pub(crate) fn action(main_thread: &mut MainThread<'_>, form: NodeRef) -> ak::Utf
     let action = attribute_in_no_namespace(as_element(main_thread, form), ak::fly_string_raw!("action"))
         .filter(|action| !action.is_empty());
     let Some(action) = action else {
-        return hooks::form_string(main_thread, form.document(), FormString::DocumentUrl).unwrap_or_default();
+        return serialized_document_url(form.document());
     };
     form.document_object()
         .encoding_parse_and_serialize_url(action.units())
@@ -950,7 +950,7 @@ pub(crate) fn form_action(main_thread: &mut MainThread<'_>, element: NodeRef) ->
     )
     .filter(|form_action| !form_action.is_empty());
     let Some(form_action) = form_action else {
-        return hooks::form_string(main_thread, element.document(), FormString::DocumentUrl).unwrap_or_default();
+        return serialized_document_url(element.document());
     };
     element
         .document_object()
@@ -1094,7 +1094,11 @@ pub(crate) fn remove_past_names_of_associated_element(form: NodeRef, element: No
 }
 
 /// Whether `name` is a supported property name of `form`.
-fn is_supported_property_name(main_thread: &MainThread<'_>, form: NodeRef, name: ak::Utf16StringUnits<'_>) -> bool {
+pub(crate) fn is_supported_property_name(
+    main_thread: &MainThread<'_>,
+    form: NodeRef,
+    name: ak::Utf16StringUnits<'_>,
+) -> bool {
     // OPTIMIZATION: This finds whether supported_property_names() has the name without sorting or allocating.
     if let Some(elements) = associated_elements(form) {
         for index in 0..elements.len() {
@@ -1115,7 +1119,7 @@ fn is_supported_property_name(main_thread: &MainThread<'_>, form: NodeRef, name:
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#the-form-element:supported-property-names
-fn supported_property_names(main_thread: &MainThread<'_>, form: NodeRef) -> Vec<ak::Utf16FlyString> {
+pub(crate) fn supported_property_names(main_thread: &MainThread<'_>, form: NodeRef) -> Vec<ak::Utf16FlyString> {
     // The supported property names consist of the names obtained from the following algorithm, in the order obtained
     // from this algorithm:
 
@@ -1291,41 +1295,4 @@ fn as_form(form: NodeRef) -> NodeRef {
 pub extern "C" fn rust_html_form_set_planned_navigation(form: EntryNode<'_>, task_id: u64) {
     let (_, form) = form.enter();
     set_planned_navigation(as_form(form), task_id);
-}
-
-/// Whether the fly string whose raw word is `name` is a supported property name of `node`, a node of a shell class with
-/// named properties, for its Bindings::Wrappable override.
-///
-/// # Safety
-///
-/// The node and the string must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_is_supported_property_name(node: EntryNode<'_>, name: usize) -> bool {
-    let (main_thread, node) = node.enter();
-    // NB: The form element is the only shell class with named properties.
-    let form = as_form(node);
-    // SAFETY: The caller lends the string for the call.
-    let name = unsafe { ak::Utf16FlyString::from_raw_borrowed(name) };
-    is_supported_property_name(&main_thread, form, name.as_units())
-}
-
-/// Calls `append` with `names` and the raw word of each supported property name of `node`, a node of a shell class
-/// with named properties, in order, for its Bindings::Wrappable override, which takes a reference to each.
-///
-/// # Safety
-///
-/// The node must be live, `append` must be callable with `names`, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_supported_property_names(
-    node: EntryNode<'_>,
-    names: *mut c_void,
-    append: unsafe extern "C" fn(names: *mut c_void, name: usize),
-) {
-    let (main_thread, node) = node.enter();
-    // NB: The form element is the only shell class with named properties.
-    let form = as_form(node);
-    for name in supported_property_names(&main_thread, form) {
-        // SAFETY: Guaranteed by the caller, and the string lives for the call.
-        unsafe { append(names, name.raw_identity()) };
-    }
 }

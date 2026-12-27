@@ -98,6 +98,8 @@ pub struct DocumentHost {
     changes: ChangeQueue,
     /// The style update that flew with the frame, from its landing until the host has drained its reactions.
     flown_style: RefCell<Option<FlownStyle>>,
+    /// Whether a job applied writes of the host since the style update that flew landed, and before the host drained it.
+    applied_writes_beside_flown_style: Cell<bool>,
     /// Whether the paint and hit testing properties the document prepared last were prepared from the render state as it
     /// is: nothing was written to it since, queued, in place or by a job. Preparing them again would find nothing
     /// to do.
@@ -192,6 +194,17 @@ struct HostMarks {
     beside_flight: LayoutTreeUpdateMarks,
     /// The writes the host made beside the frame, which the document's marks take once it lands.
     written_beside_flight: Vec<LayoutTreeUpdateMarkWrite>,
+    /// The marks as the style update that landed last left them, until the host drains it: a host that sets its writes
+    /// aside goes on from them.
+    as_style_flew: Option<MarksAsStyleFlew>,
+    /// The writes of marks the host set aside with its other writes as it drained a style update.
+    set_aside: Vec<LayoutTreeUpdateMarkWrite>,
+}
+
+struct MarksAsStyleFlew {
+    marks: LayoutTreeUpdateMarks,
+    /// The writes the host made to them since the update flew, in order.
+    written_since: Vec<LayoutTreeUpdateMarkWrite>,
 }
 
 /// A style update that flew with the frame and has landed, or whose reactions the host drains. The style writes the
@@ -236,6 +249,7 @@ impl DocumentHost {
             begun_read: BegunRead::of_host(),
             changes: ChangeQueue::default(),
             flown_style: RefCell::default(),
+            applied_writes_beside_flown_style: Cell::new(false),
             paint_preparation_is_current: Cell::new(false),
             paint_preparation: Default::default(),
             flown_round: RefCell::default(),
@@ -246,6 +260,8 @@ impl DocumentHost {
                 here: Some(LayoutTreeUpdateMarks::default()),
                 beside_flight: LayoutTreeUpdateMarks::default(),
                 written_beside_flight: Vec::new(),
+                as_style_flew: None,
+                set_aside: Vec::new(),
             }),
             published_rules: PublishedRules::default(),
             shared_compiled_sheets: Default::default(),
@@ -791,6 +807,10 @@ impl DocumentHost {
         }: Landing,
     ) {
         self.changes.give_back(changes);
+        let marks_written_beside_style = match style {
+            Some(_) => std::mem::take(&mut self.marks.borrow_mut().written_beside_flight),
+            None => Vec::new(),
+        };
         self.take_marks_back(marks);
         if let Some((round, rows)) = round {
             // The layout round that flew with the frame wrote the render state the paint properties are prepared from.
@@ -805,6 +825,8 @@ impl DocumentHost {
         }
         self.pay(owed);
         if let Some(style) = style {
+            self.keep_marks_as_style_flew(marks_written_beside_style);
+            self.applied_writes_beside_flown_style.set(false);
             let previous = self
                 .flown_style
                 .borrow_mut()
@@ -842,6 +864,9 @@ impl DocumentHost {
         let mut marks = self.marks.borrow_mut();
         let marks = &mut *marks;
         if let Some(here) = &mut marks.here {
+            if let Some(as_style_flew) = &mut marks.as_style_flew {
+                as_style_flew.written_since.push(write);
+            }
             return write.apply(here);
         }
         self.beside_flight(marks);
@@ -874,6 +899,27 @@ impl DocumentHost {
         }
         marks.beside_flight = LayoutTreeUpdateMarks::default();
         marks.here = Some(lent);
+    }
+
+    /// Makes `written`, the writes the host made to the marks beside the style update that landed, and keeps the marks as
+    /// they were before them until the host has drained the update.
+    fn keep_marks_as_style_flew(&self, written: Vec<LayoutTreeUpdateMarkWrite>) {
+        let mut marks = self.marks.borrow_mut();
+        let marks = &mut *marks;
+        let here = marks
+            .here
+            .as_mut()
+            .expect("the frame that landed brought the marks back");
+        // NB: A read that waited for the update may write marks before the host drains it, so they are kept where the host
+        //     made none beside it, too.
+        marks.as_style_flew = Some(MarksAsStyleFlew {
+            marks: here.clone(),
+            written_since: Vec::new(),
+        });
+        for &write in &written {
+            write.apply(here);
+        }
+        marks.as_style_flew.as_mut().expect("kept above").written_since = written;
     }
 
     /// Proof that no frame flies, where the document's layout waits for none: neither a frame that flies nor a round
@@ -924,8 +970,8 @@ impl DocumentHost {
         if !self.changes.holds_style.get()
             && !self.changes.sets_writes_aside()
             && self
-                .known_engine_facts_ignoring_unpublished_writes()
-                .is_some_and(|facts| !facts.has_deferred_element_style_inputs)
+                .facts_where(|moves| !moves.deferred_element_style_inputs)
+                .is_some_and(|facts| !facts.engine.has_deferred_element_style_inputs)
         {
             return;
         }
@@ -1186,7 +1232,22 @@ impl DocumentHost {
         };
         *flown = Some(FlownStyle::Draining);
         self.changes.stop_holding_style();
+        // NB: The marks the drain makes are the update's own.
+        let mut marks = self.marks.borrow_mut();
+        if let Some(as_style_flew) = marks.as_style_flew.take()
+            && self.changes.sets_writes_aside()
+        {
+            marks.here = Some(as_style_flew.marks);
+            marks.set_aside = as_style_flew.written_since;
+        }
         *answer
+    }
+
+    /// Whether a job applied writes the host made beside the style update that flew, which has landed and waits for the
+    /// host to drain it.
+    pub(crate) fn applied_writes_beside_flown_style(&self) -> bool {
+        matches!(*self.flown_style.borrow(), Some(FlownStyle::Landed(..)))
+            && self.applied_writes_beside_flown_style.get()
     }
 
     /// Whether the host published as it drained the style update that flew, and holds the publication until the drain
@@ -1223,18 +1284,36 @@ impl DocumentHost {
         // The paint and hit testing properties prepared while they were set aside read the render state as it was
         // before them.
         let stales_paint_preparation = self.changes.queue_set_aside();
+        let marks_set_aside = std::mem::take(&mut self.marks.borrow_mut().set_aside);
+        for write in marks_set_aside {
+            self.write_marks(write);
+        }
         if stales_paint_preparation {
             self.note_render_state_write();
+        }
+        // NB: The style writes held beside a style update that was drained meanwhile come behind the others, as they do
+        //     where the drain itself queues them. Those held beside a style update that has not landed wait for it.
+        if !self.changes.holds_style.get() {
+            self.queue_held_style();
         }
         stales_paint_preparation
     }
 
     /// Ends the drain of the style update that flew: the writes the host queued beside it are queued again, behind
-    /// what the drain wrote.
-    pub(crate) fn end_style_drain(&self) {
+    /// what the drain wrote. Where the host set its writes aside, they stay held until it queues those again. Returns
+    /// whether they are queued.
+    pub(crate) fn end_style_drain(&self) -> bool {
         let Some(FlownStyle::Draining) = self.flown_style.borrow_mut().take() else {
             panic!("the host ends the drain it began");
         };
+        if self.changes.sets_writes_aside() {
+            return false;
+        }
+        self.queue_held_style();
+        true
+    }
+
+    fn queue_held_style(&self) {
         self.changes
             .queue_held_style(|queued| self.engine_memo.follow_queued(queued));
     }
@@ -1339,6 +1418,9 @@ impl DocumentHost {
         // them for rows nobody reads again.
         if self.changes.moves().rows == RowWrite::Identities {
             self.let_go_of_rows();
+        }
+        if (writes || !self.changes.is_empty()) && matches!(*self.flown_style.borrow(), Some(FlownStyle::Landed(..))) {
+            self.applied_writes_beside_flown_style.set(true);
         }
         let job = Waited(job);
         let (answer, marks) = self.changes.drain(|changes| {
@@ -1921,6 +2003,19 @@ pub extern "C" fn document_host_queue_writes_set_aside(host: &DocumentHost) -> b
     host.queue_writes_set_aside()
 }
 
+/// Whether a job applied writes `host` made beside the style update of its document that flew, ahead of its drain.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_applied_writes_beside_flown_style(host: &DocumentHost) -> bool {
+    host.applied_writes_beside_flown_style()
+}
+
+/// Whether the drain of the style update of `host`'s document published, and the publication waits behind one the host
+/// made beside that update.
+#[unsafe(no_mangle)]
+pub extern "C" fn document_host_holds_publication_of_style_drain(host: &DocumentHost) -> bool {
+    host.holds_publication_of_style_drain()
+}
+
 /// Destroys `host`, and has the render owner drop the render state of its document, where a job made one, without
 /// waiting for it.
 ///
@@ -2142,19 +2237,6 @@ mod tests {
         host.ask(ScriptForcedRead::for_test(), |_| ());
         assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
         (host, viewport)
-    }
-
-    #[test]
-    fn assigning_a_first_identity_clears_old_marks_without_rebinding_rows() {
-        let (host, _) = host_with_fresh_layout();
-        let id = StyleNodeID::element(5);
-        host.write_marks(LayoutTreeUpdateMarkWrite::Merge(id, true, 0));
-        assert!(host.read_marks(|marks| marks.needs(id)));
-
-        crate::layout::layout_changes::style_node_changed(&host, None, Some(id), &[]);
-        assert!(!host.read_marks(|marks| marks.needs(id)));
-        assert!(host.changes.is_empty());
-        assert_eq!(host.known_layout_up_to_date_unless_built(), Some(true));
     }
 
     #[test]

@@ -72,6 +72,7 @@ pub struct FfiExtension {
     tabs: TabAccess,
     content_scripts: ContentScripts,
     registered_content_scripts: Option<RegisteredContentScripts>,
+    user_scripts: Option<registered_content_scripts::UserScripts>,
     action: Option<ActionState>,
     sidebar: Option<super::sidebar::Sidebar>,
     /// The items of the context menus, with the menus or contextMenus permission.
@@ -268,7 +269,30 @@ fn ffi_extension_of(registry: &ExtensionRegistry, extension: Extension) -> *mut 
     tabs.private_browsing_allowed = extension.private_browsing_allowed;
     let content_scripts = ContentScripts::new(extension.content_scripts.iter().map(|script| &script.entry));
     let action = ActionState::new(&extension);
+    let user_scripts = (extension.manifest.manifest_version == 3
+        && extension.manifest.optional_permissions.has("userScripts"))
+    .then(|| {
+        registered_content_scripts::UserScripts::load(
+            registry.storage_directory(&extension.uuid),
+            &extension.manifest.version,
+            registry.ownership(),
+            &FilesOfExtension {
+                extension: &extension,
+                tabs: &tabs,
+            },
+        )
+    });
+    if user_scripts.is_none()
+        && let Some(directory) = registry.storage_directory(&extension.uuid)
+    {
+        registered_content_scripts::UserScripts::forget_other_versions(
+            &directory,
+            &extension.manifest.version,
+            registry.ownership(),
+        );
+    }
     let mut extension = FfiExtension {
+        user_scripts,
         extension,
         base_url,
         background_page_url_path,
@@ -449,6 +473,7 @@ pub unsafe extern "C" fn web_extensions_registry_permission_prompt(
             "title": format!("Allow \u{201c}{}\u{201d} more access?", sanitize_ui_text(&name, MAX_NAME_LENGTH)),
             "intro": "It will also be able to:",
             "groups": permission_text::groups_json(&permissions::prompt_groups(
+                extension.extension.manifest.manifest_version,
                 &extension.extension.manifest.permissions,
                 &asked
             )),
@@ -823,11 +848,30 @@ pub unsafe extern "C" fn web_extensions_registry_installed(
                     "installTime": extension.install_time,
                     "updateTime": extension.update_time,
                     "privateBrowsingAllowed": extension.private_browsing_allowed,
+                    "userScriptsAllowed": registry.installed_user_scripts_allowed(extension),
+                    "userScriptsWarning": permission_text::USER_SCRIPTS_WARNING,
                     "privateBrowsingRefused": registry.is_installed_private_browsing_refused(&extension.id),
                 })
             })
             .collect();
         report(ctx, on_list, &serde_json::Value::Array(list).to_string());
+    });
+}
+
+/// # Safety
+/// `registry` must be live and `id` must lend its bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_registry_store_user_scripts_allowed(
+    registry: &mut ExtensionRegistry,
+    id: FfiBytes,
+    allowed: bool,
+) {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes.
+        let id = unsafe { id.to_string_lossy() };
+        if let Err(error) = registry.store_user_scripts_allowed(&id, allowed) {
+            eprintln!("Could not change the userScripts permission of {id}: {error}");
+        }
     });
 }
 
@@ -855,6 +899,9 @@ pub unsafe extern "C" fn web_extensions_registry_folder_extension(
             "enabled": true,
             "loaded": true,
             "privateBrowsingAllowed": extension.private_browsing_allowed,
+            "userScriptsAllowed": (extension.manifest.manifest_version == 3 && extension.manifest.optional_permissions.has("userScripts"))
+                .then(|| extension.manifest.permissions.has("userScripts")),
+            "userScriptsWarning": permission_text::USER_SCRIPTS_WARNING,
             "privateBrowsingRefused": registry.is_private_browsing_refused(&extension.id),
             "permissions": permission_text::groups_json(&permission_text::describe_permissions(&extension.manifest)),
         });
@@ -2249,6 +2296,10 @@ pub unsafe extern "C" fn web_extensions_extension_handle_api_request(
             alarms: extension.alarms.as_mut(),
             menus: extension.menus.as_mut(),
             web_navigation: extension.web_navigation.as_mut(),
+            user_scripts: extension
+                .user_scripts
+                .as_mut()
+                .map(|scripts| (scripts, &files as &dyn ExtensionFileSource)),
             registered_content_scripts: extension
                 .registered_content_scripts
                 .as_mut()
@@ -4346,6 +4397,65 @@ pub unsafe extern "C" fn web_extensions_extension_tab_updated_event(
             report(ctx, on_arguments, &arguments);
         }
     });
+}
+
+/// # Safety
+/// The URL must lend its bytes for the call, and the callbacks must accept the context and borrow their arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn web_extensions_extension_user_scripts_of_document(
+    extension: &FfiExtension,
+    url: FfiBytes,
+    is_top_level: bool,
+    ctx: *mut c_void,
+    on_world: OnString,
+    on_file: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        injection: ContentScriptInjection,
+        main: bool,
+        path: FfiBytes,
+        contents: FfiBytes,
+    ),
+) -> bool {
+    abort_on_panic(|| {
+        let Some(scripts) = &extension.user_scripts else {
+            return false;
+        };
+        // SAFETY: The caller lends the URL.
+        let url = unsafe { url.to_string_lossy() };
+        if !extension.extension.manifest.permissions.has("userScripts")
+            || !extension.tabs.may_inject_into(&url, None, false, None)
+        {
+            return false;
+        }
+        let mut shared = false;
+        scripts.for_each_file_of_document(&url, is_top_level, |injection, world, file| {
+            let main = world == ContentScriptWorld::Main;
+            shared |= !main;
+            // SAFETY: The files live throughout the call.
+            unsafe {
+                on_file(
+                    ctx,
+                    injection,
+                    main,
+                    FfiBytes::from_slice(file.path.as_bytes()),
+                    FfiBytes::from_slice(file.contents.as_bytes()),
+                );
+            };
+        });
+        if !shared {
+            return false;
+        }
+        report(
+            ctx,
+            on_world,
+            &json!({
+                "id":extension.extension.id, "manifest":{"manifest_version":3}, "messages":{},
+                "userScriptWorld": scripts.world,
+            })
+            .to_string(),
+        );
+        scripts.world["messaging"] == true
+    })
 }
 
 /// An empty `principal_url` is none. A file of a user script has the number of its registration, which is not 0, and the

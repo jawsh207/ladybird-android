@@ -15,7 +15,6 @@
 #include <LibWeb/DOM/DocumentLoading.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventNames.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
@@ -407,40 +406,10 @@ void web_html_navigable_container_viewport_scrolling_changed(Node* node)
     container.document().page().client().page_did_change_navigable_container_state(content_navigable->id(), HTML::replicated_container_state(container));
 }
 
-bool web_html_navigable_container_documents_are_same_origin_domain(Node* a, Node* b)
-{
-    return as<Document>(*a).origin().is_same_origin_domain(as<Document>(*b).origin());
-}
-
-bool web_html_navigable_container_document_is_svg(Node* document)
-{
-    return as<Document>(*document).content_type() == u"image/svg+xml"sv;
-}
-
 void web_html_navigable_container_report_state(Node* node)
 {
     auto& container = as<HTML::NavigableContainer>(*node);
     container.document().page().client().page_did_change_navigable_container_state(HTML::content_navigable(container)->id(), HTML::replicated_container_state(container));
-}
-
-HTML::Navigable* web_html_node_navigable(Node* document)
-{
-    return document->navigable().ptr();
-}
-
-void web_html_navigable_container_perform_url_and_history_update_steps(Node* container, void const* raw_url)
-{
-    URL::URL url;
-    url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(raw_url));
-    // NB: A newly inserted element's content navigable was created in this process.
-    auto& content_navigable = as<HTML::LocalNavigable>(*HTML::content_navigable(as<HTML::NavigableContainer>(*container)));
-    perform_url_and_history_update_steps(*content_navigable.active_document(), url, {}, HTML::HistoryHandlingBehavior::Replace, SameDocumentNavigationKind::URLAndHistoryUpdateOfCreation);
-}
-
-Node* web_html_create_a_new_browsing_context_and_document(Node* embedder)
-{
-    auto& document = embedder->document();
-    return HTML::BrowsingContext::create_a_new_browsing_context_and_document(document.page(), document, as<Element>(*embedder)).document.ptr();
 }
 
 HTML::LocalNavigable* web_html_create_and_initialize_a_child_navigable(Node* node, size_t target_name, HTML::LocalNavigable* parent)
@@ -458,11 +427,6 @@ HTML::LocalNavigable* web_html_create_and_initialize_a_child_navigable(Node* nod
     navigable->initialize_navigable(document_state, document.page().client().allocate_cross_process_id(), *parent, document, parent->active_document()->visibility_state());
     navigable->inherit_page_state_from(*parent);
     return navigable.ptr();
-}
-
-bool web_html_document_is_loading_for_a_history_traversal(Node* document)
-{
-    return as<Document>(*document).is_loading_for_a_history_traversal();
 }
 
 void web_html_navigable_container_content_navigable_changed(Node* container)

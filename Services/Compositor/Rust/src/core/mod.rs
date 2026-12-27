@@ -10,6 +10,7 @@ pub mod animated_image;
 mod animated_images;
 mod canvas_captures;
 mod canvas_stillness;
+mod connections;
 mod drag_images;
 pub mod image_decoders;
 mod input;
@@ -17,9 +18,11 @@ pub mod messages;
 mod placeholder_canvases;
 pub mod presenting;
 mod remote_layers;
+mod screenshots;
 pub mod still_images;
 mod testing;
 pub mod video_sinks;
+pub mod web_content_connection;
 mod wheel;
 
 use crate::client_work_queues::ClientWorkQueues;
@@ -27,21 +30,25 @@ use crate::context_scene::PreparedVisualContextTree;
 use crate::context_state::{ContextState, ContextUpdateResult, FirstWheelStepRoute, PreparedDisplayListInstallation};
 use crate::display_list_chunk_stores::DisplayListChunkStores;
 use crate::host::{
-    ClientWorkQueueHost, ContextTimer, DisplayTickInputs, DisplayTickResult, Host, PendingFrame, PresentRequest,
-    PresentScheduling, PresentationId, Timer, WebContentClientId,
+    ContextTimer, DisplayTickInputs, DisplayTickResult, Host, PendingFrame, PresentRequest, PresentScheduling,
+    PresentationId, Timer, WebContentClientId,
 };
 use crate::overlays::UIOverlays;
 use crate::prepared_web_content::PreparedWebContentMessage;
 use crate::presenting::{ContextPresenting, PurgeableTiles};
-use crate::raster_host::{FfiDrawnResources, RasterHost};
+use crate::raster_host::{DrawnResourceIds, RasterHost};
 use crate::remote_layers::RemoteLayers;
 use crate::surfaces::painting_surface::PaintingSurface;
 use crate::wheel_gesture_routing::WheelGestureIdAllocator;
 use ak::time::{Duration, MonotonicTime};
 use libcompositing_rust::display_list::summary::DisplayListSummary;
-use libcompositing_rust::ipc_types::Compositing_ContextVisibility as ContextVisibility;
+use libcompositing_rust::ipc_types::{
+    Compositing_ContextVisibility as ContextVisibility, Compositing_ScreenshotRequestId as ScreenshotRequestId,
+};
 use libcompositing_rust::scrolling::{CompositorContextId, KeyboardScrollState, ScrollStateSnapshot};
-use libgfx_rust::{FloatPoint, IntPoint, IntSize};
+use libcore_rust::core_event_loop::CoreEventLoop;
+use libcore_rust::event_loop_handle::LoopBoundWeak;
+use libgfx_rust::{FloatPoint, IntSize};
 use placeholder_canvases::PlaceholderCanvases;
 use presenting::{PendingAsyncPresent, PresentationCapabilities};
 use std::borrow::Cow;
@@ -51,8 +58,21 @@ use std::rc::Rc;
 use std::sync::Arc;
 use video_sinks::VideoSinks;
 
+/// Where the core is, for tasks that its workers post to its event loop. None of them runs once the core is gone.
+#[derive(Clone)]
+struct CoreOnEventLoop(LoopBoundWeak<Cell<*mut CompositorCore>>);
+
+impl CoreOnEventLoop {
+    fn post(&self, task: impl FnOnce(*mut CompositorCore) + Send + 'static) {
+        self.0.post(|address| task(address.get()));
+    }
+}
+
 pub struct CompositorCore {
+    address: Rc<Cell<*mut CompositorCore>>,
+    on_event_loop: CoreOnEventLoop,
     host: Rc<Host>,
+    browser: RefCell<Option<connections::BrowserConnection>>,
     raster: RasterHost,
     video_sinks: Rc<VideoSinks>,
     still_images: still_images::StillImages,
@@ -62,6 +82,7 @@ pub struct CompositorCore {
     contexts: HashMap<CompositorContextId, RefCell<ContextState>>,
     presenting: HashMap<CompositorContextId, RefCell<ContextPresenting>>,
     presentations: RefCell<HashMap<PresentationId, PresentationCapabilities>>,
+    last_presentation_id: Cell<u64>,
     async_presents: RefCell<Vec<PendingAsyncPresent>>,
     root_context_hidden_last: Cell<Option<CompositorContextId>>,
     root_context_replaced_last: Cell<Option<CompositorContextId>>,
@@ -71,8 +92,7 @@ pub struct CompositorCore {
     wheel_gesture_id_allocator: Rc<WheelGestureIdAllocator>,
     scrollbars_always_shown: bool,
     pub(crate) display_list_chunk_stores: Arc<DisplayListChunkStores>,
-    client_work_queue_host: Arc<ClientWorkQueueHost>,
-    pub(crate) client_work_queues: ClientWorkQueues<Result<PreparedWebContentMessage, libipc_rust::DecodeError>>,
+    client_work_queues: ClientWorkQueues<Result<PreparedWebContentMessage, libipc_rust::DecodeError>>,
     remote_layers: RefCell<RemoteLayers>,
     webgl_contexts: RefCell<crate::webgl::WebGLContexts>,
     placeholder_canvases: RefCell<PlaceholderCanvases>,
@@ -80,6 +100,7 @@ pub struct CompositorCore {
     pub(crate) canvas_captures: RefCell<crate::canvas_capture::CanvasCaptures>,
     canvases_coming_to_rest_timer_is_set: Cell<bool>,
     snapshots: RefCell<HashMap<WebContentClientId, HashMap<u64, Rc<PaintingSurface>>>>,
+    screenshots: RefCell<HashMap<ScreenshotRequestId, screenshots::Screenshot>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,8 +162,7 @@ pub(crate) fn with_drawn_resources(
     mut image_frame_ids: Vec<u64>,
     clip_path_identities: &[u64],
     layer_filter_cache_keys: &[u64],
-    keep_described_fonts: bool,
-    retain: impl FnOnce(FfiDrawnResources<'_>),
+    retain: impl FnOnce(DrawnResourceIds<'_>),
 ) {
     let ids = |ids_of: fn(&DisplayListSummary) -> &[u64]| summary.map_or(&[][..], ids_of);
     let previous_ids = |ids_of: fn(&DisplayListSummary) -> &[u64]| previous_summary.map_or(&[][..], ids_of);
@@ -150,13 +170,12 @@ pub(crate) fn with_drawn_resources(
     let video_sink_handles =
         union_of_drawn_ids(ids(|s| &s.video_sink_handles), previous_ids(|s| &s.video_sink_handles));
     image_frame_ids.extend_from_slice(previous_ids(|s| &s.image_frame_ids));
-    retain(FfiDrawnResources {
-        keep_described_fonts,
-        font_ids: ak::Span::new(&font_ids),
-        image_frame_ids: ak::Span::new(&image_frame_ids),
-        video_sink_handles: ak::Span::new(&video_sink_handles),
-        clip_path_identities: ak::Span::new(clip_path_identities),
-        layer_filter_cache_keys: ak::Span::new(layer_filter_cache_keys),
+    retain(DrawnResourceIds {
+        font_ids: &font_ids,
+        image_frame_ids: &image_frame_ids,
+        video_sink_handles: &video_sink_handles,
+        clip_path_identities,
+        layer_filter_cache_keys,
     });
 }
 
@@ -177,24 +196,31 @@ impl Drop for Entered<'_> {
 }
 
 impl CompositorCore {
-    pub fn new(
-        work_queue_host: ClientWorkQueueHost,
+    /// Makes a core that lives until the caller drops it as the box that it is.
+    pub fn create(
         host: Rc<Host>,
         raster: RasterHost,
         video_sinks: Rc<VideoSinks>,
         scrollbars_always_shown: bool,
         has_gpu: bool,
-    ) -> Self {
+    ) -> *mut Self {
         let worker_count = (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(1, 4);
-        let client_work_queue_host = Arc::new(work_queue_host);
-        let wake_host = client_work_queue_host.clone();
-        let client_work_queues = ClientWorkQueues::new(
-            worker_count,
-            move |client| wake_host.wake_client(client),
-            client_work_queue_host.worker_started,
-        );
-        Self {
+        let address = Rc::new(Cell::new(std::ptr::null_mut::<Self>()));
+        let on_event_loop = CoreOnEventLoop(LoopBoundWeak::new(CoreEventLoop::current(), Rc::downgrade(&address)));
+        let core = on_event_loop.clone();
+        let has_message_prepared = move |client| {
+            core.post(move |core| {
+                // SAFETY: The core is there, and is borrowed for no longer than this.
+                let host = unsafe { &*core }.host.clone();
+                host.take_messages_of_web_content(client);
+            });
+        };
+        let client_work_queues = ClientWorkQueues::new(worker_count, has_message_prepared, host.worker_started());
+        let core = Box::into_raw(Box::new(Self {
+            address,
+            on_event_loop,
             host,
+            browser: RefCell::default(),
             raster,
             video_sinks,
             still_images: still_images::StillImages::default(),
@@ -204,6 +230,7 @@ impl CompositorCore {
             contexts: HashMap::new(),
             presenting: HashMap::new(),
             presentations: RefCell::new(HashMap::new()),
+            last_presentation_id: Cell::new(0),
             async_presents: RefCell::new(Vec::new()),
             root_context_hidden_last: Cell::new(None),
             root_context_replaced_last: Cell::new(None),
@@ -213,7 +240,6 @@ impl CompositorCore {
             wheel_gesture_id_allocator: Rc::new(WheelGestureIdAllocator::default()),
             scrollbars_always_shown,
             display_list_chunk_stores: Arc::default(),
-            client_work_queue_host,
             client_work_queues,
             remote_layers: RefCell::default(),
             webgl_contexts: RefCell::default(),
@@ -222,7 +248,11 @@ impl CompositorCore {
             canvas_captures: RefCell::default(),
             canvases_coming_to_rest_timer_is_set: Cell::new(false),
             snapshots: RefCell::default(),
-        }
+            screenshots: RefCell::default(),
+        }));
+        // SAFETY: The core was just made.
+        unsafe { &*core }.address.set(core);
+        core
     }
 
     pub fn raster(&self) -> &RasterHost {
@@ -307,6 +337,36 @@ impl CompositorCore {
         self.update_scroll_capabilities(now);
         self.schedule_update_of_unpainted_video_sinks_if_needed();
         self.finish_entry(now);
+        self.raster.destroy_targets_of_context(context_id);
+        self.raster.purge_unused_gpu_resources_once_idle();
+    }
+
+    pub fn forget_web_content_client(&mut self, client: WebContentClientId, now: MonotonicTime) {
+        self.client_work_queues.forget_client(client);
+        self.display_list_chunk_stores.forget_client(client);
+        self.canvas_2d_contexts().forget_client(client);
+        self.canvas_captures.borrow_mut().forget_client(client);
+        self.webgl_contexts().forget_client(client);
+        self.forget_images_of_client(client);
+        self.raster.resources().forget_client(client);
+        self.forget_placeholder_canvases_of_client(client);
+        self.raster.canvas_surfaces().forget_client(client);
+        self.forget_canvases_of_client(client);
+        self.forget_snapshots_of_client(client);
+        self.forget_video_sinks_of_client(client);
+        self.fail_screenshots_of_client(client);
+
+        let context_ids: Vec<_> = self
+            .contexts_of_client(client)
+            .map(|(context_id, _)| context_id)
+            .collect();
+        for context_id in context_ids {
+            self.destroy_context(context_id, now);
+        }
+        self.host.forget_web_content(client);
+        // NB: Skia keeps the surfaces that went away here for the surfaces made next, and what the other clients show may
+        //     not be painted again for a long time.
+        self.raster.purge_unused_gpu_resources_once_idle();
     }
 
     pub fn check_context_owner(
@@ -338,20 +398,6 @@ impl CompositorCore {
         !context.borrow().presents_to_client() && parent_context_id != context_id
     }
 
-    pub fn parent_context(&self, context_id: CompositorContextId) -> Option<CompositorContextId> {
-        let _entered = self.enter();
-
-        self.context_if_present(context_id)
-            .and_then(|context| context.borrow().parent_context_id())
-    }
-
-    pub fn bound_presentation(&self, context_id: CompositorContextId) -> Option<PresentationId> {
-        let _entered = self.enter();
-
-        self.context_if_present(context_id)
-            .and_then(|context| context.borrow().bound_presentation())
-    }
-
     pub fn set_parent_context(
         &self,
         context_id: CompositorContextId,
@@ -373,7 +419,7 @@ impl CompositorCore {
         if let Some(presenting) = self.presenting_of(context_id) {
             presenting.borrow_mut().stop_presenting_to_client();
         }
-        self.keep_only_drawn_resources_inner(context_id, true);
+        self.keep_only_drawn_resources_inner(context_id);
         self.finish_entry(now);
     }
 
@@ -469,6 +515,7 @@ impl CompositorCore {
             self.unbind_presentation_inner(context_id, now);
         }
         self.presentations.borrow_mut().remove(&presentation_id);
+        self.host.forget_presentation(presentation_id);
         self.finish_entry(now);
     }
 
@@ -705,20 +752,6 @@ impl CompositorCore {
         self.finish_entry(now);
     }
 
-    pub fn paint_screenshot(
-        &self,
-        context_id: CompositorContextId,
-        target: &Rc<PaintingSurface>,
-        origin: IntPoint,
-        now: MonotonicTime,
-    ) -> bool {
-        let _entered = self.enter();
-
-        let painted = self.paint_screenshot_inner(context_id, target, origin, now);
-        self.finish_entry(now);
-        painted
-    }
-
     // Returns false, leaving everything as it was, for scrolling state with numbers no scroll can be calculated with.
     pub fn install_display_list_update(
         &self,
@@ -754,10 +787,10 @@ impl CompositorCore {
     /// others.
     pub fn keep_only_drawn_resources(&self, context_id: CompositorContextId) {
         let _entered = self.enter();
-        self.keep_only_drawn_resources_inner(context_id, false);
+        self.keep_only_drawn_resources_inner(context_id);
     }
 
-    fn keep_only_drawn_resources_inner(&self, context_id: CompositorContextId, keep_described_fonts: bool) {
+    fn keep_only_drawn_resources_inner(&self, context_id: CompositorContextId) {
         self.update_still_images_drawn_by(context_id);
         self.update_animated_images_in_view_of(context_id);
         let Some(context) = self.context_if_present(context_id) else {
@@ -779,8 +812,7 @@ impl CompositorCore {
             context.image_frame_ids_drawn(),
             &context.clip_path_identities_drawn(),
             &context.layer_filter_cache_keys_drawn(),
-            keep_described_fonts,
-            |resources| self.raster.set_drawn_resources(context_id, &resources),
+            |ids| self.raster.keep_only_drawn_resources(context_id, &ids),
         );
         if let Some(presenting) = presenting {
             presenting.borrow().forget_vector_images_other_than(&union_of_drawn_ids(
@@ -858,6 +890,10 @@ impl CompositorCore {
             Some(Timer::UnpaintedVideoSinksAreDueForUpdate) => self.unpainted_video_sinks_are_due_for_update(now),
             Some(Timer::StillImagesAreDue) => self.still_images_are_due(),
             Some(Timer::AnimatedImagesAreDue) => self.update_animated_images(now),
+            Some(Timer::ScreenshotsMayBeReady | Timer::ScreenshotWaitedLongEnough) => {
+                self.check_waiting_screenshots(now);
+            }
+            Some(Timer::ClientPaintedLongEnough(client, call)) => self.host.client_painted_long_enough(client, call),
             None => {}
         }
         self.finish_entry(now);

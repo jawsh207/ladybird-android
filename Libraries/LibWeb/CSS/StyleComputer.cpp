@@ -27,7 +27,6 @@
 #include <LibGC/Heap.h>
 #include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
-#include <LibWeb/Bindings/PrincipalHostDefined.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
@@ -143,34 +142,6 @@ ComputedStyleRecordView StyleComputer::computed_style_record_view(InstalledStyle
     return ComputedStyleRecordView { style };
 }
 
-void StyleComputer::begin_style_installation()
-{
-    if (m_style_installation_depth++ == 0)
-        m_installation_subtree_style_generation = ++m_subtree_style_generation;
-}
-
-void StyleComputer::end_style_installation()
-{
-    VERIFY(m_style_installation_depth > 0);
-    if (--m_style_installation_depth == 0)
-        m_custom_property_environments_noted_during_installation.clear();
-}
-
-u64 StyleComputer::subtree_style_generation_for_move()
-{
-    if (m_style_installation_depth > 0)
-        return m_installation_subtree_style_generation;
-    return ++m_subtree_style_generation;
-}
-
-bool StyleComputer::custom_property_environment_needs_note(CustomPropertyData const& environment) const
-{
-    if (m_style_installation_depth == 0)
-        return true;
-    // NB: The table holds what it names, so no other environment can take an identity it remembers.
-    return m_custom_property_environments_noted_during_installation.set(environment.identity(), environment) == HashSetResult::InsertedNewEntry;
-}
-
 void StyleComputer::begin_style_record_view_epoch() const
 {
     if (m_style_record_view_epoch_depth++ == 0)
@@ -235,7 +206,7 @@ void StyleComputer::visit_edges(Visitor& visitor)
     StyleEngineFFI::style_engine_visit_constructed_sheets(m_style_engine.host(), &visitor);
 }
 
-static u64 first_pass_transition_baseline_key(StyleNodeID style_node, u8 pseudo_kind)
+static u64 transition_baseline_target(StyleNodeID style_node, u8 pseudo_kind)
 {
     return static_cast<u64>(style_node.value()) << 8 | pseudo_kind;
 }
@@ -249,15 +220,15 @@ void StyleComputer::record_transition_stabilization_baseline(StyleNodeID style_n
     // Few epochs record a baseline, so only one that does asks for or releases them.
     m_transition_baselines_recorded = true;
 
-    // A transition needs its baseline before the end of the first pass. Index the targets we deferred so we
-    // can look it up. A deferred target held no style before any record the map has since kept for it.
-    for (auto key : m_first_pass_targets_without_style)
-        m_first_pass_transition_baselines.set(key, InstalledStyle {});
-    m_first_pass_targets_without_style.clear();
+    // A transition needs its baseline before the end of the first pass. Index those kept since the last one that did.
+    for (; m_indexed_first_pass_transition_baseline_count < m_first_pass_transition_baselines.size(); ++m_indexed_first_pass_transition_baseline_count) {
+        auto const index = m_indexed_first_pass_transition_baseline_count;
+        m_first_pass_transition_baseline_indices.ensure(m_first_pass_transition_baselines[index].target, [&] { return index; });
+    }
 
     // The first record named for a target is its baseline, so a record kept from the first pass takes precedence.
-    auto const kept = m_first_pass_transition_baselines.take(first_pass_transition_baseline_key(style_node, pseudo_kind));
-    auto const& baseline = kept.has_value() ? *kept : before_change_style;
+    auto const kept = m_first_pass_transition_baseline_indices.get(transition_baseline_target(style_node, pseudo_kind));
+    auto const& baseline = kept.has_value() ? m_first_pass_transition_baselines[*kept].before_change_style : before_change_style;
     StyleEngineFFI::style_engine_record_transition_baseline(m_style_engine.host(), style_node, pseudo_kind, baseline.record_pointer());
 }
 
@@ -274,36 +245,34 @@ void StyleComputer::record_transition_baseline_for_later_passes(StyleNodeID styl
     }
     if (style_node == 0 || !document().is_in_style_stabilization_epoch())
         return;
-    auto const key = first_pass_transition_baseline_key(style_node, pseudo_element_to_ffi(pseudo_element));
-    // A new target has no before-change style. Keep just its key until another pass or a transition actually
-    // needs a baseline. A key on this list must precede any style we keep for the same target in the map.
-    if (!before_change_style) {
-        if (!m_first_pass_transition_baselines.contains(key))
-            m_first_pass_targets_without_style.append(key);
-        return;
-    }
-    m_first_pass_transition_baselines.ensure(key, [&] { return before_change_style; });
+    m_first_pass_transition_baselines.append({ transition_baseline_target(style_node, pseudo_element_to_ffi(pseudo_element)), before_change_style });
+}
+
+void StyleComputer::make_room_for_transition_baselines(size_t count) const
+{
+    if (!document().is_in_style_stabilization_feedback_epoch())
+        m_first_pass_transition_baselines.grow_capacity(m_first_pass_transition_baselines.size() + count);
 }
 
 void StyleComputer::record_first_pass_transition_baselines() const
 {
-    // The first baseline wins. Send the deferred keys ahead of the map in case both name a target.
-    if (!m_first_pass_targets_without_style.is_empty()) {
-        StyleEngineFFI::style_engine_record_empty_transition_baselines(m_style_engine.host(), m_first_pass_targets_without_style.span());
-        m_transition_baselines_recorded = true;
-        m_first_pass_targets_without_style.clear();
-    }
-    for (auto const& [key, before_change_style] : m_first_pass_transition_baselines)
-        StyleEngineFFI::style_engine_record_transition_baseline(m_style_engine.host(), StyleNodeID { static_cast<u32>(key >> 8) }, static_cast<u8>(key), before_change_style.record_pointer());
-    if (!m_first_pass_transition_baselines.is_empty())
-        m_transition_baselines_recorded = true;
+    if (m_first_pass_transition_baselines.is_empty())
+        return;
+    StyleEngineFFI::style_engine_record_first_pass_transition_baselines(m_style_engine.host(), m_first_pass_transition_baselines.span());
+    m_transition_baselines_recorded = true;
+    forget_first_pass_transition_baselines();
+}
+
+void StyleComputer::forget_first_pass_transition_baselines() const
+{
     m_first_pass_transition_baselines.clear();
+    m_first_pass_transition_baseline_indices.clear();
+    m_indexed_first_pass_transition_baseline_count = 0;
 }
 
 void StyleComputer::commit_transition_stabilization_epoch()
 {
-    m_first_pass_targets_without_style.clear();
-    m_first_pass_transition_baselines.clear();
+    forget_first_pass_transition_baselines();
     Animations::RustFFI::animations_document_animations_commit_provisional_transitions(&document().document_animations(), Animations::in_execution_context_of_animation, nullptr, Animations::web_animation_perform_host_effect);
     if (exchange(m_transition_baselines_recorded, false))
         StyleEngineFFI::style_engine_release_transition_baselines(m_style_engine.host());
@@ -509,7 +478,7 @@ void StyleComputer::compute_css_keyframe_values(DOM::AbstractElement element, Re
     auto working_set = create_animation_working_set(element.installed_style());
     auto sample = begin_animation_sample(read, element, {}, *working_set.ptr(), AnimationSamplePurpose::KeyframeReflection);
     ComputedValuesFFI::rust_compute_css_keyframe_values(&sample->input, read, properties.data(), properties.size(), keyframe_count, &resource_context, context, emit);
-    element.element().record_engine_container_query_effects(read);
+    DOM::RustFFI::rust_dom_element_record_engine_container_query_effects(&element.element(), read);
 }
 
 void StyleComputer::finish_animation_sample(Layout::BegunRead const& read, AnimationSample& sample, ComputedValuesFFI::FfiHostAnimationSampleResult const& result) const
@@ -518,7 +487,7 @@ void StyleComputer::finish_animation_sample(Layout::BegunRead const& read, Anima
     // substituted.
     auto& element = sample.abstract_element.element();
     if (result.reads_container_units)
-        element.record_engine_container_query_effects(read);
+        DOM::RustFFI::rust_dom_element_record_engine_container_query_effects(&element, &read);
     if (sample.purpose == AnimationSamplePurpose::Rendering && result.substitution_marks & ComputedValuesFFI::SUBSTITUTION_MARK_ATTR)
         element.set_style_uses_attr_css_function();
     if (sample.purpose == AnimationSamplePurpose::Rendering && result.substitution_marks & ComputedValuesFFI::SUBSTITUTION_MARK_IF)
@@ -584,7 +553,7 @@ void StyleComputer::publish_animated_custom_properties(ComputedValuesFFI::Animat
     auto const* overlay = ComputedValuesFFI::rust_animation_working_set_custom_property_overlay(&working_set, holds_animation_overlay ? data->rust_store() : nullptr, base ? base->rust_store() : nullptr);
     if (!overlay)
         return;
-    auto overlay_data = CustomPropertyData::create({}, nullptr, overlay);
+    auto overlay_data = CustomPropertyData::adopt(overlay);
 
     if (!animated_custom_properties_may_move(abstract_element, result.animated_custom_property_count))
         return;
@@ -812,18 +781,6 @@ Optional<StyleComputer::SampledAnimationOverlay> StyleComputer::sample_transitio
     return SampledAnimationOverlay { abstract_element, move(working_set) };
 }
 
-RequiredInvalidationAfterStyleChange StyleComputer::install_transition_sample(Layout::BegunRead const& read, DOM::AbstractElement target, StyleEngineFFI::FfiAnimationOverlayPublication const& publication)
-{
-    auto& element = target.element();
-    auto pseudo_element = target.pseudo_element();
-    element.refresh_computed_style(read, pseudo_element, InstalledStyle::adopt(publication.record));
-    if (auto* layout_node = pseudo_element.has_value() ? element.pseudo_element_unsafe_layout_node(read, *pseudo_element) : element.unsafe_layout_node(read))
-        layout_node->apply_animated_style(element.installed_style(pseudo_element), publication.invalidation);
-    if (element.is_svg_element() && !pseudo_element.has_value())
-        DOM::RustFFI::rust_svg_element_style_changed(&element);
-    return decode_style_invalidation(publication.invalidation.invalidation);
-}
-
 void StyleComputer::adopt_lane_transitions()
 {
     auto* arena = document().layout_node_arena_if_created();
@@ -1041,95 +998,6 @@ Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties
     return properties;
 }
 
-static OrderedHashMap<Utf16FlyString, StyleProperty> own_values_of_custom_property_store(void const* store)
-{
-    OrderedHashMap<Utf16FlyString, StyleProperty> own_values;
-    ComputedValuesFFI::rust_custom_property_store_for_each_own_entry(store, &own_values, [](void* context, size_t name_raw, bool important, void const* data) {
-        auto& own_values = *static_cast<OrderedHashMap<Utf16FlyString, StyleProperty>*>(context);
-        own_values.set(
-            Utf16FlyString::from_raw(name_raw),
-            StyleProperty {
-                .important = important ? Important::Yes : Important::No,
-                .property_id = PropertyID::Custom,
-                .value = StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(static_cast<StyleValueFFI::StyleValueData const*>(data))),
-            });
-    });
-    return own_values;
-}
-
-RefPtr<CustomPropertyData const> StyleComputer::engine_custom_property_declarations_over(Layout::BegunRead const& read, u64 identity, RefPtr<CustomPropertyData const> const& inherited) const
-{
-    if (!m_style_engine.is_engine_custom_property_environment(read, identity))
-        return {};
-    u64 parent_identity = 0;
-    auto const* store = StyleEngineFFI::style_engine_borrow_engine_custom_property_environment(m_style_engine.host(), &read, identity, &parent_identity);
-    if (!store)
-        return {};
-    auto own_values = own_values_of_custom_property_store(store);
-    ComputedValuesFFI::rust_custom_property_store_destroy(store);
-    return CustomPropertyData::create(move(own_values), inherited);
-}
-
-RefPtr<CustomPropertyData const> StyleComputer::engine_custom_property_environment(Layout::BegunRead const& read, u64 identity, RefPtr<CustomPropertyData const> const& inherited) const
-{
-    if (!m_style_engine.is_engine_custom_property_environment(read, identity))
-        return {};
-    u64 parent_identity = 0;
-    auto const* store = StyleEngineFFI::style_engine_borrow_engine_custom_property_environment(m_style_engine.host(), &read, identity, &parent_identity);
-    if (!store)
-        return {};
-    if (parent_identity != (inherited ? inherited->identity() : 0)) {
-        ComputedValuesFFI::rust_custom_property_store_destroy(store);
-        return {};
-    }
-    // NB: The environment is the store, whose reference the engine handed over.
-    return CustomPropertyData::create({}, inherited, store);
-}
-
-RefPtr<CustomPropertyData const> StyleComputer::inheritable_custom_property_environment(Layout::BegunRead const& read, CustomPropertyData const& environment) const
-{
-    // NB: What an environment the style engine resolved hands down is the engine's to name, under the registrations as
-    //     they are now: the environments its records resolve over the element's are built over that one.
-    if (m_style_engine.is_engine_custom_property_environment(read, environment.identity())) {
-        auto inheritable = StyleEngineFFI::style_engine_inheritable_custom_property_environment(m_style_engine.host(), &read, environment.identity());
-        if (!inheritable)
-            return nullptr;
-        return CustomPropertyData::of_store(reinterpret_cast<void const*>(static_cast<FlatPtr>(inheritable)));
-    }
-
-    // What one built here hands down is kept by its identity, under the registrations it was made under, so that every
-    // child inherits the same environment.
-    auto generation = document().custom_property_registration_generation();
-    if (m_inheritable_custom_property_environments_generation != generation) {
-        m_inheritable_custom_property_environments.clear();
-        m_inheritable_custom_property_environments_generation = generation;
-    }
-    if (auto existing = m_inheritable_custom_property_environments.get(environment.identity()); existing.has_value())
-        return existing->hands_down_itself ? RefPtr<CustomPropertyData const> { environment } : existing->inheritable;
-
-    RefPtr<CustomPropertyData const> inheritable_parent;
-    if (auto parent = environment.parent())
-        inheritable_parent = inheritable_custom_property_environment(read, *parent);
-    auto inheritable = environment.inheritable_impl(
-        inheritable_parent,
-        [&](Utf16FlyString const& name) { return document().get_registered_custom_property(name); });
-    bool const hands_down_itself = inheritable.ptr() == &environment;
-    m_inheritable_custom_property_environments.set(environment.identity(),
-        InheritableCustomPropertyEnvironment {
-            .environment = environment,
-            .inheritable = hands_down_itself ? nullptr : inheritable,
-            .hands_down_itself = hands_down_itself,
-        });
-    return inheritable;
-}
-
-// An environment nothing but the table holds is one no element is in, and the table is the only
-// thing keeping it - and what it hands down - alive.
-void StyleComputer::sweep_custom_property_environments() const
-{
-    m_inheritable_custom_property_environments.remove_all_matching([](auto&, InheritableCustomPropertyEnvironment const& entry) { return entry.environment->ref_count() == 1; });
-}
-
 CSSPixels StyleComputer::default_user_font_size()
 {
     // FIXME: This value should be configurable by the user.
@@ -1207,35 +1075,6 @@ void StyleComputer::publish_sampled_animation_overlays(Layout::BegunRead const& 
     StyleEngineFFI::style_engine_publish_sampled_animation_overlays(m_style_engine.host(), &read, &color_scheme_input, inputs.data(), inputs.size(), publications.data());
     for (auto const& published : publications)
         VERIFY(published.record);
-}
-
-StyleRecordID StyleComputer::intern_computed_style_inputs(Layout::BegunRead const& read, DOM::AbstractElement abstract_element, ComputedValues const& values) const
-{
-    return install_computed_style_inputs(read, Optional<DOM::AbstractElement> { abstract_element }, values);
-}
-
-StyleRecordID StyleComputer::intern_anonymous_layout_style(Layout::BegunRead const& read, ComputedValues const& values) const
-{
-    return install_computed_style_inputs(read, {}, values);
-}
-
-StyleRecordID StyleComputer::install_computed_style_inputs(Layout::BegunRead const& read, Optional<DOM::AbstractElement> abstract_element, ComputedValues const& values) const
-{
-    auto const& base = values.base_values();
-    // A record no element is assigned cannot own an animation overlay, so a layout-derived copy of an
-    // animated style installs its final merged payloads directly. Splitting off the base there
-    // would install (and paint) the un-animated values.
-    bool const has_animations = values.has_animated_values() || values.animated_properties();
-    auto const& payload_source = has_animations ? values : base;
-    Array<void const*, to_underlying(StyleGroupIndex::Count)> payloads;
-    for (size_t index = 0; index < payloads.size(); ++index)
-        payloads[index] = payload_source.style_group_payload(static_cast<StyleGroupIndex>(index));
-    auto custom_property_environment = abstract_element.has_value() ? abstract_element->custom_property_data() : nullptr;
-    u64 counter_style_environment_identity = 0;
-    if (abstract_element.has_value()
-        && base.reads_counter_style_environment(abstract_element->pseudo_element().has_value()))
-        counter_style_environment_identity = abstract_element->style_scope().counter_style_environment_identity(read);
-    return const_cast<StyleComputer&>(*this).style_engine().install_host_style_record(read, payloads, payload_source.inherited_set_values(), payload_source.reset_bits(), custom_property_environment ? custom_property_environment->identity() : 0, counter_style_environment_identity, base.record().get(), custom_property_environment ? custom_property_environment->rust_store() : nullptr);
 }
 
 AnimationWorkingSet StyleComputer::create_animation_working_set(InstalledStyle const& installed_style) const

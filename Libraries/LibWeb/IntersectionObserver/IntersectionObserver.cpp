@@ -36,11 +36,6 @@ void web_intersection_observer_did_observe(DOM::Document* document, DOM::Element
 u64 web_intersection_observer_first_rendering_update(DOM::Document*);
 void web_intersection_observer_observe_layout_in_flight(DOM::Document*);
 HTML::EnvironmentSettingsObject* web_intersection_observer_document_settings_object(DOM::Document*);
-GC::ForeignCell* web_dom_document_intersection_observers(DOM::Document*);
-void web_dom_document_set_intersection_observers(DOM::Document*, GC::ForeignCell*);
-GC::ForeignCell* web_dom_element_intersection_observer_registrations(DOM::Element*);
-void web_dom_element_set_intersection_observer_registrations(DOM::Element*, GC::ForeignCell*);
-void web_dom_node_note_intersection_observer_root(DOM::Node*);
 }
 
 GC::Ref<IntersectionObserver> IntersectionObserver::create_internal(DOM::Document& document, GC::Ref<WebIDL::CallbackType> callback, Utf16String root_margin, Utf16String scroll_margin)
@@ -123,33 +118,6 @@ DOM::Node* intersection_observation_facts(DOM::Node* node, DOM::Node* observer_d
         facts->viewport_intersection_height = intersection->height().raw_value();
     }
     return navigable->local_root()->active_document().ptr();
-}
-
-GC::ForeignCell* web_dom_document_intersection_observers(DOM::Document* document)
-{
-    return document->intersection_observers().ptr();
-}
-
-void web_dom_document_set_intersection_observers(DOM::Document* document, GC::ForeignCell* intersection_observers)
-{
-    document->set_intersection_observers(*intersection_observers);
-}
-
-GC::ForeignCell* web_dom_element_intersection_observer_registrations(DOM::Element* element)
-{
-    return element->intersection_observer_registrations().ptr();
-}
-
-void web_dom_node_note_intersection_observer_root(DOM::Node* root)
-{
-    // NB: A document as the root leaves no tree.
-    if (auto* element = as_if<DOM::Element>(root))
-        element->set_is_intersection_observer_root();
-}
-
-void web_dom_element_set_intersection_observer_registrations(DOM::Element* element, GC::ForeignCell* registrations)
-{
-    element->set_intersection_observer_registrations(*registrations);
 }
 
 }

@@ -160,11 +160,6 @@ void HTMLParser::abort(UpdateReadiness update_readiness)
 }
 
 // The Document operations of "the end", which Rust/src/html/the_end.rs runs in the order the spec gives.
-enum class TheEndQuery : u8 {
-    IsFullyActive,
-    ForceLoadAtTop,
-};
-
 enum class TheEndOperation : u8 {
     UpdateRenderingForReadiness,
     SetDOMInteractiveTimeIfZero,
@@ -179,16 +174,11 @@ enum class TheEndOperation : u8 {
     ReleaseServiceWorkerJobs,
     EnableClientMessageQueue,
     InvokeWebDriverBiDiDOMContentLoaded,
-    SetReadyForPostLoadTasks,
     SetLoadEventStartTime,
     LogLoadStatsEvent,
-    FireLoadEventAtWindow,
     InvokeWebDriverBiDiLoadComplete,
-    ClearDuringLoadingNavigationId,
     SetLoadEventEndTime,
     SetPageShowing,
-    FirePageshow,
-    CompletelyFinishLoading,
     QueueNavigationTimingEntry,
     RunThePrintingSteps,
 };
@@ -205,7 +195,7 @@ void rust_html_the_end_run_progress_check(DOM::Document&, Platform::Timer&);
 void rust_html_the_end_run_task(DOM::Document&, Platform::Timer&, TheEndTask);
 void rust_html_the_end_timed_out(DOM::Document&);
 
-bool web_html_the_end_query(DOM::Document&, TheEndQuery);
+bool web_html_the_end_force_load_at_top(DOM::Document&);
 void web_html_the_end_run(DOM::Document&, TheEndOperation);
 void web_html_the_end_fire_load_event_at_svg_element(SVG::SVGSVGElement&);
 void web_html_the_end_queue_task(DOM::Document&, Platform::Timer&, TheEndTask);
@@ -232,15 +222,9 @@ void HTMLParser::the_end(GC::Ref<DOM::Document> document, GC::Ptr<HTMLParser> pa
     rust_html_the_end(document, parser.ptr(), document->parser_generation());
 }
 
-bool web_html_the_end_query(DOM::Document& document, TheEndQuery query)
+bool web_html_the_end_force_load_at_top(DOM::Document& document)
 {
-    switch (query) {
-    case TheEndQuery::IsFullyActive:
-        return document.is_fully_active();
-    case TheEndQuery::ForceLoadAtTop:
-        return document.policy_container()->force_load_at_top;
-    }
-    VERIFY_NOT_REACHED();
+    return document.policy_container()->force_load_at_top;
 }
 
 static void log_document_stats_event(DOM::Document const& document, StringView name)
@@ -319,8 +303,7 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         WebExtensions::queue_idle_content_scripts(document);
         return;
     case TheEndOperation::ReleaseServiceWorkerJobs:
-        if (document.has_service_worker_jobs_waiting_for_dom_content_loaded())
-            document.page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(relevant_settings_object(document).id);
+        document.page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(relevant_settings_object(document).id());
         return;
     case TheEndOperation::EnableClientMessageQueue:
         ServiceWorker::enable_client_message_queue(relevant_settings_object(document));
@@ -332,37 +315,20 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         if (auto navigable = document.navigable())
             navigable->page().client().page_did_dispatch_dom_content_loaded(navigable->id(), document);
         return;
-    case TheEndOperation::SetReadyForPostLoadTasks:
-        document.set_ready_for_post_load_tasks(true);
-        return;
     case TheEndOperation::SetLoadEventStartTime:
         document.load_timing_info().load_event_start_time = current_high_resolution_time_of(relevant_window(document));
         return;
     case TheEndOperation::LogLoadStatsEvent:
         log_document_stats_event(document, "load"sv);
         return;
-    case TheEndOperation::FireLoadEventAtWindow: {
-        auto& window = relevant_window(document);
-        window.dispatch_event_with_legacy_target_override(DOM::Event::create(EventNames::load, current_high_resolution_time_of(window)));
-        return;
-    }
     case TheEndOperation::InvokeWebDriverBiDiLoadComplete:
         invoke_webdriver_bidi_navigation_event(document, "browsingContext.load"sv);
-        return;
-    case TheEndOperation::ClearDuringLoadingNavigationId:
-        document.set_during_loading_navigation_id_for_webdriver_bidi({});
         return;
     case TheEndOperation::SetLoadEventEndTime:
         document.load_timing_info().load_event_end_time = current_high_resolution_time_of(relevant_window(document));
         return;
     case TheEndOperation::SetPageShowing:
         document.set_page_showing(true);
-        return;
-    case TheEndOperation::FirePageshow:
-        relevant_window(document).fire_a_page_transition_event(EventNames::pageshow, false);
-        return;
-    case TheEndOperation::CompletelyFinishLoading:
-        document.completely_finish_loading();
         return;
     case TheEndOperation::QueueNavigationTimingEntry:
         document.queue_navigation_timing_entry();
@@ -418,20 +384,22 @@ void web_html_parser_did_create_media_element(HTMLMediaElement& element)
 }
 
 // Called by Rust/src/html/fragment_fast_path.rs.
-extern "C" void web_html_fragment_fast_path_begin_document(DOM::Document&, RustFfiHtmlUtf16View source);
+extern "C" void web_html_fragment_fast_path_begin_document(DOM::Document&);
 
-void web_html_fragment_fast_path_begin_document(DOM::Document& document, RustFfiHtmlUtf16View source)
+void web_html_fragment_fast_path_begin_document(DOM::Document& document)
 {
     document.set_encoding("UTF-8"_utf16);
-    document.set_source(Utf16String::from_utf16(utf16_view_from_ffi(source)));
     document.set_quirks_mode(DOM::QuirksMode::Yes);
 }
 
-bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16View input)
+bool HTMLParser::try_parse_document_fast(DOM::Document& document, Utf16String const& input)
 {
     if (document.parser_cannot_change_the_mode())
         return false;
-    return Parser::rust_html_try_parse_document_fast(document, utf16_view_to_ffi(input));
+    if (!Parser::rust_html_try_parse_document_fast(document, utf16_view_to_ffi(input.utf16_view())))
+        return false;
+    document.set_source(input);
+    return true;
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments
@@ -469,9 +437,9 @@ GC::Ref<HTMLParser> HTMLParser::create_from_byte_string(DOM::Document& document,
     return parser;
 }
 
-GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& document, Utf16View input, ParserScriptingMode scripting_mode, Utf16View encoding)
+GC::Ref<HTMLParser> HTMLParser::create_for_decoded_string(DOM::Document& document, Utf16String const& input, ParserScriptingMode scripting_mode, Utf16View encoding)
 {
-    auto parser = create_parser(document, scripting_mode, Utf16String::from_utf16(input), EncodingConfidence::Irrelevant);
+    auto parser = create_parser(document, scripting_mode, input, EncodingConfidence::Irrelevant);
     set_document_encoding(document, encoding);
     return parser;
 }
@@ -517,7 +485,6 @@ Optional<Color> parse_legacy_color_value(Utf16View string)
 extern "C" {
 void web_html_parser_perform_a_microtask_checkpoint_if_the_javascript_execution_context_stack_is_empty();
 void web_html_parser_perform_pre_progress_microtask_checkpoint();
-void web_html_parser_set_document_encoding(DOM::Document&, ReadonlyBytes encoding_name);
 void web_html_parser_set_document_source(DOM::Document&, FlatPtr source);
 void web_html_parser_defer_resume_check(HTMLParser&);
 }
@@ -551,11 +518,6 @@ extern "C" void web_html_parser_defer_resume_check(HTMLParser& parser)
     Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(parser), [](HTMLParser& self) {
         Parser::rust_html_parser_run_resume_check(&self);
     }));
-}
-
-extern "C" void web_html_parser_set_document_encoding(DOM::Document& document, ReadonlyBytes encoding_name)
-{
-    document.set_encoding(Utf16String::from_ascii_without_validation(encoding_name));
 }
 
 extern "C" void web_html_parser_set_document_source(DOM::Document& document, FlatPtr source)

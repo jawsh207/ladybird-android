@@ -54,7 +54,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.emit_decompress_cell(temp);
         let expected = Address::new(keys, layout.property_iterator_shape_dictionary_generation as i32);
-        self.branch_unless_dictionary_generation_is(temp, expected, [temp, scratch], no);
+        self.branch_unless_dictionary_generation_is(temp, expected, temp, no);
         self.masm.bind(not_dictionary);
 
         // Read the kind once. Plain named properties need no further receiver checks.
@@ -117,15 +117,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// an index below their number.
     pub(in crate::codegen) fn emit_load_property_iterator_key(&mut self, node: NodeId) {
         let (keys, index, output) = (self.input(node, 0), self.input(node, 1), self.output(node));
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         self.masm.load64(
             output,
             &Address::new(keys, layout.property_iterator_property_values as i32),
         );
-        // NB: Int32 values only have their low 32 bits defined.
-        self.masm.move32(scratch, index);
-        self.masm
-            .load64(output, &Address::indexed(output, scratch, Scale::Eight, 0));
+        let value = M::address_with_extended_index32(output, index, Scale::Eight, 0);
+        self.masm.load64(output, &value);
     }
 }

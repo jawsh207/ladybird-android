@@ -81,10 +81,20 @@ pub(crate) fn call_cached_getter(
     call_getter(vm, getter, accessor_this_value(&getter, this_value))
 }
 
-/// Whether an addition to `object` can go through a cache. Objects with a magical length need to know `property_key`.
+/// Has the embedder keep `object` from now on, where it drops objects without properties of their own that it can
+/// recreate. Returns false where it wants to define each property of the object itself.
+#[inline(always)]
+pub(crate) fn lets_embedder_keep_object_for_added_property(object: &Object) -> bool {
+    if object.requires_slow_add_own_property() {
+        object.preserve_identity();
+    }
+    !object.requires_slow_add_own_property()
+}
+
+/// Whether an addition to `object` can go through a cache, if `lets_embedder_keep_object_for_added_property()` too.
+/// Objects with a magical length need to know `property_key`.
 pub fn property_addition_is_cacheable(object: &Object, property_key: Option<&PropertyKey>) -> bool {
     !object.may_interfere_with_indexed_property_access()
-        && !object.requires_slow_add_own_property()
         && (!object.has_magical_length_property()
             || property_key.is_some_and(|key| !key.is_string() || key.as_string() != NAMES.length.as_string()))
 }
@@ -648,6 +658,9 @@ pub(crate) fn get_after_property_cache_miss_as<A: AccessorCalls>(
                     entry.property_offset = cacheable_metadata
                         .property_offset
                         .expect("cacheable metadata has an offset");
+                    entry.base_is_object = this_is_base
+                        && this_value.is_object()
+                        && !base_obj.get_direct(entry.property_offset).is_accessor();
                 });
             }
             CacheableGetPropertyMetadataType::GetPropertyInPrototypeChain => {
@@ -753,6 +766,9 @@ pub(crate) fn prepare_cached_property_addition(
     let Some(new_shape) = entry.new_shape.get() else {
         return false;
     };
+    if !lets_embedder_keep_object_for_added_property(&object) {
+        return false;
+    }
     object.unsafe_set_shape(new_shape);
     true
 }
@@ -1001,14 +1017,28 @@ pub fn put_by_property_key_as<A: AccessorCalls>(
             );
 
             if let Some(caches) = caches
-                && from_shape != object.shape()
                 && !object.shape().is_dictionary()
+                && !object.has_global_object_flag()
+                && let Some(property) = object.shape().lookup(name)
             {
-                caches.update(PropertyLookupCacheEntryType::AddOwnProperty, |cache| {
+                // NB: A property that kept the shape had the same attributes before. It was writable, so no object of
+                //     the shape has an accessor in its place.
+                let entry_type = if from_shape == object.shape() {
+                    // NB: Nothing may rely on the value of a slot once a cache may write to it.
+                    from_shape.note_slot_written_by_caches(vm, property.offset);
+                    PropertyLookupCacheEntryType::ChangeOwnProperty
+                } else {
+                    PropertyLookupCacheEntryType::AddOwnProperty
+                };
+                caches.update(entry_type, |cache| {
                     cache.key = cache_key;
                     cache.shape = Some(ShapeKey::of(from_shape));
-                    cache.new_shape = Some(object.shape());
-                    cache.property_offset = object.shape().lookup(name).expect("the property was just added").offset;
+                    cache.property_offset = property.offset;
+                    if entry_type == PropertyLookupCacheEntryType::AddOwnProperty {
+                        cache.new_shape = Some(object.shape());
+                    } else {
+                        cache.writes_data_property = true;
+                    }
                 });
             }
         }

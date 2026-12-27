@@ -143,8 +143,9 @@ pub enum BranchCondition {
     Object,
     /// The input is a tagged value: is it an int32 that is not negative?
     NonNegativeInt32,
-    /// The input is a tagged value: is it an object whose elements are of
-    /// this kind, like `Op::CheckElements` checks?
+    /// Input 0 is a tagged value and input 1 its `CellAddress`: is it an
+    /// object whose elements are of this kind, like `Op::CheckElements`
+    /// checks?
     ElementsKind(ElementsKind),
     /// The `Repr::Int32` input 0, as an unsigned number, is below the
     /// `Repr::Int32` input 1: is it an index within that count, like
@@ -378,6 +379,14 @@ impl ElementsKind {
             ElementsKind::TypedArray(TypedArrayElement::Float32 | TypedArrayElement::Float64) => Repr::Float64,
             ElementsKind::TypedArray(_) => Repr::Int32,
             _ => Repr::Tagged,
+        }
+    }
+
+    /// Where the values of the elements are.
+    pub fn locations(self) -> Locations {
+        match self {
+            ElementsKind::TypedArray(_) => Locations::BUFFER_BYTES,
+            _ => Locations::ELEMENTS,
         }
     }
 }
@@ -699,7 +708,7 @@ define_ops! {
         /// where its slow paths materialize them.
         ///
         /// The node's inputs are the callee, the `this` value and the arguments,
-        /// in registers (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
+        /// in registers or as constants (see `codegen::DIRECT_CALL_MAX_INPUTS`), or with
         /// `stores_operands`, all of the instruction's operands (callee, `this`,
         /// arguments) anywhere, which its code stores to their frame slots before
         /// it reads them from there.
@@ -831,6 +840,7 @@ define_ops! {
         /// Exits with `ExitKind::BadElements` unless input 0 is an object with
         /// elements of `kind`. An array without indexed storage qualifies
         /// as packed with zero capacity. For `ElementsKind::Holey`, packed ones qualify too.
+        /// Input 1 is the `CellAddress` of input 0.
         CheckElements {
             kind: ElementsKind,
         },
@@ -838,7 +848,8 @@ define_ops! {
         /// of any kind.
         CheckTypedArray,
         /// Exits with `ExitKind::BadType` unless input 0 is an object with
-        /// the magical length property of an array.
+        /// the magical length property of an array. Input 1 is its
+        /// `CellAddress`.
         CheckArray,
         /// Exits with `ExitKind::BadType` unless input 0 is a Date object,
         /// one with a `[[DateValue]]` internal slot, of any realm.
@@ -958,7 +969,7 @@ define_ops! {
         /// address of the typed array, like for `LoadElementAt`. Its value
         /// (but for stores) is the old element as a `Repr::Int32`: the bits of
         /// a Uint32, and the others sign- or zero-extended. It reads the
-        /// elements of buffers and writes `Locations::SYNCHRONIZED`, even a
+        /// bytes of buffers and writes `Locations::SYNCHRONIZED`, even a
         /// load: another thread may have written the elements and changed the
         /// time zone by the time it synchronizes with that thread.
         AtomicsAccess {
@@ -976,7 +987,8 @@ define_ops! {
         /// is known to be initialized (not the empty value) from here on. Exits
         /// with `ExitKind::Uninitialized` where it is not.
         CheckInitialized,
-        /// The address of the cell in the tagged input 0, as a `Repr::Pointer`.
+        /// The address of the cell in the tagged input 0, as a `Repr::Pointer`,
+        /// or any address in the heap region if it holds none.
         /// Nodes accessing an object take it as an extra input, so that one
         /// decoding of the tagged value serves all of them.
         CellAddress,
@@ -996,7 +1008,8 @@ define_ops! {
         /// 0, made by an `AllocateObject` with a shape that has the property as
         /// a writable data property, and seen by nothing but the code
         /// initializing it (an object literal's own `InitObjectLiteralProperty`
-        /// instructions), so its shape is still that one.
+        /// instructions), so its shape is still that one. Input 2 may be the
+        /// `CellAddress` of input 0.
         InitializeNamed {
             offset: u32,
         },
@@ -1373,8 +1386,10 @@ define_ops! {
             equal: bool,
         },
         /// `StringsEqual` for string 0 and value 1, which need not be a string.
+        /// String 0 is known to be interned if `interned`.
         StringEqualsValue {
             equal: bool,
+            interned: bool,
         },
         /// The concatenation of the strings 0 and 1, or the empty value where
         /// only the slow path makes it. An empty string concatenates to the
@@ -1401,7 +1416,8 @@ define_ops! {
         /// extensible array with a writable length, no proxy target, with packed
         /// indexed storage or none yet, whose prototype chain is the realm's
         /// default one (`%Array.prototype%` and `%Object.prototype%`, without
-        /// indexed properties). The node's value is input 0, refined.
+        /// indexed properties). Input 1 is the `CellAddress` of input 0. The
+        /// node's value is input 0, refined.
         CheckAppendableArray,
         /// The number of indexed elements of the object at the `Repr::Pointer`
         /// input 0 (its array-like size), as a `Repr::Int32`.
@@ -1508,16 +1524,13 @@ define_ops! {
         /// `undefined` where the receiver's prototype and %Object.prototype% after it have no
         /// indexed properties and nothing that may interfere with indexed property access.
         ProbeDirectIndexedGetter { reads_past_end: bool },
-        /// The value of the data property (or, for a missing property,
-        /// `undefined`) that the string or symbol input 1 names on the object in
-        /// input 0, where keyed property lookup cache `cache` of executable
-        /// `executable` or the VM's keyed lookup cache has it, or the empty
-        /// value. Accessors whose getters are among `native_getters` give what
-        /// they give in `ProbePropertyCache`. Where the key is a for-in loop's
-        /// key at an index (see `LoadPropertyIteratorKey`), inputs 2 and 3 are
-        /// its property iterator cache address and that index, and objects of
-        /// the shape the cache has read the property at the offset it has for
-        /// the key first.
+        /// The value of the data property (or, for a missing property, `undefined`) that the string or symbol input 1
+        /// names on the object in input 0, or on the prototype of the number or boolean there, where keyed property
+        /// lookup cache `cache` of executable `executable` or the VM's keyed lookup cache has it, or the empty value.
+        /// Accessors whose getters are among `native_getters` give what they give in `ProbePropertyCache`. Where the
+        /// key is a for-in loop's key at an index (see `LoadPropertyIteratorKey`), inputs 2 and 3 are its property
+        /// iterator cache address and that index, and objects of the shape the cache has read the property at the
+        /// offset it has for the key first.
         ProbeKeyedCache {
             executable: u32,
             cache: u32,
@@ -2536,6 +2549,19 @@ impl<'z> Graph<'z> {
     pub fn constant_value(&self, id: NodeId) -> Option<u64> {
         match self.node(self.unrefined(id)).op {
             Op::Constant(bits) => Some(bits),
+            _ => None,
+        }
+    }
+
+    /// The tag that the tagged value `id` has whenever the code runs, if its node alone tells.
+    pub fn known_tag(&self, id: NodeId) -> Option<u16> {
+        let node = self.node(self.unrefined(id));
+        match node.op {
+            Op::Constant(bits) if node.repr == Some(Repr::Tagged) => Some(value::tag(bits)),
+            Op::AllocateObject { .. } | Op::AllocateArray { .. } | Op::AllocateFunction { .. } => {
+                Some(value::OBJECT_TAG)
+            }
+            Op::LoadPropertyIteratorKey => Some(value::STRING_TAG),
             _ => None,
         }
     }

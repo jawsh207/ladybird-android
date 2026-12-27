@@ -943,6 +943,8 @@ Compositing::KeyboardScrollState Page::take_keyboard_scroll_state_for_compositor
     m_keyboard_scroll_event_path = move(snapshot.event_path);
     m_keyboard_scroll_dom_target = snapshot.scroll_target;
     auto document = local_traversable()->active_document();
+    if (document)
+        DOM::RustFFI::rust_html_note_keyboard_scroll_state_taken(document.ptr());
     m_keyboard_scroll_focus_is_editable = document && DOM::RustFFI::rust_html_active_input_events_target(document.ptr(), nullptr);
     auto state = snapshot.state;
     state.generation = m_keyboard_scroll_state_generation;
@@ -2271,6 +2273,8 @@ void web_page_client_request_extension_change_for_testing(HTML::Window& window, 
 
 // Called by Bindings/Rust/src/page/page.rs.
 PageClient* web_page_client(Page&);
+bool web_page_pdf_viewer_supported(Page const&);
+bool web_page_is_webdriver_active(Page const&);
 void web_page_window_position(Page const&, Gfx::IntPoint&);
 void web_page_window_size(Page const&, Gfx::IntSize&);
 void web_page_prepare_canvas_contexts_for_compositing(Page&);
@@ -2278,6 +2282,7 @@ void web_page_hosted_navigables(Page const&, void* navigables, void (*on_navigab
 
 // Called by Bindings/Rust/src/page/page_client.rs.
 u64 web_page_client_id(PageClient const&);
+void web_page_client_allocate_cross_process_id(PageClient&, HTML::CrossProcessId&);
 double web_page_client_device_pixels_per_css_pixel(PageClient const&);
 double web_page_client_maximum_frames_per_second(PageClient const&);
 bool web_page_client_wait_for_display_tick(PageClient&);
@@ -2352,6 +2357,16 @@ PageClient* web_page_client(Page& page)
     return &page.client();
 }
 
+bool web_page_pdf_viewer_supported(Page const& page)
+{
+    return page.pdf_viewer_supported();
+}
+
+bool web_page_is_webdriver_active(Page const& page)
+{
+    return page.is_webdriver_active();
+}
+
 void web_page_window_position(Page const& page, Gfx::IntPoint& position)
 {
     position = page.window_position().to_type<int>();
@@ -2376,6 +2391,11 @@ void web_page_hosted_navigables(Page const& page, void* navigables, void (*on_na
 u64 web_page_client_id(PageClient const& page_client)
 {
     return page_client.id().value();
+}
+
+void web_page_client_allocate_cross_process_id(PageClient& page_client, HTML::CrossProcessId& id)
+{
+    id = page_client.allocate_cross_process_id();
 }
 
 double web_page_client_device_pixels_per_css_pixel(PageClient const& page_client)
@@ -2637,6 +2657,30 @@ void Page::update_documents_with_mutation_listeners()
     });
     for (auto& document : documents)
         document->update_has_mutation_listener();
+}
+
+void DOM::RustFFI::web_page_keyboard_scroll_event_path_changed(DOM::Node* document, DOM::EventTarget* target)
+{
+    as<DOM::Document>(*document).page().keyboard_scroll_event_path_changed(*target);
+}
+
+void DOM::RustFFI::web_page_invalidate_compositor_wheel_event_listener_state(DOM::Node* document)
+{
+    auto& node_document = as<DOM::Document>(*document);
+    node_document.page().invalidate_compositor_wheel_event_listener_state(node_document);
+}
+
+void DOM::RustFFI::web_page_request_rendering_update(DOM::Node* document)
+{
+    auto& node_document = as<DOM::Document>(*document);
+    set_rendering_pending(node_document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    node_document.page().client().request_frame();
+}
+
+void DOM::RustFFI::web_page_update_needs_beforeunload_check(DOM::Node* document)
+{
+    if (auto navigable = as<DOM::Document>(*document).navigable())
+        navigable->page().update_needs_beforeunload_check();
 }
 
 }

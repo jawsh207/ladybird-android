@@ -9,6 +9,7 @@
 #include <LibCore/ImmutableBytes.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/ResponseView.h>
+#include <LibWeb/HTML/Scripting/Fetching.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWebCommon/ServiceWorker/ServiceWorkerTypes.h>
 
@@ -19,13 +20,13 @@ WEB_API GC::Ref<Fetch::Infrastructure::ResponseView> response_from_script_resour
 
 // https://w3c.github.io/ServiceWorker/#serviceworkerglobalscope
 class WEB_API ServiceWorkerGlobalScope : public HTML::WorkerGlobalScope {
-    WEB_WRAPPABLE(ServiceWorkerGlobalScope, HTML::WorkerGlobalScope);
+    GC_CELL(ServiceWorkerGlobalScope, HTML::WorkerGlobalScope);
     GC_DECLARE_ALLOCATOR(ServiceWorkerGlobalScope);
 
 public:
-    virtual ~ServiceWorkerGlobalScope() override;
+    static constexpr u8 event_target_core_flag = DOM::RustFFI::EVENT_TARGET_IS_SERVICE_WORKER_GLOBAL_SCOPE;
 
-    GC::Ref<GC::ForeignCell> service_worker_state() const { return m_service_worker_state; }
+    virtual ~ServiceWorkerGlobalScope() override;
 
     void set_service_worker(ServiceWorkerDescriptor const&);
     void set_registration(ServiceWorkerRegistrationSnapshot const&);
@@ -37,7 +38,6 @@ public:
     void set_registration_is_stale(bool);
     void set_imported_script_resources(Vector<ServiceWorkerScriptResource>);
 
-    virtual HTML::PerformTheFetchHook import_scripts_perform_the_fetch_hook() override;
     HTML::PerformTheFetchHook module_scripts_perform_the_fetch_hook(GC::Ref<Fetch::Infrastructure::ResponseView> script_response, Core::ImmutableBytes const& script_body);
     bool is_async_module(HTML::ModuleScript&) const;
 
@@ -47,8 +47,9 @@ protected:
 private:
     virtual void visit_edges(Cell::Visitor&) override;
 
-    // The ServiceWorkerGlobalScope of Bindings/Rust/src/service_worker/service_worker_global_scope.rs.
-    GC::Ref<GC::ForeignCell> m_service_worker_state;
+    GC::Ref<GC::ForeignCell> service_worker_state() const { return m_core.state.as_nonnull(); }
+
+    alignas(HTML::WorkerGlobalScope) DOM::RustFFI::ServiceWorkerGlobalScopeCore m_core {};
 };
 
 }

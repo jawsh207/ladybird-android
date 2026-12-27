@@ -15,7 +15,7 @@ use super::input_extras::{ensure_input_extras, input_extras};
 use super::input_interaction::{commit_pending_changes, set_has_uncommitted_changes};
 use super::input_shadow_tree::suggestions_source_element;
 use super::input_state::{
-    self, INPUT_FACT_SUPPORTS_A_PICKER, facts, is_focusable, is_mutable, is_open, sanitize_value, set_is_open,
+    self, INPUT_FACT_SUPPORTS_A_PICKER, facts, is_mutable, is_open, sanitize_value, set_is_open,
     supports_data_list_suggestions, type_state,
 };
 use super::key_input::{InputType, TargetRange};
@@ -26,13 +26,14 @@ use super::text_control::{
     set_the_selection_range, set_user_validity, text_control_core,
 };
 use crate::dom::dispatch::{PlatformInputEvent, create_beforeinput_event, fire_input_event, fire_user_input_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_EMAIL;
 use crate::dom::hooks::{self, SelectPickerItem, SelectPickerItemKind};
 use crate::dom::node_ref::NodeRef;
 use crate::editing::composition::is_composing;
 use crate::editing::history::forget_steps_for;
-use crate::html::focus::focused_area;
+use crate::html::focus::{focused_area, is_focusable};
 use crate::html::text_control::reveal_cursor_after_edit;
 use crate::html::text_control_editing::will_fire_user_edit_input_event;
 use crate::stage::MainThread;
@@ -115,7 +116,7 @@ fn email_address_at_caret(
 /// The suggestions for what the user typed into `input`, the ones whose value starts with it first.
 fn matching_suggestions(main_thread: &mut MainThread<'_>, input: NodeRef) -> Vec<(ak::Utf16String, ak::Utf16String)> {
     if !input.is_connected()
-        || !hooks::is_fully_active(main_thread, input.document())
+        || !is_fully_active(input.document())
         || focused_area(input.document()) != Some(input)
         || !is_mutable(main_thread, input, facts(type_state(input)))
         || !is_focusable(main_thread, input)

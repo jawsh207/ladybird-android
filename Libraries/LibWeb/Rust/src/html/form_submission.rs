@@ -32,7 +32,6 @@ use crate::dom::hooks::DIRECTIONALITY_LTR;
 use crate::dom::hooks::FormNavigation;
 use crate::dom::hooks::FormPostResource;
 use crate::dom::hooks::FormStep;
-use crate::dom::hooks::FormString;
 use crate::dom::hooks::REQUEST_CONTENT_TYPE_MULTIPART_FORM_DATA;
 use crate::dom::hooks::REQUEST_CONTENT_TYPE_TEXT_PLAIN;
 use crate::dom::hooks::REQUEST_CONTENT_TYPE_URLENCODED;
@@ -68,6 +67,7 @@ use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute;
 use crate::html::radio_button_group;
 use crate::html::select::for_each_option;
+use crate::html::web_view_hints::WebViewHints;
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 
@@ -426,7 +426,7 @@ pub(crate) fn pick_an_encoding(main_thread: &mut MainThread<'_>, form: NodeRef) 
     let utf_8 = || Utf16String::from_ascii(b"UTF-8");
 
     // 1. Let encoding be the document's character encoding.
-    let encoding = hooks::form_string(main_thread, form.document(), FormString::DocumentEncoding).unwrap_or_else(utf_8);
+    let encoding = form.document().document_core().encoding_or_default();
 
     // 2. If the form element has an accept-charset attribute, set encoding to the return value of running these
     //    substeps:
@@ -516,7 +516,14 @@ pub(crate) fn submit_entry_list(
     // 23. If targetNavigable is null, then return.
     let Some(target_navigable) = node_navigable(form_document)
         .expect("a form that can navigate has a node navigable")
-        .choose_a_navigable(main_thread, &target, noopener, ActivateTab::Yes)
+        .choose_a_navigable(
+            main_thread,
+            &target,
+            noopener,
+            ActivateTab::Yes,
+            &WebViewHints::default(),
+        )
+        .0
     else {
         return;
     };

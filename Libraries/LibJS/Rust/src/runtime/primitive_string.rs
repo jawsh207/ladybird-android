@@ -213,6 +213,30 @@ impl PrimitiveString {
         has_short_ascii_storage(string).then_some(string)
     }
 
+    /// The word that stores the string where it is short enough and all ASCII, whatever storage it has now: equal
+    /// strings have the same word.
+    pub(crate) fn short_ascii_word(&self) -> Option<u64> {
+        if let Some(string) = self.short_flat_string() {
+            return Some(string.raw_identity() as u64);
+        }
+        let view = self.utf16_string_view();
+        let length = view.length_in_code_units();
+        if length >= size_of::<usize>() {
+            return None;
+        }
+        let mut characters = [0; size_of::<usize>()];
+        for (index, character) in characters[..length].iter_mut().enumerate() {
+            let code_unit = view.code_unit_at(index);
+            if !is_ascii(code_unit) {
+                return None;
+            }
+            *character = code_unit as u8;
+        }
+        let string = Utf16String::from_ascii(&characters[..length]);
+        debug_assert!(has_short_ascii_storage(&string));
+        Some(string.raw_identity() as u64)
+    }
+
     fn try_create_short_flat_concatenated_string(
         vm: &Vm,
         lhs: &PrimitiveString,
@@ -257,6 +281,9 @@ impl PrimitiveString {
     /// Creates a string of ASCII characters.
     pub fn create_from_ascii(vm: &Vm, characters: &[u8]) -> Gc<PrimitiveString> {
         debug_assert!(characters.is_ascii());
+        if let &[character] = characters {
+            return vm.single_ascii_character_string(character);
+        }
         if characters.len() < size_of::<usize>() || characters.len() > INLINE_STRING_CAPACITY {
             return Self::create(vm, Utf16String::from_ascii(characters));
         }
@@ -271,7 +298,8 @@ impl PrimitiveString {
         Self::create_from_nontrivial_fly_string(vm, &to_utf16_fly_string(&string))
     }
 
-    /// Creates a string of the first `length` of `characters`, which are ASCII.
+    /// Creates a string of the first `length` of `characters`, which are ASCII. The rest of them must be zero, as strings
+    /// are compared by the whole array.
     fn create_from_inline_characters(
         vm: &Vm,
         characters: [u8; INLINE_STRING_CAPACITY],
@@ -279,6 +307,7 @@ impl PrimitiveString {
     ) -> Gc<PrimitiveString> {
         // The callers already handled empty strings and single ASCII characters.
         debug_assert!((2..=INLINE_STRING_CAPACITY).contains(&length));
+        debug_assert!(characters[length..].iter().all(|&character| character == 0));
         if length < size_of::<usize>() {
             return Self::create_from_short_ascii(vm, &characters, length);
         }
@@ -363,6 +392,7 @@ impl PrimitiveString {
     }
 
     /// The caller has already handled the empty string and single ASCII characters.
+    #[inline]
     fn create_from_nontrivial_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
         let cache_slot = Self::fly_string_cache_slot(vm, string);
         if let Some(cached_string) = cache_slot.get()
@@ -372,7 +402,15 @@ impl PrimitiveString {
         {
             return cached_string;
         }
+        Self::create_from_uncached_fly_string(vm, string, cache_slot)
+    }
 
+    #[inline(never)]
+    fn create_from_uncached_fly_string(
+        vm: &Vm,
+        string: &Utf16FlyString,
+        cache_slot: &Cell<Option<Gc<PrimitiveString>>>,
+    ) -> Gc<PrimitiveString> {
         // Prefer the interned string, so that comparisons with constants are pointer comparisons.
         let interned_string = vm.interned_strings().borrow().get(&string.raw_identity()).copied();
         if let Some(interned_string) = interned_string {
@@ -538,25 +576,39 @@ impl PrimitiveString {
             return string;
         }
 
-        if code_unit_length == 1 {
-            let code_unit = string.utf16_string_view().code_unit_at(code_unit_offset);
-            if is_ascii(code_unit) {
-                return vm.single_ascii_character_string(code_unit as u8);
-            }
-        }
-
         // OPTIMIZATION: A few ASCII characters are copied rather than kept in their source, which a substring would keep
         //               alive and copy out of when resolved.
         if code_unit_length <= INLINE_STRING_CAPACITY
             && let Some(characters) = string.flat_ascii_characters()
         {
             let characters = &characters[code_unit_offset..];
+            if code_unit_length == 1 {
+                return vm.single_ascii_character_string(characters[0]);
+            }
             if code_unit_length < size_of::<usize>() {
                 return Self::create_from_short_ascii(vm, characters, code_unit_length);
             }
             let mut copied_characters = [0; INLINE_STRING_CAPACITY];
             copy_few_bytes(&mut copied_characters, &characters[..code_unit_length]);
             return Self::create_from_inline_characters(vm, copied_characters, code_unit_length);
+        }
+
+        Self::create_from_part_of_string(vm, string, code_unit_offset, code_unit_length)
+    }
+
+    /// The part of `string` that create_from_substring() did not copy out of it. It is neither empty nor all of it.
+    #[inline(never)]
+    fn create_from_part_of_string(
+        vm: &Vm,
+        string: Gc<PrimitiveString>,
+        code_unit_offset: usize,
+        code_unit_length: usize,
+    ) -> Gc<PrimitiveString> {
+        if code_unit_length == 1 {
+            let code_unit = string.utf16_string_view().code_unit_at(code_unit_offset);
+            if is_ascii(code_unit) {
+                return vm.single_ascii_character_string(code_unit as u8);
+            }
         }
 
         if string.deferred_kind() == DeferredKind::Substring {
@@ -936,6 +988,11 @@ impl PartialEq for PrimitiveString {
         if self.length_in_utf16_code_units() != other.length_in_utf16_code_units() {
             return false;
         }
+        if self.deferred_kind() == DeferredKind::Inline && other.deferred_kind() == DeferredKind::Inline {
+            // OPTIMIZATION: The storage after the characters of an inline string is zeroed. So, compare all of the storage,
+            //               whose size is fixed, which is cheaper than a call to memcmp for the characters.
+            return self.as_inline_string().characters == other.as_inline_string().characters;
+        }
         if let (Some(string), Some(other_string)) = (self.resolved_utf16_string(), other.resolved_utf16_string()) {
             return string == other_string;
         }
@@ -952,7 +1009,7 @@ impl Utf16Display for Gc<PrimitiveString> {
 }
 
 impl RopeString {
-    fn new(lhs: Gc<PrimitiveString>, rhs: Gc<PrimitiveString>) -> Self {
+    pub(crate) fn new(lhs: Gc<PrimitiveString>, rhs: Gc<PrimitiveString>) -> Self {
         let parts = RopeParts {
             lhs: Member::new(lhs),
             rhs: Member::new(rhs),
@@ -1023,31 +1080,34 @@ impl RopeString {
     fn concatenate_pieces(&self) -> Utf16String {
         // Visit the right side first so that a left-associated chain like a + b + c
         // needs only one pending subtree. Keep short chains entirely on the stack.
-        let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
-        let mut pieces = SmallVec::<[Utf16StringUnits<'_>; 16]>::new();
-        let mut current = Gc::from_ref(&self.base);
-        loop {
-            let mut next = None;
-            while current.deferred_kind() == DeferredKind::Rope {
-                // In a chain of appends the right side is already flat. Keep the left
-                // side at hand and only stack it if we descend into another rope.
-                if let Some(left) = next {
-                    pending.push(left);
+        let pieces_in_reverse = || {
+            let mut pending = SmallVec::<[Gc<PrimitiveString>; 8]>::new();
+            let mut next = Some(Gc::from_ref(&self.base));
+            core::iter::from_fn(move || {
+                let mut current = next.take().or_else(|| pending.pop())?;
+                while current.deferred_kind() == DeferredKind::Rope {
+                    let (lhs, rhs) = current.as_rope_string().halves();
+                    // In a chain of appends the right side is already flat. Keep the left
+                    // side at hand and only stack it if we descend into another rope.
+                    if let Some(left) = next.replace(lhs) {
+                        pending.push(left);
+                    }
+                    current = rhs;
                 }
-                let (lhs, rhs) = current.as_rope_string().halves();
-                next = Some(lhs);
-                current = rhs;
-            }
-            // SAFETY: The rope keeps its pieces alive until it resolves, and getting
-            // a view of one of them cannot collect garbage.
-            let piece = unsafe { current.as_non_null().as_ref() };
-            pieces.push(piece.utf16_string_view().as_units());
-            let Some(left) = next.or_else(|| pending.pop()) else {
-                break;
-            };
-            current = left;
-        }
-        Utf16String::from_units_concatenation(pieces.iter().rev().copied())
+                // SAFETY: The rope keeps its pieces alive until it resolves, and getting
+                // a view of one of them cannot collect garbage.
+                let piece = unsafe { current.as_non_null().as_ref() };
+                Some(piece.utf16_string_view().as_units())
+            })
+        };
+
+        // OPTIMIZATION: The length of the string is known, so ASCII pieces go straight to their places as we find them.
+        //               Only a string with other pieces has to see them all first, to choose its storage.
+        let length = self.base.length_in_utf16_code_units();
+        Utf16String::from_ascii_pieces_in_reverse(length, pieces_in_reverse()).unwrap_or_else(|| {
+            let pieces: SmallVec<[Utf16StringUnits<'_>; 16]> = pieces_in_reverse().collect();
+            Utf16String::from_units_concatenation(pieces.iter().rev().copied())
+        })
     }
 }
 

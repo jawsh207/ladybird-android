@@ -29,6 +29,9 @@ pub use sse::CpuFeatures;
 use super::Address;
 use super::Fpr;
 use super::Gpr;
+use super::Index;
+use super::IndexWidth;
+use super::Scale;
 use super::Width;
 use super::buffer::AsmError;
 use super::buffer::CodeBuffer;
@@ -333,7 +336,7 @@ impl<'a> Assembler<'a> {
                 }
             }
             Rm::Mem(address) => {
-                if let Some((index, _)) = address.index
+                if let Some(Index { register: index, .. }) = address.index
                     && index.0 & 8 != 0
                 {
                     rex |= 0x02;
@@ -403,7 +406,12 @@ impl<'a> Assembler<'a> {
                         self.buffer.emit_u8(modrm | 0b100);
                         0b00_100_100
                     }
-                    Some((index, scale)) => {
+                    Some(Index {
+                        register: index,
+                        width,
+                        scale,
+                    }) => {
+                        assert_eq!(width, IndexWidth::All64, "addresses have no 32-bit index registers");
                         assert_ne!(index.0, 4, "rsp cannot be an index register");
                         self.buffer.emit_u8(modrm | 0b100);
                         (scale.log2() << 6) | ((index.0 & 7) << 3) | base
@@ -649,6 +657,16 @@ impl<'a> Assembler<'a> {
         self.op_rm(width, &[0x8d], dst.0, address);
     }
 
+    /// `lea dst, [index * scale]`.
+    pub fn lea_scaled(&mut self, width: Width, dst: Gpr, index: Gpr, scale: Scale) {
+        assert_ne!(index.0, 4, "rsp cannot be an index register");
+        let rex = 0x40 | (u8::from(width == Width::W64) << 3) | ((dst.0 >> 3) << 2) | ((index.0 >> 3) << 1);
+        // NB: Without a base, the operand always has a disp32.
+        let sib = (scale.log2() << 6) | ((index.0 & 7) << 3) | 0b101;
+        let instruction = [rex, 0x8d, ((dst.0 & 7) << 3) | 0b100, sib, 0, 0, 0, 0];
+        self.buffer.emit_bytes(&instruction[usize::from(rex == 0x40)..]);
+    }
+
     /// `mov dst, qword [rip + label]`.
     pub fn mov_r_label(&mut self, dst: Gpr, label: Label) {
         self.emit_instruction(Prefix::None, true, &[0x8b], dst.0, Rm::Rip(label), ByteRegisters::No, 0);
@@ -800,6 +818,20 @@ impl<'a> Assembler<'a> {
     /// `cmp lhs, imm32`, whose 32-bit immediate is the last 4 bytes of the instruction.
     pub fn cmp_ri32(&mut self, width: Width, lhs: Gpr, imm: i32) {
         self.alu_imm32(AluOp::Cmp, width, Rm::Reg(lhs.0), imm);
+    }
+
+    /// `cmp lhs16, imm8` (sign-extended to 16 bits), like `cmp16_mi8`.
+    pub fn cmp16_ri8(&mut self, lhs: Gpr, imm: i8) {
+        self.emit_instruction(
+            Prefix::OperandSize,
+            false,
+            &[0x83],
+            AluOp::Cmp as u8,
+            Rm::Reg(lhs.0),
+            ByteRegisters::No,
+            1,
+        );
+        self.buffer.emit_u8(imm as u8);
     }
 
     /// `cmp word ptr [address], imm8` (sign-extended to 16 bits). An imm8

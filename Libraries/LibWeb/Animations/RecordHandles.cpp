@@ -21,7 +21,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/Event.h>
-#include <LibWeb/DOM/PseudoElement.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -382,15 +381,21 @@ enum class ChangesPlan : bool {
     Yes,
 };
 
+// The render clock's lanes tick the document's animations as the last rendering update planned them.
+static void note_plan_change(EffectRef const& effect)
+{
+    if (auto* target = effect.target(); target && target->document().layout_node_arena_if_created())
+        Layout::RustFFI::document_host_note_animation_change(target->document().layout_node_arena_if_created()->host());
+}
+
 // Invalidates the style the associated effect of the animation produces.
 static void invalidate_effect(AnimationRef const& animation, ChangesPlan changes_plan)
 {
     auto effect = animation.effect();
     if (!effect.has_value())
         return;
-    // The render clock's lanes tick the document's animations as the last rendering update planned them.
-    if (auto* target = effect->target(); changes_plan == ChangesPlan::Yes && target && target->document().layout_node_arena_if_created())
-        Layout::RustFFI::document_host_note_animation_change(target->document().layout_node_arena_if_created()->host());
+    if (changes_plan == ChangesPlan::Yes)
+        note_plan_change(*effect);
     effect->invalidate();
 }
 
@@ -435,6 +440,14 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
         return;
     case Kind::InvalidateEffect:
         invalidate_effect(animation, effect.changes_plan ? ChangesPlan::Yes : ChangesPlan::No);
+        return;
+    case Kind::InvalidateEffectPlan:
+        if (auto keyframe_effect = animation.effect(); keyframe_effect.has_value()) {
+            note_plan_change(*keyframe_effect);
+            RustFFI::animations_effect_forget_what_the_host_concluded(&keyframe_effect->record());
+            if (auto* target = keyframe_effect->target())
+                RustFFI::animations_animation_publish_effect_timing(&animation.record(), target->document().style_computer().style_engine().host(), target->style_node_id().value());
+        }
         return;
     case Kind::InvalidateUnlessThrottled: {
         auto keyframe_effect = animation.effect();
@@ -484,10 +497,6 @@ extern "C" {
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document*);
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document*);
 void web_animation_prepare_to_take_frame_in(DOM::Document*);
-
-// Declared in Rust/src/animations/timeline_source.rs.
-void web_animation_update_layout_for_timeline_source(DOM::Element*, bool is_view);
-DOM::Element* web_animation_referenced_element(DOM::Element*, u8 pseudo_element);
 }
 
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* document)
@@ -510,18 +519,6 @@ RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
             return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings);
         }),
     };
-}
-
-void web_animation_update_layout_for_timeline_source(DOM::Element* target, bool is_view)
-{
-    target->document().update_layout(is_view ? DOM::UpdateLayoutReason::ViewTimelineSource : DOM::UpdateLayoutReason::ScrollTimelineSource);
-}
-
-DOM::Element* web_animation_referenced_element(DOM::Element* element, u8 pseudo_element)
-{
-    auto data = element->get_pseudo_element(static_cast<CSS::PseudoElement>(pseudo_element));
-    auto const* reference = data.has_value() ? as_if<DOM::ElementReferencePseudoElement>(*data) : nullptr;
-    return reference ? reference->referenced_element().ptr() : nullptr;
 }
 
 // NB: What committing the computed styles of an animation answers its bindings.

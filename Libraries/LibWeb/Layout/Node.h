@@ -159,9 +159,6 @@ public:
     // The StyleNodeID of the element or text node this row is bound to, or of the element it is
     // generated for, or 0.
     CSS::StyleNodeID style_node_id() const;
-    // The StyleNodeID a row bound to this DOM node records, or 0 for a node that has none.
-    static CSS::StyleNodeID style_node_of(DOM::Node const*);
-    static void dom_node_style_node_changed(DOM::Node&, CSS::StyleNodeID old_style_node);
 
     DOM::Document& document();
     DOM::Document const& document() const;
@@ -309,7 +306,6 @@ public:
 
     bool is_scroll_container() const;
 
-    void set_computed_values(Layout::BegunRead const& read, NonnullRefPtr<CSS::ComputedValues const>);
     // Takes the record its DOM target installed, where it followed the target's record. The target still holds the
     // record it held before until the engine takes the new one in, so the render state compares the two.
     void set_style_record_identity(CSS::InstalledStyle const&, DOM::Element const& originating_element);

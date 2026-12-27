@@ -204,9 +204,8 @@ inline fn load_property_lookup_cache(
     let executable = exec_ctx.executable;
     assert(executable != 0);
     let mut property_cache = executable.property_lookup_caches[load(cache)];
-    guard property_cache != 0 else fail;
     and(property_cache, PROPERTY_LOOKUP_CACHE_DATA_POINTER_MASK);
-    assert(property_cache != 0);
+    guard property_cache != 0 else fail;
     property_cache
 }
 
@@ -269,7 +268,7 @@ inline fn load_initialized_binding(
 inline fn walk_environment_chain(coordinate: EnvironmentCoordinate) -> (DeclarativeEnvironment, u32) {
     let mut environment = exec_ctx.lexical_environment;
     let coordinate = &coordinate;
-    let mut hops = u32(coordinate.hops);
+    let mut hops: u64 = alias(coordinate.hops);
     let binding_index = u32(coordinate.binding_index);
     assert(environment != 0);
     if hops != 0 {
@@ -281,7 +280,6 @@ inline fn walk_environment_chain(coordinate: EnvironmentCoordinate) -> (Declarat
     }
 
     # NB: Static environment coordinates only lead to declarative environments.
-    assert(environment != 0);
     let declarative_environment: DeclarativeEnvironment = alias(environment);
     (declarative_environment, binding_index)
 }
@@ -307,7 +305,6 @@ inline fn walk_cached_environment_chain(
         } while hops != 0;
     }
 
-    assert(environment != 0);
     guard environment.declarative != 0 else failure;
     guard environment.permanently_screwed_by_eval == 0 else failure;
     let declarative_environment: DeclarativeEnvironment = alias(environment);
@@ -440,8 +437,7 @@ inline fn normalize_completion_value(initial_value: Value) -> (Value, Value) {
 inline fn switch_dispatch_table(executable: Executable) @profiling {
     let dispatch_table_index: u32 = alias(executable.dispatch_table_index);
     let vm = current_vm();
-    let dispatch_table = vm.dispatch_tables[dispatch_table_index & DISPATCH_TABLE_INDEX_MASK];
-    dispatch = dispatch_table;
+    dispatch = vm.dispatch_tables[dispatch_table_index & DISPATCH_TABLE_INDEX_MASK];
 }
 
 inline fn return_to_caller(
@@ -492,7 +488,6 @@ inline fn return_to_caller(
     let vm = current_vm();
     vm.running_execution_context = caller_frame;
     vm.interpreter_stack_top = alias(exec_ctx);
-    inc32_mem([vm, VM_EXECUTION_GENERATION]);
     # A caller waiting in native code (JIT code) continues there.
     if returns_to_native_caller {
         exit;
@@ -3132,15 +3127,14 @@ handler GetById(
         dispatch_next;
     };
 
-    # As in cached_property_slot(), a missing property needs the prototype chain and the receiver's
-    # class to agree. Leave null prototypes to the runtime.
-    let missing_property = |entry: PropertyLookupCache, shape: Shape| @cold {
+    # As in cached_property_slot(), a missing property needs the prototype chain and the receiver
+    # to agree. Leave null prototypes to the runtime.
+    let missing_property = |object: Object, entry: PropertyLookupCache, shape: Shape| @cold {
         guard entry.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         let validity = entry.prototype_chain_validity;
         guard validity != 0 else try_cache;
         guard validity.valid != 0 else try_cache;
-        let cacheable: u64 = call_helper(asm_can_cache_property_absence, load(base));
-        guard cacheable != 0 else try_cache;
+        guard object.flags lacks OBJECT_FLAG_HAS_PROPERTIES_BEYOND_SHAPE else try_cache;
         let missing: Value = Value<Undefined>;
         store(dst, missing);
         record_cache_value_feedback(cache, missing);
@@ -3168,7 +3162,7 @@ handler GetById(
     };
 
     let use_polymorphic_entry = |object: Object, entry: PropertyLookupCache, shape: Shape| {
-        guard entry.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else missing_property(entry, shape);
+        guard entry.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else missing_property(object, entry, shape);
         guard entry.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         guard entry.entry_type == PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_OWN_PROPERTY else @cold {
             let entry_prototype_chain_validity = entry.prototype_chain_validity;
@@ -3206,7 +3200,6 @@ handler GetById(
     let shape = object.shape;
     guard let property_cache = load_property_lookup_cache(cache) else slow;
     guard property_cache.shape == shape else try_polymorphic_entries(object, shape);
-    guard property_cache.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else missing_property(property_cache, shape);
     let load_cached_value = |holder: Object, object: Object, property_cache: PropertyLookupCache, shape: Shape| {
         guard property_cache.shape_dictionary_generation == shape.dictionary_generation else try_cache;
         let value = holder.named_properties[property_cache.property_offset];
@@ -3217,6 +3210,7 @@ handler GetById(
     };
 
     guard property_cache.entry_type == PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_OWN_PROPERTY else @cold {
+        guard property_cache.entry_type != PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY else missing_property(object, property_cache, shape);
         let prototype_chain_validity = property_cache.prototype_chain_validity;
         guard prototype_chain_validity != 0 else try_cache;
         guard prototype_chain_validity.valid != 0 else try_cache;
@@ -3788,23 +3782,19 @@ inline fn enter_ecmascript_function_call(
     let registers_and_locals_count = executable_pointer.registers_and_locals_count;
     let callee_slot_count = executable_pointer.registers_and_locals_and_constants_count;
     assert(callee_slot_count >= registers_and_locals_count);
-    let maximum_slot_count: u32 = 4294967295;
-    let available_argument_slot_count: u32 = maximum_slot_count - callee_slot_count;
-    guard available_argument_slot_count >= formal_count else slow;
-    let frame_slot_count: u32 = callee_slot_count + formal_count;
-    # FIXME: Keep frame size materialization before the VM loads until nested
-    #        arithmetic preserves that independent scheduling opportunity.
-    let frame_size: u64 = alias(frame_slot_count) * SIZEOF_VALUE + SIZEOF_EXECUTION_CONTEXT;
+    # NB: A count that does not fit in 32 bits puts the end of the frame far past the stack limit.
+    let frame_slot_count: u64 = alias(callee_slot_count) + alias(formal_count);
     let stack_vm = current_vm();
     let frame_base = stack_vm.interpreter_stack_top;
     let stack_limit = stack_vm.interpreter_stack_limit;
     let frame: ExecutionContext = alias(frame_base);
-    let frame_end: u64 = frame_base + frame_size;
+    # OPTIMIZATION: Adding the scaled slot count to the base first makes that a single instruction.
+    let frame_end: u64 = frame_base + frame_slot_count * SIZEOF_VALUE + SIZEOF_EXECUTION_CONTEXT;
     assert(frame_end >= frame_base);
     guard frame_end <= stack_limit else slow;
     let stack_update_vm = current_vm();
     stack_update_vm.interpreter_stack_top = frame_end;
-    frame.slot_count = frame_slot_count;
+    frame.slot_count = u32(frame_slot_count);
     assert(formal_count >= actual_argument_count);
     frame.argument_count = formal_count;
     frame.passed_argument_count = actual_argument_count;
@@ -3884,12 +3874,11 @@ inline fn call_raw_native_function(
     else slow: Label
 ) {
     let actual_argument_count = call_argument_count(argument_count);
-    let native_frame_size: u64 = alias(actual_argument_count) * SIZEOF_VALUE + SIZEOF_EXECUTION_CONTEXT;
     let native_stack_vm = current_vm();
     let frame_base = native_stack_vm.interpreter_stack_top;
     let native_stack_limit = native_stack_vm.interpreter_stack_limit;
     let native_frame: ExecutionContext = alias(frame_base);
-    let native_frame_end: u64 = frame_base + native_frame_size;
+    let native_frame_end: u64 = frame_base + alias(actual_argument_count) * SIZEOF_VALUE + SIZEOF_EXECUTION_CONTEXT;
     assert(native_frame_end >= frame_base);
     guard native_frame_end <= native_stack_limit else slow;
     let machine_stack_limit: u64 = native_stack_vm.stack_base + VM_STACK_SPACE_LIMIT;

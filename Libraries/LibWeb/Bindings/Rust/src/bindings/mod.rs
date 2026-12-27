@@ -56,6 +56,7 @@ pub(crate) mod world_boundary;
 pub(crate) mod world_realms;
 mod world_value;
 pub(crate) mod wrapper;
+pub(crate) mod wrapper_world;
 
 use ak::Utf16String;
 use libjs_rust::api::{ErrorKind, Gc, Realm, Throw, ThrowCompletionOr, Value, Vm};
@@ -131,6 +132,10 @@ impl Exception {
 
     pub(crate) fn syntax_error(message: Utf16String) -> Self {
         Self::Dom("SyntaxError", message)
+    }
+
+    pub(crate) fn security_error(message: &str) -> Self {
+        Self::Dom("SecurityError", Utf16String::from_utf8(message))
     }
 
     /// https://webidl.spec.whatwg.org/#es-exceptions

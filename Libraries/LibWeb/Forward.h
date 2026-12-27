@@ -71,7 +71,6 @@ struct RemoteInputEventTarget;
 namespace Web::Compositor {
 
 class CompositorConnection;
-class EncodedImage;
 class CompositorContextHandle;
 class CompositorHost;
 class NavigablePresenter;
@@ -101,13 +100,6 @@ namespace Web::Bindings {
 class Intrinsics;
 enum class NamedPropertyDeletionResult : u8;
 class Wrappable;
-class WrapperWorld;
-
-enum class WrapperWorldType : u8 {
-    Main,
-    Internal,
-    Extension,
-};
 
 enum class AudioContextLatencyCategory : u8;
 enum class CanvasColorType : u8;
@@ -216,7 +208,6 @@ class Percentage;
 class PercentageStyleValue;
 class PropertyNameAndID;
 class StyleComputer;
-class StylePropertyMap;
 class StyleScope;
 class StyleSheetImport;
 class StyleValue;
@@ -314,6 +305,7 @@ namespace Web::DOM::RustFFI {
 enum class SelectionAlteration : u8;
 enum class SelectionDirection : u8;
 enum class SelectionGranularity : u8;
+enum class UpdateLayoutReason : u8;
 struct PageHoverLink;
 
 }
@@ -347,17 +339,15 @@ class NodeList;
 class ParentNode;
 class Position;
 class ProcessingInstruction;
-class PseudoElement;
 class Range;
 class ShadowRoot;
 class StaticRange;
-class SyntheticPseudoElement;
 class Text;
 class XMLDocument;
 
 enum class QuirksMode;
 enum class SetNeedsLayoutReason;
-enum class UpdateLayoutReason;
+using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 
 }
 
@@ -593,7 +583,6 @@ enum class SelectionDirection : u8;
 
 struct Agent;
 class ScriptAbortHandle;
-struct Environment;
 struct EnvironmentSettingsObject;
 struct NavigationParams;
 struct PreparedNavigation;

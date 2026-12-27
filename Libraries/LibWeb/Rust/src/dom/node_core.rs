@@ -9,12 +9,21 @@
 
 use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
 use core::cell::Cell;
+use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 use libgc_api::Trace;
 use libgc_api::capi::GCHeap;
 use libgc_api::member::store_member;
+use libhttp_rust::cache::CacheMode;
+use liburl_rust::Url;
+use liburl_rust::origin::{OpaqueOriginKind, Origin};
+#[cfg(test)]
+use liburl_rust::url::{BasicParseOptions, basic_parse};
+use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::anchor_name_map::AnchorNameMapField;
 use super::direct_getters::Field;
@@ -30,17 +39,22 @@ use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
 use super::subtree_insertion_scope::SubtreeInsertionScopeField;
+use super::trace::ForeignCellMember;
 use super::trace::WrappableMember;
 use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
 use crate::editing::document_editing::DocumentEditingField;
+use crate::html::browsing_context::BrowsingContextMember;
+use crate::html::browsing_context::BrowsingContextRef;
 use crate::html::custom_element_registry::CustomElementRegistryMember;
 use crate::html::document_accessibility::DocumentAccessibilityField;
 use crate::html::hover_link::HoverLinksField;
+use crate::html::navigable::WeakNavigableMember;
 use crate::html::parser::HtmlParser;
 use crate::html::parser::HtmlParserMember;
+use crate::html::session_history_entry::SessionHistoryEntryField;
 use crate::html::the_end::EndStateField;
 use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
@@ -68,6 +82,170 @@ impl NodePointer {
     #[inline(always)]
     pub(super) fn from_compressed(compressed: u32) -> Self {
         Self(NonZeroU32::new(compressed).expect("a node pointer is never null"))
+    }
+}
+
+/// A field of a document's core that holds a value or null, which only Rust reads.
+#[repr(transparent)]
+pub struct OptionalSharedField<T>(Cell<Option<Rc<T>>>);
+
+pub type OptionalUrlField = OptionalSharedField<Url>;
+pub type OptionalOriginListField = OptionalSharedField<Vec<Origin>>;
+pub type OptionalBytesField = OptionalSharedField<Vec<u8>>;
+
+const _: () = assert!(size_of::<OptionalUrlField>() == 8);
+
+impl<T> Default for OptionalSharedField<T> {
+    fn default() -> Self {
+        Self(Cell::new(None))
+    }
+}
+
+impl<T> OptionalSharedField<T> {
+    pub(crate) fn get(&self) -> Option<Rc<T>> {
+        let value = self.0.take();
+        self.0.set(value.clone());
+        value
+    }
+
+    pub(crate) fn set(&self, value: Option<Rc<T>>) {
+        self.0.set(value);
+    }
+}
+
+/// A field of a document's core that always holds a value, which only Rust reads.
+#[repr(transparent)]
+pub struct SharedField<T>(Cell<Option<Rc<T>>>);
+
+pub type UrlField = SharedField<Url>;
+pub type OriginField = SharedField<Origin>;
+pub type BytesField = SharedField<Vec<u8>>;
+
+const _: () = assert!(size_of::<UrlField>() == 8 && size_of::<OriginField>() == 8);
+
+/// # Safety
+///
+/// The field that holds `bytes` must outlive the uses of the span, and not be set before them.
+pub(crate) unsafe fn lend_until_set(bytes: &Rc<Vec<u8>>) -> ak::Span<'static, u8> {
+    // SAFETY: Guaranteed by the caller.
+    ak::Span::new(unsafe { ak::slice_from_raw_parts(bytes.as_ptr(), bytes.len()) })
+}
+
+impl<T> SharedField<T> {
+    pub(crate) fn new(value: T) -> Self {
+        Self(Cell::new(Some(Rc::new(value))))
+    }
+
+    pub(crate) fn get(&self) -> Rc<T> {
+        let value = self.0.take().expect("the field always holds a value");
+        self.0.set(Some(value.clone()));
+        value
+    }
+
+    pub(crate) fn set(&self, value: impl Into<Rc<T>>) {
+        self.0.set(Some(value.into()));
+    }
+}
+
+/// A field that holds a reference to a value or null, laid out as C++'s RefPtr of the class that C++ sees the value as.
+#[repr(transparent)]
+pub struct RefPtrField<T>(Cell<Option<NonNull<T>>>);
+
+const _: () = assert!(size_of::<RefPtrField<u8>>() == 8);
+
+impl<T> RefPtrField<T> {
+    pub(crate) const fn null() -> Self {
+        Self(Cell::new(None))
+    }
+
+    pub(crate) fn new(value: Rc<T>) -> Self {
+        let field = Self::null();
+        field.set(Some(value));
+        field
+    }
+
+    pub(crate) fn get(&self) -> Option<Rc<T>> {
+        self.0.get().map(|value| {
+            // SAFETY: The field holds a reference to the value, which Rc::into_raw() or C++'s RefPtr put in it.
+            unsafe {
+                Rc::increment_strong_count(value.as_ptr());
+                Rc::from_raw(value.as_ptr())
+            }
+        })
+    }
+
+    pub(crate) fn set(&self, value: Option<Rc<T>>) {
+        let value = value.and_then(|value| NonNull::new(Rc::into_raw(value).cast_mut()));
+        if let Some(old_value) = self.0.replace(value) {
+            // SAFETY: The field held a reference to the value, which passes to this.
+            drop(unsafe { Rc::from_raw(old_value.as_ptr()) });
+        }
+    }
+}
+
+impl<T> Drop for RefPtrField<T> {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
+/// A field that holds a value or none, laid out as C++'s AK::Optional<T>, which is what C++ sees it as.
+#[repr(C)]
+pub struct OptionalField<T> {
+    value: Cell<MaybeUninit<T>>,
+    has_value: Cell<bool>,
+}
+
+impl<T: Copy> OptionalField<T> {
+    pub(crate) const fn none() -> Self {
+        Self {
+            value: Cell::new(MaybeUninit::uninit()),
+            has_value: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<T> {
+        // SAFETY: The field holds a value.
+        self.has_value.get().then(|| unsafe { self.value.get().assume_init() })
+    }
+
+    pub(crate) fn set(&self, value: Option<T>) {
+        self.has_value.set(value.is_some());
+        if let Some(value) = value {
+            self.value.set(MaybeUninit::new(value));
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn web_bindings_policy_container_unref(policy_container: NonNull<c_void>);
+}
+
+/// A field that holds a reference to a policy container or null, laid out as C++'s RefPtr<HTML::PolicyContainer>, which
+/// is what C++ sees it as.
+#[repr(transparent)]
+pub struct PolicyContainerField(Cell<Option<NonNull<c_void>>>);
+
+impl PolicyContainerField {
+    fn null() -> Self {
+        Self(Cell::new(None))
+    }
+}
+
+impl Drop for PolicyContainerField {
+    fn drop(&mut self) {
+        if let Some(policy_container) = self.0.take() {
+            // SAFETY: The field held a reference to the policy container.
+            unsafe { web_bindings_policy_container_unref(policy_container) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod ffi_test_stubs {
+    #[unsafe(no_mangle)]
+    extern "C" fn web_bindings_policy_container_unref(_policy_container: core::ptr::NonNull<core::ffi::c_void>) {
+        unreachable!("no document of a unit test has a policy container");
     }
 }
 
@@ -121,7 +299,7 @@ impl DocumentMember {
 
     /// Stores `document`, as GC::Member's assignment does, through the write barrier hook.
     #[inline(always)]
-    fn set(&self, document: NodePointer) {
+    pub(crate) fn set(&self, document: NodePointer) {
         let compressed = document.compressed();
         store_member(&self.0, compressed);
     }
@@ -303,6 +481,52 @@ impl WindowMember {
 #[repr(transparent)]
 pub struct SelectionMember(WrappableMember);
 
+/// Laid out as C++'s GC::Member<HTML::DOMStringList>.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct DomStringListMember(WrappableMember);
+
+/// Laid out as C++'s GC::Member<NavigationTiming::PerformanceNavigationTiming>.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct PerformanceNavigationTimingMember(WrappableMember);
+
+/// Laid out as C++'s GC::Member<GC::Cell>.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct ParserStartMember(WrappableMember);
+
+/// Laid out as C++'s GC::Member<Platform::Timer>.
+#[derive(Trace)]
+#[repr(transparent)]
+pub struct TimerMember(WrappableMember);
+
+unsafe extern "C" {
+    fn web_platform_timer_start(timer: NonNull<c_void>);
+    fn web_platform_timer_stop(timer: NonNull<c_void>);
+}
+
+impl TimerMember {
+    pub(crate) fn set(&self, timer: NonNull<c_void>) {
+        self.0.set(timer);
+    }
+
+    pub(crate) fn start(&self) {
+        if let Some(timer) = self.0.get() {
+            // SAFETY: The field keeps the timer alive.
+            unsafe { web_platform_timer_start(timer) };
+        }
+    }
+
+    pub(crate) fn stop_and_clear(&self) {
+        if let Some(timer) = self.0.get() {
+            self.0.clear();
+            // SAFETY: The stack keeps the timer alive.
+            unsafe { web_platform_timer_stop(timer) };
+        }
+    }
+}
+
 /// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid out
 /// as the pointer C++ sees it as. C++ sets it as the engine starts tracking the tree, and the host lives as long as the
 /// document.
@@ -453,9 +677,9 @@ impl DocumentFragmentCore {
     }
 }
 
-/// Whether the document may have a node with a blocking wheel event listener, which C++ sets as it adds the first such
-/// listener, and as it adopts a node from a document that may have one. It is never cleared.
-pub const DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER: u8 = 1 << 0;
+/// Whether a node in the document has ever carried a blocking wheel event listener. It is never cleared: a node that
+/// stopped carrying one still has descendants whose inherited state has to be derived when they move.
+pub(super) const DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER: u8 = 1 << 0;
 /// Whether an observer registered in the document has ever asked for "childList" records, which mutation_observers.rs
 /// sets as one does, and as the document adopts a node one is registered on. It is never cleared. The same holds for
 /// the two flags below.
@@ -492,10 +716,6 @@ pub const DOCUMENT_EDITING_CSS_STYLING_FLAG: u8 = 1 << 1;
 /// defaultParagraphSeparator command sets.
 /// https://w3c.github.io/editing/docs/execCommand/#default-single-line-container-name
 pub const DOCUMENT_EDITING_DEFAULT_SINGLE_LINE_CONTAINER_IS_P: u8 = 1 << 2;
-/// Whether the document has a browsing context, which C++ keeps as it sets the browsing context, so that getSelection()
-/// returns the document's selection.
-/// https://w3c.github.io/selection-api/#dom-document-getselection
-pub const DOCUMENT_EDITING_HAS_BROWSING_CONTEXT: u8 = 1 << 3;
 /// Whether execCommand() or a command that a user edit runs is running in the document, which refuses to run another
 /// meanwhile, see exec_command.rs.
 pub const DOCUMENT_EDITING_INSIDE_EXEC_COMMAND: u8 = 1 << 4;
@@ -536,7 +756,7 @@ pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
 pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
 
 // The flags of a document's core that concern document.open(), document.write(), the loads of iframes and the expect
-// links that may block its rendering, a bit each in its open flags byte.
+// links that may block its rendering, and its keyboard scroll state, a bit each in its open flags byte.
 /// Whether a nested document.write() went past the limit of nested writes, which suppresses further writes until the
 /// outermost one returns.
 pub const DOCUMENT_OPEN_WRITE_LIMIT_REACHED: u8 = 1 << 0;
@@ -548,6 +768,9 @@ pub const DOCUMENT_OPEN_MUTE_IFRAME_LOAD: u8 = 1 << 2;
 pub const DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED: u8 = 1 << 3;
 /// Whether a link element whose node document is the document has had the expect link type, see html/link.rs.
 pub const DOCUMENT_OPEN_HAS_EXPECT_LINK: u8 = 1 << 4;
+/// Whether the page ever gave the compositor a keyboard scroll state made from the document, which changes of its tree
+/// may have to invalidate. Only the active document of a top-level traversable has one.
+pub const DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE: u8 = 1 << 5;
 
 // The values of a document's visibility state, which C++ sets, laid out as Bindings::DocumentVisibilityState.
 // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -656,6 +879,63 @@ pub enum DocumentLifecycleFlag {
     /// Whether the salvageable state of the document is false.
     /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#concept-document-salvageable
     IsUnsalvageable = 1 << 2,
+    /// Whether the document completely loaded without a node navigable, whose steps wait for one.
+    CompletelyLoadedIsDeferred = 1 << 3,
+    /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
+    WillDeclarativelyRefresh = 1 << 4,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ParserStartHold {
+    None,
+    /// The embedder holds the parser start, which the document has not reached yet.
+    Requested,
+    /// Scripts may run for the document once the embedder releases it.
+    Holding,
+}
+
+#[derive(Clone, Copy)]
+pub enum DocumentCell {
+    AncestorOriginsList,
+    SessionStorageHolder,
+    LocalStorageHolder,
+    NavigationTimingEntry,
+    IntersectionObservers,
+    ResizeObservers,
+    ViewTransitions,
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#document-load-timing-info
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DocumentLoadTimingInfo {
+    /// https://html.spec.whatwg.org/multipage/dom.html#navigation-start-time
+    pub navigation_start_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-interactive-time
+    pub dom_interactive_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-content-loaded-event-start-time
+    pub dom_content_loaded_event_start_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-content-loaded-event-end-time
+    pub dom_content_loaded_event_end_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#dom-complete-time
+    pub dom_complete_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#load-event-start-time
+    pub load_event_start_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#load-event-end-time
+    pub load_event_end_time: f64,
+    /// AD-HOC: When the current document readiness first became "loading", for PerformanceTiming's domLoading.
+    pub dom_loading_time: f64,
+}
+
+/// https://html.spec.whatwg.org/multipage/dom.html#document-unload-timing-info
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DocumentUnloadTimingInfo {
+    /// https://html.spec.whatwg.org/multipage/dom.html#unload-event-start-time
+    pub unload_event_start_time: f64,
+    /// https://html.spec.whatwg.org/multipage/dom.html#unload-event-end-time
+    pub unload_event_end_time: f64,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#documentreadystate
@@ -775,6 +1055,41 @@ pub struct DocumentCore {
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
     /// it creates the document.
     http_content_language: OptionalStringField,
+    /// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
+    referrer: StringField,
+    /// https://dom.spec.whatwg.org/#concept-document-content-type
+    content_type: FlyStringField,
+    /// https://dom.spec.whatwg.org/#concept-document-encoding
+    encoding: OptionalStringField,
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
+    navigation_id: OptionalStringField,
+    /// In milliseconds since the epoch, where has_last_modified is set.
+    last_modified: Cell<i64>,
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-ancestor-origins-list
+    ancestor_origins_list: DomStringListMember,
+    /// https://html.spec.whatwg.org/multipage/webstorage.html#session-storage-holder
+    session_storage_holder: WrappableMember,
+    /// https://html.spec.whatwg.org/multipage/webstorage.html#local-storage-holder
+    local_storage_holder: WrappableMember,
+    /// https://w3c.github.io/navigation-timing/#dfn-navigation-timing-entry
+    navigation_timing_entry: PerformanceNavigationTimingMember,
+    /// See Bindings/Rust/src/intersection_observer/document_intersection_observers.rs.
+    intersection_observers: ForeignCellMember,
+    /// https://drafts.csswg.org/resize-observer-1/#dom-document-resizeobservers-slot
+    resize_observers: ForeignCellMember,
+    /// https://drafts.csswg.org/css-view-transitions-1/#additions-to-document
+    view_transitions: ForeignCellMember,
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    browsing_context: BrowsingContextMember,
+    deferred_parser_start: ParserStartMember,
+    parser_start_hold_cap: TimerMember,
+    active_refresh_timer: TimerMember,
+    /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
+    #[gc(untraced = "the times hold no cells")]
+    load_timing_info: Cell<DocumentLoadTimingInfo>,
+    /// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
+    #[gc(untraced = "the times hold no cells")]
+    previous_document_unload_timing: Cell<DocumentUnloadTimingInfo>,
     /// The stamp of the last change to the set of style sheets of the document or of any of its shadow roots.
     style_sheet_set_generation: Cell<u64>,
     /// The stamp of the last change to what the style environment of the document gives the rules of its sheets.
@@ -786,6 +1101,9 @@ pub struct DocumentCore {
     picture_in_picture_element: ElementMember,
     /// See document_load_event_delayer.rs.
     number_of_things_delaying_the_load_event: Cell<u32>,
+    number_of_pending_style_sheet_requests: Cell<u32>,
+    /// https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
+    render_blocking_elements: NodeListField,
     /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
     potentially_named_elements: NodeListField,
     /// The selector queries made of the document, and their results, see selector_query.rs.
@@ -810,6 +1128,12 @@ pub struct DocumentCore {
     /// Whether an assistive technology consumes the accessibility tree of the document's page, which C++ keeps, in what
     /// was padding.
     accessibility_interested: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
+    is_fully_active: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+    ready_for_post_load_tasks: Cell<bool>,
+    is_decoded_svg: Cell<bool>,
+    has_last_modified: Cell<bool>,
     /// The cell of the MediaQueryLists of the document, or none where script made none, see
     /// Bindings/Rust/src/css/document_media_query_lists.rs.
     media_query_lists: WrappableMember,
@@ -826,6 +1150,58 @@ pub struct DocumentCore {
     subtree_insertion_scope: SubtreeInsertionScopeField,
     /// The visual viewport of the document, see visual_viewport.rs.
     visual_viewport: VisualViewportState,
+    /// The first base element of the document with an href attribute, in tree order, see html/base.rs.
+    first_base_element_with_href: NodeMember,
+    /// The first base element of the document with a target attribute, in tree order, see html/base.rs.
+    first_base_element_with_target: NodeMember,
+    /// The frozen base URL of the first base element with an href attribute, see html/base.rs.
+    /// https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
+    #[gc(untraced = "a URL holds no cells")]
+    pub(crate) frozen_base_url: OptionalUrlField,
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
+    #[gc(untraced = "a URL holds no cells")]
+    pub(crate) about_base_url: OptionalUrlField,
+    /// https://dom.spec.whatwg.org/#document-base-url-override
+    #[gc(untraced = "a URL holds no cells")]
+    pub(crate) base_url_override: OptionalUrlField,
+    /// https://dom.spec.whatwg.org/#concept-document-url
+    #[gc(untraced = "a URL holds no cells")]
+    pub(crate) url: UrlField,
+    /// https://dom.spec.whatwg.org/#concept-document-origin
+    #[gc(untraced = "an origin holds no cells")]
+    pub(crate) origin: OriginField,
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-policy-container
+    #[gc(untraced = "a policy container holds no cells")]
+    policy_container: PolicyContainerField,
+    /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
+    #[gc(untraced = "the flags hold no cells")]
+    active_sandboxing_flag_set: Cell<SandboxingFlagSet>,
+    /// https://html.spec.whatwg.org/multipage/dom.html#was-created-via-cross-origin-redirects
+    was_created_via_cross_origin_redirects: Cell<bool>,
+    #[gc(untraced = "a hold holds no cells")]
+    parser_start_hold: Cell<ParserStartHold>,
+    #[gc(untraced = "a cache mode holds no cells")]
+    navigation_cache_mode: Cell<CacheMode>,
+    observers_consider_document_fully_active: Cell<bool>,
+    has_service_worker_jobs_waiting_for_dom_content_loaded: Cell<bool>,
+    opened_contents_still_loading: Cell<bool>,
+    created_for_a_history_traversal: Cell<bool>,
+    window_is_taken_over_after_unload: Cell<bool>,
+    needs_to_call_page_did_load: Cell<bool>,
+    /// Whether the document had a body element as the children of its html element last changed.
+    had_body_element: Cell<bool>,
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+    #[gc(untraced = "an origin holds no cells")]
+    pub(crate) internal_ancestor_origin_objects_list: OptionalOriginListField,
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#node-navigable
+    #[gc(untraced = "the document holds its navigable weakly")]
+    node_navigable: WeakNavigableMember,
+    #[gc(untraced = "the document holds the navigable weakly")]
+    navigable_awaiting_activation: WeakNavigableMember,
+    full_activity_epoch: Cell<u64>,
+    /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
+    #[gc(untraced = "a session history entry holds no cells")]
+    pub(crate) latest_entry: SessionHistoryEntryField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -839,16 +1215,16 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 448);
+const _: () = assert!(size_of::<DocumentCore>() == 752);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
 
-    /// The core of a new document allocated in `heap`, which has no flags, Window, live ranges, NodeIterators or elements
-    /// with IDs, and whose tree versions rust_dom_start_tree_versions_of_document() starts, as the constructor of
-    /// DOM::Document makes it.
+    /// The core of a new document with the URL `url` allocated in `heap`, which has no flags, Window, live ranges,
+    /// NodeIterators or elements with IDs, and whose tree versions rust_dom_start_tree_versions_of_document() starts, as
+    /// the constructor of DOM::Document makes it.
     #[inline(always)]
-    pub(super) fn new(heap: *mut GCHeap) -> Self {
+    pub(super) fn new(heap: *mut GCHeap, url: Url) -> Self {
         Self {
             flags: Cell::new(0),
             extra_flags: Cell::new(
@@ -899,11 +1275,31 @@ impl DocumentCore {
             target_element: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
+            referrer: StringField::from_owned(ak::Utf16String::default()),
+            content_type: FlyStringField::from_owned(ak::Utf16FlyString::from_utf8("application/xml")),
+            encoding: OptionalStringField::none(),
+            navigation_id: OptionalStringField::none(),
+            last_modified: Cell::new(0),
+            ancestor_origins_list: DomStringListMember(WrappableMember::null()),
+            session_storage_holder: WrappableMember::null(),
+            local_storage_holder: WrappableMember::null(),
+            navigation_timing_entry: PerformanceNavigationTimingMember(WrappableMember::null()),
+            intersection_observers: ForeignCellMember::null(),
+            resize_observers: ForeignCellMember::null(),
+            view_transitions: ForeignCellMember::null(),
+            browsing_context: BrowsingContextMember::null(),
+            deferred_parser_start: ParserStartMember(WrappableMember::null()),
+            parser_start_hold_cap: TimerMember(WrappableMember::null()),
+            active_refresh_timer: TimerMember(WrappableMember::null()),
+            load_timing_info: Cell::default(),
+            previous_document_unload_timing: Cell::default(),
             style_sheet_set_generation: Cell::new(0),
             style_environment_version: Cell::new(0),
             style_scope: StyleScopeField::new(),
             picture_in_picture_element: ElementMember::new(None),
             number_of_things_delaying_the_load_event: Cell::new(0),
+            number_of_pending_style_sheet_requests: Cell::new(0),
+            render_blocking_elements: NodeListField::new(),
             potentially_named_elements: NodeListField::new(),
             selector_queries: SelectorQueryCacheField::empty(),
             highlights: DocumentHighlightsField::null(),
@@ -913,12 +1309,40 @@ impl DocumentCore {
             highlight_flags: Cell::new(DOCUMENT_HIGHLIGHT_ALL_STYLES_NEED_UPDATE),
             needs_media_query_list_evaluation: Cell::new(false),
             accessibility_interested: Cell::new(false),
+            is_fully_active: Cell::new(false),
+            ready_for_post_load_tasks: Cell::new(false),
+            is_decoded_svg: Cell::new(false),
+            has_last_modified: Cell::new(false),
             media_query_lists: WrappableMember::null(),
             adopted_style_sheets: WrappableMember::null(),
             shadow_roots: ShadowRootLists::default(),
             anchor_names: AnchorNameMapField::empty(),
             subtree_insertion_scope: SubtreeInsertionScopeField::null(),
             visual_viewport: VisualViewportState::new(),
+            first_base_element_with_href: NodeMember::null(),
+            first_base_element_with_target: NodeMember::null(),
+            frozen_base_url: OptionalUrlField::default(),
+            about_base_url: OptionalUrlField::default(),
+            base_url_override: OptionalUrlField::default(),
+            url: UrlField::new(url),
+            origin: OriginField::new(Origin::new_opaque(OpaqueOriginKind::Standard)),
+            policy_container: PolicyContainerField::null(),
+            active_sandboxing_flag_set: Cell::default(),
+            was_created_via_cross_origin_redirects: Cell::new(false),
+            parser_start_hold: Cell::new(ParserStartHold::None),
+            navigation_cache_mode: Cell::new(CacheMode::Default),
+            observers_consider_document_fully_active: Cell::new(false),
+            has_service_worker_jobs_waiting_for_dom_content_loaded: Cell::new(false),
+            opened_contents_still_loading: Cell::new(false),
+            created_for_a_history_traversal: Cell::new(false),
+            window_is_taken_over_after_unload: Cell::new(false),
+            needs_to_call_page_did_load: Cell::new(false),
+            had_body_element: Cell::new(false),
+            internal_ancestor_origin_objects_list: OptionalOriginListField::default(),
+            node_navigable: WeakNavigableMember::null(),
+            navigable_awaiting_activation: WeakNavigableMember::null(),
+            full_activity_epoch: Cell::new(0),
+            latest_entry: SessionHistoryEntryField::null(),
         }
     }
 
@@ -934,6 +1358,220 @@ impl DocumentCore {
         self.pragma_set_default_language
             .get()
             .or_else(|| self.http_content_language.get())
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
+    pub(crate) fn referrer(&self) -> &StringField {
+        &self.referrer
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#the-document's-referrer
+    pub(crate) fn set_referrer(&self, referrer: ak::Utf16String) {
+        // SAFETY: The field holds a live AK::Utf16String, whose code units nothing borrows across a write.
+        drop(unsafe { self.referrer.replace(referrer) });
+    }
+
+    pub(crate) fn set_http_content_language(&self, language: ak::Utf16String) {
+        // SAFETY: The field holds a live AK::Optional<AK::Utf16String>, whose code units nothing borrows across a
+        //         write.
+        drop(unsafe { self.http_content_language.replace(Some(language)) });
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-content-type
+    pub(crate) fn content_type(&self) -> &FlyStringField {
+        &self.content_type
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-content-type
+    pub(crate) fn set_content_type(&self, content_type: ak::Utf16FlyString) {
+        // SAFETY: The field holds a live AK::Utf16FlyString, whose code units nothing borrows across a write.
+        drop(unsafe { self.content_type.replace(content_type) });
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-encoding
+    pub(crate) fn encoding(&self) -> Option<&StringField> {
+        self.encoding.get()
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-encoding
+    pub(crate) fn set_encoding(&self, encoding: ak::Utf16String) {
+        // SAFETY: The field holds a live AK::Optional<AK::Utf16String>, whose code units nothing borrows across a write.
+        drop(unsafe { self.encoding.replace(Some(encoding)) });
+    }
+
+    pub(crate) fn encoding_or_default(&self) -> ak::Utf16String {
+        self.encoding
+            .get()
+            .map_or_else(|| ak::Utf16String::from_ascii(b"UTF-8"), StringField::to_utf16_string)
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
+    pub(crate) fn active_sandboxing_flag_set(&self) -> SandboxingFlagSet {
+        self.active_sandboxing_flag_set.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/browsers.html#active-sandboxing-flag-set
+    pub(crate) fn set_active_sandboxing_flag_set(&self, sandboxing_flag_set: SandboxingFlagSet) {
+        self.active_sandboxing_flag_set.set(sandboxing_flag_set);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#was-created-via-cross-origin-redirects
+    pub(crate) fn set_was_created_via_cross_origin_redirects(&self, value: bool) {
+        self.was_created_via_cross_origin_redirects.set(value);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#was-created-via-cross-origin-redirects
+    pub(crate) fn was_created_via_cross_origin_redirects(&self) -> bool {
+        self.was_created_via_cross_origin_redirects.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+    pub(crate) fn set_internal_ancestor_origin_objects_list(&self, list: Vec<Origin>) {
+        self.internal_ancestor_origin_objects_list.set(Some(Rc::new(list)));
+    }
+
+    pub(crate) fn last_modified(&self) -> Option<i64> {
+        self.has_last_modified.get().then(|| self.last_modified.get())
+    }
+
+    pub(crate) fn set_last_modified(&self, milliseconds_since_epoch: i64) {
+        self.last_modified.set(milliseconds_since_epoch);
+        self.has_last_modified.set(true);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
+    pub(crate) fn load_timing_info(&self) -> DocumentLoadTimingInfo {
+        self.load_timing_info.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
+    pub(crate) fn set_load_timing_info(&self, load_timing_info: DocumentLoadTimingInfo) {
+        self.load_timing_info.set(load_timing_info);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
+    pub(crate) fn previous_document_unload_timing(&self) -> DocumentUnloadTimingInfo {
+        self.previous_document_unload_timing.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#previous-document-unload-timing
+    pub(crate) fn set_previous_document_unload_timing(&self, unload_timing: DocumentUnloadTimingInfo) {
+        self.previous_document_unload_timing.set(unload_timing);
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+    pub(crate) fn is_ready_for_post_load_tasks(&self) -> bool {
+        self.ready_for_post_load_tasks.get()
+    }
+
+    pub(crate) fn deferred_parser_start(&self) -> &WrappableMember {
+        &self.deferred_parser_start.0
+    }
+
+    pub(crate) fn parser_start_hold(&self) -> &Cell<ParserStartHold> {
+        &self.parser_start_hold
+    }
+
+    pub(crate) fn parser_start_hold_cap(&self) -> &TimerMember {
+        &self.parser_start_hold_cap
+    }
+
+    pub(crate) fn active_refresh_timer(&self) -> &TimerMember {
+        &self.active_refresh_timer
+    }
+
+    /// https://html.spec.whatwg.org/multipage/parsing.html#ready-for-post-load-tasks
+    pub(crate) fn set_is_ready_for_post_load_tasks(&self, value: bool) {
+        self.ready_for_post_load_tasks.set(value);
+    }
+
+    /// Whether the document has yet to fire its load event, including for contents written after document.open().
+    pub(crate) fn load_event_still_needed(&self) -> bool {
+        !self.is_ready_for_post_load_tasks() || self.opened_contents_still_loading.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
+    pub(crate) fn navigation_id(&self) -> Option<&StringField> {
+        self.navigation_id.get()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
+    pub(crate) fn clear_navigation_id(&self) {
+        // SAFETY: The field holds a live AK::Optional<AK::Utf16String>, whose code units nothing borrows across a write.
+        drop(unsafe { self.navigation_id.replace(None) });
+    }
+
+    pub(crate) fn navigation_cache_mode(&self) -> &Cell<CacheMode> {
+        &self.navigation_cache_mode
+    }
+
+    pub(crate) fn is_loading_for_a_history_traversal(&self) -> bool {
+        self.created_for_a_history_traversal.get()
+            && !self.has_lifecycle_flag(DocumentLifecycleFlag::IsCompletelyLoaded)
+    }
+
+    pub(crate) fn has_service_worker_jobs_waiting_for_dom_content_loaded(&self) -> bool {
+        self.has_service_worker_jobs_waiting_for_dom_content_loaded.get()
+    }
+
+    pub(crate) fn window_is_taken_over_after_unload(&self) -> bool {
+        self.window_is_taken_over_after_unload.get()
+    }
+
+    pub(crate) fn observers_consider_document_fully_active(&self) -> &Cell<bool> {
+        &self.observers_consider_document_fully_active
+    }
+
+    pub(crate) fn opened_contents_still_loading(&self) -> &Cell<bool> {
+        &self.opened_contents_still_loading
+    }
+
+    pub(crate) fn needs_to_call_page_did_load(&self) -> &Cell<bool> {
+        &self.needs_to_call_page_did_load
+    }
+
+    pub(crate) fn had_body_element(&self) -> &Cell<bool> {
+        &self.had_body_element
+    }
+
+    pub(crate) fn number_of_pending_style_sheet_requests(&self) -> &Cell<u32> {
+        &self.number_of_pending_style_sheet_requests
+    }
+
+    /// https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
+    pub(crate) fn render_blocking_elements(&self) -> &NodeListField {
+        &self.render_blocking_elements
+    }
+
+    pub(crate) fn is_decoded_svg(&self) -> bool {
+        self.is_decoded_svg.get()
+    }
+
+    pub(crate) fn cell(&self, which: DocumentCell) -> Option<NonNull<core::ffi::c_void>> {
+        match which {
+            DocumentCell::AncestorOriginsList => self.ancestor_origins_list.0.get(),
+            DocumentCell::SessionStorageHolder => self.session_storage_holder.get(),
+            DocumentCell::LocalStorageHolder => self.local_storage_holder.get(),
+            DocumentCell::NavigationTimingEntry => self.navigation_timing_entry.0.get(),
+            DocumentCell::IntersectionObservers => self.intersection_observers.get(),
+            DocumentCell::ResizeObservers => self.resize_observers.get(),
+            DocumentCell::ViewTransitions => self.view_transitions.get(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `cell` must be the start of a live cell of the kind that `which` names.
+    pub(crate) unsafe fn set_cell(&self, which: DocumentCell, cell: NonNull<core::ffi::c_void>) {
+        match which {
+            DocumentCell::AncestorOriginsList => self.ancestor_origins_list.0.set(cell),
+            DocumentCell::SessionStorageHolder => self.session_storage_holder.set(cell),
+            DocumentCell::LocalStorageHolder => self.local_storage_holder.set(cell),
+            DocumentCell::NavigationTimingEntry => self.navigation_timing_entry.0.set(cell),
+            DocumentCell::IntersectionObservers => self.intersection_observers.set(cell),
+            DocumentCell::ResizeObservers => self.resize_observers.set(cell),
+            DocumentCell::ViewTransitions => self.view_transitions.set(cell),
+        }
     }
 
     /// The heap the document was allocated in.
@@ -957,6 +1595,7 @@ impl DocumentCore {
         // SAFETY: Nothing reads the editing state of a document that is being destroyed.
         unsafe { self.editing.release() };
         self.parser_end_state.set(None);
+        self.render_blocking_elements.free();
         self.potentially_named_elements.free();
         self.selector_queries.release();
         // SAFETY: Nothing reads the highlights of a document that is being destroyed.
@@ -965,6 +1604,15 @@ impl DocumentCore {
         unsafe { self.accessibility.release() };
         // SAFETY: As above.
         unsafe { self.hover_links.release() };
+        // SAFETY: Nothing reads the strings of a document that is being destroyed.
+        unsafe {
+            drop(self.pragma_set_default_language.replace(None));
+            drop(self.http_content_language.replace(None));
+            drop(self.referrer.take());
+            drop(self.content_type.take());
+            drop(self.encoding.replace(None));
+            drop(self.navigation_id.replace(None));
+        }
     }
 
     #[inline(always)]
@@ -1130,10 +1778,20 @@ impl DocumentCore {
         self.editing_flags.set(if value { flags | flag } else { flags & !flag });
     }
 
-    /// Whether the document has a browsing context, see DOCUMENT_EDITING_HAS_BROWSING_CONTEXT.
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    #[inline(always)]
+    pub(crate) fn browsing_context(&self) -> Option<BrowsingContextRef> {
+        self.browsing_context.get()
+    }
+
     #[inline(always)]
     pub(crate) fn has_browsing_context(&self) -> bool {
-        self.has_editing_flag(DOCUMENT_EDITING_HAS_BROWSING_CONTEXT)
+        self.browsing_context().is_some()
+    }
+
+    /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
+    pub(crate) fn clear_browsing_context(&self) {
+        self.browsing_context.clear();
     }
 
     /// Whether `flag` is set.
@@ -1186,6 +1844,24 @@ impl DocumentCore {
         self.unload_counter.get()
     }
 
+    pub(crate) fn node_navigable(&self) -> &WeakNavigableMember {
+        &self.node_navigable
+    }
+
+    pub(crate) fn navigable_awaiting_activation(&self) -> &WeakNavigableMember {
+        &self.navigable_awaiting_activation
+    }
+
+    #[inline(always)]
+    pub(crate) fn known_full_activity(&self, epoch: u64) -> Option<bool> {
+        (self.full_activity_epoch.get() == epoch).then(|| self.is_fully_active.get())
+    }
+
+    pub(crate) fn set_known_full_activity(&self, epoch: u64, is_fully_active: bool) {
+        self.is_fully_active.set(is_fully_active);
+        self.full_activity_epoch.set(epoch);
+    }
+
     pub(crate) fn increment_unload_counter(&self) {
         self.unload_counter.set(self.unload_counter.get() + 1);
     }
@@ -1221,8 +1897,11 @@ impl DocumentCore {
         self.lifecycle_flags.get() & flag as u8 != 0
     }
 
-    pub(crate) fn set_lifecycle_flag(&self, flag: DocumentLifecycleFlag) {
-        self.lifecycle_flags.set(self.lifecycle_flags.get() | flag as u8);
+    pub(crate) fn set_lifecycle_flag(&self, flag: DocumentLifecycleFlag, value: bool) {
+        let flag = flag as u8;
+        let flags = self.lifecycle_flags.get();
+        self.lifecycle_flags
+            .set(if value { flags | flag } else { flags & !flag });
     }
 
     #[inline(always)]
@@ -1411,6 +2090,11 @@ impl DocumentCore {
             .set(self.extra_flags.get() | DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE);
     }
 
+    pub(crate) fn has_scroll_state_query_containers(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS != 0
+    }
+
+    #[inline(always)]
     pub(crate) fn set_has_scroll_state_query_containers(&self, value: bool) {
         let flags = self.extra_flags.get() & !DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS;
         self.extra_flags.set(match value {
@@ -1500,6 +2184,26 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn set_focused_area(&self, focused_area: Option<NodeRef>) {
         self.focused_area.set(focused_area.map(NodeRef::pointer));
+    }
+
+    /// The first base element of the document with an href attribute.
+    pub(crate) fn first_base_element_with_href(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps the element alive.
+        unsafe { NodeRef::from_member(&self.first_base_element_with_href) }
+    }
+
+    pub(crate) fn set_first_base_element_with_href(&self, element: Option<NodeRef>) {
+        self.first_base_element_with_href.set(element.map(NodeRef::pointer));
+    }
+
+    /// The first base element of the document with a target attribute.
+    pub(crate) fn first_base_element_with_target(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps the element alive.
+        unsafe { NodeRef::from_member(&self.first_base_element_with_target) }
+    }
+
+    pub(crate) fn set_first_base_element_with_target(&self, element: Option<NodeRef>) {
+        self.first_base_element_with_target.set(element.map(NodeRef::pointer));
     }
 
     /// The editing host that has the focus, if any.
@@ -2088,7 +2792,8 @@ impl DocumentFragmentCore {
 #[cfg(test)]
 impl DocumentCore {
     pub(crate) fn for_test() -> Self {
-        Self::new(core::ptr::null_mut())
+        let url = basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank parses");
+        Self::new(core::ptr::null_mut(), url)
     }
 
     pub(crate) fn set_flags_for_test(&self, flags: u8) {
