@@ -50,7 +50,8 @@ pub(super) fn forces_forks(pass: &LayoutPass<'_>) -> bool {
 
 const BOXES_COUNTED_PER_JOB: usize = 16;
 const MINIMUM_BOXES_FORKED_FROM_A_STYLE_LAYOUT_THREAD: usize = 64;
-pub(super) const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize = 128;
+pub(super) const MINIMUM_BOXES_FORKED_ONTO_STYLE_LAYOUT_THREADS: usize =
+    crate::style_layout_pool::least_work_for_threads(128);
 
 /// Whether the siblings starting at `first` could supply enough jobs for a fork.
 pub(super) fn may_fork_siblings(pass: &LayoutPass<'_>, first: Node) -> bool {

@@ -8,6 +8,7 @@ explains how releases are made.
 ## Unreleased
 
 ### Changed
+- Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
 - Pages are laid out faster on phones with one core much faster than the others, such as the Pixel 10 Pro XL.
 
 ## 0.4.4.3 (2026-12-27)
