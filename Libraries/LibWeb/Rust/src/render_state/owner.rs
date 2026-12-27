@@ -54,9 +54,9 @@ pub(crate) struct SharedWithHost {
     pub(super) declaration_block_versions: Arc<AtomicU32>,
     /// The depth of the deepest element the state's style tree ever held.
     pub(super) deepest_element: Arc<AtomicU32>,
-    /// How many elements' links the state's style engine wrote since it last released a transaction, each of which may
-    /// deepen the tree by a level until the tree settles them.
-    pub(super) link_rows_written: Arc<AtomicU32>,
+    /// How many levels deeper the links the state's style engine wrote since it last released a transaction may make the
+    /// tree, until the tree settles them.
+    pub(super) levels_added: Arc<AtomicU32>,
     /// The style atoms of the process, which the host interns names in beside the state's style engine.
     pub(super) style_atoms: Arc<crate::css::style::ProcessAtoms>,
 }
