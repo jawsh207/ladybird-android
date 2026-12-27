@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages are laid out faster on phones with one core much faster than the others, such as the Pixel 10 Pro XL.
+
 ### Fixed
 - A page that has just drawn a lot into a large canvas, such as an animation, can be scrolled at once. It could take
   seconds before.

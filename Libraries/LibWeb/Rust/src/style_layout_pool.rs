@@ -19,13 +19,42 @@ pub(crate) const MAX_THREAD_COUNT: usize = 16;
 const DEFAULT_MAX_THREAD_COUNT: usize = 8;
 
 /// How many threads a pass runs on where none are asked for: three of every four logical
-/// processors, leaving the others to the main thread and the rest of the process, and at least one.
+/// processors, leaving the others to the main thread and the rest of the process, and at least one. On a phone with one
+/// core much faster than its others, a pass runs on the calling thread alone.
 pub(crate) fn default_thread_count() -> usize {
     // NB: Each pass asks, and the answer takes system calls and reading files of the control groups.
     static THREAD_COUNT: OnceLock<usize> = OnceLock::new();
     *THREAD_COUNT.get_or_init(|| {
+        if cfg!(target_os = "android") && one_core_is_much_faster(maximum_core_frequencies()) {
+            return 1;
+        }
         std::thread::available_parallelism().map_or(1, |count| (count.get() * 3 / 4).clamp(1, DEFAULT_MAX_THREAD_COUNT))
     })
+}
+
+/// The maximum frequency in kHz of each core that the system tells it of.
+fn maximum_core_frequencies() -> impl Iterator<Item = u64> {
+    (0..64).filter_map(|core| {
+        let path = format!("/sys/devices/system/cpu/cpu{core}/cpufreq/cpuinfo_max_freq");
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    })
+}
+
+/// Whether the maximum frequency of one core is at least a fifth above that of every other.
+///
+/// Only one thread can run on that core, so a pass that hands out work waits for slower ones. On a Pixel 10 Pro XL,
+/// passes took about twice as long with the threads, over a few hundred elements as well as over thousands. On a Galaxy
+/// A15, whose cores are closer to each other, the threads halved the time over thousands.
+fn one_core_is_much_faster(frequencies: impl Iterator<Item = u64>) -> bool {
+    let (mut fastest, mut next) = (0, 0);
+    for frequency in frequencies {
+        if frequency > fastest {
+            (fastest, next) = (frequency, fastest);
+        } else {
+            next = next.max(frequency);
+        }
+    }
+    next > 0 && fastest >= next + next / 5
 }
 
 /// The pool of threads style and layout passes run on besides the calling thread.
@@ -111,4 +140,26 @@ fn start_threads(workers: usize) -> rayon::ThreadPool {
         .start_handler(|_| crate::stage_thread::run_thread_setup())
         .build()
         .expect("the style and layout thread pool starts")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::one_core_is_much_faster;
+
+    #[test]
+    fn one_core_is_much_faster_only_where_it_outpaces_all_others() {
+        let is_much_faster = |frequencies: &[u64]| one_core_is_much_faster(frequencies.iter().copied());
+        assert!(is_much_faster(&[
+            2_250_000, 2_250_000, 3_050_000, 3_050_000, 3_050_000, 2_850_000, 2_850_000, 3_780_000
+        ]));
+        assert!(is_much_faster(&[3_780_000, 3_050_000]));
+        // Two fast cores beside slower ones.
+        assert!(!is_much_faster(&[2_000_000, 2_000_000, 2_200_000, 2_200_000]));
+        assert!(!is_much_faster(&[1_800_000, 2_800_000, 2_800_000]));
+        // One core that is only a little faster.
+        assert!(!is_much_faster(&[2_000_000, 3_200_000, 3_300_000]));
+        // Cores that the system tells nothing of.
+        assert!(!is_much_faster(&[]));
+        assert!(!is_much_faster(&[3_780_000]));
+    }
 }
