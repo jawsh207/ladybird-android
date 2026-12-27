@@ -10,14 +10,6 @@
 #   link       where it's shown or followed up
 
 [[failure]]
-test = "TestUIQt"
-case = "private_launch_after_a_crash_opens_a_regular_recovery_window"
-sometimes = true
-reason = """Upstream's bug, seen once in 17 runs. The browser ends with "database is locked" if the one before it still \
-holds the lock on Ladybird.db: Database::create() already needs the lock, and the time to wait for it is only set after."""
-link = "https://github.com/kleops9/ladybird-android/issues/30"
-
-[[failure]]
 test = "LibWeb"
 case = "Text/input/ServiceWorker/service-worker-unregister-waits-for-pending-events.html"
 sometimes = true

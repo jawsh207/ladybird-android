@@ -3029,8 +3029,7 @@ ErrorOr<void> Application::launch_services()
 
     if (m_browser_options.disable_sql_database == DisableSQLDatabase::No) {
         auto database_path = profile().paths().data;
-        auto database = TRY(Database::Database::create(database_path, "Ladybird"sv));
-        TRY(database->set_busy_timeout(browsing_database_busy_timeout_ms));
+        auto database = TRY(Database::Database::create(database_path, "Ladybird"sv, { .busy_timeout_in_milliseconds = browsing_database_busy_timeout_ms }));
 
         // The browsing database is shared by several stores, so the decision to fall back is
         // made for the file as a whole: if any store's schema is too new, none of them may
