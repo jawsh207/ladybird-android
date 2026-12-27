@@ -17,6 +17,10 @@ impl ContextState {
         previous_tree: Option<Arc<VisualContextTree>>,
         now: MonotonicTime,
     ) {
+        // Test: elements that scripts keep moving get no layers of their own on Android.
+        if cfg!(target_os = "android") {
+            return;
+        }
         let (Some(previous_tree), Some(tree)) = (previous_tree, self.scene.visual_context_tree()) else {
             return;
         };
