@@ -35,6 +35,7 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersion
+        manifestPlaceholders["appLabel"] = "@string/app_label"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         if (prebuiltNativeBuildDir == null) {
@@ -75,6 +76,11 @@ android {
             // other. src/debug has its name and the color of its icon.
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-dev"
+            // -PladybirdVariant=<name> makes an app of its own, which installs next to the others.
+            providers.gradleProperty("ladybirdVariant").orNull?.let { variant ->
+                applicationIdSuffix = ".$variant"
+                manifestPlaceholders["appLabel"] = "Vedalia $variant"
+            }
             if (prebuiltNativeBuildDir == null) externalNativeBuild {
                 cmake {
                     // A CMake Debug build compiles with -ggdb3, which makes each LibWeb object ~12 MB and every
