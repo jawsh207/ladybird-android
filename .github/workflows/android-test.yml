@@ -110,6 +110,17 @@ jobs:
           key: ccache-${{ env.ABI }}-${{ github.sha }}
           restore-keys: ccache-${{ env.ABI }}-
 
+      # The libraries that Gradle downloads. Maven Central refuses a runner's downloads at times, as other people's runners
+      # share its address. The libraries are the same for each ABI.
+      - uses: actions/cache/restore@v6.1.0
+        id: gradle-cache
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: gradle-${{ hashFiles('UI/Android/*.gradle.kts', 'UI/Android/gradle.properties', 'UI/Android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+
       - name: Build the native code
         id: native
         run: |
@@ -135,10 +146,21 @@ jobs:
         working-directory: UI/Android
         run: ./gradlew --no-daemon assembleDebug "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI"
 
+      # lintVitalRelease is the check that a release build runs before it makes the APK.
       - name: Run the unit tests and build the emulator's
         if: matrix.abi == 'x86_64'
         working-directory: UI/Android
-        run: ./gradlew --no-daemon testDebugUnitTest assembleDebugAndroidTest "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI"
+        run: ./gradlew --no-daemon testDebugUnitTest assembleDebugAndroidTest lintVitalRelease "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI"
+
+      # Only the x86_64 build saves the libraries, as it also has those of the tests and of a release, and only once it has
+      # them all: a cache is never written again under the same key.
+      - uses: actions/cache/save@v6.1.0
+        if: matrix.abi == 'x86_64' && steps.gradle-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/android' || steps.gradle-cache.outputs.cache-matched-key == '')
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@v7.0.2
         if: matrix.abi == 'x86_64'
