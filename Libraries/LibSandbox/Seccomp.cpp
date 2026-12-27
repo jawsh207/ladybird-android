@@ -2203,6 +2203,8 @@ static Optional<ThreadBlockingSigsys> thread_blocking_sigsys(DIR* tasks, char (&
 // Android's binder does when its driver asks for another, so the GPU process died now and then as it started. So the
 // first filter only traps blocking, after which no thread can block SIGSYS anew, and waits until no thread has it
 // blocked before the filters that trap the rest are installed.
+// NB: Bionic's pthread_create() blocks the signals with SIG_SETMASK, which unblocks them again too. A filter can't read
+//     the mask, but a call that blocks signals for a while asks for the old mask, and the one that restores it doesn't.
 static ErrorOr<void> let_every_thread_unblock_sigsys()
 {
 #if defined(__NR_rt_sigprocmask) && defined(__NR_seccomp)
@@ -2211,11 +2213,16 @@ static ErrorOr<void> let_every_thread_unblock_sigsys()
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, audit_architecture, 1, 0),
         SECCOMP_ALLOW,
         SECCOMP_LOAD_SYSCALL_NR,
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigprocmask, 0, 3),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigprocmask, 0, 7),
         SECCOMP_LOAD_ARGUMENT(0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_BLOCK, 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | signal_mask_trap),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_BLOCK, 6, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_SETMASK, 0, 4),
+        SECCOMP_LOAD_ARGUMENT(2),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args[2]) + sizeof(u32)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1),
         SECCOMP_ALLOW,
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | signal_mask_trap),
     };
     sock_fprog program {
         .len = static_cast<unsigned short>(array_size(filter)),
