@@ -9,6 +9,7 @@ explains how releases are made.
 
 ### Changed
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
+- Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
 ### Fixed
 - The process that draws the pages no longer crashes now and then as the app starts it.
