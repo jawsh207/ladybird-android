@@ -373,6 +373,8 @@ pub enum FfiFlightBlocker {
     ContentVisibilityAuto,
     /// A scroll-driven timeline takes its time from the layout of the update it is stale in.
     ScrollTimeline,
+    /// Threads that take turns run slowly on the platform, so the host runs its frames itself.
+    CostlyHandOff,
 }
 
 /// How a recording in flight landed.
