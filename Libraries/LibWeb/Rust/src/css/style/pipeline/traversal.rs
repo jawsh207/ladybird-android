@@ -61,7 +61,7 @@ const CALLING_THREAD_QUEUE_SIZE: usize = 32;
 
 /// How many elements a pass finds to style before the pool's threads join in. A pass styling fewer
 /// runs on the calling thread alone: starting the pool's threads costs more than they would save.
-const PARALLEL_PASS_SIZE: usize = 64;
+const PARALLEL_PASS_SIZE: usize = crate::style_layout_pool::least_work_for_threads(64);
 
 /// The computed initial values every element's style starts from.
 pub(in crate::css::style) struct InitialStyle {
