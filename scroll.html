@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scroll after animation</title>
+<style>
+body{font:17px/1.45 sans-serif;margin:16px;background:#fff;color:#111}
+h1{font-size:22px;margin:0 0 6px}button{font-size:19px;padding:12px 22px;margin:4px 6px 4px 0}
+#bar{position:sticky;top:0;background:#fff;padding:6px 0;border-bottom:1px solid #ccc;z-index:2}
+#stage{position:relative;height:320px;overflow:hidden;background:#eef}
+#stage i{position:absolute;width:14px;height:14px;border-radius:7px}
+canvas{width:100%;height:320px;display:block}
+table{border-collapse:collapse;width:100%}td{border-bottom:1px solid #ccc;padding:5px 4px}td:last-child{text-align:right}
+</style></head><body>
+<div id="bar"><b id="status">Scroll after animation</b><table id="out"></table></div>
+<p>"Full test" moves 600 elements for 15 seconds, then draws 1500 circles for 15 seconds, then asks you to scroll for 15 seconds. "Only scroll" skips the animations, to compare.</p>
+<button id="full">Full test</button><button id="only">Only scroll</button>
+<div id="stage"></div><div id="long"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const frame = () => new Promise(requestAnimationFrame);
+const SECONDS = Number(new URLSearchParams(location.search).get("seconds")) || 15;
+for (let i = 0; i < 600; i++) {
+    const p = document.createElement("p");
+    p.textContent = "Paragraph " + i + ". Some text to scroll past, long enough to wrap onto a second line on a phone.";
+    $("long").append(p);
+}
+function show(name, value) { const r = $("out").insertRow(); r.insertCell().textContent = name; r.insertCell().textContent = value; }
+async function animate(step) {
+    const begin = performance.now(); let frames = 0;
+    while (performance.now() - begin < SECONDS * 1000) { const t = await frame(); step(t / 1000); frames++; }
+    return (frames * 1000 / (performance.now() - begin)).toFixed(1) + " fps";
+}
+async function moving() {
+    const all = [];
+    for (let i = 0; i < 600; i++) { const e = document.createElement("i"); e.style.background = `hsl(${i * 7 % 360} 70% 50%)`; $("stage").append(e); all.push(e); }
+    const fps = await animate(t => all.forEach((e, i) => { e.style.transform = `translate(${150 + 140 * Math.sin(t + i)}px,${150 + 140 * Math.cos(t * 1.3 + i * 2)}px)`; }));
+    $("stage").textContent = ""; return fps;
+}
+async function circles() {
+    const c = document.createElement("canvas"); c.width = 1000; c.height = 900; $("stage").append(c); const g = c.getContext("2d");
+    const fps = await animate(t => {
+        g.clearRect(0, 0, 1000, 900);
+        for (let i = 0; i < 1500; i++) { g.fillStyle = `hsl(${i * 7 % 360} 70% 50%)`; g.beginPath(); g.arc(500 + 450 * Math.sin(t + i), 450 + 400 * Math.cos(t * 1.3 + i * 2), 12, 0, 7); g.fill(); }
+    });
+    $("stage").textContent = ""; return fps;
+}
+async function scrolling() {
+    const gaps = [], moves = []; let touches = 0, late = 0, waiting = null, firstMove = null, slowest = 0;
+    const touch = e => { touches++; late = Math.max(late, performance.now() - e.timeStamp); waiting = e.timeStamp; };
+    // When a scroll follows a touch, and how long it took.
+    const scrolled = () => { const t = performance.now(); if (firstMove === null) firstMove = t; if (waiting !== null) { slowest = Math.max(slowest, t - waiting); waiting = null; } };
+    addEventListener("touchstart", touch, { passive: true }); addEventListener("scroll", scrolled, { passive: true });
+    const begin = performance.now(); let last = await frame(), y = scrollY;
+    while (performance.now() - begin < SECONDS * 1000) {
+        const t = await frame(); gaps.push(t - last); last = t;
+        if (scrollY !== y) { moves.push(gaps[gaps.length - 1]); y = scrollY; }
+        $("status").textContent = "SCROLL NOW, up and down! " + Math.ceil(SECONDS - (performance.now() - begin) / 1000);
+    }
+    removeEventListener("touchstart", touch); removeEventListener("scroll", scrolled);
+    const total = moves.reduce((a, b) => a + b, 0);
+    show("Frames while scrolling", moves.length ? (moves.length * 1000 / total).toFixed(1) + " fps" : "none");
+    show("Longest frame", Math.max(...gaps).toFixed(0) + " ms");
+    show("First scroll after", firstMove === null ? "never" : ((firstMove - begin) / 1000).toFixed(1) + " s");
+    show("Slowest swipe to scroll", slowest.toFixed(0) + " ms");
+    show("Touches / latest seen", touches + " / " + late.toFixed(0) + " ms late");
+}
+async function run(withAnimation) {
+    $("full").disabled = $("only").disabled = true; $("out").textContent = "";
+    if (withAnimation) {
+        $("status").textContent = "Moving elements…"; const a = await moving();
+        $("status").textContent = "Drawing circles…"; const b = await circles();
+        show("600 elements", a); show("1500 circles", b);
+    }
+    await scrolling();
+    $("status").textContent = (withAnimation ? "Full test" : "Only scroll") + " done. Take a screenshot.";
+    $("full").disabled = $("only").disabled = false;
+}
+$("full").onclick = () => run(true); $("only").onclick = () => run(false);
+</script></body></html>
