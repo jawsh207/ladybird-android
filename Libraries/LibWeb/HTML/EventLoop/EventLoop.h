@@ -415,6 +415,8 @@ private:
     // The serial number of the last rendering update that began: the lanes an update takes in wait for its own plan,
     // not for that of an update before it.
     u64 m_rendering_update_serial { 0 };
+    // How many rendering updates in a row ran animation frame callbacks that asked for another frame.
+    u64 m_consecutive_frames_script_asked_for_next_in { 0 };
     // How deep the event loop is spun inside a task.
     size_t m_spin_depth { 0 };
 
