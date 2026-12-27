@@ -82,6 +82,7 @@ ErrorOr<NonnullRefPtr<Database>> Database::create(sqlite3* sql_database, Options
 {
     auto database = TRY(adopt_nonnull_ref_or_enomem(new (nothrow) Database(sql_database, move(database_path))));
 
+    TRY(database->set_busy_timeout(options.busy_timeout_in_milliseconds));
     options.journal_mode = TRY(database->set_journal_mode_pragma(options.journal_mode));
     TRY(database->set_synchronous_pragma(options.synchronous));
     TRY(database->set_foreign_keys_pragma(options.foreign_keys));
