@@ -8,6 +8,7 @@ explains how releases are made.
 ## Unreleased
 
 ### Changed
+- Pages that read their layout right after they change, such as many news sites, respond faster.
 - Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
 ### Fixed
