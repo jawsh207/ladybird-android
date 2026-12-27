@@ -373,6 +373,8 @@ pub enum FfiFlightBlocker {
     ContentVisibilityAuto,
     /// A scroll-driven timeline takes its time from the layout of the update it is stale in.
     ScrollTimeline,
+    /// Script reads the layout of the document's frames as they fly, and waits for them.
+    ScriptWaitsForFrames,
 }
 
 /// How a recording in flight landed.

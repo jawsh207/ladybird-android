@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages that read their layout right after they change, such as many news sites, respond faster.
+
 ## 0.4.4.1 (2026-12-26)
 
 ### Changed

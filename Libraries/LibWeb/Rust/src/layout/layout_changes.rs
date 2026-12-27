@@ -582,6 +582,16 @@ pub extern "C" fn render_state_record_last_successful_position_options(host: &Do
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn render_state_note_rendering_update_comes_to_layout(host: &DocumentHost) {
+    host.note_rendering_update_comes_to_layout();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_next_frame_should_fly(host: &DocumentHost) -> bool {
+    host.next_frame_should_fly()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn render_state_note_rendering_update_flies(host: &DocumentHost) {
     queue(host, LayoutChange::ForgetRowsEnrolledToRememberTheirSize);
 }

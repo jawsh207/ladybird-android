@@ -1288,6 +1288,12 @@ void EventLoop::update_the_rendering()
 
     // AD-HOC: The rest of the last rendering update runs before anything of this one's style and layout, and after
     //         the steps of this one that ran script.
+#if defined(AK_OS_ANDROID)
+    for (auto const& document : docs) {
+        if (auto* arena = document->layout_node_arena_if_created())
+            Layout::RustFFI::render_state_note_rendering_update_comes_to_layout(arena->host());
+    }
+#endif
     note_script_ran_beside_rendering_update_in_flight();
     finish_ended_rendering_update_in_flight();
 
@@ -1721,6 +1727,13 @@ void EventLoop::update_the_rendering_after_style_and_layout(Vector<GC::Root<DOM:
 Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document& document) const
 {
     using Blocker = Layout::RustFFI::FfiFlightBlocker;
+#if defined(AK_OS_ANDROID)
+    // OPTIMIZATION: Script that runs beside a frame and reads its layout waits for it. Between two threads that sleep in
+    //               turns, a phone runs both on slower cores and at low clock speeds, which costs more than running
+    //               beside the frame saves, so a document whose script waited runs its next frames in step.
+    if (auto const* arena = document.layout_node_arena_if_created(); arena && !Layout::RustFFI::render_state_next_frame_should_fly(arena->host()))
+        return Blocker::ScriptWaitsForFrames;
+#endif
     // A rendering update inside a nested event loop finishes before the task that spins it goes on.
     if (m_running_synchronous_rendering_update || m_spin_depth > 0)
         return Blocker::NotInRenderingUpdate;

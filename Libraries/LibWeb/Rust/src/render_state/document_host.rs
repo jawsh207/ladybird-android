@@ -144,6 +144,10 @@ pub struct DocumentHost {
     adopts_lane_transitions: Cell<bool>,
     /// Whether the frame in flight waits for a test to release it.
     frame_held_for_testing: Cell<bool>,
+    /// Whether the host waited for a frame in flight since the last rendering update came to its style and layout.
+    waited_for_frame: Cell<bool>,
+    /// How many of the next frames the host runs itself, as it waited for one that flew.
+    frames_run_here: Cell<u8>,
     /// Whether a read that waits for the frame in flight has it run the layout round it has not begun.
     keeps_unbegun_round: Cell<bool>,
     /// Whether a box of the document other than its viewport was ever scrolled.
@@ -276,6 +280,8 @@ impl DocumentHost {
             lane_transitions: RefCell::default(),
             adopts_lane_transitions: Cell::default(),
             frame_held_for_testing: Cell::default(),
+            waited_for_frame: Cell::default(),
+            frames_run_here: Cell::default(),
             keeps_unbegun_round: Cell::default(),
             may_have_scrolled_boxes: Cell::default(),
             style_inputs: RefCell::default(),
@@ -614,6 +620,24 @@ impl DocumentHost {
         self.note_frame_wait();
     }
 
+    /// Has the host run its next frames itself where script waited for the last one. A rendering update tells before it
+    /// waits for that frame on its own account, which says nothing of whether script needs it.
+    pub(crate) fn note_rendering_update_comes_to_layout(&self) {
+        /// A page that reads its layout beside one frame mostly does so beside those that follow.
+        const FRAMES_RUN_HERE: u8 = 60;
+        if self.waited_for_frame.take() {
+            self.frames_run_here.set(FRAMES_RUN_HERE);
+        }
+    }
+
+    /// Whether the frame of this rendering update should fly, rather than be one of those the host runs itself.
+    pub(crate) fn next_frame_should_fly(&self) -> bool {
+        self.waited_for_frame.set(false);
+        let frames = self.frames_run_here.get();
+        self.frames_run_here.set(frames.saturating_sub(1));
+        frames == 0
+    }
+
     /// Takes the frame in flight in, where one flies, waiting for it to land, spending `read`: only a read waits for a
     /// frame.
     #[inline]
@@ -769,6 +793,9 @@ impl DocumentHost {
     /// drained.
     fn land(&self, read: ForcedRead, skips_unbegun_round: SkipsUnbegunRound) {
         if let Some(flight) = self.away.take() {
+            if !flight.has_finished() {
+                self.waited_for_frame.set(true);
+            }
             // A frame the Render thread has not begun the host takes back and runs itself, rather than waiting for
             // the thread to wake for it.
             let reclaimed = flight.reclaim();
