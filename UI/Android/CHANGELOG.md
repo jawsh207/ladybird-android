@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- The process that draws the pages no longer crashes now and then as the app starts it.
+
 ## 0.4.4.1 (2026-12-26)
 
 ### Changed
