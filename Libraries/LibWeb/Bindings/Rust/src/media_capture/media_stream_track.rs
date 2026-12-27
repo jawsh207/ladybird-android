@@ -14,7 +14,7 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
-use libjs_rust::api::{self as raw, Gc, GcWeak, ThrowCompletionOr, Trace, Vm};
+use libjs_rust::api::{self as raw, Gc, GcWeak, RecordedCell, ThrowCompletionOr, Trace, Vm};
 use libweb_rust::crypto::crypto::generate_random_uuid;
 
 use super::canvas_capture_media_stream_track::CanvasCaptureMediaStreamTrack;
@@ -26,6 +26,7 @@ use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::{BrandedCallContext, StoredPromise, Value};
 use crate::dom::event::Event;
+use crate::html::html_canvas_element;
 
 unsafe extern "C" {
     fn web_track_media_create() -> *mut c_void;
@@ -76,7 +77,7 @@ impl DisplayCaptureSurface {
 #[derive(Trace)]
 pub(crate) struct MediaStreamTrack {
     event_target: CppEventTarget,
-    this: Cell<Option<AnyMediaStreamTrack>>,
+    this: RecordedCell<Option<AnyMediaStreamTrack>>,
     media: CppCell,
 
     // [[Kind]]
@@ -145,7 +146,7 @@ impl MediaStreamTrack {
         // NB: TrackMedia holds [[Source]], which whoever makes the track gives it.
         Self {
             event_target: CppEventTarget::new(),
-            this: Cell::new(None),
+            this: RecordedCell::new(None),
             // SAFETY: LibWeb returns a new, live TrackMedia.
             media: unsafe { CppCell::from_raw(web_track_media_create()) },
 
@@ -398,7 +399,13 @@ impl MediaStreamTrack {
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-getsettings
     pub(crate) fn get_settings(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<MediaTrackSettings> {
-        Ok(self.settings.borrow().clone())
+        let mut settings = self.settings.borrow().clone();
+        if let Some(AnyMediaStreamTrack::CanvasCaptureMediaStreamTrack(track)) = self.this.get() {
+            let size = html_canvas_element::bitmap_size(&track.canvas_value());
+            settings.width = Some(size.width.unsigned_abs());
+            settings.height = Some(size.height.unsigned_abs());
+        }
+        Ok(settings)
     }
 
     /// https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-applyconstraints

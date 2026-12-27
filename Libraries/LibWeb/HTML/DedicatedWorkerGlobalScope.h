@@ -13,20 +13,16 @@ namespace Web::HTML {
 
 class WEB_API DedicatedWorkerGlobalScope
     : public WorkerGlobalScope {
-    WEB_WRAPPABLE(DedicatedWorkerGlobalScope, WorkerGlobalScope);
+    GC_CELL(DedicatedWorkerGlobalScope, WorkerGlobalScope);
     GC_DECLARE_ALLOCATOR(DedicatedWorkerGlobalScope);
 
 public:
-    virtual ~DedicatedWorkerGlobalScope() override;
+    static constexpr u8 event_target_core_flag = DOM::RustFFI::EVENT_TARGET_IS_DEDICATED_WORKER_GLOBAL_SCOPE;
 
-    GC::Ref<GC::ForeignCell> dedicated_worker_state() const { return m_dedicated_worker_state; }
+    virtual ~DedicatedWorkerGlobalScope() override;
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#concept-AnimationFrameProvider-supported
     bool is_supported() const;
-
-    // Requests a near-term "update the rendering of that dedicated worker" pass:
-    // run pending animation frame callbacks and commit OffscreenCanvas frames.
-    void schedule_rendering_update();
 
     void display_ticked();
     void display_tick_was_refused();
@@ -36,8 +32,9 @@ private:
 
     virtual void visit_edges(Cell::Visitor&) override;
 
-    // The DedicatedWorkerGlobalScope of Bindings/Rust/src/html/dedicated_worker_global_scope.rs.
-    GC::Ref<GC::ForeignCell> m_dedicated_worker_state;
+    GC::Ref<GC::ForeignCell> dedicated_worker_state() const { return m_core.state.as_nonnull(); }
+
+    alignas(WorkerGlobalScope) DOM::RustFFI::DedicatedWorkerGlobalScopeCore m_core {};
 };
 
 }

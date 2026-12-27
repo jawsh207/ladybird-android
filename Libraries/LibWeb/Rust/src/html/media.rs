@@ -31,12 +31,12 @@ use libmediaclient_rust::client::Client;
 use libmediaclient_rust::ffi::playback_manager_from_facade;
 use libmediaclient_rust::ffi::release_playback_manager_of_facade;
 use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
-use liburl_rust::Url;
-use liburl_rust::url::ExcludeFragment;
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::dispatch::fire_an_event;
+use crate::dom::document::is_fully_active;
+use crate::dom::document::serialized_url;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element_objects::HTML_ELEMENT_PAYLOAD_OFFSET;
 use crate::dom::element_objects::PayloadClass;
@@ -1744,7 +1744,15 @@ fn volume_or_muted_attribute_changed(main_thread: &mut MainThread<'_>, element: 
 
     // Then, if the media element is not allowed to play, the user agent must run the internal pause steps for the
     // media element.
-    if !step(main_thread, element, MediaStep::IsAllowedToPlay) {
+    apply_audibility(main_thread, element);
+}
+
+/// Has the playback of `element` follow its volume, and whether it is muted.
+fn apply_audibility(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    // AD-HOC: The spec runs the internal pause steps for a paused element too, where all they do is set the can
+    //         autoplay flag to false. But pages unmute an element and mute it again before it has loaded, and expect it
+    //         to autoplay.
+    if !media_core(&element).paused() && !step(main_thread, element, MediaStep::IsAllowedToPlay) {
         pause_element(main_thread, element);
     }
 
@@ -1821,14 +1829,16 @@ fn muted_attribute_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     }
     core.set(MEDIA_MUTED, muted);
     step(main_thread, element, MediaStep::MarkMediaSessionDirty);
-    // NB: As with the muted IDL attribute, an element that becomes audible while it is not allowed to play pauses.
-    if !step(main_thread, element, MediaStep::IsAllowedToPlay) {
-        pause_element(main_thread, element);
+    if muted {
+        apply_audibility(main_thread, element);
+    } else {
+        // AD-HOC: The spec doesn't say what a playing element that is not allowed to play does once the removal of its
+        //         muted content attribute unmutes it. We pause it, but only once the script is done, since pages remove
+        //         the attribute and then set the muted IDL attribute. The element stays silent until then.
+        // FIXME: Pages may expect such an element to keep playing muted. Follow the spec once it settles that:
+        //        https://github.com/whatwg/html/pull/12473
+        queue_a_media_element_task(main_thread, element, TaskRetention::KeptUntilRunnable, apply_audibility);
     }
-    if let Some(playback_manager) = playback_manager(main_thread, element) {
-        playback_manager.set_volume(media_core(&element).effective_media_volume());
-    }
-    step(main_thread, element, MediaStep::UpdateAudioPlayState);
     invalidate_style(main_thread, element, MediaStep::InvalidateStyleAfterMutedChange, muted);
 }
 
@@ -2422,10 +2432,6 @@ fn set_current_src(element: NodeRef, current_src: ak::Utf16String) {
     drop(unsafe { media_core(&element).current_src.replace(current_src) });
 }
 
-fn serialized_url(url: &Url) -> ak::Utf16String {
-    ak::Utf16String::from_ascii(url.serialize(ExcludeFragment::No).as_bytes())
-}
-
 /// The value of the attribute `name` of `node`, an element, or the empty string where it has none.
 fn attribute_value(main_thread: &mut MainThread<'_>, node: NodeRef, name: usize) -> ak::Utf16String {
     let element = node.read(main_thread).as_element().expect("the node is an element");
@@ -2597,7 +2603,7 @@ pub(super) fn failed_with_elements(main_thread: &mut MainThread<'_>, element: No
 
             // NB: An error listener can also adopt the element into a document that isn't fully active, where nothing
             //     can be fetched. So go on from a task that waits until the element is back in a fully active document.
-            if !step(main_thread, element, MediaStep::NodeDocumentIsFullyActive) {
+            if !is_fully_active(element.document()) {
                 queue_a_media_element_task(
                     main_thread,
                     element,
@@ -2728,7 +2734,7 @@ pub(super) fn process_next_candidate(main_thread: &mut MainThread<'_>, element: 
     // NB: Nothing is queued while the node document isn't fully active. Once it is, the element calls this again.
     if !media_core(&element).has(MEDIA_SOURCE_SELECTION_IS_WAITING)
         || node_after_pointer(element).is_none()
-        || !step(main_thread, element, MediaStep::NodeDocumentIsFullyActive)
+        || !is_fully_active(element.document())
     {
         return;
     }
@@ -2744,7 +2750,7 @@ pub(super) fn process_next_candidate(main_thread: &mut MainThread<'_>, element: 
             // A later load replaced this selection, and that selection decides what loads now.
             if is_current_source_selection(&element, selection)
                 && media_core(&element).has(MEDIA_SOURCE_SELECTION_IS_WAITING)
-                && step(main_thread, element, MediaStep::NodeDocumentIsFullyActive)
+                && is_fully_active(element.document())
             {
                 wait_for_next_candidate(main_thread, element);
             }

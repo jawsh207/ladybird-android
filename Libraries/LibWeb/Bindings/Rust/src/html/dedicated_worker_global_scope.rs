@@ -7,20 +7,21 @@
 
 //! DedicatedWorkerGlobalScope, https://html.spec.whatwg.org/multipage/workers.html#dedicatedworkerglobalscope
 
-use core::cell::{Cell, OnceCell};
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use ak::Utf16String;
 use ak::time::Duration;
-use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, Trace, Value, Vm};
+use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, MarkedVec, RecordedOnceCell, Trace, Value, Vm};
+use libweb_rust::html::dedicated_worker_global_scope::DedicatedWorkerGlobalScopeCore;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::DomEventTarget;
 use crate::bindings::event_target::current_high_resolution_time;
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
-use crate::html::animation_frame_callbacks::run_the_animation_frame_callbacks;
+use crate::html::animation_frame_callbacks::animation_frame_callbacks_if_any;
 use crate::html::event_loop::responsible_event_loop;
 use crate::html::message_port::{MessagePort, StructuredSerializeOptions};
 use crate::html::structured_serialize::TransferListEntry;
@@ -28,15 +29,11 @@ pub(crate) use crate::html::window_or_worker_global_scope::{cancel_animation_fra
 use crate::html::worker_global_scope::{Owner, WorkerGlobalScope, WorkerGlobalScopeRef, worker_global_scope};
 use crate::platform::timer::CppTimer;
 
-unsafe extern "C" {
-    fn web_html_dedicated_worker_global_scope_state(global_scope: *mut c_void) -> NonNull<c_void>;
-}
-
 // https://html.spec.whatwg.org/multipage/workers.html#dedicatedworkerglobalscope
 #[derive(Trace)]
 pub(crate) struct DedicatedWorkerGlobalScope {
     worker_global_scope: WorkerGlobalScopeRef,
-    rendering_update_timer: OnceCell<CppTimer>,
+    rendering_update_timer: RecordedOnceCell<CppTimer>,
     rendering_update_is_scheduled: Cell<bool>,
 }
 
@@ -56,8 +53,11 @@ impl DedicatedWorkerGlobalScope {
     ///
     /// `global_scope` must be the start of the cell of a live DedicatedWorkerGlobalScope.
     pub(crate) unsafe fn of(global_scope: *mut c_void) -> DedicatedWorkerGlobalScopeRef {
-        // SAFETY: Guaranteed by the caller, and LibWeb returns the live cell that it holds.
-        unsafe { Gc::from_non_null(web_html_dedicated_worker_global_scope_state(global_scope).cast()) }
+        // SAFETY: Guaranteed by the caller, and a DedicatedWorkerGlobalScope keeps its state alive.
+        unsafe {
+            let core = DedicatedWorkerGlobalScopeCore::of(NonNull::new_unchecked(global_scope));
+            Gc::from_non_null(core.state().cast())
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#concept-AnimationFrameProvider-supported
@@ -124,7 +124,12 @@ impl DedicatedWorkerGlobalScope {
         let global_scope = this.worker_global_scope.event_target().as_ptr();
         let global_scope = NonNull::new(global_scope).expect("a CppEventTarget holds a cell");
         // SAFETY: The global scope is live.
-        let callback_count = unsafe { run_the_animation_frame_callbacks(vm, global_scope, now) };
+        let callback_count = if let Some(target) = unsafe { animation_frame_callbacks_if_any(global_scope) } {
+            target.run_the_animation_frame_callbacks(vm, now);
+            target.callback_count()
+        } else {
+            0
+        };
 
         // 3. Update the rendering of that dedicated worker to reflect the current state.
         // NOTE: This presents the frames of placeholder-linked OffscreenCanvases that were drawn to.
@@ -199,7 +204,7 @@ pub extern "C" fn web_html_dedicated_worker_global_scope_create(
 ) -> DedicatedWorkerGlobalScopeRef {
     DEDICATED_WORKER_GLOBAL_SCOPE_CLASS.allocate(global_scope.vm(), |_| DedicatedWorkerGlobalScope {
         worker_global_scope,
-        rendering_update_timer: OnceCell::new(),
+        rendering_update_timer: RecordedOnceCell::new(),
         rendering_update_is_scheduled: Cell::new(false),
     })
 }
@@ -209,13 +214,6 @@ pub extern "C" fn web_html_dedicated_worker_global_scope_is_supported(
     global_scope: DedicatedWorkerGlobalScopeRef,
 ) -> bool {
     global_scope.is_supported()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_dedicated_worker_global_scope_schedule_rendering_update(
-    global_scope: DedicatedWorkerGlobalScopeRef,
-) {
-    DedicatedWorkerGlobalScope::schedule_rendering_update(global_scope);
 }
 
 #[unsafe(no_mangle)]

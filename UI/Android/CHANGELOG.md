@@ -11,7 +11,13 @@ explains how releases are made.
 - Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
   background give way to the one on screen, unless they play sound.
 
+## 0.4.4.1 (2026-12-26)
+
+### Changed
+- The Ladybird engine as of 26 December 2026, with faster scripts and many fixes to how pages are laid out.
+
 ### Fixed
+- Pages leave more room on phones that give apps little address space, where they might have crashed.
 - A page that opens with a playing video could stay blank until something else on it changed.
 
 ## 0.4.4 (2026-12-26)

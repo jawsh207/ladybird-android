@@ -60,7 +60,6 @@ use crate::html::details;
 use crate::html::dialog;
 use crate::html::embed;
 use crate::html::field_set;
-use crate::html::focus::meets_focusable_area_rendering_requirements;
 use crate::html::form;
 use crate::html::form_controls;
 use crate::html::form_owner::is_form_associated_element;
@@ -160,13 +159,13 @@ pub(crate) enum ChildrenChangeKind {
 
 /// The activation behavior of a class, with the element, the event, and whether the target of the event was an
 /// interactive content descendant of the element as a label element, before listeners ran. Every element of a class
-/// that has activation behavior in Rust has it, unless the class says which have it, see HasActivationBehaviorStep.
+/// that has activation behavior has it, unless the class says which have it, see HasActivationBehaviorStep.
 /// https://dom.spec.whatwg.org/#eventtarget-activation-behavior
 pub(crate) type ActivationBehaviorStep = fn(&mut MainThread<'_>, NodeRef, EventRef, bool);
-/// Whether an element of a class with activation behavior in Rust has it.
+/// Whether an element of a class with activation behavior has it.
 pub(crate) type HasActivationBehaviorStep = fn(&MainThread<'_>, NodeRef) -> bool;
-/// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior in
-/// Rust, with the element.
+/// The legacy-pre-activation behavior or the legacy-canceled-activation behavior of a class with activation behavior,
+/// with the element.
 /// https://dom.spec.whatwg.org/#eventtarget-legacy-pre-activation-behavior
 pub(crate) type LegacyActivationStep = fn(&mut MainThread<'_>, NodeRef);
 
@@ -198,8 +197,6 @@ pub(crate) type ResetStep = fn(&mut MainThread<'_>, NodeRef);
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-optional-value
 pub(crate) type FormValueStep = fn(&mut MainThread<'_>, NodeRef) -> Option<ak::Utf16String>;
 
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-pub(crate) type IsFocusableStep = fn(&mut MainThread<'_>, NodeRef) -> bool;
 /// https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#concept-fe-mutable
 pub(crate) type IsMutableStep = fn(&MainThread<'_>, NodeRef) -> bool;
 /// The bool is whether the element receives the focus.
@@ -242,13 +239,12 @@ pub(crate) struct ElementSteps {
     pub(crate) post_connection_steps: Option<InsertionStep>,
     /// The children changed steps of a class, which run after those of every element.
     pub(crate) children_changed_steps: Option<ChildrenChangedStep>,
-    /// The activation behavior of a class, which the dispatch runs itself, and whose C++ class says it has some, see
-    /// RUST_FORWARDED_STEPS. That of a class that Rust has none for is that of its C++ class.
+    /// The activation behavior of a class.
     pub(crate) activation_behavior: Option<ActivationBehaviorStep>,
-    /// Which elements of a class with activation behavior in Rust have it, or none where all of them do.
+    /// Which elements of a class with activation behavior have it, or none where all of them do.
     pub(crate) has_activation_behavior: Option<HasActivationBehaviorStep>,
     /// The legacy-pre-activation behavior and the legacy-canceled-activation behavior of a class with activation
-    /// behavior in Rust, if it has them.
+    /// behavior, if it has them.
     pub(crate) legacy_activation_behaviors: Option<(LegacyActivationStep, LegacyActivationStep)>,
     /// The adopting steps of a class, which its C++ class forwards to, see RUST_FORWARDED_STEPS. Those of a class that
     /// Rust has none for are those of its C++ class.
@@ -269,7 +265,6 @@ pub(crate) struct ElementSteps {
     /// The value of the elements of a class, which C++ asks for as it constructs the entry list of a form and wherever
     /// else it reads the value or the optional value of a form control.
     pub(crate) form_value: Option<FormValueStep>,
-    pub(crate) is_focusable: Option<IsFocusableStep>,
     pub(crate) focus_change_steps: Option<FocusChangeStep>,
     pub(crate) computed_properties_change_steps: Option<ComputedPropertiesChangeStep>,
     pub(crate) is_mutable: Option<IsMutableStep>,
@@ -303,7 +298,6 @@ impl ElementSteps {
         reset_algorithm: None,
         clear_algorithm: None,
         form_value: None,
-        is_focusable: None,
         focus_change_steps: None,
         computed_properties_change_steps: None,
         is_mutable: None,
@@ -486,13 +480,6 @@ impl ElementSteps {
             .with_finalizer(navigable_container::finalize)
     }
 
-    const fn with_focusability(self, is_focusable: IsFocusableStep) -> Self {
-        Self {
-            is_focusable: Some(is_focusable),
-            ..self
-        }
-    }
-
     const fn with_focus_change_steps(self, focus_change_steps: FocusChangeStep) -> Self {
         Self {
             focus_change_steps: Some(focus_change_steps),
@@ -550,7 +537,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_payload(&hyperlink::ANCHOR_PAYLOAD)
             .with_attribute_change_steps(hyperlink::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_focusability(hyperlink::is_anchor_focusable)
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
     ),
     (
@@ -561,7 +547,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .ignoring_id_and_class()
             .with_insertion_steps(map::insertion_steps)
             .with_removing_steps(map::removing_steps)
-            .with_focusability(map::is_area_focusable)
             .with_focus_change_steps(map::area_focus_change_steps)
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
     ),
@@ -590,7 +575,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_creation_steps(button::creation_steps)
             .with_attribute_change_steps(button::attribute_change_steps)
             .ignoring_id_and_class()
-            .with_focusability(button::is_focusable)
             .with_activation_behavior(button::activation_behavior)
             .with_form_value(button::optional_value),
     ),
@@ -625,9 +609,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_insertion_steps(dialog::insertion_steps)
             .with_removing_steps(dialog::removing_steps)
             .with_attribute_change_steps(dialog::attribute_change_steps)
-            .ignoring_id_and_class()
-            // NB: Whether dialog elements are generally focusable is up to the user agent, see the dialog focusing steps.
-            .with_focusability(meets_focusable_area_rendering_requirements),
+            .ignoring_id_and_class(),
     ),
     (NodeClassId::HTMLDivElement, html::DIV),
     (
@@ -724,8 +706,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(media::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
-            .with_attribute_change_steps(media::attribute_change_steps)
-            .with_focusability(meets_focusable_area_rendering_requirements),
+            .with_attribute_change_steps(media::attribute_change_steps),
     ),
     (
         NodeClassId::HTMLVideoElement,
@@ -736,8 +717,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(html_video_element::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
-            .with_attribute_change_steps(html_video_element::attribute_change_steps)
-            .with_focusability(meets_focusable_area_rendering_requirements),
+            .with_attribute_change_steps(html_video_element::attribute_change_steps),
     ),
     (
         NodeClassId::HTMLMetaElement,
@@ -810,7 +790,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_insertion_steps(select_rendering::insertion_steps)
             .with_removing_steps(select_rendering::removing_steps)
             .with_children_changed_steps(select_rendering::children_changed_steps)
-            .with_focusability(select_rendering::is_focusable)
             .with_focus_change_steps(select_rendering::focus_change_steps)
             .with_computed_properties_change_steps(select_rendering::computed_properties_changed)
             .with_activation_behavior(select_rendering::activation_behavior)
@@ -850,9 +829,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     ),
     (
         NodeClassId::HTMLSummaryElement,
-        ElementSteps::NONE
-            .with_focusability(summary::is_focusable)
-            .with_activation_behavior(summary::activation_behavior),
+        ElementSteps::NONE.with_activation_behavior(summary::activation_behavior),
     ),
     (NodeClassId::HTMLTableCaptionElement, html::TABLE_CAPTION),
     (NodeClassId::HTMLTableCellElement, html::TABLE_CELL),
@@ -895,7 +872,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_insertion_steps(html_input_element::insertion_steps)
             .with_removing_steps(html_input_element::removing_steps)
             .with_moving_steps(html_input_element::moving_steps)
-            .with_focusability(input_state::is_focusable)
             .with_focus_change_steps(html_input_element::focus_change_steps)
             .with_computed_properties_change_steps(input_shadow_tree::computed_properties_changed)
             .with_mutability(html_input_element::is_mutable)
@@ -921,7 +897,6 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
         html::TEXT_AREA
             .with_box_kind(BoxKindStep::Is(ElementBoxKind::TextArea))
             .with_payload(&html_text_area_element::PAYLOAD)
-            .with_focusability(html_text_area_element::is_focusable)
             .with_focus_change_steps(html_text_area_element::focus_change_steps)
             .with_mutability(html_text_area_element::is_mutable)
             .with_attribute_change_steps(html_text_area_element::attribute_change_steps)
@@ -958,9 +933,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(frame::attribute_change_steps)
             .ignoring_id_and_class()
             .with_post_connection_steps(frame::post_connection_steps)
-            .with_removing_steps(frame::removing_steps)
-            // NB: A navigable container is a focusable area.
-            .with_focusability(meets_focusable_area_rendering_requirements),
+            .with_removing_steps(frame::removing_steps),
     ),
     (
         NodeClassId::HTMLIFrameElement,
@@ -971,9 +944,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(iframe::attribute_change_steps)
             .ignoring_id_and_class()
             .with_post_connection_steps(iframe::post_connection_steps)
-            .with_removing_steps(iframe::removing_steps)
-            // NB: A navigable container is a focusable area.
-            .with_focusability(meets_focusable_area_rendering_requirements),
+            .with_removing_steps(iframe::removing_steps),
     ),
     (
         NodeClassId::HTMLObjectElement,
@@ -985,16 +956,13 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(object::attribute_change_steps)
             .ignoring_id_and_class()
             .with_removing_steps(object::removing_steps)
-            .with_adopting_steps(object::adopting_steps)
-            // NB: A navigable container is a focusable area.
-            .with_focusability(meets_focusable_area_rendering_requirements),
+            .with_adopting_steps(object::adopting_steps),
     ),
     (NodeClassId::MathMLElement, mathml::MATHML_ELEMENT),
     (
         NodeClassId::MathMLAnchorElement,
         mathml::MATHML_ELEMENT
             .with_attribute_change_steps(crate::mathml::math_ml_anchor_element::attribute_change_steps)
-            .with_focusability(crate::mathml::math_ml_anchor_element::is_focusable)
             .with_activation_behavior_where(hyperlink::activation_behavior, hyperlink::has_activation_behavior),
     ),
     (NodeClassId::MathMLMiElement, mathml::MI),
@@ -1189,6 +1157,9 @@ pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
         if steps.box_kind.is_some() {
             bits[index] |= NODE_CLASS_HAS_BOX_KIND;
         }
+        if steps.activation_behavior.is_some() {
+            bits[index] |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
+        }
         if steps.insertion_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_INSERTION_STEPS;
         }
@@ -1229,19 +1200,14 @@ pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
 
 /// The NODE_CLASS_HAS_* bits of the steps that Rust has for each class whose C++ class forwards to them, by class id.
 /// The C++ class of each class with such steps forwards to them from its override of adopted_from(), after those of its
-/// base class, so they run where the steps of a C++ class run.
-/// That of each class with activation behavior in Rust says it has some from its override of has_activation_behavior(),
-/// which the dispatch then runs itself. The classes whose steps C++ has bits for are thus those that have them in either
-/// language.
-// OPTIMIZATION: Only the classes with such steps override the virtual functions, so the nodes of others run no code.
+/// base class, so they run where the steps of a C++ class run. The classes whose steps C++ has bits for are thus those
+/// that have them in either language.
+// OPTIMIZATION: Only the classes with such steps override the virtual function, so the nodes of others run no code.
 const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
     let mut bits = [0; NODE_CLASS_ID_COUNT];
     let mut index = 0;
     while index < NODE_CLASS_ID_COUNT {
         let steps = &ELEMENT_STEPS_BY_CLASS[index];
-        if steps.activation_behavior.is_some() {
-            bits[index] |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
-        }
         if steps.adopting_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
         }
@@ -1324,12 +1290,6 @@ pub(crate) fn is_mutable(class: NodeClassId) -> Option<IsMutableStep> {
     element_steps(class).is_mutable
 }
 
-/// The activation behavior that Rust has for the class `class`, if any.
-#[inline(always)]
-pub(super) fn activation_behavior(class: NodeClassId) -> Option<ActivationBehaviorStep> {
-    element_steps(class).activation_behavior
-}
-
 /// The legacy-pre-activation behavior and the legacy-canceled-activation behavior that Rust has for the class `class`,
 /// if any.
 #[inline(always)]
@@ -1337,8 +1297,7 @@ pub(super) fn legacy_activation_behaviors(class: NodeClassId) -> Option<(LegacyA
     element_steps(class).legacy_activation_behaviors
 }
 
-/// The activation behavior that Rust has for `element`, if it has any: that of its class, where the class says the
-/// element has it.
+/// The activation behavior of `element`, if it has any: that of its class, where the class says the element has it.
 #[inline(always)]
 pub(crate) fn activation_behavior_of(main_thread: &MainThread<'_>, element: NodeRef) -> Option<ActivationBehaviorStep> {
     let steps = element_steps(element.class_id());
@@ -1347,14 +1306,6 @@ pub(crate) fn activation_behavior_of(main_thread: &MainThread<'_>, element: Node
         .has_activation_behavior
         .is_none_or(|has_activation_behavior| has_activation_behavior(main_thread, element))
         .then_some(activation_behavior)
-}
-
-/// Whether `element`, of a class with activation behavior in Rust, has it, for the override of
-/// DOM::EventTarget::has_activation_behavior() in its C++ class.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_has_activation_behavior(element: EntryNode<'_>) -> bool {
-    let (main_thread, element) = element.enter();
-    activation_behavior_of(&main_thread, element).is_some()
 }
 
 /// Runs the attribute change steps of the class of `element` that Rust has, then those of a form-associated element
@@ -1410,11 +1361,9 @@ pub(super) fn run_attribute_change_steps(
 }
 
 /// Runs the steps that Rust has for the class of `element`, if any, once the computed properties of `element` changed.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_computed_properties_change_steps(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
+pub(super) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if let Some(computed_properties_change_steps) = element_steps(element.class_id()).computed_properties_change_steps {
-        computed_properties_change_steps(&mut main_thread, element);
+        computed_properties_change_steps(main_thread, element);
     }
 }
 
@@ -1635,11 +1584,15 @@ fn presentational_hints_for_cxx(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_is_presentational_hint(element: EntryNode<'_>, name: usize) -> bool {
     let (main_thread, element) = element.enter();
+    attribute_is_presentational_hint(&main_thread, element, name)
+}
+
+pub(crate) fn attribute_is_presentational_hint(main_thread: &MainThread<'_>, element: NodeRef, name: usize) -> bool {
     element_steps(element.class_id())
         .is_presentational_hint
         .is_some_and(|is_presentational_hint| {
             let element = element
-                .read(&main_thread)
+                .read(main_thread)
                 .as_element()
                 .expect("only an element has presentational hints");
             is_presentational_hint(element, name)
@@ -1708,6 +1661,14 @@ pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRe
         )
     {
         return ElementBoxKind::NoBox;
+    }
+    // https://html.spec.whatwg.org/multipage/canvas.html#the-canvas-element
+    // In non-visual media, and in visual media if scripting is disabled for the canvas element or if support for
+    // canvas elements has been disabled, the canvas element represents its fallback content instead.
+    if class == NodeClassId::HTMLCanvasElement
+        && !html_canvas_element::represents_embedded_content(main_thread, element)
+    {
+        return ElementBoxKind::FromDisplay;
     }
     match element_steps(class).box_kind {
         Some(BoxKindStep::Is(box_kind)) => box_kind,

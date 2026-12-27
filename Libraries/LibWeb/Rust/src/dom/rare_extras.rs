@@ -7,21 +7,22 @@
 //! The state of a node that Rust keeps in its node rare data: one allocation, which Rust makes as the node first keeps
 //! something in it, and which Node::RareData points at from its RareExtrasField. It holds the collections the node
 //! keeps (see collection.rs), the state of forms and form-associated elements (see html/form_owner.rs), the custom
-//! element registry, definition and is value of elements (see html/custom_element_registry.rs) and their custom element
-//! reaction queues (see html/custom_element_reactions.rs), and behind one more pointer, the state
-//! that even fewer nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs), the explicitly set
-//! attr-elements and the internal content attribute map of elements (see html/attr_associated.rs), the state of
-//! popovers and the popover lists of documents (see html/popover.rs), the open dialogs lists of documents (see
-//! html/dialog.rs), the top layers of documents (see top_layer.rs), the lists of pending fullscreen events of
-//! documents (see fullscreen.rs), and the constraint validation state of submittable elements (see
-//! html/constraint_validation.rs), the submission value and the state of form-associated custom elements (see
-//! html/form_associated_custom_element.rs), the attached internals of custom elements, the DOMTokenLists of the
-//! reflected IDL attributes of elements (see html/reflected_token_lists.rs) and the objects that nodes keep once
-//! they made them, such as those of [SameObject] attributes (see svg/reflected_objects.rs), the scripts that
-//! documents are going to execute (see html/script.rs), the lists of speculative fetch URLs of documents (see
-//! html/speculative_html_parser.rs), the state of navigable containers (see html/navigable_container.rs), the
-//! nonces of elements (see html/html_or_svg_element.rs), and the segmenters of Text nodes (see character_data.rs). Most
-//! nodes have none of these, so a node spends no more than the one pointer of its rare data on them.
+//! element registry, definition and is value of elements (see html/custom_element_registry.rs), their custom element
+//! reaction queues (see html/custom_element_reactions.rs), the pseudo-elements of elements (see pseudo_element.rs) and
+//! the style state that few elements have (see element.rs), and behind one more pointer, the state that even fewer
+//! nodes keep: the url of the SVG and MathML a elements (see html/hyperlink.rs), the explicitly set attr-elements and
+//! the internal content attribute map of elements (see html/attr_associated.rs), the state of popovers and the popover
+//! lists of documents (see html/popover.rs), the open dialogs lists of documents (see html/dialog.rs), the top layers
+//! of documents (see top_layer.rs), the lists of pending fullscreen events of documents (see fullscreen.rs), and the
+//! constraint validation state of submittable elements (see html/constraint_validation.rs), the submission value and
+//! the state of form-associated custom elements (see html/form_associated_custom_element.rs), the attached internals of
+//! custom elements, the DOMTokenLists of the reflected IDL attributes of elements (see html/reflected_token_lists.rs)
+//! and the objects that nodes keep once they made them, such as those of [SameObject] attributes (see
+//! svg/reflected_objects.rs), the scripts that documents are going to execute (see html/script.rs), the lists of
+//! speculative fetch URLs of documents (see html/speculative_html_parser.rs), the state of navigable containers (see
+//! html/navigable_container.rs), the nonces of elements (see html/html_or_svg_element.rs), and the segmenters of Text
+//! nodes (see character_data.rs). Most nodes have none of these, so a node spends no more than the one pointer of its
+//! rare data on them.
 //!
 //! SVG elements and documents keep SvgExtras instead: the state of use and animation elements (see svg/use_element.rs
 //! and svg/animation.rs) and of SVG script elements (see html/script.rs), and a pointer to the extras above. Text nodes
@@ -40,12 +41,14 @@ use super::character_data::SegmentersField;
 use super::collection::CachedCollections;
 use super::collection::CollectionsByTagName;
 use super::cssom_view::ElementScrollState;
+use super::element::ElementStyleExtras;
 use super::fullscreen::PendingFullscreenEventsField;
 use super::hooks;
 use super::node_class::NodeClassId;
 use super::node_core::ElementMember;
 use super::node_core::TextCore;
 use super::node_ref::NodeRef;
+use super::pseudo_element::PseudoElementsField;
 use super::top_layer::TopLayerField;
 use super::trace::WrappableMember;
 use crate::css::scroll_state::DocumentScrollStateField;
@@ -145,6 +148,10 @@ pub(crate) struct RareExtras {
     // NB: Pages can have many custom elements that keep nothing else in their extras, so these are not among the rarer
     //     extras, whose allocation is much larger.
     pub(crate) custom_element_reaction_queue: CustomElementReactionQueueField,
+    /// The pseudo-elements of an element.
+    pub(super) pseudo_elements: PseudoElementsField,
+    // NB: Pages can have many animated elements, so this is not among the rarer extras either.
+    pub(super) element_style: OnceCell<Box<ElementStyleExtras>>,
     /// The state that even fewer nodes keep, from the first time the node keeps some.
     rarer: OnceCell<Box<RarerExtras>>,
 }
@@ -216,6 +223,8 @@ pub(crate) struct RarerExtras {
     /// The manual slot assignment of a slottable.
     /// https://dom.spec.whatwg.org/#slottable-manual-slot-assignment
     pub(super) manual_slot_assignment: ElementMember,
+    /// The CONTENT_VISIBILITY_AUTO_* flags of an element, see element_visibility.rs.
+    pub(super) content_visibility_auto_state: Cell<u8>,
 }
 
 impl RareExtras {
@@ -250,6 +259,7 @@ unsafe impl Trace for RareExtrasField {
             extras.form_lists.trace(visitor);
             extras.custom_element.trace(visitor);
             extras.custom_element_reaction_queue.trace(visitor);
+            extras.pseudo_elements.trace(visitor);
             if let Some(rarer) = extras.rarer() {
                 rarer.popover.trace(visitor);
                 rarer.popover_lists.trace(visitor);

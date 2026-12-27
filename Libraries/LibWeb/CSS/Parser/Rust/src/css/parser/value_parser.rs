@@ -497,6 +497,8 @@ pub(crate) fn parse_url_value(context: &ParseContext, value: &ComponentValue) ->
     })))
 }
 
+/// `collapsible` is whether a list of equal values separated by spaces means the same as one of them alone, and is
+/// serialized as that.
 pub fn value_list(values: Vec<StyleValueData>, separator: u8, collapsible: bool) -> StyleValueData {
     StyleValueData::ValueList {
         values: RetainedStyleValueDataList::from_retained_values(
@@ -2974,7 +2976,7 @@ fn parse_transform_origin_property(context: &ParseContext, property: u16, values
                 },
             )
         };
-        return ParseOutcome::Parsed(shared_style_value(value_list(vec![x, y, zero()], 0, true)));
+        return ParseOutcome::Parsed(shared_style_value(value_list(vec![x, y, zero()], 0, false)));
     }
     let Some(second) = parse_transform_origin_offset(context, property, significant[1]) else {
         return ParseOutcome::Invalid;
@@ -3016,7 +3018,7 @@ fn parse_transform_origin_property(context: &ParseContext, property: u16, values
         (TransformOriginAxis::None, TransformOriginAxis::X) => (second.value, first.value),
         _ => (first.value, second.value),
     };
-    ParseOutcome::Parsed(shared_style_value(value_list(vec![x, y, z], 0, true)))
+    ParseOutcome::Parsed(shared_style_value(value_list(vec![x, y, z], 0, false)))
 }
 
 fn parse_comma_separated_dashed_ident_list(
@@ -3482,11 +3484,11 @@ fn parse_content_property(context: &ParseContext, values: &[ComponentValue]) -> 
     }
     ParseOutcome::Parsed(shared_style_value(StyleValueData::Content(StyleValueBox::new(
         ContentPayload {
-            content: RetainedStyleValueData::from_owned(value_list(content, 0, true)),
+            content: RetainedStyleValueData::from_owned(value_list(content, 0, false)),
             alt_text: if alt_text.is_empty() {
                 RetainedStyleValueData::none()
             } else {
-                RetainedStyleValueData::from_owned(value_list(alt_text, 0, true))
+                RetainedStyleValueData::from_owned(value_list(alt_text, 0, false))
             },
         },
     ))))
@@ -6993,26 +6995,23 @@ pub fn parse_attribute_as_css_type(in_quirks_mode: bool, value_type: u8, source:
     )
 }
 
-/// Parses an attribute value as one value of the primitive CSS value type `value_type`, as an SVG presentation attribute
-/// is parsed.
-pub fn parse_svg_presentation_attribute_as_css_type(value_type: u8, source: &[u16]) -> Option<StyleValueArc> {
+/// Parses an attribute value as one value of the first of the primitive CSS value types `value_types` that it is a value
+/// of, as an SVG presentation attribute is parsed.
+pub fn parse_svg_presentation_attribute_as_css_type(value_types: &[u8], source: &[u16]) -> Option<StyleValueArc> {
     if source.is_empty() {
         return None;
     }
-    let random_function_index = RandomFunctionIndex::new(0);
-    let context = ParseContext {
-        is_svg_presentation_attribute: true,
-        random_function_index: Some(&random_function_index),
-        ..ParseContext::default()
-    };
-    // NB: This is the range of a single precision float.
-    parse_entire_css_primitive_from_source(
-        &context,
-        value_type,
-        TokenizerInput::Utf16(source),
-        f64::from(f32::MIN),
-        f64::from(f32::MAX),
-    )
+    let values = component_values_from_source(TokenizerInput::Utf16(source)).ok()?;
+    value_types.iter().find_map(|&value_type| {
+        let random_function_index = RandomFunctionIndex::new(0);
+        let context = ParseContext {
+            is_svg_presentation_attribute: true,
+            random_function_index: Some(&random_function_index),
+            ..ParseContext::default()
+        };
+        // NB: This is the range of a single precision float.
+        parse_entire_css_primitive_values(&context, value_type, &values, f64::from(f32::MIN), f64::from(f32::MAX))
+    })
 }
 
 /// Tries the Rust value parser and returns a strong StyleValueData reference
@@ -7237,7 +7236,18 @@ pub fn parse_entire_css_primitive_from_source(
     range_max: f64,
 ) -> Option<StyleValueArc> {
     let values = component_values_from_source(source).ok()?;
-    let (parsed, consumed) = parse_css_primitive_values(context, value_type, &values, range_min, range_max)?;
+    parse_entire_css_primitive_values(context, value_type, &values, range_min, range_max)
+}
+
+/// Parses all of `values`, but for whitespace around it, as one value of the primitive CSS value type `value_type`.
+fn parse_entire_css_primitive_values(
+    context: &ParseContext,
+    value_type: u8,
+    values: &[ComponentValue],
+    range_min: f64,
+    range_max: f64,
+) -> Option<StyleValueArc> {
+    let (parsed, consumed) = parse_css_primitive_values(context, value_type, values, range_min, range_max)?;
     values[consumed..]
         .iter()
         .all(ComponentValue::is_whitespace)

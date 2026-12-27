@@ -300,7 +300,6 @@ public:
     // A copy of this style that owns references to its groups, so that it outlives the record view it was read from.
     NonnullRefPtr<ComputedValues const> clone() const;
 
-    ReadonlySpan<Utf16FlyString> anchor_names() const { return m_noninherited.anchor->anchor_names_span(); }
     // The animation-name entries other than none.
 
     Float float_() const { return float_from_reset_bits(m_noninherited.reset_bits); }
@@ -343,11 +342,6 @@ public:
 
     Color color() const { return m_inherited.text->color_value(); }
     RefPtr<StyleValue const> background_color_style_value() const;
-
-    StyleValueFFI::StyleValueData const* list_style_type_data() const { return static_cast<StyleValueFFI::StyleValueData const*>(m_inherited.list_table->list_style_type.pointer); }
-    // Whether this style reads its tree scope's counter-style registry, which a pseudo-element's does for any named
-    // counter style.
-    bool reads_counter_style_environment(bool is_pseudo) const { return ComputedValuesFFI::rust_style_reads_counter_style_environment(static_cast<StyleValueFFI::StyleValueData const*>(m_noninherited.content_data->content.pointer), list_style_type_data(), is_pseudo); }
 
     Gfx::FontCascadeList const& font_list() const { return m_inherited.font->font_list_value(); }
     CSSPixels font_size() const { return m_inherited.font->font_size; }
@@ -471,16 +465,6 @@ public:
 
     struct AnchorValues : ComputedValuesFFI::AnchorValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::AnchorValues);
-
-        ReadonlySpan<Utf16FlyString> anchor_names_span() const { return fly_strings(anchor_names); }
-
-    private:
-        static ReadonlySpan<Utf16FlyString> fly_strings(ComputedValuesFFI::RetainedUtf16FlyStringList const& values)
-        {
-            static_assert(sizeof(Utf16FlyString) == sizeof(size_t));
-            static_assert(alignof(Utf16FlyString) == alignof(size_t));
-            return { reinterpret_cast<Utf16FlyString const*>(values.pointer), values.length };
-        }
     };
 
     struct EffectsValues : ComputedValuesFFI::EffectsValues {

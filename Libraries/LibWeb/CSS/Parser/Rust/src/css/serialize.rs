@@ -169,7 +169,13 @@ fn format_double_with_precision(sink: &mut TextSink, mut value: f64, precision: 
     } else if sign_always {
         sink.push_ascii("+");
     }
-    write!(sink, "{integer_part:.0}").unwrap();
+    // OPTIMIZATION: Every integer up to 2^53 converts exactly, and an integer is much cheaper to write than a double.
+    //               Negative zero keeps its sign as a double only.
+    if integer_part.is_sign_positive() && integer_part <= 9_007_199_254_740_992.0 {
+        write!(sink, "{}", integer_part as u64).unwrap();
+    } else {
+        write!(sink, "{integer_part:.0}").unwrap();
+    }
     if fraction_length > 0 {
         sink.push_ascii(".");
         for &digit in &fraction_digits[..fraction_length] {
@@ -1602,19 +1608,20 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
                         return serialize_style_value(sink, angle, mode);
                     }
                     _ => {
-                        // Resolve the axis without document-dependent length metrics.
-                        let axis = |index: usize| match entry_data(index) {
-                            Some(StyleValueData::Number { value }) => Some(*value),
-                            Some(value @ StyleValueData::Calculated { .. }) => {
-                                Some(crate::css::calc::resolve_calculated_number_without_context(value).unwrap_or(0.0))
+                        let axis = |index: usize| match entry_data(index)? {
+                            StyleValueData::Number { value } => Some(*value),
+                            value => crate::css::calc::resolve_calculated_number_without_context(value),
+                        };
+                        let (Some(x), Some(y), Some(z)) = (axis(0), axis(1), axis(2)) else {
+                            for (index, entry) in entries.iter().enumerate() {
+                                if index != 0 {
+                                    sink.push_ascii(" ");
+                                }
+                                serialize_style_value(sink, entry.data(), mode);
                             }
-                            None => Some(0.0),
-                            _ => None,
+                            return;
                         };
-                        let (Some(x), Some(y), Some(z), Some(angle)) = (axis(0), axis(1), axis(2), entry_data(3))
-                        else {
-                            unreachable!("Transformation style values must have valid value graphs");
-                        };
+                        let angle = entry_data(3).expect("A 3D rotation has an angle");
                         // https://drafts.csswg.org/css-transforms-2/#individual-transforms
                         // If the axis is parallel with the x or y axes, it must serialize as the appropriate keyword.
                         // If a rotation about the z axis (that is, in 2D) is specified, the property must serialize as

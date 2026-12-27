@@ -27,7 +27,7 @@ use crate::layout::realm::*;
 use crate::layout::shape::*;
 use crate::layout::value::*;
 use crate::layout::vm::*;
-use crate::layout_forward::Utf16StringDataHeader;
+use crate::layout_forward::{OwnedSlot, Utf16StringDataHeader};
 use libjs_abi::direct_getter::{DirectGetter, FieldKind};
 use libjs_abi::{PutKind, register, value as nan_box};
 
@@ -168,7 +168,7 @@ macro_rules! recorded_field_types {
     };
 }
 
-recorded_field_types!(Member, NullableMember, RecordedCell);
+recorded_field_types!(Member, NullableMember, OwnedSlot, RecordedCell);
 
 impl FieldStores<ScriptOrModuleSlot> {
     fn are_recorded(&self) -> bool {
@@ -268,6 +268,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("DIRECT_GETTER_RECEIVER_MASK", object_flag::IS_PLATFORM_OBJECT | object_flag::IS_FUNCTION | object_flag::HAS_MAGICAL_LENGTH_PROPERTY);
     w.constant("OBJECT_FLAG_IS_GLOBAL_OBJECT", object_flag::IS_GLOBAL_OBJECT);
     w.constant("OBJECT_FLAG_IS_HTMLDDA", object_flag::IS_HTMLDDA);
+    w.constant("OBJECT_FLAG_HAS_PROPERTIES_BEYOND_SHAPE", object_flag::HAS_PROPERTIES_BEYOND_SHAPE);
 
     w.section("Shape layout");
     field!(w, "SHAPE_REALM", "Shape.realm", "Realm", Shape, realm, 4, "nonnull", "compressed");

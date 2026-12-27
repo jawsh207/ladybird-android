@@ -36,11 +36,13 @@ saw into speculation, and leaves to the interpreter wherever a speculation fails
 
 ## 3. The IR
 
-A `Graph` is a list of blocks in linear order. Every block has phis, a body of nodes and exactly
-one control node. Nodes live in one arena and are named by `NodeId`. Constants belong to no block
-and are rematerialized at every use. Every value has a representation (`Repr`): tagged, int32,
-float64, bool or pointer. Cold blocks hold code that rarely runs (slow paths of checks); they come last
-in the final block order.
+A `Graph` is a list of blocks in linear order. Every block has phis, a body of nodes and exactly one
+control node. Nodes live in one arena and are named by `NodeId`. Constants belong to no block and
+are rematerialized at every use. Every value has a representation (`Repr`): tagged, int32, float64,
+bool or pointer. The register of an int32 has zeros above its low 32 bits, so it is an index as it
+is: lowerings whose code leaves something else there extend their output (see
+`lowering_info::zero_extends_int32_output()`), and `verify-ir` checks every one at run time. Cold
+blocks hold code that rarely runs (slow paths of checks); they come last in the final block order.
 
 Blocks without predecessors are entries: block 0, the on-stack replacement entries, the resume
 entries of generators (section 4.1) and the catch entries of exception handlers (section 4.2). Every
@@ -74,6 +76,7 @@ node against. Every pass decides what it may do with a node from its effects alo
   it like any other node that does.
 - **Memory.** `reads` and `writes`: sets of abstract locations (`ir::Locations`): `FRAME`,
   `NAMED_SLOTS` (property values), `SHAPES` (shapes and prototypes), `ELEMENTS` (element values),
+  `BUFFER_BYTES` (what typed arrays and DataViews access),
   `ELEMENT_COUNTS` (element storage kind, length and capacity), `TYPED_ARRAY_STORAGE` (typed array
   lengths and cached storage offsets, and the lengths and offsets of views and buffers), `GLOBAL_BINDINGS` and `BINDINGS` (the bindings of
   declarative environments), `ITERATORS` (the state of iterators), `COLLECTIONS` (the
@@ -186,7 +189,7 @@ names every op.
 | ToBoolean | Truthiness through the runtime's `to_boolean`; the slow path of `BranchTruthy`. |
 | CallFloat64Function | `Math.exp`, `expm1`, `log`, `log1p`, `log2`, `log10`, `pow`, `cbrt`, the trigonometric and hyperbolic functions and their inverses (`atan2` included), and `hypot` of two to four float64 values, through the runtime's function of doubles for each, which only computes. `Math.random()` is one too: it takes the callee's realm, and reads and writes the random generator of that realm, so two of them never merge. So is `Date.now()`, which takes nothing and reads and writes the clock, so that two of them never merge and none leaves its loop. So are the getters of `Date.prototype` (but `getTime`) of the time value of a Date object, with the function the builtin computes its result with; the local ones (all but the UTC ones) read the system time zone, as part of the dates. So is the TimeClip of the number of `new Date(number)`, which only computes. |
 | PrimitiveToString, ToObject | ToString of a primitive, and ToObject of a primitive (but undefined and null) as a builtin of the running realm makes it (else the empty value), through the runtime. |
-| CallIntrinsic | A builtin of a `this` value and arguments of the kinds its `HelperCall` lists (like a string and an int32 position for `String.prototype.indexOf`, or the `this` value alone for the getter of `Map.prototype.size`), through its runtime helper, without a native frame, also where `Function.prototype.call` forwards to the builtin, with its first argument as the `this` value; the helper runs in the realm of the calling code. `new T(length)` and `new T()` of a typed array constructor `T` the site saw call the helper of `NewTypedArray` with `T` as the `this` value, which constructs what the construct of `T` makes, in the realm of `T`; `new ArrayBuffer(length)` and `new SharedArrayBuffer(length)` call the helpers of `NewArrayBuffer` and `NewSharedArrayBuffer` likewise. Getters with helpers are called this way from gets by name and from keyed gets whose key check passes (like `array[Symbol.toStringTag]`). The accessors of `DataView.prototype` of Float16 and BigInt values (like `DataViewPrototypeGetBigInt64`) take the view, a byte index, the value for setters and a byte order flag, as the inline accessors do. `IteratorStep` and `IteratorNextUnpack` call the step of Map, Set and String iterators (like `MapIteratorStep`) where the next method is the builtin one of the realm and the site saw iterators of that kind, as the runtime takes those steps without calling the method. `GetIterator` of a string, where the site saw String iterators, makes the String iterator that `%String.prototype%[@@iterator]` makes (`GetStringIterator`) while the realm knows that it and the next method of String iterators are its builtins; the code depends on the watchpoint set of that knowledge. `GetIterator` of a Map or Set, an iterator of one, or an array iterator, where the site saw iterators of that kind, gets the iterator the runtime gets for it without calling a method (`GetMapIterator`, `GetSetIterator`, `GetArrayIterator`): a new one of a collection, an iterator itself, while the realm knows that the methods involved are its builtins, on which the code depends likewise. Array iterators are only got there where the site got iterators that were the iterable itself. The helpers of `Promise.prototype.then`, `catch` and `finally` and of `Promise.resolve` take promises with the premade shape of promises of the realm of the code while the realm knows, without watching anything, that `%Promise.prototype%.constructor`, `%Promise%[@@species]` and `%Promise.prototype%.then` are its builtins (`promise_species`, `promise_then`), so the steps of the builtin run no code; they decline for other promises and for a rejected promise that nothing handled, whose handling `HostPromiseRejectionTracker` reports from the running execution context, and in inlined callees of another script, whose frames the host hooks of the reaction jobs would not see. Arguments a helper takes as optional are the empty value where the call passes none. A last `HelperOperand::Values` takes the rest of the arguments, however many (like the arguments to bind of `Function.prototype.bind`), which are passed on the native stack, where GC can see them, as a pointer and a count. Helpers that return any value return the empty value where they decline, having done nothing observable. Helpers that write shapes (like `Object.create`, whose first object with a prototype makes the shape of the prototype a prototype shape) move objects off their shapes, which may invalidate the code, so they count as running code. Lookups (`HelperResult::Lookup`, like `Map.prototype.has`) make no cells, write nothing, and exit where their helper declines instead of calling the builtin, so they can leave loops that write nothing they read. |
+| CallIntrinsic | A builtin of a `this` value and arguments of the kinds its `HelperCall` lists (like a string and an int32 position for `String.prototype.indexOf`, or the `this` value alone for the getter of `Map.prototype.size`), through its runtime helper, without a native frame, also where `Function.prototype.call` forwards to the builtin, with its first argument as the `this` value; the helper runs in the realm of the calling code. `new T(length)` and `new T()` of a typed array constructor `T` the site saw call the helper of `NewTypedArray` with `T` as the `this` value, which constructs what the construct of `T` makes, in the realm of `T`; `new ArrayBuffer(length)` and `new SharedArrayBuffer(length)` call the helpers of `NewArrayBuffer` and `NewSharedArrayBuffer` likewise. Getters with helpers are called this way from gets by name and from keyed gets whose key check passes (like `array[Symbol.toStringTag]`). The accessors of `DataView.prototype` of Float16 and BigInt values (like `DataViewPrototypeGetBigInt64`) take the view, a byte index, the value for setters and a byte order flag, as the inline accessors do. `IteratorStep` and `IteratorNextUnpack` call the step of Map, Set and String iterators (like `MapIteratorStep`) where the next method is the builtin one of the realm and the site saw iterators of that kind, as the runtime takes those steps without calling the method. `GetIterator` of a string, where the site saw String iterators, makes the String iterator that `%String.prototype%[@@iterator]` makes (`GetStringIterator`) while the realm knows that it and the next method of String iterators are its builtins; the code depends on the watchpoint set of that knowledge. `GetIterator` of a Map or Set, an iterator of one, or an array iterator, where the site saw iterators of that kind, gets the iterator the runtime gets for it without calling a method (`GetMapIterator`, `GetSetIterator`, `GetArrayIterator`): a new one of a collection, an iterator itself, while the realm knows that the methods involved are its builtins, on which the code depends likewise. Array iterators are only got there where the site got iterators that were the iterable itself. The helpers of `Promise.prototype.then`, `catch` and `finally` and of `Promise.resolve` take promises with the premade shape of promises of the realm of the code while the realm knows, without watching anything, that `%Promise.prototype%.constructor`, `%Promise%[@@species]` and `%Promise.prototype%.then` are its builtins (`promise_species`, `promise_then`), so the steps of the builtin run no code; they decline for other promises and for a rejected promise that nothing handled, whose handling `HostPromiseRejectionTracker` reports from the running execution context, and in inlined callees of another script, whose frames the host hooks of the reaction jobs would not see. Arguments a helper takes as optional are the empty value where the call passes none. A last `HelperOperand::Values` takes the rest of the arguments, however many (like the arguments to bind of `Function.prototype.bind`), which are passed on the native stack, where GC can see them, as a pointer and a count. Helpers that return any value return the empty value where they decline, having done nothing observable. Helpers that write shapes (like `Object.create`, whose first object with a prototype makes the shape of the prototype a prototype shape) move objects off their shapes, which may invalidate the code, so they count as running code. Lookups (`HelperResult::Lookup`, like `Set.prototype.has`) make no cells, write nothing, and exit where their helper declines instead of calling the builtin, so they can leave loops that write nothing they read. `Map.prototype.get` and `has` are the same lookup (`MapLookup`, and `WeakMapLookup` for WeakMap), which gives the value of the entry, or the empty value where there is none (`HelperResult::Entry`), so code that calls both looks the key up once. |
 | CallArraySplice | `Array.prototype.splice` of a plain packed array with int32 start and delete count and up to three inserted values, through the runtime without a native frame. The inserted values are passed on the native stack, where GC can see them. The helper checks the receiver, prototype chain and default species before allocating the removed-elements array and moving the suffix in bulk; it returns the empty value without observable effects for other cases, which take the call's slow path. |
 | ArrayCreate | `new Array(length)` as the running realm's `Array` constructor makes it, through the runtime. |
 | **Checks** | |
@@ -521,15 +524,14 @@ or anywhere, its stack slot included), where its output goes (a register or the 
 how many temps it takes (with a comment saying what each is for), what its code clobbers beyond
 those (nothing; the caller-saved registers that hold no value living across it, for nodes whose out
 of line code calls the runtime saving the registers of both classes that do; or every caller-saved
-register, for calls), whether its
-output may take the register of its first input where that dies, and which parts of the JIT frame it
-uses (the saves area, the operand record). The register allocator, its verifier and the frame layout
-read it instead of keeping lists of ops of their own. In debug builds and with `verify-ir`, code
-generation checks the lowerings against it: each lowering takes exactly the temps it declares
-(through `Codegen::temp()`, also on paths that do not use them), and only nodes that declare it use
-the saves area. The verifier of the allocation checks that every node got the temps it declares,
-that inputs of a fixed register are in it, and that no value an exit needs is in the node's output
-register.
+register, for calls), whether its output may take the register of its first input, or of either
+operand, where that dies, and which parts of the JIT frame it uses (the saves area, the operand
+record). The register allocator, its verifier and the frame layout read it instead of keeping lists
+of ops of their own. In debug builds and with `verify-ir`, code generation checks the lowerings
+against it: each lowering takes exactly the temps it declares (through `Codegen::temp()`, also on
+paths that do not use them), and only nodes that declare it use the saves area. The verifier of the
+allocation checks that every node got the temps it declares, that inputs of a fixed register are in
+it, and that no value an exit needs is in the node's output register.
 
 A value loaded from one of `Graph::unwritten_slots` has that frame slot as its home
 (`regalloc::frame_home()`): it gets no spill slot and no store after its definition, and wherever
@@ -539,10 +541,18 @@ reads it through the compiled function's frame the entry saved, since the frame 
 holds another frame. The verifier names the value of such a slot by the slot, which holds it
 everywhere, and reports stores to it.
 
+A loop leaves values that it only carries through in their stack slots, where they have one anyway or
+where the values live in the loop do not all fit in the registers. Otherwise each iteration would
+store or load them for nothing.
+
 To be written: the forward walk, spills at definition, merges and their state predecessor, cold
 blocks, the verifier.
 
 ## 8. Code generation and the runtime interface
+
+The code of blocks is in their linear order, but that of one block that jumps back to a loop header,
+if it is not cold, comes right before the code of the header and falls into it where possible
+(`codegen::code_order()`), which saves a jump in each iteration.
 
 To be written: per-op lowering, slow path calling conventions and the operand record, the call
 stub, cache probes, the allocation contract, the entry and exit stubs.
@@ -792,6 +802,9 @@ first code makes the speculation that a recompile made in the last run. The exit
 the interpreter records what it met, so that observation reaches the hint with the next install,
 discard or refusal. A run that ends before one of those leaves the site with the feedback from
 before the exit, which keeps the failed speculation out all the same.
+
+A hint leaves out exits at code that had no feedback. The next run may compile the function before
+that code runs too, and would then compile it without feedback and never learn better.
 
 Property lookup caches that went megamorphic, of the first 16 of a function, start megamorphic in
 the next run when the function got code in the last one. A megamorphic cache makes compiled code

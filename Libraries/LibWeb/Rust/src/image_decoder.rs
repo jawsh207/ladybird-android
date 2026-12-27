@@ -8,6 +8,7 @@
 //! decode an image, so the Browser connects one to a decoder when it first has an image to decode, and again when it has
 //! one after its decoder is gone.
 
+use crate::compositor::connection::CompositorConnection;
 use ak::time::Duration;
 use core::ffi::c_void;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
@@ -17,21 +18,26 @@ use libgfx_rust::image_frame::ImageFrameHandle;
 use libimagedecoderclient_rust::client::{Client, DecodeFailure, DecodedImage, ServerEnd, share_encoded_data};
 use libimagedecoderclient_rust::frame::DecodedImageFrame;
 use libimagedecoderclient_rust::image::IntSize;
-use libipc_rust::transport_handle_ffi::{FfiTransportHandle, transport_handle_from_ffi, with_transport_handle_for_cpp};
+use libimagedecoderclient_rust::ipc_types::image_decoder_client;
+use libipc_rust::transport_handle_ffi::{FfiTransportHandle, with_transport_handle_for_cpp};
+use libipc_rust::{Endpoint, TransportHandle};
 use std::cell::{Cell, RefCell};
+use std::io;
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 
+type ClientEnd = <image_decoder_client::Endpoint as Endpoint>::End;
+
 // The functions of Platform/ImageDecoder.cpp.
+#[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
 unsafe extern "C" {
     /// Has the Browser connect the end of a channel to a decoder.
     fn web_image_decoder_connect(end: FfiTransportHandle);
     /// Tells the Browser that the agent let go of its decoder, so that the decoder can end.
     fn web_image_decoder_release();
-    /// Asks whether the frame client uses the decoder, and calls web_rust_image_decoder_frame_client_answered() with the
-    /// answer.
-    fn web_image_decoder_ask_whether_frame_client_is_in_use();
+    /// The connection to the compositor of this thread that a frame client was made for, or null.
+    fn web_image_decoder_connection_to_frame_client() -> *const CompositorConnection;
     /// Calls the callback with the Gfx::DecodedImageFrame, or with null for an image that could not be decoded.
     fn web_image_decoder_call(on_decoded: *mut c_void, frame: *const c_void);
     fn web_image_decoder_destroy_callback(on_decoded: *mut c_void);
@@ -70,7 +76,10 @@ impl ImageDecoder {
                 idle_timer: Timer::create_single_shot(event_loop, IDLE_TIME_BEFORE_RELEASE, move || {
                     if weak.upgrade().is_some_and(|decoder| decoder.client.borrow().is_some()) {
                         // SAFETY: The call has no preconditions.
-                        unsafe { web_image_decoder_ask_whether_frame_client_is_in_use() };
+                        match unsafe { web_image_decoder_connection_to_frame_client().as_ref() } {
+                            Some(connection) => connection.ask_whether_image_decoder_is_in_use(),
+                            None => frame_client_answered(false),
+                        }
                     }
                 }),
             }
@@ -115,6 +124,53 @@ impl ImageDecoder {
         Some(client)
     }
 
+    // NB: The decoder can be gone before the agent hears of it, or be brought down by another image, so an image that it did
+    //     not answer for is asked of the next one. It is only asked once more, as it may be what brings decoders down.
+    fn decode_image(
+        &self,
+        encoded_data: AnonymousBuffer,
+        ideal_size: Option<IntSize>,
+        still_frame_byte_limit: Option<u64>,
+        asks_another_decoder: AsksAnotherDecoder,
+        on_decoded: Box<dyn FnOnce(Result<DecodedImage, DecodeFailure>)>,
+    ) {
+        let Some(client) = self.ensure_client() else {
+            self.event_loop
+                .deferred_invoke_local(|| on_decoded(Err(DecodeFailure::Disconnected)));
+            return;
+        };
+        let data_for_another_decoder = (asks_another_decoder == AsksAnotherDecoder::Yes).then(|| encoded_data.share());
+        let this = self.this.clone();
+        let generation = self.generation.get();
+        client.decode_image(encoded_data, ideal_size, still_frame_byte_limit, move |image| {
+            // NB: The decodes of an agent that goes away are not asked for again.
+            let this = this.upgrade();
+            if let (Err(DecodeFailure::Disconnected), Some(this), Some(encoded_data)) =
+                (&image, &this, data_for_another_decoder)
+            {
+                // NB: A request that could not be sent fails before the agent hears that the decoder is gone.
+                if this.generation.get() == generation {
+                    this.disconnect();
+                }
+                this.decode_image(
+                    encoded_data,
+                    ideal_size,
+                    still_frame_byte_limit,
+                    AsksAnotherDecoder::No,
+                    on_decoded,
+                );
+                return;
+            }
+            if let Err(error) = &image {
+                ak::dbgln!("Could not decode an image: {error}");
+            }
+            on_decoded(image);
+            if let Some(this) = this {
+                this.may_have_become_idle();
+            }
+        });
+    }
+
     fn is_idle(&self) -> bool {
         self.client.borrow().as_ref().is_some_and(|client| client.is_idle())
     }
@@ -149,6 +205,13 @@ impl ImageDecoder {
     }
 }
 
+/// Whether a decode whose decoder goes away before it answers is asked of another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsksAnotherDecoder {
+    Yes,
+    No,
+}
+
 /// Has an image decoded for the agent, and tells it on a later turn. One that can be decoded at reduced sizes is decoded at the
 /// smallest that still covers the ideal size. With a limit, a still image whose frame would take up that many bytes or more
 /// comes without its frame.
@@ -158,23 +221,13 @@ pub fn decode_image(
     still_frame_byte_limit: Option<u64>,
     on_decoded: impl FnOnce(Result<DecodedImage, DecodeFailure>) + 'static,
 ) {
-    let decoder = ImageDecoder::of_this_agent();
-    let Some(client) = decoder.ensure_client() else {
-        decoder
-            .event_loop
-            .deferred_invoke_local(|| on_decoded(Err(DecodeFailure::Disconnected)));
-        return;
-    };
-    let decoder = decoder.this.clone();
-    client.decode_image(encoded_data, ideal_size, still_frame_byte_limit, move |image| {
-        if let Err(error) = &image {
-            ak::dbgln!("Could not decode an image: {error}");
-        }
-        on_decoded(image);
-        if let Some(decoder) = decoder.upgrade() {
-            decoder.may_have_become_idle();
-        }
-    });
+    ImageDecoder::of_this_agent().decode_image(
+        encoded_data,
+        ideal_size,
+        still_frame_byte_limit,
+        AsksAnotherDecoder::Yes,
+        Box::new(on_decoded),
+    );
 }
 
 /// Decodes the first frame of an image at its full size while the caller waits, for one that needs the pixels of an image it
@@ -203,34 +256,30 @@ pub extern "C" fn web_rust_image_decoder_disconnect() {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_image_decoder_frame_client_answered(is_in_use: bool) {
+/// Hears whether the compositor decodes anything over the channel that it was given.
+pub(crate) fn frame_client_answered(is_in_use: bool) {
     if let Some(decoder) = ImageDecoder::of_this_agent_if_any() {
         decoder.frame_client_answered(is_in_use);
     }
 }
 
 /// Changes when the decoder is replaced, which takes its frame client with it.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_image_decoder_generation() -> u64 {
+pub(crate) fn generation() -> u64 {
     ImageDecoder::of_this_agent().generation.get()
 }
 
-/// Has the decoder take the end of a channel as a further client, which goes along with the connection of the agent.
-///
-/// # Safety
-///
-/// The caller hands over what the handle owns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_rust_image_decoder_connect_frame_client(frame_client: FfiTransportHandle) {
-    // SAFETY: Guaranteed by the caller.
-    let frame_client = unsafe { transport_handle_from_ffi(frame_client) };
+/// Has the decoder take a further client, which goes along with the connection of the agent, and hands out the end of
+/// that client.
+pub(crate) fn connect_frame_client() -> io::Result<ClientEnd> {
+    let (transport, frame_client) = ServerEnd::with_transport_of_peer()?;
+    let client_end = TransportHandle(transport.release_for_transfer()?);
     let decoder = ImageDecoder::of_this_agent();
     if let Some(client) = decoder.ensure_client() {
-        client.connect_frame_client(frame_client.into());
+        client.connect_frame_client(frame_client);
         // NB: This may have made a connection that has nothing to do, which must be let go of like any other.
         decoder.may_have_become_idle();
     }
+    Ok(client_end.into())
 }
 
 /// The function that C++ hands over to hear of a frame.

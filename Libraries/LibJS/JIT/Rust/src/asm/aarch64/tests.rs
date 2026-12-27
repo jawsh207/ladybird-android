@@ -387,6 +387,89 @@ fn loads_and_stores() {
     });
 }
 
+/// Emits two accesses of `load_store_pairing()`, with `between` between them.
+fn access_twice(
+    a: &mut Assembler,
+    (op, rt, base, offset): (MemOp, u8, Gpr, i32),
+    between: impl FnOnce(&mut Assembler),
+    (op2, rt2, base2, offset2): (MemOp, u8, Gpr, i32),
+) {
+    a.load_store_pairing(op, rt, MemOperand::Offset(base, offset));
+    between(a);
+    a.load_store_pairing(op2, rt2, MemOperand::Offset(base2, offset2));
+}
+
+#[test]
+fn neighboring_accesses_become_pairs() {
+    use MemOp::*;
+    let twice = |a: &mut Assembler, first, second| access_twice(a, first, |_| {}, second);
+    assert_encodings!(Assembler, disassembler::aarch64, {
+        "stp x1, x2, [x0, #0x8]" => |a| twice(&mut a, (StrX, 1, X0, 8), (StrX, 2, X0, 16));
+        "stp x2, x1, [x0, #0x8]" => |a| twice(&mut a, (StrX, 1, X0, 16), (StrX, 2, X0, 8));
+        "stp x1, x1, [x0]" => |a| twice(&mut a, (StrX, 1, X0, 0), (StrX, 1, X0, 8));
+        "stp x0, xzr, [x0]" => |a| twice(&mut a, (StrX, 0, X0, 0), (StrX, 31, X0, 8));
+        "stp w1, w2, [x0, #0x4]" => |a| twice(&mut a, (StrW, 1, X0, 4), (StrW, 2, X0, 8));
+        "stp d1, d2, [sp, #0x8]" => |a| twice(&mut a, (StrD, 1, SP, 8), (StrD, 2, SP, 16));
+        "ldp x1, x2, [x0, #0x8]" => |a| twice(&mut a, (LdrX, 1, X0, 8), (LdrX, 2, X0, 16));
+        "ldp x2, x1, [x0, #0x8]" => |a| twice(&mut a, (LdrX, 1, X0, 16), (LdrX, 2, X0, 8));
+        // The last load may replace the base.
+        "ldp x1, x0, [x0, #0x8]" => |a| twice(&mut a, (LdrX, 1, X0, 8), (LdrX, 0, X0, 16));
+        "ldp w1, w2, [x0, #0x4]" => |a| twice(&mut a, (LdrW, 1, X0, 4), (LdrW, 2, X0, 8));
+        // A double is no base, whatever its number.
+        "ldp d0, d1, [x0]" => |a| twice(&mut a, (LdrD, 0, X0, 0), (LdrD, 1, X0, 8));
+        "stp x1, x2, [x0, #0x1f8]" => |a| twice(&mut a, (StrX, 1, X0, 504), (StrX, 2, X0, 512));
+        "stp x1, x2, [x0, #-0x100]" => |a| twice(&mut a, (StrX, 1, X0, -256), (StrX, 2, X0, -248));
+        // The third access starts a pair of its own.
+        "stp x1, x2, [x0]; stp x3, x4, [x0, #0x10]" => |a| {
+            twice(&mut a, (StrX, 1, X0, 0), (StrX, 2, X0, 8));
+            twice(&mut a, (StrX, 3, X0, 16), (StrX, 4, X0, 24));
+        };
+    });
+}
+
+#[test]
+fn accesses_that_must_not_become_pairs() {
+    use MemOp::*;
+    let twice = |a: &mut Assembler, first, second| access_twice(a, first, |_| {}, second);
+    assert_encodings!(Assembler, disassembler::aarch64, {
+        // The second load uses what the first one loaded.
+        "ldr x0, [x0, #0x8]; ldr x2, [x0, #0x10]" => |a| twice(&mut a, (LdrX, 0, X0, 8), (LdrX, 2, X0, 16));
+        "ldr w0, [x0, #0x4]; ldr w2, [x0, #0x8]" => |a| twice(&mut a, (LdrW, 0, X0, 4), (LdrW, 2, X0, 8));
+        // Both load into one register.
+        "ldr x1, [x0, #0x8]; ldr x1, [x0, #0x10]" => |a| twice(&mut a, (LdrX, 1, X0, 8), (LdrX, 1, X0, 16));
+        "ldr d1, [x0, #0x8]; ldr d1, [x0, #0x10]" => |a| twice(&mut a, (LdrD, 1, X0, 8), (LdrD, 1, X0, 16));
+        // Different bases, distances, sizes, register classes and directions.
+        "str x1, [x0, #0x8]; str x2, [x3, #0x10]" => |a| twice(&mut a, (StrX, 1, X0, 8), (StrX, 2, X3, 16));
+        "str x1, [x0, #0x8]; str x2, [x0, #0x18]" => |a| twice(&mut a, (StrX, 1, X0, 8), (StrX, 2, X0, 24));
+        "str x1, [x0, #0x8]; str x2, [x0, #0x8]" => |a| twice(&mut a, (StrX, 1, X0, 8), (StrX, 2, X0, 8));
+        "str x1, [x0, #0x8]; str w2, [x0, #0x10]" => |a| twice(&mut a, (StrX, 1, X0, 8), (StrW, 2, X0, 16));
+        "str x1, [x0, #0x8]; str d2, [x0, #0x10]" => |a| twice(&mut a, (StrX, 1, X0, 8), (StrD, 2, X0, 16));
+        "str x1, [x0, #0x8]; ldr x2, [x0, #0x10]" => |a| twice(&mut a, (StrX, 1, X0, 8), (LdrX, 2, X0, 16));
+        "strh w1, [x0]; strh w2, [x0, #0x2]" => |a| twice(&mut a, (Strh, 1, X0, 0), (Strh, 2, X0, 2));
+        // Offsets that pairs do not have.
+        "str x1, [x0, #0x200]; str x2, [x0, #0x208]" => |a| twice(&mut a, (StrX, 1, X0, 512), (StrX, 2, X0, 520));
+        "stur x1, [x0, #0x4]; stur x2, [x0, #0xc]" => |a| twice(&mut a, (StrX, 1, X0, 4), (StrX, 2, X0, 12));
+        // Something comes between them.
+        "str x1, [x0]; nop; str x2, [x0, #0x8]" => |a| access_twice(&mut a, (StrX, 1, X0, 0), |a| a.nop(), (StrX, 2, X0, 8));
+        "str x1, [x0]; str x2, [x0, #0x8]" => |a| {
+            let between = |a: &mut Assembler| {
+                let label = a.new_label();
+                a.bind(label);
+            };
+            access_twice(&mut a, (StrX, 1, X0, 0), between, (StrX, 2, X0, 8));
+        };
+        "str x1, [x0]; str x2, [x0, #0x8]" => |a| {
+            let between = |a: &mut Assembler| assert_eq!(a.offset(), 4);
+            access_twice(&mut a, (StrX, 1, X0, 0), between, (StrX, 2, X0, 8));
+        };
+        // Other users of the assembler get what they ask for.
+        "str x1, [x0]; str x2, [x0, #0x8]" => |a| {
+            a.str(W64, X1, MemOperand::Offset(X0, 0));
+            a.str(W64, X2, MemOperand::Offset(X0, 8));
+        };
+    });
+}
+
 #[test]
 #[should_panic(expected = "not encodable")]
 fn unencodable_load_offset_is_rejected() {
@@ -704,7 +787,9 @@ mod macro_assembler {
     use super::super::super::GprSet;
     use super::super::super::PortableMacroAssembler;
     use super::super::super::Scale;
+    use super::super::macro_assembler::HAS_JSCVT;
     use super::*;
+    use crate::asm::StoreAddress;
 
     fn base(register: Gpr, displacement: i32) -> Address {
         Address::new(register, displacement)
@@ -759,8 +844,15 @@ mod macro_assembler {
             "ldrb w0, [x1, x2]" => |m| m.load8(X0, &indexed(X1, X2, Scale::One, 0));
             "add x16, x1, x2, uxtx #0x3; ldr w0, [x16]" => |m| m.load32(X0, &indexed(X1, X2, Scale::Eight, 0));
             "mov x16, #0x10; add x16, sp, x16; ldr x0, [x16, x2, lsl #0x3]" => |m| m.load64(X0, &indexed(SP, X2, Scale::Eight, 16));
-            "mov x16, #0x3; add x16, x1, x16, uxtx; add x16, x16, x2, lsl #0x2; ldrb w0, [x16]" => |m| m.load8(X0, &indexed(X1, X2, Scale::Four, 3));
-            "ldrsh x3, [x4, #0x2]" => |m| m.load16_sign_extend(X3, &base(X4, 2));
+            "mov x16, #0x3; add x16, x1, x16, uxtx; add x16, x16, x2, uxtx #0x2; ldrb w0, [x16]" => |m| m.load8(X0, &indexed(X1, X2, Scale::Four, 3));
+            // Whatever the form of the address, only the low 32 bits of the index count.
+            "ldr x0, [x1, w2, uxtw #0x3]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Eight, 0); m.load64(X0, &a); };
+            "ldrb w0, [x1, w2, uxtw]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::One, 0); m.load8(X0, &a); };
+            "add x16, x1, w2, uxtw #0x3; ldr w0, [x16]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Eight, 0); m.load32(X0, &a); };
+            "mov x16, #0x10; add x16, x1, x16, uxtx; ldr x0, [x16, w2, uxtw #0x3]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Eight, 16); m.load64(X0, &a); };
+            "mov x16, #0x3; add x16, x1, x16, uxtx; add x16, x16, w2, uxtw #0x2; ldrb w0, [x16]" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Four, 3); m.load8(X0, &a); };
+            "add x0, x1, w2, uxtw #0x3; add x0, x0, #0x18" => |m| { let a = m.address_with_index32(X1, X2, X3, Scale::Eight, 24); m.load_effective_address(X0, &a); };
+            "ldrsh w3, [x4, #0x2]" => |m| m.load16_sign_extend(X3, &base(X4, 2));
             "str xzr, [sp, #0x8]" => |m| m.store_imm64(&crate::asm::StoreAddress::outside_heap(base(SP, 8)), 0);
             "mov w17, #0x5; str w17, [x0]" => |m| m.store_imm32(&crate::asm::StoreAddress::outside_heap(base(X0, 0)), 5);
             "mov w17, #0x41; strb w17, [x0, #0x3]" => |m| m.store_imm8(&crate::asm::StoreAddress::outside_heap(base(X0, 3)), 0x41);
@@ -783,6 +875,12 @@ mod macro_assembler {
             "mov x0, x1" => |m| m.or64_imm(X0, X1, 0);
             "mov w0, w0" => |m| m.and32_imm(X0, X0, 0xffff_ffff);
             "mvn x0, x1" => |m| m.xor64_imm(X0, X1, u64::MAX);
+            "eor x0, x1, #0x10000000000; movk x0, #0xfff9, lsl #0x30" => |m| m.xor64_imm_of_u48(X0, X1, 0xfff9_0100_0000_0000);
+            "mov x0, x1; movk x0, #0xfff9, lsl #0x30" => |m| m.xor64_imm_of_u48(X0, X1, 0xfff9 << 48);
+            "movk x0, #0xfff9, lsl #0x30" => |m| m.xor64_imm_of_u48(X0, X0, 0xfff9 << 48);
+            // No logical instruction has these low bits as its immediate.
+            "mov x17, #0x50000000000; movk x17, #0xfff9, lsl #0x30; eor x0, x1, x17" => |m| m.xor64_imm_of_u48(X0, X1, 0xfff9_0500_0000_0000);
+            "add x17, x1, x2; str x17, [x0, #0x8]" => |m| m.store_sum64(&StoreAddress::outside_heap(Address::new(X0, 8)), X1, X2);
             "mov w0, w0" => |m| m.shl32_imm(X0, X0, 32);
             "asr w0, w1, #0x1" => |m| m.sar32_imm(X0, X1, 33);
             "cmp w1, #0x1, lsl #0xc; cset w0, hi" => |m| m.compare32_imm_set(Condition::Above, X0, X1, 4096);
@@ -793,6 +891,7 @@ mod macro_assembler {
             "fcvt s0, d1; fcvt d0, s0" => |m| m.round_double_to_float(D0, D1);
             "rev w0, w1" => |m| m.byte_swap32(X0, X1);
             "rev w30, w30" => |m| m.byte_swap32(X30, X30);
+            "mov w0, w1; movk x0, #0x7ffa, lsl #0x30" => |m| m.zero_extend32_with_high16(X0, X1, 0x7ffa);
             "rev x0, x1" => |m| m.byte_swap64(X0, X1);
             "rev x29, x2" => |m| m.byte_swap64(X29, X2);
             "fmov s0, w1; fcvt d0, s0" => |m| m.move_float_bits_to_double(D0, X1);
@@ -821,18 +920,70 @@ mod macro_assembler {
             "mov x17, #0x10000000000; cmp x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::Equal, X0, 1 << 40, l));
             "tbnz x0, #0x30, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::NonZero, X0, 1 << 48, l));
             "tst x0, #0xffff000000000000; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::Zero, X0, 0xffff_0000_0000_0000, l));
-            "tst w0, #0x80000000; b.mi 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Negative, X0, 0x8000_0000, l));
+            "tbnz w0, #0x1f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::LessThan, X0, 0, l));
+            "tbz w0, #0x1f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::GreaterThanOrEqual, X0, 0, l));
+            "tbnz x0, #0x3f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::LessThan, X0, 0, l));
+            "tbz x0, #0x3f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::GreaterThanOrEqual, X0, 0, l));
+            // These also depend on the other bits, or on another bound.
+            "cmp w0, #0x0; b.gt 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::GreaterThan, X0, 0, l));
+            "cmp w0, #0x0; b.le 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::LessThanOrEqual, X0, 0, l));
+            "cmp w0, #0x1; b.lt 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::LessThan, X0, 1, l));
+            "tbz w0, #0x1f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::PositiveOrZero, X0, 0xff00_0000, l));
+            "tst w0, #0x7f000000; b.mi 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Negative, X0, 0x7f00_0000, l));
+            "tbnz w0, #0x1f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Negative, X0, 0x8000_0000, l));
             "mov x17, #0x1234; tst x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::Zero, X0, 0x1234, l));
+            "cbz w0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Zero, X0, u32::MAX, l));
+            "cbnz x0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::NonZero, X0, u64::MAX, l));
+            "ldrh w16, [x1]; cbz w16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch16_memory_imm(Condition::Equal, &base(X1, 0), 0, l));
+            "ldr w16, [x1]; cbnz w16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_memory_imm(Condition::NotEqual, &base(X1, 0), 0, l));
+            "ldr x16, [x1, #0x8]; cbz x16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_memory_imm(Condition::Equal, &base(X1, 8), 0, l));
             "ldr x16, [x1, #0x8]; cmp x16, #0x7; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_memory_imm(Condition::NotEqual, &base(X1, 8), 7, l));
             "ldr w16, [x1]; cmn w16, #0x2; b.ge 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_memory_imm(Condition::GreaterThanOrEqual, &base(X1, 0), -2, l));
             "smull x17, w1, w2; cmp x17, w17, sxtw; b.ne 0x0; mov w0, w17" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_mul32_overflow(X0, X1, X2, l));
+            "lsl w0, w1, #0x2; cmp w1, w0, asr #0x2; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_mul32_imm_overflow(X0, X1, 4, l));
+            "lsl w17, w0, #0x1e; cmp w0, w17, asr #0x1e; b.ne 0x0; mov w0, w17" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_mul32_imm_overflow(X0, X0, 1 << 30, l));
+            // The sign bit alone is a power of two, but a negative factor.
+            "mov w16, #-0x80000000; smull x17, w1, w16; cmp x17, w17, sxtw; b.ne 0x0; mov w0, w17" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_mul32_imm_overflow(X0, X1, i32::MIN, l));
+            "mov w16, #0x3; smull x17, w1, w16; cmp x17, w17, sxtw; b.ne 0x0; mov w0, w17" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_mul32_imm_overflow(X0, X1, 3, l));
             "subs w0, w0, #0x1; b.vs 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_add32_imm_overflow(X0, X0, -1, l));
+            "ldr x17, [x1, #0x8]; cmp sp, x17; b.lo 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_if_stack_pointer_below(&base(X1, 8), l));
             "fcmp d0, d1; b.eq 0x0; b.vs 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_double(DoubleCondition::EqualOrUnordered, D0, D1, l));
             "fcmp d0, d1; b.mi 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_double(DoubleCondition::LessThan, D0, D1, l));
-            "fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.ne 0x0; cbnz w0, 0x1c; fmov x17, d1; tbnz x17, #0x3f, 0x0" => |m| {
-                backward!(m, |m: &mut MacroAssembler, l| m.branch_convert_double_to_int32(X0, D1, l));
-            };
         });
+    }
+
+    #[test]
+    fn conversions_of_doubles_to_int32() {
+        fn exact_or_nan(m: &mut MacroAssembler) {
+            let (nan, fail) = (m.new_label(), m.new_label());
+            m.bind(nan);
+            m.move64(X2, X3);
+            m.bind(fail);
+            m.branch_convert_double_to_int32_or_nan(X0, D1, fail, nan);
+        }
+        fn exact(m: &mut MacroAssembler) {
+            let fail = m.new_label();
+            m.bind(fail);
+            m.branch_convert_double_to_int32(X0, D1, fail);
+        }
+        fn modular(m: &mut MacroAssembler) {
+            let large = m.new_label();
+            m.bind(large);
+            assert_eq!(m.branch_double_to_int32_modular(X0, D1, large), !HAS_JSCVT);
+        }
+        if HAS_JSCVT {
+            assert_encodings!(MacroAssembler, disassembler::aarch64, {
+                "mov x2, x3; fjcvtzs w0, d1; b.eq 0x18; fcmp d1, d1; b.vc 0x4; b 0x0" => |m| exact_or_nan(&mut m);
+                "fjcvtzs w0, d1; b.ne 0x0" => |m| exact(&mut m);
+                "fjcvtzs w0, d1" => |m| modular(&mut m);
+            });
+        } else {
+            assert_encodings!(MacroAssembler, disassembler::aarch64, {
+                "mov x2, x3; fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.vs 0x0; b.ne 0x4; cbnz w0, 0x24; fmov x17, d1; tbnz x17, #0x3f, 0x4" => |m| exact_or_nan(&mut m);
+                "fcvtzs w0, d1; scvtf d31, w0; fcmp d31, d1; b.ne 0x0; cbnz w0, 0x1c; fmov x17, d1; tbnz x17, #0x3f, 0x0" => |m| exact(&mut m);
+                "fcvtzs x0, d1; cmp x0, #0x1; ccmn x0, #0x1, #0x1, vc; b.vs 0x0; mov w0, w0" => |m| modular(&mut m);
+            });
+        }
     }
 
     #[test]

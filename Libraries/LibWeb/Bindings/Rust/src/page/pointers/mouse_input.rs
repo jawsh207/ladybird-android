@@ -15,7 +15,7 @@ use libjs_rust::api::Vm;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::cursor::StandardCursor;
 use libweb_rust::html::key_input::EventResult;
-use libweb_rust::html::mouse_selection::{MouseSelectionInput, MouseSelectionStep};
+use libweb_rust::html::mouse_selection::{self, MouseSelectionInput, MouseSelectionStep, PressedPosition};
 use libweb_rust::html::pointer_input;
 
 use super::contact::{ContentPointers, HitTarget, PointerInputOutcome, coordinates_at};
@@ -349,6 +349,7 @@ impl Pointers {
         }
         let pressed_on_chrome = target.resize_handle.is_some() || target.is_scrollbar || scrollbar_is_in_this_document;
 
+        press.released_into_context_menu.set(None);
         let continues_press = button != PRIMARY_BUTTON && input.is_chorded() && press.target.get().is_some();
         let content = target.content(vm, document, input.position.into());
         if !ends_middle_button_scroll {
@@ -427,6 +428,16 @@ impl Pointers {
         press.last_target.set(vm, Some(node));
 
         let mut coordinates = position.coordinates(vm, target.slot);
+
+        // https://w3c.github.io/pointerevents/#handle-native-mouse-down
+        // 4. Let target be hit test with viewport-relative coordinates from native.
+        // NB: The default actions of the press are for what it hits now, whatever the listeners put under the pointer.
+        let pressed_position = if button == PRIMARY_BUTTON && !pressed_on_chrome && !press_is_locked {
+            mouse_selection::pressed_position(cx, document.cell(), input.position.into())
+        } else {
+            None
+        };
+
         let dispatched = self.dispatch_mouse_event(
             vm,
             context,
@@ -520,7 +531,7 @@ impl Pointers {
         // NB: A press of a locked pointer scrolls, focuses and selects nothing, as it is not a press of what is under
         //     where the pointer was locked.
         if !pressed_on_chrome && !press_is_locked {
-            self.run_default_actions_of_press(vm, document, pressed_node, input, outcome);
+            self.run_default_actions_of_press(vm, document, pressed_node, pressed_position, input, outcome);
         }
         EventResult::Handled
     }
@@ -530,6 +541,7 @@ impl Pointers {
         vm: &Vm,
         document: DomNode,
         pressed_node: DomNode,
+        pressed_position: Option<PressedPosition>,
         input: &MouseInput,
         outcome: &mut PointerInputOutcome,
     ) {
@@ -564,12 +576,19 @@ impl Pointers {
             click_count: input.click_count,
             modifiers: input.modifiers,
             pressed_node: Some(pressed_node.cell()),
+            pressed_position,
             press_is_drag_candidate: self.press.is_drag_candidate.get(),
             ..input.selection_input()
         };
         let pressed = self.take_selection_step(vm, document, MouseSelectionStep::Press, &selection_input);
         if cfg!(target_os = "macos") && pressed.preserved {
             self.press.preserved_selection.set(true);
+        }
+
+        // NB: The focusing steps run script, which may have disturbed the world.
+        if self.is_active_document(document) {
+            self.mouse
+                .choose_pressed_list_box_option(vm, pressed_node, input.button);
         }
     }
 
@@ -605,7 +624,11 @@ impl Pointers {
         // AD-HOC: The context menu will consume our mouseup on macOS, as it does in other browsers. Doing this
         //         prevents us from ignoring the cursor leaving the window when the context menu is open.
         if self.press.target.get().is_some() {
+            let click_count = self.press.click_count.get();
             self.clear_press(0);
+            self.press
+                .released_into_context_menu
+                .set(Some((input.button, click_count)));
         }
 
         if self.is_active_document(document) {
@@ -894,6 +917,29 @@ impl Pointers {
 
         let click_count = press.click_count.get();
         if click_count <= 0 {
+            // NB: A release that the context menu left to the page, as automated input does, still ends the press of the
+            //     pointer, though it clicks nothing.
+            if let Some((pressed_button, pressed_click_count)) = press.released_into_context_menu.get()
+                && pressed_button == button
+            {
+                press.released_into_context_menu.set(None);
+                if let Some(hit) = hit {
+                    let target = hit.for_event_dispatch(vm);
+                    if target.node.is_some() && target.slot.is_some() {
+                        let coordinates = position.coordinates(vm, target.slot);
+                        let target = (target, coordinates);
+                        self.dispatch_mouse_event(
+                            vm,
+                            context,
+                            PointerEventType::Up,
+                            target,
+                            input,
+                            pressed_click_count,
+                        );
+                        return EventResult::Handled;
+                    }
+                }
+            }
             return EventResult::Dropped;
         }
         let event_type = PointerEventType::Up;
@@ -1000,7 +1046,7 @@ impl Pointers {
         // FIXME: Currently cannot spawn a new top-level browsing context for new tab operations, because the
         //        new top-level browsing context would be in another process. To fix this, there needs to be
         //        some way to be able to communicate with browsing contexts in remote WebContent processes, and
-        //        then step 8 of this algorithm needs to be implemented in LocalNavigable::choose_a_navigable:
+        //        then step 8 of this algorithm needs to be implemented in LocalNavigableRef::choose_a_navigable:
         //        https://html.spec.whatwg.org/multipage/document-sequences.html#the-rules-for-choosing-a-navigable
         if let Some(link) = link {
             outcome.activated_link = link.as_ptr();
@@ -1025,6 +1071,9 @@ impl Pointers {
         if self.press.target.get().is_none() {
             self.track_the_effective_position_of_the_legacy_mouse_pointer(vm, context, None, None);
         }
+        // NB: Once the mouse has left a frame of another process, its embedder gets the release, and nothing tells of it
+        //     here.
+        self.mouse.end_list_box_press(vm, false);
         EventResult::Handled
     }
 

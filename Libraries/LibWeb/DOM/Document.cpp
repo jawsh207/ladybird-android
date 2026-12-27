@@ -34,14 +34,12 @@
 #include <LibGC/RootVector.h>
 #include <LibHTTP/Cookie/Cookie.h>
 #include <LibHTTP/Cookie/ParsedCookie.h>
-#include <LibTextCodec/Decoder.h>
 #include <LibURL/Origin.h>
 #include <LibURL/Parser.h>
 #include <LibURL/RustIntegration.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
-#include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/ComputedStyleWorkingSet.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyRegistration.h>
@@ -81,7 +79,6 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Utils.h>
 #include <LibWeb/DOM/XMLDocument.h>
-#include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
 #include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
@@ -93,7 +90,6 @@
 #include <LibWeb/HTML/BeforeUnloadEvent.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
-#include <LibWeb/HTML/DOMStringList.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/DocumentState.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
@@ -101,7 +97,6 @@
 #include <LibWeb/HTML/Favicon.h>
 #include <LibWeb/HTML/HTMLAnchorElement.h>
 #include <LibWeb/HTML/HTMLAreaElement.h>
-#include <LibWeb/HTML/HTMLBaseElement.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLDocument.h>
 #include <LibWeb/HTML/HTMLElement.h>
@@ -127,9 +122,7 @@
 #include <LibWeb/HTML/HTMLTextAreaElement.h>
 #include <LibWeb/HTML/HTMLTitleElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
-#include <LibWeb/HTML/HashChangeEvent.h>
 #include <LibWeb/HTML/History.h>
-#include <LibWeb/HTML/LinkHeaders.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/MessageEvent.h>
@@ -140,17 +133,12 @@
 #include <LibWeb/HTML/Numbers.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Parser/RustUtf16View.h>
-#include <LibWeb/HTML/PopStateEvent.h>
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/Scripting/Agent.h>
 #include <LibWeb/HTML/Scripting/ClassicScript.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
-#include <LibWeb/HTML/Scripting/WindowEnvironmentSettingsObject.h>
-#include <LibWeb/HTML/Scripting/WindowRealm.h>
 #include <LibWeb/HTML/SharedResourceRequest.h>
-#include <LibWeb/HTML/Storage.h>
-#include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/VisibilityStateEntry.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
@@ -182,6 +170,7 @@
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/Timer.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/ResourceTiming/PerformanceResourceTiming.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/SVG/SVGResourceDocument.h>
 #include <LibWeb/SVG/TagNames.h>
@@ -230,6 +219,9 @@ void rust_dom_document_populate_with_html_head_and_body(Document&);
 void web_page_find_in_page_did_drop_highlighted_matches(GC::ForeignCell const*);
 void web_page_find_in_page_forget_document(GC::ForeignCell const*, Document const*);
 
+// Defined in Bindings/Rust/src/html/history_step_application.rs.
+void web_rust_update_document_for_history_step_application(Document*, HTML::SessionHistoryEntry*, bool do_not_reactivate, u64 script_history_length, u64 script_history_index, HTML::NavigationType const*, ReadonlySpan<HTML::SessionHistoryEntry*> const* entries_for_navigation_api, HTML::SessionHistoryEntry* previous_entry_for_activation, bool previous_entry_for_activation_document_is_initial_about_blank, URL::FFI::FfiOrigin const* initiator_origin, RustFFI::UserNavigationInvolvement const*);
+
 // Defined in Bindings/Rust/src/paint_timing/paint_timing.rs.
 bool web_rust_paint_timing_has_reported_paint(Document const&, bool contentful);
 
@@ -250,6 +242,8 @@ void web_rust_css_image_resources_destroy_shown_image_data(ShownImageData*);
 
 // Defined in Bindings/Rust/src/css/document_media_query_lists.rs.
 void web_media_query_lists_evaluate_and_report_changes(DOM::Document*);
+// Defined in Bindings/Rust/src/html/history.rs.
+void* web_rust_document_history(Document*);
 // Defined in Bindings/Rust/src/resize_observer/document_resize_observers.rs.
 bool web_rust_document_resize_observers_is_empty(GC::ForeignCell*);
 bool web_rust_document_resize_observers_gather_active_observations_at_depth(GC::ForeignCell*, size_t depth, u64 rendering_update_serial);
@@ -282,316 +276,173 @@ static CSS::ComputedValuesFFI::FfiUtf16View ffi_utf16_view(Utf16View view)
     };
 }
 
-// https://html.spec.whatwg.org/multipage/document-lifecycle.html#initialise-the-document-object
-WebIDL::ExceptionOr<GC::Ref<Document>> Document::create_and_initialize(Type type, Utf16FlyString content_type, HTML::NavigationParams const& navigation_params, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery)
+static RustFFI::OriginList* origin_list_to_rust(Vector<URL::Origin> const& origins)
 {
-    // 1. Let unsafeNavigationStartTime be the unsafe shared current time.
-    // AD-HOC: Taken before navigable's active document unloads, as the document is created after that.
-    auto unsafe_navigation_start_time = navigation_params.unsafe_navigation_start_time.value_or(HighResolutionTime::unsafe_shared_current_time());
+    auto* list = RustFFI::rust_dom_create_origin_list();
+    for (auto const& origin : origins)
+        URL::RustIntegration::lend_origin_to_ffi(origin, [&](auto const& ffi_origin) { RustFFI::rust_dom_origin_list_append(list, &ffi_origin); });
+    return list;
+}
 
-    // 3. Let browsingContext be the result of obtaining a browsing context to use for a navigation response given navigationParams.
-    // NB: The navigation obtained the browsing context during population.
-    GC::Ref browsing_context = *navigation_params.browsing_context;
+namespace {
 
+// NB: Laid out as DocumentInitializationAbi in Bindings/Rust/src/dom/document.rs.
+struct DocumentInitializationABI {
+    double const* unsafe_navigation_start_time;
+    URL::FFI::RustUrl const* creation_url;
+    URL::FFI::RustUrl const* about_base_url;
+    URL::FFI::RustUrl const* referrer;
+    URL::FFI::FfiOrigin const* origin;
+    RustFFI::OriginList* internal_ancestor_origin_objects_list;
+    Fetch::Infrastructure::FetchTimingInfo* fetch_timing_info;
+    ResourceTiming::ResponseBodyInfoABI body_info;
+    HTML::CrossOriginIsolationMode const* cross_origin_isolation_mode_of_new_window;
+    HTML::SandboxingFlagSet sandboxing_flags;
+    u16 redirect_count;
+    u8 navigation_timing_type;
+    bool agent_cluster_is_origin_keyed;
+    bool text_directive_user_activation;
+};
+
+}
+
+extern "C" {
+// Defined in Bindings/Rust/src/dom/document.rs.
+Document* web_dom_document_create_and_initialize(HTML::NavigationParams const&, HTML::BrowsingContext*, HTML::Window* window_to_reuse, bool is_html_document, FlatPtr content_type, DocumentInitializationABI);
+
+// Called by Bindings/Rust/src/dom/document.rs and Bindings/Rust/src/html/browsing_context.rs.
+Document* web_dom_document_create_in_window(HTML::Window&, bool is_html_document);
+void web_dom_document_initialize_from_navigation_params(Document&, HTML::NavigationParams const&);
+RustFFI::OriginList* web_dom_document_internal_ancestor_origin_objects_list_creation_steps(Document&, Element* embedder);
+void web_dom_document_initialize_for_a_new_browsing_context(Document&, HTML::BrowsingContext&, Element* embedder, HTML::CrossProcessId const& id);
+void web_dom_document_set_policy_container_to_a_clone(Document&, Document const& creator);
+void web_dom_document_set_opener_policy_to_that_of_the_top_level(Document&, Document const& creator);
+}
+
+GC::Ref<Document> Document::create_and_initialize(Type type, Utf16FlyString const& content_type, HTML::NavigationParams const& navigation_params, RefPtr<Fetch::Engine::NetworkTransportHandle> inline_content_body_delivery)
+{
     auto const& initialization = navigation_params.initialization;
-
-    // 4. Let permissionsPolicy be the result of creating a permissions policy from a response given navigable's
-    //    container, navigationParams's origin, and navigationParams's response.
-    // 5. Let creationURL be navigationParams's response's URL.
-    // 6. If navigationParams's request is non-null, then set creationURL to navigationParams's request's current URL.
-    // NB: These steps ran when navigationParams's initialization was prepared.
-    auto const& creation_url = initialization.creation_url;
-
-    // 7. Let fetchTimingInfo be null.
-    // 8. If navigationParams's fetch controller is not null, then set fetchTimingInfo to the result of extracting the
-    //    full timing info from navigationParams's fetch controller.
+    auto to_rust = [](URL::URL const& url) { return url.to_rust(); };
+    auto creation_url = initialization.creation_url.to_rust();
+    auto about_base_url = navigation_params.about_base_url.map(to_rust);
+    auto referrer = initialization.referrer.map(to_rust);
     auto fetch_timing_info = navigation_params.fetch_timing_info;
+    auto const* new_window = initialization.window.get_pointer<HTML::NewWindow>();
 
-    // 9. Let window be null.
-    // 10. If browsingContext's active document's is initial about:blank is true, and browsingContext's active
-    //     document's origin is same origin-domain with navigationParams's origin, then set window to browsingContext's
-    //     active window.
-    // NB: These steps ran when navigationParams was prepared.
-    auto window = navigation_params.window_to_reuse;
-
-    // 11. Otherwise:
-    if (!window) {
-        auto const& new_window = initialization.window.get<HTML::NewWindow>();
-
-        // 1. Let oacHeader be the result of getting a structured field value given `Origin-Agent-Cluster` and "item"
-        //    from navigationParams's response's header list.
-        // 2. Let requestsOAC be true if oacHeader is not null and oacHeader[0] is the boolean true; otherwise false.
-        // 3. If navigationParams's reserved environment is a non-secure context, then set requestsOAC to false.
-        // 4. Let agent be the result of obtaining a similar-origin window agent given navigationParams's origin,
-        //    browsingContext's group, and requestsOAC.
-        // NB: These steps ran when navigationParams's initialization was prepared.
-
-        // 5. Let realmExecutionContext be the result of creating a new realm given agent and the following customizations:
-        auto realm_execution_context = HTML::create_window_realm(window, *browsing_context, new_window.cross_origin_isolation_mode);
-
-        // 6. Set window to the global object of realmExecutionContext's Realm component.
-        window = as_if<HTML::Window>(Bindings::global_of_realm_execution_context(realm_execution_context));
-        VERIFY(window);
-
-        // 7. Let topLevelCreationURL be creationURL.
-        // 8. Let topLevelOrigin be navigationParams's origin.
-        // 9. If navigable's container is not null:
-        //    1. Let parentEnvironment be navigable's container's relevant settings object.
-        //    2. Set topLevelCreationURL to parentEnvironment's top-level creation URL.
-        //    3. Set topLevelOrigin to parentEnvironment's top-level origin.
-        // NB: These steps ran when navigationParams's initialization was prepared.
-
-        // 10. Set up a window environment settings object with creationURL, realmExecutionContext,
-        //     navigationParams's reserved environment, topLevelCreationURL, and topLevelOrigin.
-        HTML::WindowEnvironmentSettingsObject::setup(
-            browsing_context->page(),
-            creation_url,
-            move(realm_execution_context),
-            navigation_params.reserved_environment_target_browsing_context,
-            new_window.top_level_creation_url,
-            new_window.top_level_origin,
-            new_window.agent_cluster_id,
-            new_window.cross_origin_isolation_mode,
-            initialization.environment_id);
-    }
-    // AD-HOC: The spec leaves the reused window's environment settings object with the creation URL of the initial
-    //         about:blank document, so CookieStore and the Clients API would see about:blank in place of the URL of
-    //         the document that replaced it. See https://github.com/whatwg/html/issues/2456
-    else {
-        HTML::relevant_settings_object(*window).creation_url = creation_url;
-    }
-
-    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#set-up-a-window-environment-settings-object
-    // 4.1. Set settings object's id to reservedEnvironment's id, target browsing context to reservedEnvironment's
-    //      target browsing context, and active service worker to reservedEnvironment's active service worker.
-    // 5. Otherwise, set settings object's id to a new unique opaque string, settings object's target browsing context
-    //    to null, and settings object's active service worker to null.
-    // https://w3c.github.io/ServiceWorker/#control-and-use-window-client
-    // NOTE: For an initial replacement navigation, the initial window client that was created when the browsing context
-    //       was created is reused, but the active service worker is determined by the same behavior as above.
-    // NB: The Hub holds the reserved environment's active service worker, and names it for either window.
-    HTML::relevant_settings_object(*window).active_service_worker = initialization.active_service_worker;
-
-    as<HTML::WindowEnvironmentSettingsObject>(HTML::relevant_settings_object(*window)).set_agent_cluster_is_origin_keyed(initialization.agent_cluster_is_origin_keyed);
-
-    // 12. Let loadTimingInfo be a new document load timing info.
-    DOM::DocumentLoadTimingInfo load_timing_info;
-
-    // NB: Steps 15 and 16 run before document is created, as document copies loadTimingInfo.
-    // 15. If fetchTimingInfo is not null, then set loadTimingInfo's navigation start time to fetchTimingInfo's start
-    //     time.
-    if (fetch_timing_info) {
-        load_timing_info.navigation_start_time = fetch_timing_info->start_time();
-    }
-    // 16. Otherwise, set loadTimingInfo's navigation start time to the result of coarsening unsafeNavigationStartTime
-    //     given window's relevant settings object's cross-origin isolated capability.
-    else {
-        load_timing_info.navigation_start_time = HighResolutionTime::coarsen_time(unsafe_navigation_start_time, HTML::relevant_settings_object(*window).cross_origin_isolated_capability());
-    }
-
-    // 13. Let document be a new Document, with
-    //     type: type
-    //     content type: contentType
-    //     origin: navigationParams's origin
-    //     browsing context: browsingContext
-    //     policy container: navigationParams's policy container
-    //     permissions policy: permissionsPolicy
-    //     active sandboxing flag set: navigationParams's final sandboxing flag set
-    //     opener policy: navigationParams's cross-origin opener policy
-    //     load timing info: loadTimingInfo
-    //     was created via cross-origin redirects: true if navigationParams's response's redirect taint is not
-    //     "same-origin"; otherwise false
-    //     during-loading navigation ID for WebDriver BiDi: navigationParams's id
-    //     URL: creationURL
-    //     current document readiness: "loading"
-    //     about base URL: navigationParams's about base URL
-    //     allow declarative shadow roots: true
-    //     custom element registry: A new CustomElementRegistry object.
-    auto document = Document::create<HTML::HTMLDocument>(browsing_context->page(), *window);
-    document->set_window(*window);
-    document->set_document_type(type);
-    document->m_content_type = move(content_type);
-    document->set_origin(initialization.origin);
-    document->set_browsing_context(browsing_context);
-    document->m_navigable_awaiting_activation = navigation_params.navigable.ptr();
-    document->m_policy_container = navigation_params.policy_container;
-    document->set_opener_policy(initialization.opener_policy);
-    document->m_permissions_policy = initialization.permissions_policy;
-    document->m_active_sandboxing_flag_set = initialization.sandboxing_flags;
-    document->m_navigation_id = navigation_params.id;
-
-    // INTEROP: A document that a reload or a traversal populates has no navigation ID, and other engines give its load
-    //          one for WebDriver BiDi.
-    if (!document->m_navigation_id.has_value() && WebDriver::BiDi::is_active())
-        document->m_navigation_id = Utf16String::from_utf8(Crypto::generate_random_uuid());
-    document->set_load_timing_info(load_timing_info);
-    document->m_was_created_via_cross_origin_redirects = navigation_params.response->redirect_taint() != Fetch::Infrastructure::RedirectTaint::SameOrigin;
-    document->m_about_base_url = navigation_params.about_base_url;
-    document->set_url(creation_url);
-    document->set_id(initialization.document_id);
-
-    // AD-HOC: Record when the readiness becomes "loading" for PerformanceTiming's domLoading. The window is not yet
-    //         associated with document, so relate the time to loadTimingInfo directly.
-    document->load_timing_info().dom_loading_time = HighResolutionTime::coarsen_time(HighResolutionTime::unsafe_shared_current_time() - load_timing_info.navigation_start_time, HTML::relevant_settings_object(*window).cross_origin_isolated_capability());
-    document->m_document_core.readiness = RustFFI::DocumentReadyState::Loading;
-    document->set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes);
-    document->set_custom_element_registry(HTML::CustomElementRegistry::create_global(*document));
-
-    // NOTE: Non-standard: Pull out the Last-Modified header for use in the lastModified property.
-    if (auto maybe_last_modified = navigation_params.response->header_list()->get("Last-Modified"sv); maybe_last_modified.has_value()) {
-        // rfc9110, 8.8.2: The Last-Modified header field must be in GMT time zone.
-        // document->m_last_modified is in local time zone.
-        document->m_last_modified = AK::UnixDateTime::parse("%a, %d %b %Y %H:%M:%S GMT"sv, maybe_last_modified.value(), true);
-    }
-
-    // NOTE: Non-standard: Pull out the Content-Language header to determine the document's language.
-    if (auto maybe_http_content_language = navigation_params.response->header_list()->get("Content-Language"sv); maybe_http_content_language.has_value()) {
-        if (auto maybe_content_language = Utf16String::try_from_utf8(maybe_http_content_language->view()); !maybe_content_language.is_error())
-            document->m_document_core.http_content_language = maybe_content_language.release_value();
-    }
-
-    // 14. Set window's associated Document to document.
-    window->set_associated_document(*document);
-
-    // https://w3c.github.io/webappsec-upgrade-insecure-requests/#nesting
-    // AD-HOC: A Document in a child navigable inherits the insecure requests policy of its container's node document
-    //         when it is created, as Chromium and WebKit do, instead of through its browsing context.
-    if (navigation_params.navigable->parent()) {
-        auto container_state = navigation_params.navigable->container_state();
-        document->policy_container()->inherit_insecure_requests_policy(container_state.document.policy_container.insecure_requests_policy, container_state.document.policy_container.upgrade_insecure_navigations_set);
-    }
-
-    // 17. Set document's internal ancestor origin objects list to the result of running the internal ancestor origin
-    //     objects list creation steps given document and navigationParams's iframe element referrer policy.
-    // NB: The steps ran where navigationParams's document initialization was prepared.
-    document->set_internal_ancestor_origin_objects_list(navigation_params.initialization.internal_ancestor_origin_objects_list);
-    document->set_container_document_origins(navigation_params.initialization.container_document_origins);
-
-    // 18. Set document's ancestor origins list to the result of running the ancestor origins list creation steps given
-    //     document.
-    document->set_ancestor_origins_list(document->ancestor_origins_list_creation_steps());
-
-    // 19. Run CSP initialization for a Document given document.
-    // NB: No directive has an initialization algorithm that does anything for a Document. The sandbox directive sets
-    //     its flags as the navigation params are created.
-
-    // AD-HOC: A document of a WebExtension's origin gets the extension's API before any script of it runs.
-    WebExtensions::document_was_created(*document);
-
-    // AD-HOC: The document gets the content scripts of extensions that the Hub chose for it, which run once it is active.
-    WebExtensions::document_has_content_scripts(*document, navigation_params.initialization.content_scripts);
-
-    // 20. If navigationParams's request is non-null:
-    //     1. Set document's referrer to the empty string.
-    //     2. Let referrer be navigationParams's request's referrer.
-    //     3. If referrer is a URL record, then set document's referrer to the serialization of referrer.
-    // NB: initialization holds the referrer only if the request is non-null and its referrer is a URL.
-    if (initialization.referrer.has_value())
-        document->m_referrer = utf16_string_from_url_ascii(initialization.referrer->serialize());
-
-    if (initialization.text_directive_user_activation)
-        RustFFI::rust_html_set_text_directive_user_activation(document.ptr());
-    document->m_browsing_context_group_has_remote_contexts = initialization.browsing_context_group_has_multiple_contexts;
-    if (initialization.navigation_cache_mode.has_value()) {
-        document->m_navigation_cache_mode = *initialization.navigation_cache_mode;
-    } else if (navigation_params.navigable->parent()) {
-        // AD-HOC: A document with no navigation request inherits its container's cache mode while loading.
-        document->m_navigation_cache_mode = navigation_params.navigable->container_state().document.cache_mode_while_loading;
-    }
-    document->m_created_for_a_history_traversal = navigation_params.navigation_timing_type == Bindings::NavigationTimingType::BackForward;
-
-    // 21. If fetchTimingInfo is not null:
-    if (fetch_timing_info) {
-        // 1. Let redirectCount be 0.
-        // 2. If navigationParams's response's redirect taint is "same-origin", or all of the following are true:
-        //    - navigationParams's request's client is null, or navigationParams's request's referrer is not
-        //      "no-referrer", and
-        //    - navigation TAO check given navigationParams's response and navigationParams's origin returns success,
-        //    then set redirectCount to navigationParams's request's redirect count.
-        // NB: These steps ran when navigationParams's initialization was prepared.
-
-        // 3. Create the navigation timing entry for document, given fetchTimingInfo, redirectCount, navigationParams's
-        //    navigation timing type, navigationParams's response's service worker timing info, navigationParams's
-        //    response's cache state, 0, and navigationParams's response's body info.
-        NavigationTiming::create_the_navigation_timing_entry(
-            *document,
-            fetch_timing_info.release_nonnull(),
-            initialization.redirect_count,
-            navigation_params.navigation_timing_type,
-            navigation_params.response->cache_state(),
-            navigation_params.response->body_info(),
-            navigation_params.response->status());
-    }
-    // 22. Otherwise:
-    else {
-        // 1. Let fallbackTimingInfo be a new fetch timing info whose start time is loadTimingInfo's navigation start
-        //    time.
-        auto fallback_timing_info = Fetch::Infrastructure::FetchTimingInfo::create();
-        fallback_timing_info->set_start_time(load_timing_info.navigation_start_time);
-
-        // 2. Create the navigation timing entry for document, given fallbackTimingInfo, 0, navigationParams's navigation
-        //    timing type, navigationParams's response's service worker timing info, navigationParams's response's cache
-        //    state, 0, and navigationParams's response's body info.
-        NavigationTiming::create_the_navigation_timing_entry(
-            *document,
-            fallback_timing_info,
-            0,
-            navigation_params.navigation_timing_type,
-            navigation_params.response->cache_state(),
-            navigation_params.response->body_info(),
-            navigation_params.response->status());
-    }
+    GC::Ptr<Document> document;
+    URL::RustIntegration::lend_origin_to_ffi(initialization.origin, [&](URL::FFI::FfiOrigin const& origin) {
+        document = web_dom_document_create_and_initialize(navigation_params, navigation_params.browsing_context.ptr(), navigation_params.window_to_reuse.ptr(), type == Type::HTML, content_type.raw_identity(),
+            {
+                .unsafe_navigation_start_time = navigation_params.unsafe_navigation_start_time.has_value() ? &navigation_params.unsafe_navigation_start_time.value() : nullptr,
+                .creation_url = &creation_url,
+                .about_base_url = about_base_url.has_value() ? &about_base_url.value() : nullptr,
+                .referrer = referrer.has_value() ? &referrer.value() : nullptr,
+                .origin = &origin,
+                .internal_ancestor_origin_objects_list = origin_list_to_rust(initialization.internal_ancestor_origin_objects_list),
+                .fetch_timing_info = fetch_timing_info.leak_ref(),
+                .body_info = ResourceTiming::response_body_info_to_abi(navigation_params.response->body_info()),
+                .cross_origin_isolation_mode_of_new_window = new_window ? &new_window->cross_origin_isolation_mode : nullptr,
+                .sandboxing_flags = initialization.sandboxing_flags,
+                .redirect_count = initialization.redirect_count,
+                .navigation_timing_type = to_underlying(navigation_params.navigation_timing_type),
+                .agent_cluster_is_origin_keyed = initialization.agent_cluster_is_origin_keyed,
+                .text_directive_user_activation = initialization.text_directive_user_activation,
+            });
+    });
 
     // AD-HOC: Retain the transport of the adopted response body, so aborting the document cancels its main resource,
     //         which is not in its fetch group.
     document->m_ongoing_navigation_fetch = inline_content_body_delivery ? move(inline_content_body_delivery) : navigation_params.body_delivery();
+    return *document;
+}
 
-    // 23. If navigationParams's response has a `Refresh` header:
-    if (auto maybe_refresh = navigation_params.response->header_list()->get("Refresh"sv); maybe_refresh.has_value()) {
-        // 1. Let value be the isomorphic decoding of the value of the header.
-        auto value = TextCodec::isomorphic_decode_to_utf16(maybe_refresh.value());
+Document* web_dom_document_create_in_window(HTML::Window& window, bool is_html_document)
+{
+    auto document = Document::create<HTML::HTMLDocument>(HTML::relevant_settings_object(window).page(), window);
+    document->set_window(window);
+    document->set_document_type(is_html_document ? Document::Type::HTML : Document::Type::XML);
+    return document.ptr();
+}
 
-        // 2. Run the shared declarative refresh steps with document and value.
-        document->shared_declarative_refresh_steps(value, nullptr);
+RustFFI::OriginList* web_dom_document_internal_ancestor_origin_objects_list_creation_steps(Document& document, Element* embedder)
+{
+    // NB: embedder's node document is document's container document.
+    if (embedder) {
+        auto& container_document = embedder->document();
+        VERIFY(container_document.is_fully_active());
+
+        // AD-HOC: A document that was not created in a browsing context, such as the document of an SVG image, has no
+        //         list. We treat it as a document without ancestors.
+        document.set_container_document_origins(ContainerDocumentOrigins {
+            .origin = container_document.origin(),
+            .internal_ancestor_origin_objects_list = container_document.internal_ancestor_origin_objects_list().value_or({}),
+        });
     }
-
-    // FIXME: 24. If navigationParams's commit early hints is not null, then call navigationParams's commit early hints
-    //        with document.
-
-    // 25. Process link headers given document, navigationParams's response, and "pre-media".
-    HTML::process_link_headers(*document, navigation_params.response->header_list(), creation_url, HTML::LinkHeaderPhase::PreMedia);
-
-    // FIXME: 26. If navigable is a top-level traversable, then process the `Speculation-Rules` header given document
-    //        and navigationParams's response.
-
-    // FIXME: 27. Potentially free deferred fetch quota for document.
-
-    // 28. Return document.
-    return document;
+    auto iframe_referrer_policy = HTML::determine_iframe_element_referrer_policy(embedder);
+    return origin_list_to_rust(internal_ancestor_origin_objects_list_creation_steps(document.origin(), document.container_document_origins(), iframe_referrer_policy));
 }
 
-bool Document::check_if_a_text_directive_can_be_scrolled(Optional<URL::Origin> const& initiator_origin, Optional<HTML::UserNavigationInvolvement> user_involvement)
+void web_dom_document_initialize_for_a_new_browsing_context(Document& document, HTML::BrowsingContext& browsing_context, Element* embedder, HTML::CrossProcessId const& id)
 {
-    auto check = [&](URL::FFI::FfiOrigin const* initiator_origin) {
-        Optional<RustFFI::UserNavigationInvolvement> involvement;
-        if (user_involvement.has_value())
-            involvement = static_cast<RustFFI::UserNavigationInvolvement>(*user_involvement);
-        return RustFFI::rust_html_check_if_a_text_directive_can_be_scrolled(this, initiator_origin, involvement.has_value() ? &*involvement : nullptr);
-    };
-    if (!initiator_origin.has_value())
-        return check(nullptr);
-    bool can_be_scrolled = false;
-    URL::RustIntegration::lend_origin_to_ffi(*initiator_origin, [&](auto const& origin) {
-        can_be_scrolled = check(&origin);
-    });
-    return can_be_scrolled;
+    document.set_id(id);
+    document.set_quirks_mode(QuirksMode::Yes);
+    document.set_browsing_context(browsing_context);
+    document.set_permissions_policy(HTML::create_a_permissions_policy(as_if<HTML::NavigableContainer>(embedder), document.origin()));
 }
 
-// https://wicg.github.io/scroll-to-text-fragment/#text-directive-allowing-mime-type
-bool RustFFI::web_dom_document_has_text_directive_allowing_mime_type(Node* document)
+void web_dom_document_set_policy_container_to_a_clone(Document& document, Document const& creator)
 {
-    auto const& content_type = as<Document>(*document).content_type();
-    return content_type == "text/html"_utf16_fly_string || content_type == "text/plain"_utf16_fly_string;
+    document.set_policy_container(creator.policy_container()->clone());
+}
+
+void web_dom_document_set_opener_policy_to_that_of_the_top_level(Document& document, Document const& creator)
+{
+    // NB: The active document of creator's top-level browsing context is the top-level traversable's active document,
+    //     which the traversable answers for a document hosted in another process.
+    VERIFY(creator.navigable());
+    document.set_opener_policy(creator.navigable()->top_level_traversable()->active_document_opener_policy());
+}
+
+void web_dom_document_initialize_from_navigation_params(Document& document, HTML::NavigationParams const& navigation_params)
+{
+    document.initialize_from_navigation_params(navigation_params);
+}
+
+void Document::initialize_from_navigation_params(HTML::NavigationParams const& navigation_params)
+{
+    auto const& initialization = navigation_params.initialization;
+
+    set_browsing_context(navigation_params.browsing_context);
+    set_policy_container(*navigation_params.policy_container);
+    set_opener_policy(initialization.opener_policy);
+    set_permissions_policy(initialization.permissions_policy);
+    m_document_core.navigation_id = navigation_params.id;
+
+    // INTEROP: A document that a reload or a traversal populates has no navigation ID, and other engines give its load
+    //          one for WebDriver BiDi.
+    if (!m_document_core.navigation_id.has_value() && WebDriver::BiDi::is_active())
+        m_document_core.navigation_id = Utf16String::from_utf8(Crypto::generate_random_uuid());
+    set_id(initialization.document_id);
+
+    set_container_document_origins(initialization.container_document_origins);
+
+    m_browsing_context_group_has_remote_contexts = initialization.browsing_context_group_has_multiple_contexts;
+    m_document_core.created_for_a_history_traversal = navigation_params.navigation_timing_type == Bindings::NavigationTimingType::BackForward;
+    if (initialization.navigation_cache_mode.has_value())
+        m_document_core.navigation_cache_mode = *initialization.navigation_cache_mode;
+
+    if (navigation_params.navigable->parent()) {
+        auto container_document = navigation_params.navigable->container_state().document;
+
+        // https://w3c.github.io/webappsec-upgrade-insecure-requests/#nesting
+        // AD-HOC: A Document in a child navigable inherits the insecure requests policy of its container's node
+        //         document when it is created, as Chromium and WebKit do, instead of through its browsing context.
+        policy_container()->inherit_insecure_requests_policy(container_document.policy_container.insecure_requests_policy, container_document.policy_container.upgrade_insecure_navigations_set);
+
+        // AD-HOC: A document with no navigation request inherits its container's cache mode while loading.
+        if (!initialization.navigation_cache_mode.has_value())
+            m_document_core.navigation_cache_mode = container_document.cache_mode_while_loading;
+    }
 }
 
 bool RustFFI::web_dom_document_browsing_context_group_has_multiple_contexts(Node* document)
@@ -624,13 +475,6 @@ GC::Ref<Document> Document::create(Page& page, GC::Ref<EventTarget> relevant_glo
     return create<Document>(page, relevant_global_event_target, url);
 }
 
-GC::Ref<Document> Document::create_for_constructor(HTML::Window& window)
-{
-    auto document = DOM::Document::create(window.page(), window);
-    document->set_origin(window.associated_document().origin());
-    return document;
-}
-
 GC::Ref<Document> Document::create_for_fragment_parsing(Page& page, GC::Ref<EventTarget> relevant_global_event_target)
 {
     auto document = allocate_document<Document>(page, relevant_global_event_target, URL::about_blank(), TemporaryDocumentForFragmentParsing::Yes);
@@ -639,10 +483,9 @@ GC::Ref<Document> Document::create_for_fragment_parsing(Page& page, GC::Ref<Even
 }
 
 // NB: libweb_rust made the prefix of the document, which is connected, and is its own node document.
-Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relevant_global_event_target, URL::URL const& url, TemporaryDocumentForFragmentParsing temporary_document_for_fragment_parsing)
+Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relevant_global_event_target, TemporaryDocumentForFragmentParsing temporary_document_for_fragment_parsing)
     : ParentNode(prefix)
     , m_page(page)
-    , m_url(url)
     , m_relevant_global_event_target(relevant_global_event_target)
     , m_commit_messages(make<CommitMessages>(*this))
     , m_font_computer(*CSS::web_css_font_computer_create(*this, relevant_settings_object()))
@@ -651,7 +494,7 @@ Document::Document(RustMadePrefix prefix, Page& page, GC::Ref<EventTarget> relev
     m_rust_custom_property_registry = CSS::ComputedValuesFFI::rust_custom_property_registry_create();
     m_animations = Animations::RustFFI::animations_document_animations_create();
 
-    m_is_decoded_svg = m_page->client().is_svg_page_client();
+    m_document_core.is_decoded_svg = m_page->client().is_svg_page_client();
 
     HTML::main_thread_event_loop().register_document({}, *this);
 
@@ -843,7 +686,6 @@ void Document::finalize()
 {
     drop_shared_element_data_cache();
     stop_compositor_animation_timers();
-    cancel_active_refresh();
     if (m_layout_node_arena)
         m_layout_node_arena->stop_reporting_box_presence({});
     tear_down_layout_tree();
@@ -893,21 +735,13 @@ void Document::visit_edges(Cell::Visitor& visitor)
         visitor.visit(grid_highlight.node);
     visitor.visit(m_active_favicon);
     visitor.visit(m_fallback_svg_favicon);
-    visitor.visit(m_browsing_context);
     visitor.visit(m_active_element);
     visitor.visit(m_accessibility_focus_target);
     visitor.visit(m_associated_inert_template_document);
-    visitor.visit(m_history);
-    visitor.visit(m_navigation_timing_entry);
     visitor.visit(m_style_computer);
-    visitor.visit(m_browsing_context);
 
     visitor.visit(m_font_computer);
-    visitor.visit(m_first_base_element_with_href_in_tree_order);
-    visitor.visit(m_first_base_element_with_target_in_tree_order);
     visitor.visit(m_lazy_load_intersection_observer);
-    visitor.visit(m_intersection_observers);
-    visitor.visit(m_resize_observers);
     visitor.visit(m_video_viewport_intersection_observer);
     visitor.visit(m_list_owners_pending_item_renumber);
     visitor.visit(m_list_owners_with_stale_item_counters);
@@ -928,24 +762,16 @@ void Document::visit_edges(Cell::Visitor& visitor)
 
     Animations::RustFFI::animations_document_animations_visit_edges(m_animations, &visitor, Animations::visit_host_cell);
 
-    visitor.visit(m_view_transitions);
-
     visitor.visit(m_elements_whose_assigned_slot_changed);
     visitor.visit(m_elements_whose_assigned_slot_change_flew_past);
     visitor.visit(m_elements_with_pending_top_layer_membership_change);
     visitor.visit(m_devtools_console);
     visitor.visit(m_previously_repainted_cursor_position);
-    visitor.visit(m_local_storage_holder);
-    visitor.visit(m_session_storage_holder);
-    visitor.visit(m_render_blocking_elements);
-    visitor.visit(m_deferred_parser_start);
-    visitor.visit(m_parser_start_hold_cap);
-    visitor.visit(m_ancestor_origins_list);
 }
 
 bool Document::content_blocking_enabled() const
 {
-    return page().content_blocking_enabled_for_url(relevant_settings_object().top_level_creation_url);
+    return page().content_blocking_enabled_for_url(relevant_settings_object().top_level_creation_url());
 }
 
 Utf16String const& Document::content_blocker_style_sheet()
@@ -1054,38 +880,6 @@ void Document::erase_all_event_listeners_and_handlers_of_relevant_global_object_
         window->erase_all_event_listeners_and_handlers();
 }
 
-void Document::abort_pending_navigation_parser_for_open()
-{
-    if (!has_loading_flag(RustFFI::DocumentLoadingFlag::NavigationParserIsPending))
-        return;
-    set_navigation_parser_is_pending(false);
-    set_open_flag(RustFFI::DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED, true);
-    m_deferred_parser_start = nullptr;
-    // NB: The parser that the hold kept from starting will not start, so the hold has nothing left to hold.
-    release_held_parser_start();
-    release_service_worker_jobs_waiting_for_dom_content_loaded();
-}
-
-void Document::run_the_url_and_history_update_steps_for_open(Document const& entry_document)
-{
-    // 1. Let newURL be a copy of entryDocument's URL.
-    auto new_url = entry_document.url();
-
-    // 2. If entryDocument is not document, then set newURL's fragment to null.
-    if (&entry_document != this)
-        new_url.set_fragment({});
-
-    // 3. Run the URL and history update steps with document and newURL.
-    HTML::perform_url_and_history_update_steps(*this, move(new_url));
-}
-
-void Document::reset_load_completion_for_open()
-{
-    if (auto container_document = this->container_document(); !container_document || container_document->load_event_still_needed())
-        set_ready_for_post_load_tasks(false);
-    m_opened_contents_still_loading = true;
-}
-
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-document-defaultview
 GC::Ptr<HTML::WindowProxy> Document::default_view()
 {
@@ -1102,18 +896,31 @@ GC::Ptr<HTML::WindowProxy const> Document::default_view() const
     return const_cast<Document*>(this)->default_view();
 }
 
-URL::Origin const& Document::origin() const
+// https://dom.spec.whatwg.org/#concept-document-origin
+URL::Origin Document::origin() const
 {
-    return m_origin;
+    Optional<URL::Origin> origin;
+    RustFFI::rust_dom_document_origin(this, &origin, [](void* origin, URL::FFI::FfiOrigin const* ffi_origin) {
+        *static_cast<Optional<URL::Origin>*>(origin) = URL::RustIntegration::origin_from_ffi(*ffi_origin);
+    });
+    return origin.release_value();
 }
 
+// https://dom.spec.whatwg.org/#concept-document-origin
 void Document::set_origin(URL::Origin const& origin)
 {
-    m_origin = origin;
-    if (m_style_computer) {
-        style_scope().invalidate_user_style_sheet();
-        CSS::record_non_author_stylesheets(*this);
-    }
+    URL::RustIntegration::lend_origin_to_ffi(origin, [&](URL::FFI::FfiOrigin const& ffi_origin) {
+        RustFFI::rust_dom_document_set_origin(this, &ffi_origin);
+    });
+}
+
+void RustFFI::web_dom_document_origin_changed(Node* node)
+{
+    auto& document = as<Document>(*node);
+    if (!document.style_computer_if_created())
+        return;
+    document.style_scope().invalidate_user_style_sheet();
+    CSS::record_non_author_stylesheets(document);
 }
 
 // https://dom.spec.whatwg.org/#clone-a-single-node
@@ -1152,7 +959,7 @@ Node* RustFFI::web_dom_document_clone_single_document(Node* document, Node* node
     copy->set_allow_declarative_shadow_roots(source.allow_declarative_shadow_roots());
 
     //       2. Set copy’s base URL override to the result of running node’s get the base URL.
-    copy->set_base_url_override(source.get_the_base_url());
+    copy->set_base_url_override(source.base_url());
 
     //       3. If node’s custom element registry’s is scoped is true, then set copy’s custom element registry to
     //          node’s custom element registry.
@@ -1170,14 +977,6 @@ Node* RustFFI::web_dom_document_clone_single_document(Node* document, Node* node
 
     // 9. Return copy.
     return copy.ptr();
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#the-document-object:concept-node-clone-ext
-void RustFFI::web_dom_document_run_cloning_steps(Node* node, Node* copy)
-{
-    // The cloning steps for Document nodes given node, copy, and subtree are to set copy's about base URL to node's
-    // about base URL.
-    as<Document>(*copy).set_about_base_url(as<Document>(*node).about_base_url());
 }
 
 Element* Document::document_element()
@@ -1354,128 +1153,6 @@ CSS::PreferredColorScheme Document::canvas_color_scheme(Layout::BegunRead const&
     return color_scheme;
 }
 
-void Document::first_base_elements_changed(GC::Ptr<HTML::HTMLBaseElement> first_base_element_with_href, GC::Ptr<HTML::HTMLBaseElement> first_base_element_with_target, bool href_of_first_base_element_with_href_changed)
-{
-    m_first_base_element_with_target_in_tree_order = first_base_element_with_target;
-
-    // https://html.spec.whatwg.org/multipage/semantics.html#frozen-base-url
-    // The frozen base URL must be immediately set for an element whenever any of the following situations occur:
-    // - The base element becomes the first base element in tree order with an href content attribute in its Document.
-    // - The base element is the first base element in tree order with an href content attribute in its Document, and
-    //   its href content attribute is changed.
-    bool must_set_the_frozen_base_url = first_base_element_with_href
-        && (first_base_element_with_href != m_first_base_element_with_href_in_tree_order || href_of_first_base_element_with_href_changed);
-    Optional<URL::URL> old_base_url;
-    if (must_set_the_frozen_base_url)
-        old_base_url = base_url();
-
-    m_first_base_element_with_href_in_tree_order = first_base_element_with_href;
-    m_serialized_base_url.clear();
-
-    if (must_set_the_frozen_base_url)
-        set_the_frozen_base_url(*first_base_element_with_href, *old_base_url);
-}
-
-// https://html.spec.whatwg.org/multipage/semantics.html#set-the-frozen-base-url
-void Document::set_the_frozen_base_url(HTML::HTMLBaseElement const& element, URL::URL const& old_base_url)
-{
-    // 1. Let document be element's node document.
-    // NB: That is this document.
-
-    // 2. Let urlRecord be the result of parsing the value of element's href content attribute with document's fallback
-    //    base URL, and document's character encoding. (Thus, the base element isn't affected by itself.)
-    auto href = element.get_attribute_ns({}, HTML::AttributeNames::href).value_or({});
-    auto encoding = encoding_or_default();
-    auto url_record = DOMURL::parse(href, fallback_base_url(), encoding.utf16_view());
-
-    // 3. If any of the following are true:
-    //    - urlRecord is failure;
-    //    - urlRecord's scheme is "data" or "javascript"; or
-    //    - running Is base allowed for Document? on urlRecord and document returns "Blocked",
-    if (!url_record.has_value()
-        || url_record->scheme() == "data"
-        || url_record->scheme() == "javascript"
-        || ContentSecurityPolicy::base_is_blocked_for_document(url_record.value(), *this)) {
-        // then set element's frozen base URL to document's fallback base URL and return.
-        m_frozen_base_url = fallback_base_url();
-        m_serialized_base_url.clear();
-        return;
-    }
-
-    // 4. Set element's frozen base URL to urlRecord.
-    m_frozen_base_url = url_record.release_value();
-    m_serialized_base_url.clear();
-
-    // 5. Respond to base URL changes given document.
-    respond_to_base_url_changes(url(), old_base_url);
-}
-
-// https://html.spec.whatwg.org/multipage/urls-and-fetching.html#respond-to-base-url-changes
-void Document::respond_to_base_url_changes(URL::URL const& old_document_url, URL::URL const& old_base_url)
-{
-    // To respond to base URL changes for a Document document:
-
-    // 1. The user agent should update any user interface elements which are displaying affected URLs, or data derived
-    //    from such URLs, to the user. Examples of such user interface elements would be a status bar that displays a
-    //    hyperlink's url, or some user interface which displays the URL specified by a q, blockquote, ins, or del
-    //    element's cite attribute.
-    // FIXME: Update those UI elements.
-
-    // 2. Ensure that the CSS :link/:visited/etc. pseudo-classes are updated appropriately.
-    // FIXME: When we track which links have been visited, then :link and :visited will also depend on the new URL and
-    //        the link walk below will need to take those pseudo-classes into account.
-    auto const& new_document_url = m_url;
-    auto new_base_url = base_url();
-    bool const base_url_unchanged = (old_base_url == new_base_url);
-    if (base_url_unchanged && old_document_url == new_document_url)
-        return;
-
-    auto encoding = encoding_or_default();
-    auto local_link_match = [&](Optional<URL::URL> const& target_url, URL::URL const& document_url) {
-        if (!target_url.has_value())
-            return false;
-        if (target_url->fragment().has_value())
-            return document_url.equals(*target_url, URL::ExcludeFragment::No);
-        return document_url.equals(*target_url, URL::ExcludeFragment::Yes);
-    };
-
-    for_each_shadow_including_descendant([&](Node& node) {
-        auto* element = as_if<Element>(node);
-        if (!element)
-            return TraversalDecision::Continue;
-
-        auto href = element->link_href();
-        if (!href.has_value())
-            return TraversalDecision::Continue;
-
-        auto old_target_url = DOMURL::parse(*href, old_base_url, encoding.utf16_view());
-        auto new_target_url = base_url_unchanged ? old_target_url : DOMURL::parse(*href, new_base_url, encoding.utf16_view());
-
-        auto was_local_link = local_link_match(old_target_url, old_document_url);
-        auto is_local_link = local_link_match(new_target_url, new_document_url);
-        if (was_local_link != is_local_link)
-            CSS::StyleEngineFFI::style_engine_record_element_state_changed(element, CSS::StyleEngineFFI::FfiStateFact::LocalLink, is_local_link);
-
-        return TraversalDecision::Continue;
-    });
-
-    // The background attribute of a body, a table, a table section, a row or a cell maps to an image
-    // hint resolved against the base URL when it is published, so publish those hints again.
-    if (!base_url_unchanged) {
-        for_each_shadow_including_descendant([&](Node& node) {
-            if (auto* element = as_if<Element>(node); element && element->has_attribute(HTML::AttributeNames::background)
-                && element->attribute_is_presentational_hint(HTML::AttributeNames::background))
-                CSS::republish_presentational_hints(*element);
-            return TraversalDecision::Continue;
-        });
-    }
-
-    // FIXME: 3. For each descendant of document's shadow-including descendants:
-    //        ...
-
-    // FIXME: 4. Consider speculative loads given document.
-}
-
 void Document::set_id(HTML::CrossProcessId id)
 {
     VERIFY(!m_id.has_value());
@@ -1485,55 +1162,52 @@ void Document::set_id(HTML::CrossProcessId id)
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#set-the-url
 void Document::set_url(URL::URL const& url)
 {
-    // Link URLs resolve against the document's URL.
-    if (m_document_core.accessibility_interested)
-        RustFFI::rust_accessibility_forget_records(this);
-    // OPTIMIZATION: Avoid unnecessary work if the URL is already set.
-    if (m_url == url)
-        return;
+    auto rust_url = url.to_rust();
+    RustFFI::rust_dom_document_set_the_url(this, &rust_url);
+}
 
-    ensure_cookie_version_index(url, m_url);
+// https://dom.spec.whatwg.org/#concept-document-url
+URL::URL Document::url() const
+{
+    return URL::RustIntegration::url_from_ffi(RustFFI::rust_dom_document_url(this));
+}
 
-    auto old_document_url = m_url;
-    auto old_base_url = base_url();
+void RustFFI::web_dom_document_url_changed(Node* document, URL::FFI::RustUrl const* old_url, URL::FFI::RustUrl const* new_url)
+{
+    as<Document>(*document).ensure_cookie_version_index(URL::RustIntegration::url_from_ffi(*new_url), URL::RustIntegration::url_from_ffi(*old_url));
+}
 
-    // To set the URL for a Document document to a URL record url:
-
-    // 1. Set document's URL to url.
-    m_url = url;
-    m_serialized_url.clear();
-    m_serialized_base_url.clear();
-
-    // 2. Respond to base URL changes given document.
-    respond_to_base_url_changes(old_document_url, old_base_url);
+bool RustFFI::web_dom_document_base_is_blocked(Node* document, URL::FFI::RustUrl const* base)
+{
+    return ContentSecurityPolicy::base_is_blocked_for_document(URL::RustIntegration::url_from_ffi(*base), as<Document>(*document));
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#fallback-base-url
-URL::URL const& Document::fallback_base_url() const
+URL::URL Document::fallback_base_url() const
 {
-    // 1. If document's URL matches about:blank or matches about:srcdoc, and document's about base URL is non-null,
-    //    then return document's about base URL.
-    if ((HTML::url_matches_about_blank(m_url) || HTML::url_matches_about_srcdoc(m_url)) && m_about_base_url.has_value())
-        return m_about_base_url.value();
-
-    // 2. Return document's URL.
-    return m_url;
+    return URL::RustIntegration::url_from_ffi(RustFFI::rust_dom_document_fallback_base_url(this));
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#document-base-url
-URL::URL const& Document::base_url() const
+URL::URL Document::base_url() const
 {
-    // 1. If document has a descendant base element that has an href attribute, then return the frozen base URL of the
-    //    first such base element in tree order.
-    if (m_first_base_element_with_href_in_tree_order)
-        return m_frozen_base_url;
+    return URL::RustIntegration::url_from_ffi(RustFFI::rust_dom_document_base_url(this));
+}
 
-    // 2. If document's base URL override is non-null, then return document's base URL override.
-    if (m_base_url_override.has_value())
-        return m_base_url_override.value();
+// https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
+Optional<URL::URL> Document::about_base_url() const
+{
+    URL::URL url;
+    if (!RustFFI::rust_dom_document_about_base_url(this, &url, URL::URL::set_from_rust_callback))
+        return {};
+    return url;
+}
 
-    // 3. Return document's fallback base URL.
-    return fallback_base_url();
+// https://dom.spec.whatwg.org/#document-base-url-override
+void Document::set_base_url_override(URL::URL const& url)
+{
+    auto rust_url = url.to_rust();
+    RustFFI::rust_dom_document_set_base_url_override(this, &rust_url);
 }
 
 // https://dom.spec.whatwg.org/#get-the-base-url
@@ -1544,18 +1218,16 @@ Optional<URL::URL> Document::get_the_base_url() const
     return base_url();
 }
 
-String const& Document::serialized_url() const
+StringView Document::serialized_url() const
 {
-    if (!m_serialized_url.has_value())
-        m_serialized_url = m_url.serialize();
-    return *m_serialized_url;
+    auto serialization = RustFFI::rust_dom_document_url(this).serialization;
+    return { serialization.data, serialization.length };
 }
 
-String const& Document::serialized_base_url() const
+StringView Document::serialized_base_url() const
 {
-    if (!m_serialized_base_url.has_value())
-        m_serialized_base_url = base_url().serialize();
-    return *m_serialized_base_url;
+    auto serialization = RustFFI::rust_dom_document_base_url(this).serialization;
+    return { serialization.data, serialization.length };
 }
 
 Optional<URL::URL> Document::encoding_parse_url(Utf16View url) const
@@ -1571,15 +1243,6 @@ void Document::invalidate_layout_tree(InvalidateLayoutTreeReason reason)
     if (has_layout_root())
         dbgln_if(UPDATE_LAYOUT_DEBUG, "DROP TREE {}", to_string(reason));
     tear_down_layout_tree();
-}
-
-void Document::record_partial_relayout_escape(PartialRelayoutEscapeReason reason)
-{
-    dbgln_if(UPDATE_LAYOUT_DEBUG, "Pending updates escape partial relayout boundaries ({})", to_string(reason));
-    // A document without an arena has no layout root either, and the full pass that builds one
-    // clears the bit before any boundary can be registered.
-    if (m_layout_node_arena)
-        Layout::RustFFI::render_state_record_partial_relayout_escape(m_layout_node_arena->host());
 }
 
 // The style engine keeps the containers, and records their dependents once a full layout has committed their
@@ -1711,314 +1374,11 @@ void Document::after_layout_commit(Layout::BegunRead const& read, LayoutTreeChan
     document().set_needs_repaint();
 }
 
-// Each thing that can stand between what script wrote and the committed layout, or that makes it unsafe for a
-// geometry read to leave work pending. Document::geometry_read_concerns() is the one place that collects them, and
-// concern_stops_read() is the one place that says which read may go on in spite of which.
-enum class GeometryReadConcern : u32 {
-    None = 0,
-    // The document has not completed its first style update.
-    FirstStyleUpdate = 1 << 0,
-    // A style update computed off the main thread isn't applied yet.
-    FlownStyleUpdate = 1 << 1,
-    // The document has no layout node arena, so no layout tree either.
-    NoLayoutNodeArena = 1 << 2,
-    // A frame is still being rendered off the main thread, or a layout round rendered with it isn't taken in yet.
-    FrameInFlight = 1 << 3,
-    // The document reads its layout as a frame in flight left it.
-    ReadsLayoutAsItFlew = 1 << 4,
-    // Layout work is pending in the render state: boxes to lay out, or a layout tree to build.
-    LayoutWork = 1 << 5,
-    // Elements have style or SVG presentation attributes that are not synchronized yet.
-    DirtyStyleAttributes = 1 << 6,
-    // The style engine holds style input that no style update has taken in yet.
-    StyleTransaction = 1 << 7,
-    MediaRuleEvaluation = 1 << 8,
-    AnimatedStyleUpdate = 1 << 9,
-    // Size containers have to be evaluated again after the last layout.
-    SizeContainerEvaluation = 1 << 10,
-    TopLayerMembershipChange = 1 << 11,
-    ScrollContainerResnap = 1 << 12,
-    // CSS transitions may observe the style changes that a read leaves pending.
-    TransitionsMayObserveStyleChanges = 1 << 13,
-    // The root element is a style query container, so pending style may decide other styles.
-    RootIsStyleQueryContainer = 1 << 14,
-    // Scroll state queries make style depend on the scroll state that layout leaves.
-    ScrollStateQueryContainers = 1 << 15,
-    // A size container may decide a style, so style moves with the layout of the container.
-    StylesDecidedBySizeContainers = 1 << 16,
-    // A document up the container chain has a concern of its own that stops a read in a document it embeds.
-    EmbeddingDocument = 1 << 17,
-    // The viewport snaps, so a layout update may scroll it to where a snap area moved.
-    ViewportSnaps = 1 << 18,
-    // The next style update builds the rows of a list box again.
-    ListBoxUpdate = 1 << 19,
-};
-AK_ENUM_BITWISE_OPERATORS(GeometryReadConcern);
-
-// The ways a geometry read can answer without running the pending work.
-enum class GeometryReadPath : u8 {
-    // Nothing is pending, so the committed layout is up to date.
-    TakeUpToDateLayout,
-    // Layout is up to date, and the pending style input cannot move it. The read leaves the style pending.
-    DeferPendingStyle,
-    // Layout work is pending, and layout proves that it cannot move what the read asks for. The read brings the style
-    // up to date and leaves the layout pending.
-    LeavePendingLayout,
-    // Not a read path of its own: the document embeds, directly or not, the document that is read.
-    EmbedReadDocument,
-};
-
-// Whether a geometry read on `path` has to stop for `concern` and take the usual path, which runs the pending work.
-// NB: The switch has no default on purpose. A new concern does not compile until it has an answer here, and the safe
-//     answer is `true`.
-static bool concern_stops_read(GeometryReadConcern concern, GeometryReadPath path)
-{
-    switch (concern) {
-    case GeometryReadConcern::None:
-        return false;
-    case GeometryReadConcern::FirstStyleUpdate:
-    case GeometryReadConcern::FlownStyleUpdate:
-    case GeometryReadConcern::NoLayoutNodeArena:
-    case GeometryReadConcern::FrameInFlight:
-    case GeometryReadConcern::SizeContainerEvaluation:
-    case GeometryReadConcern::TopLayerMembershipChange:
-    case GeometryReadConcern::EmbeddingDocument:
-        return true;
-    case GeometryReadConcern::ReadsLayoutAsItFlew:
-        // NB: The layout as it flew is the up-to-date layout for such a document. No read may go by the marks of
-        //     pending layout work while it reads that layout.
-        return path == GeometryReadPath::LeavePendingLayout;
-    case GeometryReadConcern::LayoutWork:
-        return path != GeometryReadPath::LeavePendingLayout;
-    case GeometryReadConcern::DirtyStyleAttributes:
-    case GeometryReadConcern::StyleTransaction:
-        // NB: One path defers the pending style where it cannot move layout, and the other updates the style.
-        return path != GeometryReadPath::DeferPendingStyle && path != GeometryReadPath::LeavePendingLayout;
-    case GeometryReadConcern::MediaRuleEvaluation:
-    case GeometryReadConcern::AnimatedStyleUpdate:
-    case GeometryReadConcern::ListBoxUpdate:
-        // NB: The style update that this path runs takes these in.
-        return path != GeometryReadPath::LeavePendingLayout;
-    case GeometryReadConcern::ScrollContainerResnap:
-        // NB: A re-snap only scrolls the document it is pending in, so it does not stop the reads of embedded
-        //     documents.
-        return path != GeometryReadPath::EmbedReadDocument;
-    case GeometryReadConcern::TransitionsMayObserveStyleChanges:
-    case GeometryReadConcern::RootIsStyleQueryContainer:
-        return path == GeometryReadPath::DeferPendingStyle;
-    case GeometryReadConcern::ScrollStateQueryContainers:
-    case GeometryReadConcern::StylesDecidedBySizeContainers:
-        return path == GeometryReadPath::LeavePendingLayout;
-    case GeometryReadConcern::ViewportSnaps:
-        // NB: Each layout update re-snaps the viewport after its commit, and script can see where that leaves the
-        //     scroll offset, whatever it reads. Layout proves nothing about the snap areas.
-        return path == GeometryReadPath::LeavePendingLayout;
-    }
-    VERIFY_NOT_REACHED();
-}
-
-static bool concerns_stop_read(GeometryReadConcern concerns, GeometryReadPath path)
-{
-    for (auto remaining = to_underlying(concerns); remaining != 0; remaining &= remaining - 1) {
-        if (concern_stops_read(static_cast<GeometryReadConcern>(remaining & -remaining), path))
-            return true;
-    }
-    return false;
-}
-
-// The work this document has pending, without that of the documents that embed it.
-GeometryReadConcern Document::pending_work_concerns(Layout::BegunRead const& read) const
-{
-    auto concerns = GeometryReadConcern::None;
-    auto note = [&](bool holds, GeometryReadConcern concern) {
-        if (holds)
-            concerns |= concern;
-    };
-    auto& style_engine = style_computer().style_engine();
-
-    note(!m_has_completed_style_update, GeometryReadConcern::FirstStyleUpdate);
-    note(m_reads_layout_as_it_flew, GeometryReadConcern::ReadsLayoutAsItFlew);
-    // OPTIMIZATION: Once layout is stale, only the cases the host knows about need distinct concerns.
-    //               All other reasons the render state could give us count as layout work.
-    if (has_flown_style_update()) {
-        concerns |= GeometryReadConcern::FlownStyleUpdate;
-    } else if (!layout_is_up_to_date()) {
-        if (!m_layout_node_arena)
-            concerns |= GeometryReadConcern::NoLayoutNodeArena;
-        else if (m_layout_node_arena->render_document().waits_for_frame())
-            concerns |= GeometryReadConcern::FrameInFlight;
-        else
-            concerns |= GeometryReadConcern::LayoutWork;
-    }
-    note(!m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(), GeometryReadConcern::DirtyStyleAttributes);
-    note(style_engine.has_pending_transaction(read), GeometryReadConcern::StyleTransaction);
-    note(m_needs_media_rule_evaluation, GeometryReadConcern::MediaRuleEvaluation);
-    note(m_needs_animated_style_update, GeometryReadConcern::AnimatedStyleUpdate);
-    note(style_engine.has_pending_list_box_updates(), GeometryReadConcern::ListBoxUpdate);
-    note(has_size_containers_needing_evaluation_after_layout(read), GeometryReadConcern::SizeContainerEvaluation);
-    note(!m_elements_with_pending_top_layer_membership_change.is_empty(), GeometryReadConcern::TopLayerMembershipChange);
-    note(has_pending_scroll_container_resnap(), GeometryReadConcern::ScrollContainerResnap);
-    return concerns;
-}
-
-// Everything that may stop a geometry read of this document from answering without the pending work. Each read path
-// asks concerns_stop_read() which of them stop it.
-GeometryReadConcern Document::geometry_read_concerns(Layout::BegunRead const& read) const
-{
-    auto concerns = pending_work_concerns(read);
-    auto stops_every_path = [&] {
-        return concerns_stop_read(concerns, GeometryReadPath::TakeUpToDateLayout)
-            && concerns_stop_read(concerns, GeometryReadPath::DeferPendingStyle)
-            && concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout);
-    };
-    // OPTIMIZATION: Where the concerns so far stop every path already, the rest adds nothing.
-    if (stops_every_path())
-        return concerns;
-
-    auto const* embedded_document = this;
-    while (auto navigable = embedded_document->navigable()) {
-        auto embedding_document = navigable->container_document();
-        if (!embedding_document || embedding_document.ptr() == embedded_document)
-            break;
-        // The embedding document's state is that document's own read.
-        Layout::ForcedReadScope embedding_read { *embedding_document };
-        if (concerns_stop_read(embedding_document->pending_work_concerns(embedding_read), GeometryReadPath::EmbedReadDocument)) {
-            concerns |= GeometryReadConcern::EmbeddingDocument;
-            break;
-        }
-        embedded_document = embedding_document.ptr();
-    }
-
-    // OPTIMIZATION: With nothing pending, every read takes the up-to-date layout. The concerns below only stop a read
-    //               that leaves something pending, so a read that is this common does not pay for them.
-    if (concerns == GeometryReadConcern::None || stops_every_path())
-        return concerns;
-
-    // The features of the document that make it unsafe to leave work pending.
-    auto& style_engine = style_computer().style_engine();
-    auto const* document_element = this->document_element();
-    if (style_engine.css_transitions_may_observe_style_changes())
-        concerns |= GeometryReadConcern::TransitionsMayObserveStyleChanges;
-    if (document_element && document_element->is_style_query_container())
-        concerns |= GeometryReadConcern::RootIsStyleQueryContainer;
-    if (has_scroll_state_query_containers())
-        concerns |= GeometryReadConcern::ScrollStateQueryContainers;
-    if (CSS::StyleEngineFFI::style_engine_may_have_styles_decided_by_size_containers(style_engine.host(), &read))
-        concerns |= GeometryReadConcern::StylesDecidedBySizeContainers;
-    // NB: The viewport takes its snap type from the style of the document element.
-    if (m_may_have_scroll_snap_areas && document_element) {
-        auto const* misc_interaction_values = document_element->style_group<CSS::ComputedValues::MiscInteractionValues>();
-        if (misc_interaction_values && misc_interaction_values->scroll_snap_strictness_value() != CSS::ScrollSnapStrictness::None)
-            concerns |= GeometryReadConcern::ViewportSnaps;
-    }
-    return concerns;
-}
-
-// Whether a geometry read with `concerns` finds layout up to date, with only style input pending that cannot move
-// layout. The read then leaves that input to the next style update.
-bool Document::settle_geometry_read_by_deferring_pending_style(Layout::BegunRead const& read, GeometryReadConcern concerns)
-{
-    if (concerns_stop_read(concerns, GeometryReadPath::DeferPendingStyle))
-        return false;
-    synchronize_dirty_style_attributes();
-    auto& style_engine = style_computer().style_engine();
-    // NB: Asking gives the nodes waiting to arrive their identities, whose layout tree update marks can make the layout
-    //     stale that was up to date above. An element that holds a mark no build answers, as a child of a shadow host
-    //     outside the flat tree does, did not pass the mark of a new child on when the child connected.
-    auto transaction_may_affect_layout_geometry = style_engine.pending_transaction_may_affect_layout_geometry(read);
-    if (transaction_may_affect_layout_geometry || !layout_is_up_to_date())
-        return false;
-    // A later inline transition declaration still needs the pending style as its before-change style, even though this
-    // geometry read can reuse the current layout.
-    if (style_engine.has_pending_transaction(read))
-        style_engine.defer_pending_transaction_for_geometry_read(read);
-    return true;
-}
-
-// How layout stands for a read of the element's geometry, once Document::prepare_geometry_read() brought the style up
-// to date where the read needs it.
-enum class LayoutForGeometryRead : u8 {
-    // The committed layout is up to date, or only style is pending that cannot move it.
-    UpToDate,
-    // Layout work is pending that the read may leave to the next rendering update, if layout proves that the work
-    // cannot move the answer.
-    Pending,
-    // The read has to take the usual path, which runs the pending work.
-    NeedsUpdate,
-    // The read updated the style, and has to run the rest of a layout update whatever is pending.
-    NeedsUpdateAfterStyleUpdate,
-};
-
-// A geometry read that follows a scroll finds the position options that fit where the scroll put their anchors.
-void Document::relayout_position_options_after_scroll()
-{
-    if (auto* arena = layout_node_arena_if_created())
-        Layout::RustFFI::render_state_relayout_position_options_after_scroll(arena->host());
-}
-
 // A style or layout read between two rendering updates creates the animations that wait for the next one.
 void Document::note_style_read_between_rendering_updates()
 {
     if (!HTML::main_thread_event_loop().running_rendering_task())
         Animations::RustFFI::animations_document_note_style_read(m_animations);
-}
-
-LayoutForGeometryRead Document::prepare_geometry_read(Element const& element, Layout::BegunRead const& read)
-{
-    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*this);
-    // NB: The first steps are those of Document::update_layout_if_needed_for_node(), which a read that stops here
-    //     does not call.
-    if (!element.is_connected())
-        return LayoutForGeometryRead::UpToDate;
-    note_style_read_between_rendering_updates();
-    flush_throttled_animation_style_update_for_node(element);
-    relayout_position_options_after_scroll();
-    auto concerns = geometry_read_concerns(read);
-    if (!concerns_stop_read(concerns, GeometryReadPath::TakeUpToDateLayout) || settle_geometry_read_by_deferring_pending_style(read, concerns))
-        return LayoutForGeometryRead::UpToDate;
-    if (concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout))
-        return LayoutForGeometryRead::NeedsUpdate;
-
-    // OPTIMIZATION: A text edit can leave only layout pending. If updating style would do nothing,
-    //               we can use the concerns we just collected instead of walking the embedding chain again.
-    if (concerns == GeometryReadConcern::LayoutWork && m_list_owners_pending_item_renumber.is_empty() && can_keep_style_for_geometry_read(read))
-        return LayoutForGeometryRead::Pending;
-
-    // NB: The pending style may move layout or not. The style update tells which.
-    update_style();
-    process_pending_list_item_renumbers();
-    concerns = geometry_read_concerns(read);
-    // NB: A style update that leaves no layout work can still change what a layout update does after it, such as a
-    //     transform that changes the scrollable overflow and so the range of the scroll offset. Only pending layout
-    //     work that layout proves things about may stay pending.
-    if (concerns_stop_read(concerns, GeometryReadPath::LeavePendingLayout)
-        || has_flag(concerns, GeometryReadConcern::StyleTransaction)
-        || !has_flag(concerns, GeometryReadConcern::LayoutWork))
-        return LayoutForGeometryRead::NeedsUpdateAfterStyleUpdate;
-    return LayoutForGeometryRead::Pending;
-}
-
-// Collects two chains of elements, from the element itself up: into `inherited_from`, those it inherits its style
-// through, and into `laid_out_in`, those of them that generate boxes, which its box is laid out in. Answers false where
-// one of them has no style yet or displays nothing.
-static bool collect_elements_box_is_laid_out_in(Element const& element, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in)
-{
-    for (Node const* chain_node = &element; chain_node; chain_node = chain_node->flat_tree_parent()) {
-        auto const* chain_element = as_if<Element>(*chain_node);
-        if (!chain_element)
-            continue;
-        auto style_node = chain_element->style_node_id();
-        auto const& installed = chain_element->installed_style();
-        if (style_node == 0 || !installed || !installed.groups())
-            return false;
-        inherited_from.append(style_node.value());
-        auto display = CSS::display_from_ffi_display(CSS::style_record_group<CSS::ComputedValues::BoxValues>(installed.groups()).display);
-        if (display.is_none())
-            return false;
-        if (!display.is_contents())
-            laid_out_in.append(style_node.value());
-    }
-    return true;
 }
 
 // Whether a pending layout tree build may mark a list whose item counters are stale, in a way that reaches the boxes of
@@ -2054,126 +1414,93 @@ bool Document::pending_tree_build_may_reconcile_stale_list_above(ReadonlySpan<u3
     return false;
 }
 
-// The slot of the box that the committed layout left for the element, where layout work is pending that a read of its
-// geometry may leave to the next rendering update. Otherwise empty, with layout brought up to date for the read as
-// update_layout_if_needed_for_node() does for `reason`. Fills the two chains as collect_elements_box_is_laid_out_in()
-// does. It makes no layout node, so a read leaves the layout nodes as they were.
-Optional<Compositing::RustFFI::NodeSlotId> Document::committed_box_of_element(Element const& element, UpdateLayoutReason reason, Layout::BegunRead const& read, Vector<u32, 32>& inherited_from, Vector<u32, 32>& laid_out_in)
+void Document::update_layout(UpdateLayoutReason reason)
 {
-    auto layout = prepare_geometry_read(element, read);
-    if (layout == LayoutForGeometryRead::UpToDate)
-        return {};
-    if (layout == LayoutForGeometryRead::NeedsUpdateAfterStyleUpdate) {
-        // NB: The style is up to date now, so update_layout_if_needed_for_node() may find nothing pending.
-        update_layout(reason, ThrottledAnimationSamplingScope::Element);
-        return {};
-    }
-    if (layout == LayoutForGeometryRead::Pending && collect_elements_box_is_laid_out_in(element, inherited_from, laid_out_in)
-        && !pending_tree_build_may_reconcile_stale_list_above(inherited_from)) {
-        // NB: The layout is not up to date, so this is the box as the committed layout left it. The proof that the
-        //     caller asks for checks that it is still the box of the element.
-        if (auto* arena = layout_node_arena_if_created()) {
-            auto slot = Layout::RustFFI::layout_row_bound_to_style_node(arena->host(), &read, element.style_node_id().value());
-            if (slot.index != Compositing::RustFFI::INVALID_NODE_SLOT_INDEX && Layout::RustFFI::render_state_has_paintable_row(arena->host(), slot))
-                return slot;
-        }
-    }
-    update_layout_if_needed_for_node(element, reason);
-    return {};
-}
-
-// OPTIMIZATION: Layout says which sizes of a box follow from its style and its layout input alone, and which boxes have
-//               a change pending. Where the size of the box of an element holds whatever the pending layout does, the
-//               committed layout answers a read of the size, and the pending layout waits for the next rendering
-//               update.
-Optional<Compositing::RustFFI::NodeSlotId> Document::box_whose_committed_size_answers_read(Element const& element, UpdateLayoutReason reason, Layout::BegunRead const& read)
-{
-    auto const reads_block_size = reason == UpdateLayoutReason::ElementClientHeight || reason == UpdateLayoutReason::HTMLElementOffsetHeight;
-    VERIFY(reads_block_size || reason == UpdateLayoutReason::ElementClientWidth || reason == UpdateLayoutReason::HTMLElementOffsetWidth);
-    Vector<u32, 32> inherited_from;
-    Vector<u32, 32> laid_out_in;
-    auto slot = committed_box_of_element(element, reason, read, inherited_from, laid_out_in);
-    if (!slot.has_value())
-        return {};
-    auto viewport = viewport_rect();
-    auto navigable = this->navigable();
-    auto viewport_scroll_offset = navigable ? navigable->viewport_scroll_offset() : CSSPixelPoint {};
-    if (!Layout::RustFFI::render_state_committed_box_size_holds(m_layout_node_arena->host(), &read, *slot,
-            laid_out_in.data(), laid_out_in.size(), inherited_from.data(), inherited_from.size(), viewport.width().raw_value(), viewport.height().raw_value(),
-            viewport_scroll_offset.x().raw_value(), viewport_scroll_offset.y().raw_value(), reads_block_size)) {
-        update_layout_if_needed_for_node(element, reason);
-        return {};
-    }
-    return slot;
-}
-
-// OPTIMIZATION: Layout also says which boxes keep their place whatever changes after them or inside them. The committed
-//               layout answers a read of the client rects of an element where its border box holds with its place, the
-//               viewport keeps its scroll offset, and no other box transforms or scrolls it.
-Optional<Compositing::RustFFI::NodeSlotId> Document::box_whose_committed_rect_answers_read(Element const& element, Layout::BegunRead const& read, CSSPixelPoint& viewport_scroll_offset_to_take_off)
-{
-    Vector<u32, 32> inherited_from;
-    Vector<u32, 32> laid_out_in;
-    auto slot = committed_box_of_element(element, UpdateLayoutReason::ElementGetClientRects, read, inherited_from, laid_out_in);
-    if (!slot.has_value())
-        return {};
-    auto navigable = this->navigable();
-    auto viewport_scroll_offset = navigable ? navigable->viewport_scroll_offset() : CSSPixelPoint {};
-    auto viewport = viewport_rect();
-    bool place_is_in_scrolled_document = false;
-    if (!Layout::RustFFI::render_state_committed_box_rect_holds(m_layout_node_arena->host(), &read, *slot,
-            laid_out_in.data(), laid_out_in.size(), inherited_from.data(), inherited_from.size(), viewport.width().raw_value(), viewport.height().raw_value(),
-            viewport_scroll_offset.x().raw_value(), viewport_scroll_offset.y().raw_value(), &place_is_in_scrolled_document)) {
-        update_layout_if_needed_for_node(element, UpdateLayoutReason::ElementGetClientRects);
-        return {};
-    }
-    // NB: The committed rect is the place of the box in the document. A scrolled viewport shows it moved by the offset,
-    //     which the usual mapping snaps to device pixels. So the offset has to be a whole number of those.
-    if (place_is_in_scrolled_document) {
-        auto offset_in_device_pixels = viewport_scroll_offset.y().to_double() * page().client().device_pixels_per_css_pixel();
-        if (offset_in_device_pixels != AK::floor(offset_in_device_pixels)) {
-            update_layout_if_needed_for_node(element, UpdateLayoutReason::ElementGetClientRects);
-            return {};
-        }
-        viewport_scroll_offset_to_take_off = viewport_scroll_offset;
-    }
-    return slot;
+    RustFFI::rust_dom_document_update_layout(this, reason);
 }
 
 void Document::update_layout_if_needed_for_node(Node const& node, UpdateLayoutReason reason)
 {
-    if (!node.is_connected())
-        return;
+    RustFFI::rust_dom_document_update_layout_if_needed_for_node(&node, reason);
+}
 
-    HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*this);
+RustFFI::DocumentPendingWork Document::pending_work()
+{
+    auto* style_computer = style_computer_if_created();
+    return {
+        .has_completed_style_update = m_has_completed_style_update,
+        .has_dirty_style_attributes = !m_elements_with_dirty_style_attributes.is_empty() || !m_elements_with_dirty_svg_presentation_attribute_style.is_empty(),
+        .has_recorded_style_input = style_computer && style_computer->style_engine().has_recorded_input(),
+        .needs_media_rule_evaluation = m_needs_media_rule_evaluation,
+        .needs_animated_style_update = m_needs_animated_style_update,
+        .needs_scroll_container_resnap = m_needs_scroll_container_resnap,
+        .may_have_scroll_snap_areas = m_may_have_scroll_snap_areas,
+        .has_list_items_pending_renumber = !m_list_owners_pending_item_renumber.is_empty(),
+        .css_transitions_may_observe_style_changes = style_computer && style_computer->style_engine().css_transitions_may_observe_style_changes(),
+    };
+}
 
-    // NB: Whether the read finds style or layout pending is asked behind the style update that flew, which lands
-    //     for the read.
-    Layout::ForcedReadScope read { style_computer().style_engine().render_document() };
-    drain_flown_style_update(read);
-
-    if (reason != UpdateLayoutReason::HTMLEventLoopRenderingUpdate) {
+bool Document::take_layout_step(RustFFI::DocumentLayoutStep step)
+{
+    auto begun_read = [&] { return Layout::ForcedReadScope { style_computer().style_engine().render_document() }; };
+    switch (step) {
+    case RustFFI::DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight:
+        HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(*this);
+        return false;
+    case RustFFI::DocumentLayoutStep::DrainFlownStyleUpdate:
+        drain_flown_style_update(begun_read());
+        return false;
+    case RustFFI::DocumentLayoutStep::NoteStyleReadBetweenRenderingUpdates:
         note_style_read_between_rendering_updates();
-        flush_throttled_animation_style_update_for_node(node);
+        return false;
+    case RustFFI::DocumentLayoutStep::FlushThrottledAnimationStyleUpdate:
+        flush_throttled_animation_style_update();
+        return false;
+    case RustFFI::DocumentLayoutStep::SynchronizeDirtyStyleAttributes:
+        synchronize_dirty_style_attributes();
+        return false;
+    case RustFFI::DocumentLayoutStep::UpdateStyle:
+        update_style();
+        return false;
+    case RustFFI::DocumentLayoutStep::ProcessPendingListItemRenumbers:
+        process_pending_list_item_renumbers();
+        return false;
+    case RustFFI::DocumentLayoutStep::PendingStyleMayAffectLayoutGeometry:
+        return style_computer().style_engine().pending_transaction_may_affect_layout_geometry(begun_read());
+    case RustFFI::DocumentLayoutStep::DeferPendingStyleForGeometryRead:
+        style_computer().style_engine().defer_pending_transaction_for_geometry_read(begun_read());
+        return false;
+    case RustFFI::DocumentLayoutStep::CanKeepStyleForGeometryRead:
+        return can_keep_style_for_geometry_read(begun_read());
+    case RustFFI::DocumentLayoutStep::BeginStyleStabilizationEpoch:
+        begin_style_stabilization_epoch();
+        return false;
+    case RustFFI::DocumentLayoutStep::EndStyleStabilizationEpoch:
+        end_style_stabilization_epoch();
+        return false;
+    case RustFFI::DocumentLayoutStep::BeginStyleRecordViewEpoch:
+        style_computer().begin_style_record_view_epoch();
+        return false;
+    case RustFFI::DocumentLayoutStep::EndStyleRecordViewEpoch:
+        style_computer().end_style_record_view_epoch();
+        return false;
+    case RustFFI::DocumentLayoutStep::RequestWantedFontFaces:
+        if (CSS::web_css_request_wanted_pending_faces())
+            m_requested_wanted_font_faces = true;
+        return false;
+    case RustFFI::DocumentLayoutStep::TakeOwedImageOrFontFace:
+        return exchange(m_owed_image_provider_arrived_with_image, false) || exchange(m_requested_wanted_font_faces, false);
+    case RustFFI::DocumentLayoutStep::HandSvgRootNaturalSizeToContainer:
+        hand_svg_root_natural_size_to_container(begun_read());
+        return false;
+    case RustFFI::DocumentLayoutStep::ReSnapScrollContainers:
+        navigable()->re_snap_scroll_containers_after_layout_change(begun_read());
+        return false;
+    case RustFFI::DocumentLayoutStep::FlushPendingDomMutations:
+        page().client().flush_pending_dom_mutations();
+        return false;
     }
-
-    auto const reads_layout_geometry = reason_reads_layout_geometry(reason);
-    if (reads_layout_geometry)
-        relayout_position_options_after_scroll();
-
-    // Nothing is waiting anywhere, so committed layout already answers the read and the pipeline
-    // would find no work to do. A geometry read also seals the before-change style that a later CSS
-    // transition starts from, but with no style input pending there is nothing left to seal, so a
-    // document that declares transitions does not have to give up its clean reads over it either.
-    if (reads_layout_geometry) {
-        auto concerns = geometry_read_concerns(read);
-        if (!concerns_stop_read(concerns, GeometryReadPath::TakeUpToDateLayout))
-            return;
-        if (settle_geometry_read_by_deferring_pending_style(read, concerns))
-            return;
-    }
-
-    update_layout(reason, ThrottledAnimationSamplingScope::Element);
+    VERIFY_NOT_REACHED();
 }
 
 void Document::flush_deferred_style_change_event()
@@ -2302,57 +1629,27 @@ void Document::clear_devtools_layout_inspection_data()
 
 bool Document::layout_is_up_to_date() const
 {
-    if (!navigable() || navigable()->active_document().ptr() != this)
-        return true;
-    if (m_reads_layout_as_it_flew)
-        return true;
-    // A frame in flight, or a round that flew and is not paid yet, brings layout the host waits for, which the host
-    // knows without reading the render state. So does style that flew, which is pending until a read of the document
-    // drains it: a read of a document it embeds asks here, and lays the document out to drain it.
-    if (has_flown_style_update() || (m_layout_node_arena && m_layout_node_arena->render_document().waits_for_frame()))
-        return false;
-    // Without an arena there is no layout root either, so there is a tree to build.
-    if (!m_layout_node_arena)
-        return false;
-    if (!m_elements_with_pending_top_layer_membership_change.is_empty())
-        return false;
-    return Layout::RustFFI::render_state_layout_is_up_to_date(m_layout_node_arena->host());
+    return RustFFI::rust_dom_document_layout_is_up_to_date(this);
 }
 
-// Whether the document's layout is not up to date, as far as the host knows without reading the render state.
 bool Document::layout_is_known_stale() const
 {
     return known_layout_staleness() != KnownLayoutStaleness::NoneKnown;
 }
 
-// What keeps the document's layout from being up to date, as far as the host knows without reading the render state.
 KnownLayoutStaleness Document::known_layout_staleness() const
 {
-    if (!navigable() || navigable()->active_document().ptr() != this)
-        return KnownLayoutStaleness::NoneKnown;
-    if (m_reads_layout_as_it_flew)
-        return KnownLayoutStaleness::NoneKnown;
-    if (has_flown_style_update())
-        return KnownLayoutStaleness::FlownStyleUpdate;
-    if (!m_layout_node_arena)
-        return KnownLayoutStaleness::NoLayoutNodeArena;
-    if (m_layout_node_arena->render_document().waits_for_frame())
-        return KnownLayoutStaleness::FrameInFlight;
-    // NB: Joining or leaving the top layer rebuilds the element's box. The layout tree gets its marks after
-    //     style update, but we already know that the layout will change.
-    if (!m_elements_with_pending_top_layer_membership_change.is_empty())
-        return KnownLayoutStaleness::TopLayerChangePending;
-    switch (Layout::RustFFI::render_state_known_layout_staleness(m_layout_node_arena->host())) {
-    case Layout::RustFFI::FfiKnownLayoutStaleness::NoneKnown:
-        return KnownLayoutStaleness::NoneKnown;
-    case Layout::RustFFI::FfiKnownLayoutStaleness::FrameInFlight:
-        return KnownLayoutStaleness::FrameInFlight;
-    case Layout::RustFFI::FfiKnownLayoutStaleness::LayoutOutOfDate:
-        return KnownLayoutStaleness::LayoutOutOfDate;
-    case Layout::RustFFI::FfiKnownLayoutStaleness::TreeNeedsBuild:
-        return KnownLayoutStaleness::LayoutTreeNeedsBuild;
-    }
-    VERIFY_NOT_REACHED();
+    return RustFFI::rust_dom_document_known_layout_staleness(this);
+}
+
+RustFFI::DocumentLayoutState Document::layout_state() const
+{
+    return {
+        .reads_layout_as_it_flew = m_reads_layout_as_it_flew,
+        .has_flown_style_update = has_flown_style_update(),
+        .has_layout_node_arena = m_layout_node_arena != nullptr,
+        .has_pending_top_layer_changes = !m_elements_with_pending_top_layer_membership_change.is_empty(),
+    };
 }
 
 void Document::update_style_computer_viewport_rect()
@@ -3028,29 +2325,6 @@ HTML::EnvironmentSettingsObject& Document::relevant_settings_object() const
     return HTML::relevant_settings_object_of_global_scope(*m_relevant_global_event_target);
 }
 
-RustFfiHtmlUtf16View RustFFI::web_dom_document_encoding(Node const* node)
-{
-    auto const& document = as<Document>(*node);
-    if (!document.has_encoding())
-        return {};
-    return HTML::utf16_view_to_ffi(document.encoding().value().utf16_view());
-}
-
-URL::FFI::RustUrl RustFFI::web_dom_document_base_url(Node const* document)
-{
-    return as<Document>(*document).base_url().to_rust();
-}
-
-URL::FFI::RustUrl RustFFI::web_dom_document_fallback_base_url(Node const* document)
-{
-    return as<Document>(*document).fallback_base_url().to_rust();
-}
-
-bool RustFFI::web_dom_document_content_type_is_xhtml(Node* document)
-{
-    return as<Document>(*document).content_type() == u"application/xhtml+xml"sv;
-}
-
 void* RustFFI::web_dom_document_shared_element_data_cache(Node* document)
 {
     return as<Document>(*document).shared_element_data_cache();
@@ -3067,11 +2341,6 @@ bool RustFFI::web_dom_documents_have_same_relevant_settings_object(Node* a, Node
 }
 
 // NB: What the script elements ask of documents, see Rust/src/html/script.rs.
-size_t RustFFI::web_dom_document_encoding_or_default(Node* document)
-{
-    return as<Document>(*document).encoding_or_default().into_raw();
-}
-
 void RustFFI::web_dom_document_schedule_html_parser_end_check(Node* document)
 {
     as<Document>(*document).schedule_html_parser_end_check();
@@ -3090,14 +2359,20 @@ void RustFFI::web_dom_document_report_navigable_state_to_remote_container(Node* 
         navigable->report_state_to_remote_container();
 }
 
-void RustFFI::web_dom_document_increment_number_of_pending_style_sheet_requests(Node* document)
+void RustFFI::web_dom_document_did_change_number_of_pending_style_sheet_requests(Node* node)
 {
-    as<Document>(*document).increment_number_of_pending_style_sheet_requests();
+    auto& document = as<Document>(*node);
+    set_rendering_pending(document, RenderingPendingReason::StyleSheetLoads, document.number_of_pending_style_sheets());
+    web_dom_document_request_rendering_update(node);
+    if (!document.has_pending_style_sheet_requests())
+        CSS::web_css_font_computer_did_change_environment(document.font_computer());
 }
 
-void RustFFI::web_dom_document_decrement_number_of_pending_style_sheet_requests(Node* document)
+void RustFFI::web_dom_document_request_rendering_update(Node* node)
 {
-    as<Document>(*document).decrement_number_of_pending_style_sheet_requests();
+    auto& document = as<Document>(*node);
+    set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    document.page().client().request_frame_for(document);
 }
 
 void Document::update_active_element()
@@ -3336,20 +2611,22 @@ void RustFFI::web_dom_document_set_needs_to_record_display_list(Node* document)
     as<Document>(*document).set_needs_to_record_display_list_keeping_hit_test_items_on_screen();
 }
 
+void RustFFI::web_dom_document_set_needs_to_record_display_list_and_hit_test(Node* document)
+{
+    as<Document>(*document).set_needs_to_record_display_list();
+}
+
+void RustFFI::web_dom_document_prepare_to_observe_css_animation_events(Node* document)
+{
+    as<Document>(*document).prepare_to_observe_css_animation_events();
+}
+
 // https://drafts.csswg.org/cssom-view-1/#scroll-to-the-beginning-of-the-document
 void RustFFI::web_dom_document_scroll_to_the_beginning(Node* document)
 {
     // FIXME: Actually implement this algorithm
     if (auto navigable = document->navigable())
         navigable->store_scroll_offset({ .node_id = document->unique_id(), .kind = Web::AsyncScrollNodeKind::Viewport }, { 0, 0 }, Painting::CompositorScrollRequest::ProgrammaticJump);
-}
-
-// Run Job holds a document's service worker jobs until it has dispatched DOMContentLoaded, which a document whose parser
-// was aborted never does.
-void Document::release_service_worker_jobs_waiting_for_dom_content_loaded()
-{
-    if (m_has_service_worker_jobs_waiting_for_dom_content_loaded)
-        page().client().page_did_dispatch_dom_content_loaded_for_service_worker_jobs(HTML::relevant_settings_object(*this).id);
 }
 
 void Document::update_rendering_for_readiness()
@@ -3359,6 +2636,8 @@ void Document::update_rendering_for_readiness()
     if (readiness() != HTML::DocumentReadyState::Loading) {
         set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
         page().client().request_frame_for(*this);
+        if (hidden())
+            CSS::web_css_font_computer_did_change_environment(font_computer());
     }
 }
 
@@ -3373,7 +2652,7 @@ void Document::report_finished_loading()
             navigable->page().client().page_did_finish_loading(navigable->id(), id());
         }
     } else {
-        m_needs_to_call_page_did_load = true;
+        m_document_core.needs_to_call_page_did_load = true;
     }
 }
 
@@ -3386,39 +2665,6 @@ void Document::notify_of_readiness()
 
     // AD-HOC: The content scripts of extensions that run once the document is interactive, or complete, run now.
     WebExtensions::run_content_scripts_whose_time_came(*this);
-}
-
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-lastmodified
-Utf16String Document::last_modified() const
-{
-    // The lastModified attribute, on getting, must return the date and time of the Document's source file's
-    // last modification, in the user's local time zone, in the following format:
-
-    // 1. The month component of the date.
-    // 2. A U+002F SOLIDUS character (/).
-    // 3. The day component of the date.
-    // 4. A U+002F SOLIDUS character (/).
-    // 5. The year component of the date.
-    // 6. A U+0020 SPACE character.
-    // 7. The hours component of the time.
-    // 8. A U+003A COLON character (:).
-    // 9. The minutes component of the time.
-    // 10. A U+003A COLON character (:).
-    // 11. The seconds component of the time.
-
-    // The Document's source file's last modification date and time must be derived from relevant features
-    // of the networking protocols used, e.g. from the value of the HTTP `Last-Modified` header of the document,
-    // or from metadata in the file system for local files. If the last modification date and time are not known,
-    // the attribute must return the current date and time in the above format.
-    constexpr auto format_string = "%m/%d/%Y %H:%M:%S"sv;
-
-    if (m_last_modified.has_value()) {
-        auto last_modified = MUST(m_last_modified.value().to_string(format_string));
-        return Utf16String::from_ascii_without_validation(last_modified.bytes());
-    }
-
-    auto now = MUST(AK::UnixDateTime::now().to_string(format_string));
-    return Utf16String::from_ascii_without_validation(now.bytes());
 }
 
 Page& Document::page()
@@ -3436,89 +2682,29 @@ void Document::queue_navigation_timing_entry()
 {
     // AD-HOC: Documents that were not created from a navigation response (such as the initial about:blank Document)
     //         have no navigation timing entry.
-    if (!m_navigation_timing_entry)
+    if (!m_document_core.navigation_timing_entry)
         return;
 
     // Queue document's navigation timing entry.
     // NB: The spec links "queue" to an HTML "queue a navigation PerformanceEntry" algorithm that HTML no longer
     //     defines; the intended target is Performance Timeline's "queue a PerformanceEntry".
-    HTML::queue_performance_entry(relevant_settings_object(), *m_navigation_timing_entry);
+    HTML::queue_performance_entry(relevant_settings_object(), *m_document_core.navigation_timing_entry);
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#completely-finish-loading
+// https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-finish-loading
 void Document::completely_finish_loading()
 {
-    m_ongoing_navigation_fetch = nullptr;
-
-    // 2. Set document's completely loaded time to the current time.
-    // AD-HOC: Set this unconditionally, even if the document has no navigable yet.
-    //         In the async state machine, documents created during populate may complete
-    //         loading before they are activated. The timestamp must still be recorded so
-    //         that activate_history_entry can detect this and re-trigger the container
-    //         notification steps.
-    if (!is_completely_loaded()) {
-        set_lifecycle_flag(RustFFI::DocumentLifecycleFlag::IsCompletelyLoaded);
-
-        // NB: The requests of this document no longer use the cache mode of its navigation, and neither do the
-        //     navigations of its child navigables, which a process that hosts one reads from its container's state.
-        if (m_navigation_cache_mode != HTTP::CacheMode::Default)
-            report_container_state_of_child_navigables();
-    }
-
-    Layout::RustFFI::rust_svg_begin_timelines_once_loaded(this);
-
-    auto navigable = this->navigable();
-    if (!navigable) {
-        m_completely_loaded_deferred = true;
-        return;
-    }
-    m_completely_loaded_deferred = false;
-
-    navigable->page().client().page_did_change_hosted_navigable_state(navigable->id(), navigable->hosted_state());
-
-    ScopeGuard notify_observers = [this] {
-        notify_each_document_observer([&](auto const& document_observer) {
-            return document_observer.document_completely_loaded();
-        });
-    };
-
-    // 1. Assert: document's browsing context is non-null.
-    VERIFY(browsing_context());
-
-    // NOTE: See the end of shared_declarative_refresh_steps.
-    if (m_active_refresh_timer)
-        m_active_refresh_timer->start();
-
-    // 3. Let container be document's node navigable's container.
-    auto container = navigable->container();
-
-    // NB: The container runs steps 4 and 5 where its document is: here, or in the process hosting the parent's
-    //     document, reached through the UI process, which mirrors that the document is completely loaded.
-    if (container)
-        RustFFI::rust_html_navigable_container_content_navigable_completely_finished_loading(container.ptr());
-    web_page_did_completely_load_document(*this);
-    navigable->page().client().page_did_completely_finish_loading(navigable->id(), *this);
+    RustFFI::rust_html_completely_finish_loading(this);
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie
-WebIDL::ExceptionOr<Utf16String> Document::cookie()
+Utf16String Document::cookie_string()
 {
-    // On getting, if the document is a cookie-averse Document object, then the user agent must return the empty string.
-    if (is_cookie_averse())
-        return Utf16String {};
-
-    // Otherwise, if the Document's origin is an opaque origin, the user agent must throw a "SecurityError" DOMException.
-    if (origin().is_opaque())
-        return WebIDL::SecurityError::create("Document origin is opaque"_utf16);
-
-    // Otherwise, the user agent must return the cookie-string for the document's URL for a "non-HTTP" API, decoded using
-    // UTF-8 decode without BOM.
     if (m_cookie_version_index.has_value()) {
         if (m_cookie_version == page().client().page_did_request_document_cookie_version(*m_cookie_version_index))
             return m_cookie;
     }
 
-    auto [cookie_version, cookie] = page().client().page_did_request_cookie(relevant_settings_object().id, m_url, HTTP::Cookie::Source::NonHttp);
+    auto [cookie_version, cookie] = page().client().page_did_request_cookie(relevant_settings_object().id(), url(), HTTP::Cookie::Source::NonHttp);
 
     if (cookie_version.has_value()) {
         m_cookie_version = *cookie_version;
@@ -3529,42 +2715,18 @@ WebIDL::ExceptionOr<Utf16String> Document::cookie()
     return Utf16String::from_utf8(cookie);
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#dom-document-cookie
-WebIDL::ExceptionOr<void> Document::set_cookie(Utf16View cookie_string)
+void Document::receive_set_cookie_string(Utf16View set_cookie_string)
 {
-    // On setting, if the document is a cookie-averse Document object, then the user agent must do nothing.
-    if (is_cookie_averse())
-        return {};
-
-    // Otherwise, if the Document's origin is an opaque origin, the user agent must throw a "SecurityError" DOMException.
-    if (origin().is_opaque())
-        return WebIDL::SecurityError::create("Document origin is opaque"_utf16);
-
-    // Otherwise, the user agent must act as it would when receiving a set-cookie-string for the document's URL via a
-    // "non-HTTP" API, consisting of the new value encoded as UTF-8.
-    auto cookie_string_utf8 = MUST(cookie_string.to_utf8());
-    if (auto cookie = HTTP::Cookie::parse_cookie(url(), cookie_string_utf8); cookie.has_value()) {
-        page().client().page_did_set_cookie(relevant_settings_object().id, m_url, cookie.value(), HTTP::Cookie::Source::NonHttp);
+    auto set_cookie_string_utf8 = MUST(set_cookie_string.to_utf8());
+    if (auto cookie = HTTP::Cookie::parse_cookie(url(), set_cookie_string_utf8); cookie.has_value()) {
+        page().client().page_did_set_cookie(relevant_settings_object().id(), url(), cookie.value(), HTTP::Cookie::Source::NonHttp);
         reset_cookie_version();
     }
-
-    return {};
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#cookie-averse-document-object
 bool Document::is_cookie_averse() const
 {
-    // A Document object that falls into one of the following conditions is a cookie-averse Document object:
-
-    // * A Document object whose browsing context is null.
-    if (!browsing_context())
-        return true;
-
-    // * A Document whose URL's scheme is not an HTTP(S) scheme.
-    if (!url().scheme().is_one_of("http"sv, "https"sv))
-        return true;
-
-    return false;
+    return RustFFI::rust_dom_document_is_cookie_averse(this);
 }
 
 Utf16String Document::dump_dom_tree_as_json() const
@@ -3588,45 +2750,15 @@ Utf16String Document::dump_dom_tree_as_json() const
     return builder.to_string();
 }
 
-void Document::set_referrer(Utf16String referrer)
-{
-    m_referrer = move(referrer);
-}
-
 // https://html.spec.whatwg.org/multipage/document-sequences.html#fully-active
-u64 Document::s_full_activity_epoch = 1;
-
-bool Document::update_is_fully_active() const
+bool Document::is_fully_active() const
 {
-    m_is_fully_active = compute_is_fully_active();
-    m_full_activity_epoch = s_full_activity_epoch;
-    return m_is_fully_active;
+    return RustFFI::rust_dom_document_is_fully_active(this);
 }
 
-bool Document::compute_is_fully_active() const
+void Document::invalidate_full_activity()
 {
-    // A Document d is said to be fully active when d is the active document of a navigable navigable, and either
-    // navigable is a top-level traversable or navigable's container document is fully active.
-    auto navigable = this->navigable();
-    if (!navigable)
-        return false;
-
-    // NB: A destroyed navigable has no container, but its document keeps its navigable until it has unloaded, which
-    //     happens after a round-trip through the UI process.
-    // INTEROP: Other engines unload the documents of a removed iframe — its own and its descendants' — before they
-    //          detach it, so their pagehide, visibilitychange, and unload handlers see fully active documents. So a
-    //          document in a destroyed subtree is fully active exactly while it's unloading, whether or not the document
-    //          its container belongs to has started unloading yet.
-    if (navigable->is_in_a_destroyed_subtree())
-        return unload_counter() > 0;
-
-    if (navigable->is_top_level_traversable())
-        return true;
-
-    // NB: The container document is the parent navigable's active document. Asking the parent navigable lets a parent
-    //     hosted in another process answer from its replicated state.
-    auto parent = navigable->parent();
-    return parent && parent->active_document_is_fully_active();
+    RustFFI::rust_dom_document_invalidate_full_activity();
 }
 
 bool Document::is_active() const
@@ -3821,69 +2953,10 @@ void Document::evaluate_media_rules()
     invalidate_dark_color_scheme_query_cache();
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#dom-document-hasfocus
-bool Document::has_focus_for_bindings() const
-{
-    // The Document hasFocus() method steps are to return the result of running the has focus steps given this.
-    return has_focus();
-}
-
 // https://html.spec.whatwg.org/multipage/interaction.html#has-focus-steps
 bool Document::has_focus() const
 {
-    // 1. If target's node navigable is null, then return false.
-    auto navigable = this->navigable();
-    if (!navigable)
-        return false;
-
-    // 2. If target's node navigable's top-level traversable does not have system focus, then return false.
-    if (!page().client().has_focus())
-        return false;
-
-    // NB: The active document of a navigable another process hosts is there, and so is its focused area. The currently
-    //     focused area this page holds below that navigable stands for the rest of the walk: target is on it if the
-    //     area is in target, or in a document below target's node navigable.
-    auto walk_reaches_target_below = [&](HTML::Navigable& remote_navigable) {
-        auto focused_area = remote_navigable.currently_focused_area_shown_by_focused_navigable();
-        if (!focused_area)
-            return false;
-        if (&focused_area->document() == this)
-            return true;
-        auto focused_navigable = focused_area->document().navigable();
-        return focused_navigable && navigable->is_ancestor_of(*focused_navigable);
-    };
-
-    // 3. Let candidate be target's node navigable's top-level traversable's active document.
-    auto top_level_traversable = navigable->top_level_traversable();
-    auto* local_top_level_traversable = as_if<HTML::LocalNavigable>(*top_level_traversable);
-    if (!local_top_level_traversable)
-        return walk_reaches_target_below(*top_level_traversable);
-    auto candidate = local_top_level_traversable->active_document();
-
-    // 4. While true:
-    while (candidate) {
-        // 4.1. If candidate is target, then return true.
-        if (candidate.ptr() == this)
-            return true;
-
-        // 4.2. If the focused area of candidate is a navigable container with a non-null content navigable,
-        //      then set candidate to the active document of that navigable container's content navigable.
-        auto focused_area = candidate->focused_area();
-        if (auto* navigable_container = as_if<HTML::NavigableContainer>(focused_area.ptr())) {
-            if (auto content_navigable = HTML::content_navigable(*navigable_container)) {
-                auto* local_navigable = as_if<HTML::LocalNavigable>(*content_navigable);
-                if (!local_navigable)
-                    return walk_reaches_target_below(*content_navigable);
-                candidate = local_navigable->active_document();
-                continue;
-            }
-        }
-
-        // 4.3. Otherwise, return false.
-        return false;
-    }
-
-    return false;
+    return RustFFI::rust_html_document_has_focus(this);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#fully-active-descendant-of-a-top-level-traversable-with-user-attention
@@ -3920,23 +2993,6 @@ void Document::unregister_document_observer(Badge<DocumentObserver>, DocumentObs
 {
     bool was_removed = m_document_observers.remove(document_observer);
     VERIFY(was_removed);
-}
-
-void Document::increment_number_of_pending_style_sheet_requests()
-{
-    ++m_number_of_pending_style_sheet_requests;
-    set_rendering_pending(*this, RenderingPendingReason::StyleSheetLoads, m_number_of_pending_style_sheet_requests + m_pending_css_import_rules.size());
-    set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
-    page().client().request_frame_for(*this);
-}
-
-void Document::decrement_number_of_pending_style_sheet_requests()
-{
-    VERIFY(m_number_of_pending_style_sheet_requests);
-    --m_number_of_pending_style_sheet_requests;
-    set_rendering_pending(*this, RenderingPendingReason::StyleSheetLoads, m_number_of_pending_style_sheet_requests + m_pending_css_import_rules.size());
-    set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
-    page().client().request_frame_for(*this);
 }
 
 void Document::schedule_html_parser_end_check()
@@ -4000,21 +3056,7 @@ void Document::run_the_printing_steps()
 
 void Document::set_ready_for_post_load_tasks(bool ready)
 {
-    m_ready_for_post_load_tasks = ready;
-    if (ready) {
-        m_opened_contents_still_loading = false;
-        did_change_whether_it_delays_its_container();
-    }
-}
-
-void Document::did_change_whether_it_delays_its_container()
-{
-    if (auto navigable = this->navigable()) {
-        if (auto container = navigable->container())
-            container->document().schedule_html_parser_end_check();
-        else
-            navigable->report_state_to_remote_container();
-    }
+    RustFFI::rust_dom_document_set_ready_for_post_load_tasks(this, ready);
 }
 
 bool Document::anything_is_delaying_the_load_event() const
@@ -4101,9 +3143,7 @@ void Document::set_window(HTML::Window& window)
 
 GC::Ref<HTML::History> Document::history()
 {
-    if (!m_history)
-        m_history = HTML::History::create(*this);
-    return *m_history;
+    return *static_cast<HTML::History*>(web_rust_document_history(this));
 }
 
 GC::Ref<HTML::History> Document::history() const
@@ -4111,206 +3151,48 @@ GC::Ref<HTML::History> Document::history() const
     return const_cast<Document*>(this)->history();
 }
 
-// https://html.spec.whatwg.org/multipage/origin.html#dom-document-domain
-Utf16String Document::domain() const
-{
-    // 1. Let effectiveDomain be this's origin's effective domain.
-    auto effective_domain = origin().effective_domain();
-
-    // 2. If effectiveDomain is null, then return the empty string.
-    if (!effective_domain.has_value())
-        return Utf16String {};
-
-    // 3. Return effectiveDomain, serialized.
-    return utf16_string_from_url_ascii(effective_domain->serialize());
-}
-
-// https://html.spec.whatwg.org/multipage/browsers.html#dom-document-domain
-WebIDL::ExceptionOr<void> Document::set_domain(Utf16View domain)
-{
-    // 1. If this's browsing context is null, then throw a "SecurityError" DOMException.
-    if (!m_browsing_context)
-        return WebIDL::SecurityError::create("Document.domain setter requires a browsing context"_utf16);
-
-    // 2. If this's active sandboxing flag set has its sandboxed document.domain browsing context flag set, then throw a "SecurityError" DOMException.
-    if (has_flag(active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedDocumentDomain))
-        return WebIDL::SecurityError::create("Document.domain setter is sandboxed"_utf16);
-
-    // 3. Let effectiveDomain be this's origin's effective domain.
-    auto effective_domain = origin().effective_domain();
-
-    // 4. If effectiveDomain is null, then throw a "SecurityError" DOMException.
-    if (!effective_domain.has_value())
-        return WebIDL::SecurityError::create("Document.domain setter called on a Document with a null effective domain"_utf16);
-
-    // 5. If the given value is not a registrable domain suffix of and is not equal to effectiveDomain, then throw a "SecurityError" DOMException.
-    if (!is_a_registrable_domain_suffix_of_or_is_equal_to(domain, effective_domain.value()))
-        return WebIDL::SecurityError::create("Document.domain setter called for an invalid domain"_utf16);
-
-    // FIXME: 6. If the surrounding agent's agent cluster's is origin-keyed is true, then return.
-
-    // FIXME: 7. Set this's origin's domain to the result of parsing the given value.
-
-    dbgln("(STUBBED) Document::set_domain(domain='{}')", domain);
-    return {};
-}
-
-HTML::SandboxingFlagSet Document::active_sandboxing_flag_set() const
-{
-    return m_active_sandboxing_flag_set;
-}
-
-void Document::set_active_sandboxing_flag_set(HTML::SandboxingFlagSet sandboxing_flag_set)
-{
-    m_active_sandboxing_flag_set = sandboxing_flag_set;
-}
-
 NonnullRefPtr<HTML::PolicyContainer> Document::policy_container() const
 {
-    if (!m_policy_container) {
-        m_policy_container = HTML::PolicyContainer::create();
-    }
-    return *m_policy_container;
+    auto& policy_container = const_cast<Document&>(*this).m_document_core.policy_container;
+    if (!policy_container)
+        policy_container = HTML::PolicyContainer::create();
+    return *policy_container;
 }
 
 void Document::set_policy_container(NonnullRefPtr<HTML::PolicyContainer> policy_container)
 {
-    m_policy_container = policy_container;
+    m_document_core.policy_container = move(policy_container);
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#descendant-navigables
-Vector<GC::Root<HTML::Navigable>> Document::descendant_navigables()
+Vector<GC::Root<HTML::Navigable>> Document::descendant_navigables() const
 {
-    // 1. Let navigables be new list.
     Vector<GC::Root<HTML::Navigable>> navigables;
-
-    // 2. Let navigableContainers be a list of all shadow-including descendants of document that are navigable containers, in shadow-including tree order.
-    // 3. For each navigableContainer of navigableContainers:
-    for_each_shadow_including_descendant([&](DOM::Node& node) {
-        if (is<HTML::NavigableContainer>(node)) {
-            auto& navigable_container = static_cast<HTML::NavigableContainer&>(node);
-            // 1. If navigableContainer's content navigable is null, then continue.
-            auto content_navigable = HTML::content_navigable(navigable_container);
-            if (!content_navigable)
-                return TraversalDecision::Continue;
-
-            // 2. Extend navigables with navigableContainer's content navigable's active document's inclusive descendant navigables.
-            navigables.extend(content_navigable->active_document_inclusive_descendant_navigables());
-        }
-        return TraversalDecision::Continue;
-    });
-
-    // 4. Return navigables.
+    RustFFI::rust_dom_document_descendant_navigables(this, &navigables, HTML::append_navigable);
     return navigables;
 }
 
-Vector<GC::Root<HTML::Navigable>> const Document::descendant_navigables() const
-{
-    return const_cast<Document&>(*this).descendant_navigables();
-}
-
 // https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-descendant-navigables
-Vector<GC::Root<HTML::Navigable>> Document::inclusive_descendant_navigables()
+Vector<GC::Root<HTML::Navigable>> Document::inclusive_descendant_navigables() const
 {
-    // FIXME: The document's node navigable should not be null here. But we currently do not implement the "unload a
-    //        document and its descendants" steps correctly, and the navigable becomes null during unloading. We are
-    //        essentially destroying the document too early. See: https://github.com/LadybirdBrowser/ladybird/issues/7825
-    auto document_node_navigable = navigable();
-    if (!document_node_navigable)
-        return {};
-
-    // 1. Let navigables be « document's node navigable ».
     Vector<GC::Root<HTML::Navigable>> navigables;
-    navigables.append(*document_node_navigable);
-
-    // 2. Extend navigables with document's descendant navigables.
-    navigables.extend(descendant_navigables());
-
-    // 3. Return navigables.
+    RustFFI::rust_dom_document_inclusive_descendant_navigables(this, &navigables, HTML::append_navigable);
     return navigables;
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#ancestor-navigables
-GC::RootVector<GC::Ref<HTML::Navigable>> Document::ancestor_navigables()
+Vector<GC::Root<HTML::Navigable>> Document::ancestor_navigables() const
 {
-    // FIXME: The document's node navigable should not be null here. But we currently do not implement the "unload a
-    //        document and its descendants" steps correctly, and the navigable becomes null during unloading. We are
-    //        essentially destroying the document too early. See: https://github.com/LadybirdBrowser/ladybird/issues/7825
-    auto document_node_navigable = navigable();
-    if (!document_node_navigable)
-        return {};
-
-    // 1. Let navigable be document's node navigable's parent.
-    auto navigable = document_node_navigable->parent();
-
-    // 2. Let ancestors be an empty list.
-    GC::RootVector<GC::Ref<HTML::Navigable>> ancestors;
-
-    // 3. While navigable is not null:
-    while (navigable) {
-        // 1. Prepend navigable to ancestors.
-        ancestors.prepend(*navigable);
-
-        // 2. Set navigable to navigable's parent.
-        navigable = navigable->parent();
-    }
-
-    // 4. Return ancestors.
-    return ancestors;
-}
-
-GC::RootVector<GC::Ref<HTML::Navigable>> const Document::ancestor_navigables() const
-{
-    return const_cast<Document&>(*this).ancestor_navigables();
-}
-
-// https://html.spec.whatwg.org/multipage/document-sequences.html#inclusive-ancestor-navigables
-GC::RootVector<GC::Ref<HTML::Navigable>> Document::inclusive_ancestor_navigables()
-{
-    // FIXME: The document's node navigable should not be null here. But we currently do not implement the "unload a
-    //        document and its descendants" steps correctly, and the navigable becomes null during unloading. We are
-    //        essentially destroying the document too early. See: https://github.com/LadybirdBrowser/ladybird/issues/7825
-    auto document_node_navigable = navigable();
-    if (!document_node_navigable)
-        return {};
-
-    // 1. Let navigables be document's ancestor navigables.
-    auto navigables = ancestor_navigables();
-
-    // 2. Append document's node navigable to navigables.
-    navigables.append(*document_node_navigable);
-
-    // 3. Return navigables.
+    Vector<GC::Root<HTML::Navigable>> navigables;
+    RustFFI::rust_dom_document_ancestor_navigables(this, &navigables, HTML::append_navigable);
     return navigables;
 }
 
 // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigables
-Vector<GC::Root<HTML::Navigable>> Document::document_tree_child_navigables()
+Vector<GC::Root<HTML::Navigable>> Document::document_tree_child_navigables() const
 {
-    // 1. If document's node navigable is null, then return the empty list.
-    // AD-HOC: A document in a destroyed navigable's subtree is no longer in the navigable tree, although it keeps its
-    //         navigable until the destruction completes.
-    if (!navigable() || navigable()->is_in_a_destroyed_subtree())
-        return {};
-
-    // 2. Let navigables be new list.
     Vector<GC::Root<HTML::Navigable>> navigables;
-
-    // 3. Let navigableContainers be a list of all descendants of document that are navigable containers, in tree order.
-    // 4. For each navigableContainer of navigableContainers:
-    //     1. If navigableContainer's content navigable is null, then continue.
-    //     2. Append navigableContainer's content navigable to navigables.
-    // OPTIMIZATION: Iterate all navigable containers to avoid a full tree traversal.
-    for (auto container : HTML::all_navigable_containers()) {
-        auto content_navigable = HTML::content_navigable(*container);
-        if (!content_navigable || !is_ancestor_of(*container))
-            continue;
-        navigables.insert_before_matching(*content_navigable, [&](auto const& existing_navigable) {
-            return container->is_before(*existing_navigable->container());
-        });
-    }
-
-    // 5. Return navigables.
+    RustFFI::rust_dom_document_document_tree_child_navigables(this, &navigables, HTML::append_navigable);
     return navigables;
 }
 
@@ -4319,14 +3201,59 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
 {
     using enum RustFFI::DocumentLifecycleOperation;
     switch (operation) {
+    case AssociateWindow:
+        set_window(HTML::relevant_window(*this));
+        return;
+    case SetActiveWindowOfBrowsingContext:
+        browsing_context()->set_active_window(HTML::relevant_window(*this));
+        return;
+    case TellBrowserDocumentIsActiveInNavigable:
+        if (navigable()->is_top_level_traversable())
+            page().client().page_did_change_active_document_in_top_level_browsing_context(*this);
+        else
+            page().client().page_did_change_active_document_in_child_navigable(*this);
+        return;
+    case SetExecutionReadyFlag: {
+        auto& settings = HTML::relevant_settings_object(*this);
+        if (!settings.execution_ready()) {
+            settings.set_execution_ready(true);
+            page().client().page_did_set_execution_ready_flag(settings.id());
+        }
+        return;
+    }
+    case ReportDeferredFinishedLoading:
+        navigable()->page().client().page_did_finish_loading(navigable()->id(), id());
+        return;
+    case TellObserversDocumentBecameActive:
+        notify_each_document_observer([&](auto const& document_observer) {
+            return document_observer.document_became_active();
+        });
+        return;
+
+    case ForgetNavigationFetch:
+        m_ongoing_navigation_fetch = nullptr;
+        return;
+    case ReportContainerStateOfChildNavigables:
+        report_container_state_of_child_navigables();
+        return;
+    case ReportHostedNavigableState:
+        navigable()->page().client().page_did_change_hosted_navigable_state(navigable()->id(), navigable()->hosted_state());
+        return;
+    case ReportCompletelyFinishedLoading:
+        web_page_did_completely_load_document(*this);
+        navigable()->page().client().page_did_completely_finish_loading(navigable()->id(), *this);
+        return;
+    case TellObserversDocumentCompletelyLoaded:
+        notify_each_document_observer([&](auto const& document_observer) {
+            return document_observer.document_completely_loaded();
+        });
+        return;
+
     case IncrementTerminationNestingLevel:
         HTML::relevant_agent(*this).event_loop->increment_termination_nesting_level();
         return;
     case DecrementTerminationNestingLevel:
         HTML::relevant_agent(*this).event_loop->decrement_termination_nesting_level();
-        return;
-    case InvalidateFullActivity:
-        invalidate_full_activity();
         return;
     case DidStopBeingActiveDocumentInNavigable:
         did_stop_being_active_document_in_navigable();
@@ -4352,6 +3279,9 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
     case RenderingPendingDocumentChanged:
         rendering_pending_document_changed(*this);
         return;
+    case QueueInitialVisibilityStateEntry:
+        queue_a_new_visibility_state_entry(visibility_state(), 0);
+        return;
     case QueueVisibilityStateEntry:
         queue_a_new_visibility_state_entry(visibility_state(), HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)));
         return;
@@ -4363,7 +3293,9 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
             return document_observer.document_visibility_state_observer();
         },
             visibility_state());
-        // The page visibility change steps for timers (see Bindings/Rust/src/html/timers.rs).
+        return;
+    case RunPageVisibilityChangeStepsForTimers:
+        // See Bindings/Rust/src/html/timers.rs.
         if (auto window = this->window(); window && &window->associated_document() == this)
             web_html_window_timers_document_visibility_state_changed(*window);
         return;
@@ -4372,13 +3304,11 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
         page().client().request_frame_for(*this);
         return;
+    case TellFontsDocumentBecameHidden:
+        CSS::web_css_font_computer_did_change_environment(font_computer());
+        return;
 
     case TellBrowserDocumentIsGoingAway:
-        // NB: A held parser start of a document that goes away is never released.
-        if (auto cap = exchange(m_parser_start_hold_cap, nullptr))
-            cap->stop();
-        m_parser_start_hold = ParserStartHold::None;
-
         // AD-HOC: The WebExtension API of the document stops working when it goes away.
         WebExtensions::document_is_going_away(*this);
         WebExtensions::document_stopped_being_active(*this);
@@ -4391,13 +3321,14 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         if (auto find_in_page_session = m_page->find_in_page_session())
             web_page_find_in_page_forget_document(find_in_page_session.ptr(), this);
         stop_compositor_animation_timers();
-        cancel_active_refresh();
         return;
     case TellObserversDocumentBecameInactive:
-        tell_observers_document_became_inactive();
+        notify_each_document_observer([&](auto const& document_observer) {
+            return document_observer.document_became_inactive();
+        });
         return;
     case DisentanglePorts:
-        if (auto window = this->window(); window && &window->associated_document() == this && !m_window_is_taken_over_after_unload)
+        if (auto window = this->window(); window && &window->associated_document() == this)
             HTML::MessagePort::disentangle_ports_of_environment(window->relevant_settings_object());
         return;
     case TearDownRendering:
@@ -4413,11 +3344,8 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         });
         return;
     case TellResizeObserversDocumentWasDestroyed:
-        if (m_resize_observers)
-            web_rust_document_resize_observers_document_was_destroyed(m_resize_observers.ptr());
-        return;
-    case ClearBrowsingContext:
-        m_browsing_context = nullptr;
+        if (m_document_core.resize_observers)
+            web_rust_document_resize_observers_document_was_destroyed(m_document_core.resize_observers.ptr());
         return;
     case DestroyNavigablesOfContainers:
         destroy_navigables_of_containers();
@@ -4442,31 +3370,10 @@ void Document::run_lifecycle_operation(RustFFI::DocumentLifecycleOperation opera
         heap().did_abandon_subgraph(*this);
         return;
 
-    case ForgetNavigationCacheMode:
-        if (exchange(m_navigation_cache_mode, HTTP::CacheMode::Default) != HTTP::CacheMode::Default && !is_completely_loaded())
-            report_container_state_of_child_navigables();
-        return;
-    case AbortNavigationForWebDriverBiDi:
-        if (m_navigation_id.has_value()) {
-            if (WebDriver::BiDi::is_active()) {
-                if (auto navigable = this->navigable())
-                    WebDriver::BiDi::navigation_event(*navigable, "browsingContext.navigationAborted"sv, m_navigation_id, url());
-            }
-            m_navigation_id = {};
-        }
-        return;
-    case ForgetDeferredParserStart:
-        m_deferred_parser_start = nullptr;
-        // NB: The parser that the hold kept from starting will not start, so the hold has nothing left to hold.
-        release_held_parser_start();
-        return;
-    case DidChangeWhetherItDelaysItsContainer:
-        did_change_whether_it_delays_its_container();
-        return;
-    case UnblockRendering:
-        while (!m_render_blocking_elements.is_empty()) {
-            auto element = *m_render_blocking_elements.begin();
-            element->unblock_rendering();
+    case InvokeWebDriverBiDiNavigationAborted:
+        if (WebDriver::BiDi::is_active()) {
+            if (auto navigable = this->navigable())
+                WebDriver::BiDi::navigation_event(*navigable, "browsingContext.navigationAborted"sv, m_document_core.navigation_id, url());
         }
         return;
     }
@@ -4484,6 +3391,10 @@ bool Document::answer_lifecycle_query(RustFFI::DocumentLifecycleQuery query) con
         return HTML::relevant_window(*this).has_sticky_activation();
     case RustFFI::DocumentLifecycleQuery::ShowingAnUnloadPromptIsUnlikelyToBeAnnoyingDeceptiveOrPointless:
         return showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless();
+    case RustFFI::DocumentLifecycleQuery::WasFetchedByPost: {
+        auto active_entry = navigable()->active_session_history_entry();
+        return active_entry && active_entry->document_state()->resource().has<HTML::POSTResource>();
+    }
     }
     VERIFY_NOT_REACHED();
 }
@@ -4569,16 +3480,6 @@ bool Document::cancel_other_fetches()
     return canceled_fetch;
 }
 
-void Document::tell_observers_document_became_inactive()
-{
-    if (!m_observers_consider_document_fully_active)
-        return;
-    m_observers_consider_document_fully_active = false;
-    notify_each_document_observer([&](auto const& document_observer) {
-        return document_observer.document_became_inactive();
-    });
-}
-
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#destroy-a-document
 void Document::destroy()
 {
@@ -4615,26 +3516,16 @@ void Document::abort_a_document_and_its_descendants()
     RustFFI::rust_html_abort_a_document_and_its_descendants(this);
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#active-parser
-GC::Ptr<HTML::HTMLParser> Document::active_parser() const
-{
-    return HTML::Parser::rust_html_active_parser(*this);
-}
-
 void Document::set_browsing_context(GC::Ptr<HTML::BrowsingContext> browsing_context)
 {
-    auto had_browsing_context = m_browsing_context != nullptr;
-    m_browsing_context = browsing_context;
-    if (browsing_context)
-        m_document_core.editing_flags |= RustFFI::DOCUMENT_EDITING_HAS_BROWSING_CONTEXT;
-    else
-        m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_HAS_BROWSING_CONTEXT;
+    auto had_browsing_context = this->browsing_context() != nullptr;
+    m_document_core.browsing_context = browsing_context;
     if (browsing_context) {
         ensure_style_engine_tracks_tree();
         // NB: A document without a browsing context is cookie-averse, so the version index that lets document.cookie
         //     skip asking for unchanged cookies is requested once it first has one.
         if (!had_browsing_context)
-            ensure_cookie_version_index(m_url, m_url);
+            ensure_cookie_version_index(url(), url());
     }
 }
 
@@ -4676,7 +3567,7 @@ void Document::take_unload_timing_of_replaced_document(UnloadOfReplacedDocument 
     //     resolution time given newDocument's relevant global object, coarsened given oldDocument's relevant settings
     //     object's cross-origin isolated capability.
     auto& global_settings_object = relevant_settings_object();
-    DocumentUnloadTimingInfo unload_timing_info {
+    RustFFI::DocumentUnloadTimingInfo unload_timing_info {
         .unload_event_start_time = HighResolutionTime::coarsen_time(HighResolutionTime::relative_high_resolution_time(unload.unload_event_start_time, global_settings_object), unload.cross_origin_isolated_capability),
         .unload_event_end_time = HighResolutionTime::coarsen_time(HighResolutionTime::relative_high_resolution_time(unload.unload_event_end_time, global_settings_object), unload.cross_origin_isolated_capability),
     };
@@ -4684,8 +3575,8 @@ void Document::take_unload_timing_of_replaced_document(UnloadOfReplacedDocument 
     // 22. If newDocument is given, newDocument's was created via cross-origin redirects is false, and newDocument's
     //     origin is the same as oldDocument's origin, then set newDocument's previous document unload timing to
     //     unloadTimingInfo.
-    if (!m_was_created_via_cross_origin_redirects && origin().is_same_origin(unload.origin))
-        set_previous_document_unload_timing(unload_timing_info);
+    if (!m_document_core.was_created_via_cross_origin_redirects && origin().is_same_origin(unload.origin))
+        m_document_core.previous_document_unload_timing = unload_timing_info;
 }
 
 // https://w3c.github.io/webappsec-permissions-policy/#algo-is-feature-enabled
@@ -4737,8 +3628,6 @@ void Document::did_stop_being_active_document_in_navigable()
     WebExtensions::document_stopped_being_active(*this);
 
     schedule_html_parser_end_check();
-
-    tell_observers_document_became_inactive();
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#appropriate-template-contents-owner-document
@@ -4770,68 +3659,13 @@ GC::Ref<DOM::Document> Document::appropriate_template_contents_owner_document()
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#make-active
 void Document::make_active()
 {
-    // 1. Let window be document's relevant global object.
-    auto& window = HTML::relevant_window(*this);
-
-    set_window(window);
-
-    // 2. Set document's browsing context's active document to document.
-    m_browsing_context->set_active_document(*this);
-
-    // 3. Set document's browsing context's WindowProxy's [[Window]] internal slot value to window.
-    m_browsing_context->set_active_window(window);
-
-    auto current_navigable = this->navigable();
-    if (current_navigable && current_navigable->is_top_level_traversable()) {
-        page().client().page_did_change_active_document_in_top_level_browsing_context(*this);
-        // NB: A document whose title element was parsed before it became active, such as an error page made from
-        //     inline content, hasn't reported its title yet. It's reported in a task, after the page has learned of
-        //     the new active document, which resets the title it shows.
-        HTML::queue_global_task(HTML::Task::Source::NavigationAndTraversal, HTML::relevant_settings_object(*this), GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& document) {
-            auto navigable = document->navigable();
-            if (!navigable || !navigable->is_top_level_traversable() || !document->is_active())
-                return;
-            if (auto title = document->title(); !title.is_empty())
-                document->page().client().page_did_change_title(title);
-        }));
-    } else if (current_navigable) {
-        page().client().page_did_change_active_document_in_child_navigable(*this);
-    }
-
-    // 4. Set window's relevant settings object's execution ready flag.
-    auto& window_settings = HTML::relevant_settings_object(window);
-    if (!exchange(window_settings.execution_ready, true))
-        page().client().page_did_set_execution_ready_flag(window_settings.id);
-
-    if (m_needs_to_call_page_did_load) {
-        navigable()->page().client().page_did_finish_loading(navigable()->id(), id());
-        m_needs_to_call_page_did_load = false;
-    }
-
-    if (!m_observers_consider_document_fully_active) {
-        m_observers_consider_document_fully_active = true;
-        notify_each_document_observer([&](auto const& document_observer) {
-            return document_observer.document_became_active();
-        });
-    }
+    RustFFI::rust_html_make_active(this);
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#set-the-initial-visibility-state
 void Document::set_initial_visibility_state(HTML::VisibilityState visibility_state)
 {
-    // 1. Set document's visibility state to visibility state.
-    m_document_core.visibility_state = to_underlying(visibility_state);
-    rendering_pending_document_changed(*this);
-    // The Window's timers follow the document's visibility from here on (see Bindings/Rust/src/html/timers.rs).
-    if (auto window = this->window(); window && &window->associated_document() == this)
-        web_html_window_timers_document_visibility_state_changed(*window);
-
-    // 2. Queue a new VisibilityStateEntry whose visibility state is document's visibility state and whose timestamp is 0.
-    queue_a_new_visibility_state_entry(this->visibility_state(), 0);
-
-    // AD-HOC: Record the initial viewport and visual viewport state so that if the viewport changes before the
-    //         first rendering update (e.g. in our fullscreen tests), change events are still fired.
-    RustFFI::rust_dom_record_initial_viewport_sizes(this);
+    RustFFI::rust_html_set_the_initial_visibility_state(this, to_underlying(visibility_state));
 }
 
 CSSPixelRect Document::viewport_rect() const
@@ -4843,12 +3677,12 @@ CSSPixelRect Document::viewport_rect() const
 
 bool Document::has_intersection_observation_targets() const
 {
-    return m_intersection_observers && web_rust_document_intersection_observers_has_observation_targets(m_intersection_observers.ptr());
+    return m_document_core.intersection_observers && web_rust_document_intersection_observers_has_observation_targets(m_document_core.intersection_observers.ptr());
 }
 
 bool Document::observes_intersections_within(Node const& node) const
 {
-    if (!m_intersection_observers)
+    if (!m_document_core.intersection_observers)
         return false;
     // NB: Script may remove many nodes in a row, so this looks for targets and roots in what it removes, not through all
     //     of them.
@@ -4862,26 +3696,26 @@ bool Document::observes_intersections_within(Node const& node) const
     }) == TraversalDecision::Break;
     if (has_target || !has_root)
         return has_target;
-    return web_rust_document_intersection_observers_any_root(m_intersection_observers.ptr(), &node, [](void const* node, void* root) {
+    return web_rust_document_intersection_observers_any_root(m_document_core.intersection_observers.ptr(), &node, [](void const* node, void* root) {
         return as<Node>(*static_cast<GC::Cell*>(root)).is_shadow_including_inclusive_descendant_of(*static_cast<Node const*>(node));
     });
 }
 
 bool Document::observes_intersections_in_other_documents() const
 {
-    return m_intersection_observers && web_rust_document_intersection_observers_any_target(m_intersection_observers.ptr(), this, [](void const* document, void* target) {
+    return m_document_core.intersection_observers && web_rust_document_intersection_observers_any_target(m_document_core.intersection_observers.ptr(), this, [](void const* document, void* target) {
         return &as<Node>(*static_cast<GC::Cell*>(target)).document() != document;
     });
 }
 
 bool Document::has_intersection_observers() const
 {
-    return m_intersection_observers && web_rust_document_intersection_observers_has_observers(m_intersection_observers.ptr());
+    return m_document_core.intersection_observers && web_rust_document_intersection_observers_has_observers(m_document_core.intersection_observers.ptr());
 }
 
 bool Document::has_resize_observers() const
 {
-    return m_resize_observers && !web_rust_document_resize_observers_is_empty(m_resize_observers.ptr());
+    return m_document_core.resize_observers && !web_rust_document_resize_observers_is_empty(m_document_core.resize_observers.ptr());
 }
 
 // https://www.w3.org/TR/intersection-observer/#run-the-update-intersection-observations-steps
@@ -4889,7 +3723,7 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
 {
     // AD-HOC: With no observer there is nothing to observe, and nothing to prepare the paint state for: the rendering
     //         update prepares it when it paints.
-    if (!m_intersection_observers)
+    if (!m_document_core.intersection_observers)
         return;
 
     // Every document the observers read is mapped with the compositor's animations sampled at one time, as the screen
@@ -4899,8 +3733,8 @@ void Document::run_the_update_intersection_observations_steps(HighResolutionTime
     // NB: The steps run in Bindings/Rust/src/intersection_observer, which reads the geometry of the observers through
     //     IntersectionObserver/IntersectionObserver.cpp. A document whose intersection observers are all gone lets go
     //     of their cell, so that its rendering updates make no call into Rust until another observer is registered.
-    if (!web_rust_document_intersection_observers_run_update_steps(static_cast<GC::Cell*>(this), m_intersection_observers.ptr(), time, rendering_update_serial, visual_animation_sample_time.nanoseconds()))
-        m_intersection_observers = nullptr;
+    if (!web_rust_document_intersection_observers_run_update_steps(static_cast<GC::Cell*>(this), m_document_core.intersection_observers.ptr(), time, rendering_update_serial, visual_animation_sample_time.nanoseconds()))
+        m_document_core.intersection_observers = nullptr;
 }
 
 // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#start-intersection-observing-a-lazy-loading-element
@@ -4972,341 +3806,46 @@ bool Document::video_intersects_viewport(HTML::HTMLVideoElement const& video) co
     return m_video_viewport_intersection_observer->target_is_intersecting(const_cast<HTML::HTMLVideoElement&>(video));
 }
 
-// https://html.spec.whatwg.org/multipage/semantics.html#shared-declarative-refresh-steps
-void Document::shared_declarative_refresh_steps(Utf16View input, GC::Ptr<HTML::HTMLMetaElement const> meta_element)
-{
-    // 1. If document's will declaratively refresh is true, then return.
-    if (m_will_declaratively_refresh)
-        return;
-
-    // AD-HOC: A destroyed document never refreshes. A script that holds on to it can still insert a meta element into
-    //         it, and nothing would stop a timer started now until the document is collected.
-    if (has_been_destroyed())
-        return;
-
-    // NB: Steps 2 to 11.1, up to the parsing of urlString, run in Rust/src/html/microsyntaxes.rs.
-    u32 time = 0;
-    bool has_url_string = false;
-    size_t url_string_start = 0;
-    size_t url_string_length = 0;
-    bool should_refresh = input.has_latin1_storage()
-        ? RustFFI::rust_html_parse_declarative_refresh(input.latin1_span().data(), nullptr, input.length_in_code_units(), &time, &has_url_string, &url_string_start, &url_string_length)
-        : RustFFI::rust_html_parse_declarative_refresh(nullptr, reinterpret_cast<u16 const*>(input.utf16_span().data()), input.length_in_code_units(), &time, &has_url_string, &url_string_start, &url_string_length);
-    if (!should_refresh)
-        return;
-
-    // 9. Let urlRecord be document's URL.
-    auto url_record = url();
-
-    // 11. If position is not past the end of input, then:
-    if (has_url_string) {
-        // 11. Parse: Set urlRecord to the result of encoding-parsing a URL given urlString, relative to document.
-        // 12. If urlRecord is failure, then return.
-        auto maybe_url_record = encoding_parse_url(input.substring_view(url_string_start, url_string_length));
-        if (!maybe_url_record.has_value())
-            return;
-
-        url_record = maybe_url_record.release_value();
-
-        // 13. If urlRecord's scheme is "javascript", then return.
-        if (url_record.scheme() == "javascript"sv)
-            return;
-    }
-
-    // 12. Set document's will declaratively refresh to true.
-    m_will_declaratively_refresh = true;
-
-    // 13. Perform one or more of the following steps:
-    // - After the refresh has come due (as defined below), if the user has not canceled the redirect and, if meta is
-    //   given, document's active sandboxing flag set does not have the sandboxed automatic features browsing context
-    //   flag set, then navigate document's node navigable to urlRecord using document, with historyHandling set to
-    //   "replace".
-    m_active_refresh_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(time), [this, has_meta_element = !!meta_element, url_record = move(url_record)]() {
-        // AD-HOC: Navigate from a task, so that the refresh comes after the tasks that "completely finish loading"
-        //         queued, such as the one that fires the load event at the container, as the refresh is due only
-        //         after the document has completely loaded.
-        HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*this), GC::create_function(heap(), GC::captures(GC::Ref { *this }, has_meta_element, url_record), [](auto& document, auto& has_meta_element, auto& url_record) {
-            if (has_meta_element && has_flag(document->active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedAutomaticFeatures))
-                return;
-
-            auto navigable = document->navigable();
-            if (!navigable || navigable->has_been_destroyed())
-                return;
-
-            // INTEROP: Other engines reload the document where the refresh is to its own URL. A reload of a document that a
-            //          POST request fetched would send that request again, so such a document navigates instead.
-            auto active_entry = navigable->active_session_history_entry();
-            auto fetched_by_post = active_entry && active_entry->document_state()->resource().template has<HTML::POSTResource>();
-            if (url_record == document->url() && !fetched_by_post) {
-                navigable->reload();
-                return;
-            }
-
-            MUST(navigable->navigate({ .url = url_record, .source_document = document, .history_handling = HTML::NavigationHistoryBehavior::Replace }));
-        }));
-    });
-
-    // For the purposes of the previous paragraph, a refresh is said to have come due as soon as the later of the
-    // following two conditions occurs:
-
-    // - At least time seconds have elapsed since document's completely loaded time, adjusted to take into
-    //   account user or user agent preferences.
-    // m_active_refresh_timer is started in completely_finished_loading after setting the completely loaded time.
-
-    // - If meta is given, at least time seconds have elapsed since meta was inserted into the document document,
-    // adjusted to take into account user or user agent preferences.
-    // NOTE: This is only done if completely loaded time has a value because shared_declarative_refresh_steps is called
-    // by HTMLMetaElement::inserted and if the document hasn't finished loading when the meta element was inserted,
-    // then the document completely finishing loading will _always_ come after inserting the meta element.
-    if (meta_element && is_completely_loaded()) {
-        m_active_refresh_timer->start();
-    }
-}
-
-void Document::cancel_active_refresh()
-{
-    if (!m_active_refresh_timer)
-        return;
-    m_active_refresh_timer->stop();
-    m_active_refresh_timer = nullptr;
-}
-
 bool Document::has_boxes_with_auto_content_visibility() const
 {
     return m_has_paint_state && Layout::RustFFI::document_host_has_boxes_with_auto_content_visibility(m_layout_node_arena->host());
 }
 
-// https://html.spec.whatwg.org/multipage/browsing-the-web.html#restore-the-history-object-state
-void Document::restore_the_history_object_state(NonnullRefPtr<HTML::SessionHistoryEntry> entry)
-{
-    // 1. Let targetRealm be document's relevant realm.
-    // 2. Let state be StructuredDeserialize(entry's classic history API state, targetRealm). If this throws an exception, catch it and let state be null.
-    // 3. Set document's history object's state to state.
-    // NB: The Rust bindings of History do these steps.
-    m_history->restore_state(entry->classic_history_api_state(), *this);
-}
-
-// The longest that a document waits for the embedder to release its held parser start.
-static constexpr auto parser_start_hold_cap = AK::Duration::from_seconds(1);
-
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#update-document-for-history-step-application
-void Document::update_for_history_step_application(NonnullRefPtr<HTML::SessionHistoryEntry> entry, bool do_not_reactivate, size_t script_history_length, size_t script_history_index, Optional<HTML::NavigationType> navigation_type, Optional<Vector<NonnullRefPtr<HTML::SessionHistoryEntry>>> entries_for_navigation_api, RefPtr<HTML::SessionHistoryEntry> previous_entry_for_activation, bool previous_entry_for_activation_document_is_initial_about_blank, bool allow_text_directive_scroll, Optional<URL::Origin> initiator_origin, Optional<HTML::UserNavigationInvolvement> user_involvement)
+void Document::update_for_history_step_application(HTML::SessionHistoryEntry& entry, bool do_not_reactivate, size_t script_history_length, size_t script_history_index, Optional<HTML::NavigationType> navigation_type, Optional<Vector<NonnullRefPtr<HTML::SessionHistoryEntry>>> const& entries_for_navigation_api, RefPtr<HTML::SessionHistoryEntry> previous_entry_for_activation, bool previous_entry_for_activation_document_is_initial_about_blank, Optional<URL::Origin> const& initiator_origin, Optional<HTML::UserNavigationInvolvement> user_involvement)
 {
-    // 1. Let documentIsNew be true if document's latest entry is null; otherwise false.
-    auto document_is_new = !m_latest_entry;
-
-    // 2. Let documentsEntryChanged be true if document's latest entry is not entry; otherwise false.
-    auto documents_entry_changed = m_latest_entry != entry;
-
-    // 3. Set document's history object's index to scriptHistoryIndex.
-    history()->set_index(script_history_index);
-
-    // 4. Set document's history object's length to scriptHistoryLength.
-    history()->set_length(script_history_length);
-
-    // https://wicg.github.io/scroll-to-text-fragment/#restricting-scroll-on-load
-    // 5. Let scrollingBlockedInNewDocument be the result of getting the policy value for
-    //    force-load-at-top for document.
-    auto const scrolling_blocked_in_new_document = policy_container()->force_load_at_top;
-
-    // 6. Let navigation be history's relevant global object's navigation API.
-    auto navigation = HTML::relevant_window(*this).navigation();
-
-    // 7. If documentsEntryChanged is true, then:
-    // NOTE: documentsEntryChanged can be false for one of two reasons: either we are restoring from bfcache,
-    //      or we are asynchronously finishing up a synchronous navigation which already synchronously set document's latest entry.
-    //      The doNotReactivate argument distinguishes between these two cases.
-    if (documents_entry_changed) {
-        bool text_directive_state_changed = false;
-
-        // 1. Let oldURL be document's latest entry's URL.
-        auto old_url = m_latest_entry ? m_latest_entry->url() : URL::URL {};
-
-        // https://wicg.github.io/scroll-to-text-fragment/#applying-directives-to-a-document
-        // 2. If document's latest entry's directive state is not entry's directive state then:
-        auto latest_entry_directive_state = [&] -> RefPtr<HTML::DirectiveState> {
-            if (m_latest_entry)
-                return m_latest_entry->directive_state();
-            if (previous_entry_for_activation)
-                return previous_entry_for_activation->directive_state();
-
-            return nullptr;
-        }();
-        if (!latest_entry_directive_state || latest_entry_directive_state.ptr() != entry->directive_state().ptr()) {
-            text_directive_state_changed = true;
-            // 1. Let fragment directive be entry's directive state's value.
-            auto const& fragment_directive = entry->directive_state()->value();
-
-            // 2. Set document's pending text directives to the result of parsing fragment directive.
-            RustFFI::rust_html_set_pending_text_directives(this, fragment_directive.has_value() ? fragment_directive->bytes() : ReadonlyBytes {});
-        }
-
-        // 3. Set document's latest entry to entry.
-        m_latest_entry = entry;
-
-        // 4. Restore the history object state given document and entry.
-        restore_the_history_object_state(entry);
-
-        // https://wicg.github.io/scroll-to-text-fragment/#restricting-the-text-fragment
-        // Check permission after applying the entry's directive state so the check sees this entry's pending directives.
-        if (user_involvement.has_value() && text_directive_state_changed)
-            allow_text_directive_scroll = check_if_a_text_directive_can_be_scrolled(initiator_origin, user_involvement);
-
-        // A traversal can reactivate an existing Document with a different directive state. Unlike a newly-created
-        // Document, it will not reach the parser-completion scrolling path, so retry it here.
-        if (!document_is_new && user_involvement.has_value() && text_directive_state_changed)
-            RustFFI::rust_html_try_to_scroll_to_the_fragment(this, allow_text_directive_scroll);
-
-        // 5. If documentIsNew is false, then:
-        if (!document_is_new) {
-            // NOTE: Not in the spec, but otherwise document's url won't be updated in case of a same-document back/forward navigation.
-            set_url(entry->url());
-
-            // 1. Assert: navigationType is not null.
-            VERIFY(navigation_type.has_value());
-
-            // 2. Update the navigation API entries for a same-document navigation given navigation, entry, and navigationType.
-            navigation->update_the_navigation_api_entries_for_a_same_document_navigation(entry, navigation_type.value());
-
-            // 3. Fire an event named popstate at document's relevant global object, using PopStateEvent,
-            //    with the state attribute initialized to document's history object's state and hasUAVisualTransition initialized to true
-            //    if a visual transition, to display a cached rendered state of the latest entry, was done by the user agent.
-            // FIXME: Initialise hasUAVisualTransition
-            auto& window = HTML::relevant_window(*this);
-            auto pop_state_event = HTML::create_pop_state_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), HTML::EventNames::popstate, *history());
-            window.dispatch_event(pop_state_event);
-
-            // 4. Restore persisted state given entry.
-            if (auto navigable = this->navigable())
-                navigable->restore_persisted_state_from_session_history_entry(*entry, false);
-
-            // 5. If oldURL's fragment is not equal to entry's URL's fragment, then queue a global task on the DOM manipulation task source
-            //    given document's relevant global object to fire an event named hashchange at document's relevant global object,
-            //    using HashChangeEvent, with the oldURL attribute initialized to the serialization of oldURL and the newURL attribute
-            //    initialized to the serialization of entry's URL.
-            if (old_url.fragment() != entry->url().fragment()) {
-                auto hashchange_event = HTML::create_hash_change_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this)), HTML::EventNames::hashchange, old_url.serialize(), entry->url().serialize());
-                HTML::queue_global_task(HTML::Task::Source::DOMManipulation, HTML::relevant_settings_object(*this), GC::create_function(GC::Heap::the(), GC::captures(hashchange_event, window), [](auto& hashchange_event, auto& window) {
-                    window.dispatch_event(hashchange_event);
-                }));
-            }
-        }
-
-        // 6. Otherwise:
-        else {
-            // 1. Assert: entriesForNavigationAPI is given.
-            VERIFY(entries_for_navigation_api.has_value());
-
-            // 2. Restore persisted state given entry.
-            if (auto navigable = this->navigable()) {
-                navigable->restore_persisted_state_from_session_history_entry(*entry, scrolling_blocked_in_new_document);
-                if (!scrolling_blocked_in_new_document)
-                    navigable->schedule_persisted_state_restoration_retry(*entry);
-            }
-
-            // 3. Initialize the navigation API entries for a new document given navigation, entriesForNavigationAPI, and entry.
-            navigation->initialize_the_navigation_api_entries_for_a_new_document(*entries_for_navigation_api, entry);
-        }
+    Vector<HTML::SessionHistoryEntry*> raw_entries;
+    Optional<ReadonlySpan<HTML::SessionHistoryEntry*>> entries;
+    if (entries_for_navigation_api.has_value()) {
+        raw_entries.ensure_capacity(entries_for_navigation_api->size());
+        for (auto const& entry_for_navigation_api : *entries_for_navigation_api)
+            raw_entries.unchecked_append(entry_for_navigation_api.ptr());
+        entries = raw_entries.span();
     }
 
-    // 8. If all the following are true:
-    //    - previousEntryForActivation is given;
-    //    - navigationType is non-null; and
-    //    - navigationType is "reload" or previousEntryForActivation's document is not document,
-    //    then:
-    // AD-HOC: Skip this when navigation has entries and events disabled, since its current entry is then null and
-    //         NavigationActivation's entry attribute is not nullable. This matches Chrome and Safari.
-    if (previous_entry_for_activation && navigation_type.has_value() && !navigation->has_entries_and_events_disabled()
-        && (*navigation_type == HTML::NavigationType::Reload || previous_entry_for_activation->document_state()->document_id() != unique_id())) {
-        // NB: The navigation API runs the rest of these steps.
-        navigation->update_the_activation(*previous_entry_for_activation, *navigation_type, previous_entry_for_activation_document_is_initial_about_blank);
-    }
+    auto involvement = user_involvement.map([](auto involvement) { return static_cast<RustFFI::UserNavigationInvolvement>(involvement); });
 
-    // 9. If documentIsNew is true, then:
-    if (document_is_new) {
-        // FIXME: 1. Assert: document's during-loading navigation ID for WebDriver BiDi is not null.
-        // 2. Invoke WebDriver BiDi navigation committed with navigable and a new WebDriver BiDi navigation status whose
-        //    id is document's during-loading navigation ID for WebDriver BiDi, status is "committed", and url is
-        //    document's URL
-        if (WebDriver::BiDi::is_active()) {
-            if (auto navigable = this->navigable()) {
-                WebDriver::BiDi::navigation_event(*navigable, "browsingContext.navigationCommitted"sv, m_navigation_id, url());
-
-                // AD-HOC: WebDriver BiDi creates the document's realm, and runs its preload scripts, once the document is
-                //         active in its navigable and before scripts may run for it.
-                WebDriver::BiDi::document_is_ready_for_scripts(*this);
-            }
-        }
-
-        // 3. If scrollingBlockedInNewDocument is false, try to scroll to the fragment for document.
-        if (!scrolling_blocked_in_new_document)
-            RustFFI::rust_html_try_to_scroll_to_the_fragment(this, allow_text_directive_scroll);
-
-        // AD-HOC: The content scripts of extensions that run at document_start run once the document is active and its
-        //         history entry and navigation API entries are set up, before any script of the document.
-        WebExtensions::run_content_scripts_whose_time_came(*this);
-
-        // 4. At this point scripts may run for the newly-created document document.
-        // AD-HOC: Unless the embedder holds the parser start, until it releases it.
-        if (m_parser_start_hold == ParserStartHold::Requested) {
-            m_parser_start_hold = ParserStartHold::Holding;
-            // NB: The embedder releases a held parser start long before this, so this only bounds the wait for one
-            //     that never does. Tests never depend on it.
-            if (!HTML::Window::in_test_mode()) {
-                m_parser_start_hold_cap = Platform::Timer::create_single_shot(heap(), parser_start_hold_cap, GC::create_function(heap(), GC::captures(GC::Weak { *this }), [](auto& document) {
-                    if (document)
-                        document->release_held_parser_start();
-                }));
-                m_parser_start_hold_cap->start();
-            }
-        } else {
-            set_ready_to_run_scripts();
-        }
-    }
-
-    // 10. Otherwise, if documentsEntryChanged is false and doNotReactivate is false, then:
-    // NOTE: This is for bfcache restoration
-    if (!documents_entry_changed && !do_not_reactivate) {
-        // FIXME: 1. Assert: entriesForNavigationAPI is given.
-        // FIXME: 2. Reactivate document given entry and entriesForNavigationAPI.
-    }
-}
-
-void Document::set_ready_to_run_scripts()
-{
-    set_loading_flag(RustFFI::DocumentLoadingFlag::ReadyToRunScripts, true);
-    // The parser starts in a task of its own: This runs while a history step is being applied, and the parser can
-    // run script.
-    if (m_deferred_parser_start) {
-        HTML::queue_global_task(HTML::Task::Source::Networking, HTML::relevant_settings_object(*this), GC::create_function(heap(), GC::captures(GC::Ref { *this }), [](auto& document) {
-            if (auto callback = exchange(document->m_deferred_parser_start, nullptr))
-                callback->function()();
-        }));
-    }
-}
-
-void Document::hold_parser_start()
-{
-    m_parser_start_hold = ParserStartHold::Requested;
+    auto update = [&](URL::FFI::FfiOrigin const* initiator_origin) {
+        web_rust_update_document_for_history_step_application(this, &entry, do_not_reactivate, script_history_length, script_history_index,
+            navigation_type.has_value() ? &*navigation_type : nullptr, entries.has_value() ? &*entries : nullptr,
+            previous_entry_for_activation.ptr(), previous_entry_for_activation_document_is_initial_about_blank,
+            initiator_origin, involvement.has_value() ? &*involvement : nullptr);
+    };
+    if (initiator_origin.has_value())
+        URL::RustIntegration::lend_origin_to_ffi(*initiator_origin, [&](auto const& origin) { update(&origin); });
+    else
+        update(nullptr);
 }
 
 void Document::release_held_parser_start()
 {
-    if (auto cap = exchange(m_parser_start_hold_cap, nullptr))
-        cap->stop();
-    if (exchange(m_parser_start_hold, ParserStartHold::None) == ParserStartHold::Holding)
-        set_ready_to_run_scripts();
+    RustFFI::rust_dom_document_release_held_parser_start(this);
 }
 
 void Document::set_deferred_parser_start(GC::Ref<GC::Function<void()>> callback)
 {
-    VERIFY(!m_deferred_parser_start);
-    m_deferred_parser_start = callback;
-}
-
-void Document::set_latest_entry(RefPtr<HTML::SessionHistoryEntry> entry)
-{
-    m_latest_entry = move(entry);
+    VERIFY(!m_document_core.deferred_parser_start);
+    m_document_core.deferred_parser_start = callback;
 }
 
 HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>>& Document::shared_resource_requests()
@@ -5674,7 +4213,7 @@ void Document::update_compositor_animations(Layout::BegunRead const& read)
         .refresh_viewport_mapping = CompositorAnimationUpdatePass::refresh_viewport_mapping,
         .note_throttled_animation_style_update = CompositorAnimationUpdatePass::note_throttled_animation_style_update,
     };
-    auto outcome = Animations::RustFFI::animations_document_update_compositor_animations(m_animations, &host, m_intersection_observers.ptr(), web_rust_document_intersection_observers_collect);
+    auto outcome = Animations::RustFFI::animations_document_update_compositor_animations(m_animations, &host, m_document_core.intersection_observers.ptr(), web_rust_document_intersection_observers_collect);
 
     if (m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing) {
         m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing = false;
@@ -5830,12 +4369,6 @@ void Document::remove_replaced_animations()
 }
 
 // https://html.spec.whatwg.org/multipage/interaction.html#making-entire-documents-editable:-the-designmode-idl-attribute
-Utf16FlyString Document::design_mode() const
-{
-    // The designMode getter steps are to return "on" if this's design mode enabled is true; otherwise "off".
-    return design_mode_enabled_state() ? "on"_utf16_fly_string : "off"_utf16_fly_string;
-}
-
 WebIDL::ExceptionOr<void> Document::set_design_mode(Utf16View design_mode)
 {
     // 1. Let value be the given value, converted to ASCII lowercase.
@@ -5863,23 +4396,7 @@ WebIDL::ExceptionOr<void> Document::set_design_mode(Utf16View design_mode)
 // https://drafts.csswg.org/cssom-view/#dom-document-scrollingelement
 GC::Ptr<Element const> Document::scrolling_element() const
 {
-    // 1. If the Document is in quirks mode, follow these substeps:
-    if (in_quirks_mode()) {
-        // 1. If the body element exists, and it is not potentially scrollable, return the body element and abort these steps.
-        //    For this purpose, a value of overflow:clip on the the body element’s parent element must be treated as overflow:hidden.
-        if (auto const* body_element = body(); body_element && !body_element->is_potentially_scrollable(Element::TreatOverflowClipOnBodyParentAsOverflowHidden::Yes))
-            return body_element;
-
-        // 2. Return null and abort these steps.
-        return nullptr;
-    }
-
-    // 2. If there is a root element, return the root element and abort these steps.
-    if (auto const* root_element = document_element(); root_element)
-        return root_element;
-
-    // 3. Return null.
-    return nullptr;
+    return static_cast<Element const*>(RustFFI::rust_dom_document_scrolling_element(this));
 }
 
 // NB: The steps of the rendering update that gather and broadcast the resize observations are in
@@ -5888,24 +4405,24 @@ void Document::gather_active_resize_observations_at_depth(size_t depth, u64 rend
 {
     // NB: A document whose resize observers are all gone lets go of their cell, so that its rendering updates make no
     //     call into Rust until another observer is registered.
-    if (m_resize_observers && !web_rust_document_resize_observers_gather_active_observations_at_depth(m_resize_observers.ptr(), depth, rendering_update_serial))
-        m_resize_observers = nullptr;
+    if (m_document_core.resize_observers && !web_rust_document_resize_observers_gather_active_observations_at_depth(m_document_core.resize_observers.ptr(), depth, rendering_update_serial))
+        m_document_core.resize_observers = nullptr;
 }
 
 size_t Document::broadcast_active_resize_observations()
 {
-    VERIFY(m_resize_observers);
-    return web_rust_document_resize_observers_broadcast_active_observations(m_resize_observers.ptr());
+    VERIFY(m_document_core.resize_observers);
+    return web_rust_document_resize_observers_broadcast_active_observations(m_document_core.resize_observers.ptr());
 }
 
 bool Document::has_active_resize_observations()
 {
-    return m_resize_observers && web_rust_document_resize_observers_has_active_observations(m_resize_observers.ptr());
+    return m_document_core.resize_observers && web_rust_document_resize_observers_has_active_observations(m_document_core.resize_observers.ptr());
 }
 
 bool Document::has_skipped_resize_observations()
 {
-    return m_resize_observers && web_rust_document_resize_observers_has_skipped_observations(m_resize_observers.ptr());
+    return m_document_core.resize_observers && web_rust_document_resize_observers_has_skipped_observations(m_document_core.resize_observers.ptr());
 }
 
 CSS::StyleSheetState* Document::dynamic_view_transition_style_sheet() const
@@ -5999,7 +4516,7 @@ void Document::note_style_update_flew_past_assigned_slot_changes()
     m_elements_whose_assigned_slot_changed.clear();
 }
 
-void Document::settle_elements_whose_assigned_slot_changed(AssignedSlotChanges changes, Layout::BegunRead const& read, Function<void(Element&)> const& compose_element)
+void Document::settle_elements_whose_assigned_slot_changed(AssignedSlotChanges changes, Layout::BegunRead const& read)
 {
     auto& noted = changes == AssignedSlotChanges::FlewPast ? m_elements_whose_assigned_slot_change_flew_past : m_elements_whose_assigned_slot_changed;
     GC::RootVector<GC::Ref<Element>> elements { move(noted) };
@@ -6007,7 +4524,7 @@ void Document::settle_elements_whose_assigned_slot_changed(AssignedSlotChanges c
     for (auto& element : elements) {
         // NB: Leaving took the animations of what left along.
         if (element->is_connected())
-            element->settle_animations_of_flat_tree_subtree(read, compose_element);
+            RustFFI::rust_dom_element_settle_animations_of_flat_tree_subtree(element.ptr(), &read);
     }
 }
 
@@ -6035,85 +4552,15 @@ HTML::HTMLParser::AllowDeclarativeShadowRoots Document::allow_declarative_shadow
     return has_loading_flag(RustFFI::DocumentLoadingFlag::AllowDeclarativeShadowRoots) ? HTML::HTMLParser::AllowDeclarativeShadowRoots::Yes : HTML::HTMLParser::AllowDeclarativeShadowRoots::No;
 }
 
-bool Document::is_render_blocking_element(GC::Ref<Element> element) const
-{
-    return m_render_blocking_elements.contains(element);
-}
-
 // https://html.spec.whatwg.org/multipage/dom.html#render-blocked
 bool Document::is_render_blocked() const
 {
-    // A Document document is render-blocked if both of the following are true:
-    // - document's render-blocking element set is non-empty, or document allows adding render-blocking elements.
-    // - The current high resolution time given document's relevant global object has not exceeded an implementation-defined timeout value.
-
-    // NOTE: This timeout is implementation-defined.
-    //       Other browsers are willing to wait longer, but let's start with 30 seconds.
-    static constexpr auto max_time_to_block_rendering_in_ms = 30000.0;
-
-    auto now = HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*this));
-    if (now > max_time_to_block_rendering_in_ms)
-        return false;
-
-    if (!m_render_blocking_elements.is_empty())
-        return true;
-
-    // AD-HOC: HTML blocks a bodyless document even after parsing. Removing the body while deferred scripts are
-    //         pending shouldn't stop rendering once the parser has stopped.
-    if (!allows_adding_render_blocking_elements())
-        return false;
-    if (has_loading_flag(RustFFI::DocumentLoadingFlag::NavigationParserIsPending))
-        return true;
-    auto parser = active_parser();
-    return parser && !parser->stopped();
+    return RustFFI::rust_dom_document_is_render_blocked(this);
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#allows-adding-render-blocking-elements
-bool Document::allows_adding_render_blocking_elements() const
+double RustFFI::web_dom_document_current_high_resolution_time(Node* document)
 {
-    // A document allows adding render-blocking elements if document's content type is "text/html" and the body element of document is null.
-    return content_type() == u"text/html"sv && !body();
-}
-
-// The container of a render-blocked document paints nothing for it, and leaves the wheel events over it to the main
-// thread, so it paints again once the document is no longer render-blocked.
-void Document::repaint_container()
-{
-    if (auto navigable = this->navigable()) {
-        if (auto container = navigable->container())
-            container->set_needs_repaint(InvalidateDisplayList::PaintCommandsAndHitTestList);
-    }
-}
-
-void Document::body_element_may_have_changed(bool has_body)
-{
-    if (exchange(m_had_body_element, has_body) || !has_body)
-        return;
-    // NB: A document without a body allows adding render-blocking elements, which has it render-blocked while it is parsed.
-    if (m_render_blocking_elements.is_empty())
-        repaint_container();
-}
-
-void RustFFI::web_dom_document_body_element_may_have_changed(Node* document, bool has_body)
-{
-    as<Document>(*document).body_element_may_have_changed(has_body);
-}
-
-void Document::add_render_blocking_element(GC::Ref<Element> element)
-{
-    m_render_blocking_elements.set(element);
-}
-
-void Document::remove_render_blocking_element(GC::Ref<Element> element)
-{
-    m_render_blocking_elements.remove(element);
-    if (!m_render_blocking_elements.is_empty())
-        return;
-
-    repaint_container();
-
-    set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
-    page().client().request_frame_for(*this);
+    return HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*document));
 }
 
 static_assert(to_underlying(HTML::VisibilityState::Visible) == RustFFI::DOCUMENT_VISIBILITY_STATE_VISIBLE);
@@ -6212,7 +4659,7 @@ void Document::set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclara
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#parse-html-from-a-string
 // NB: configuration is an owned parser sanitizer configuration of Rust that this takes over, or null.
-void Document::parse_html_from_a_string(Utf16View html, void* configuration)
+void Document::parse_html_from_a_string(Utf16String const& html, void* configuration)
 {
     // 1. Set document's type to "html".
     set_document_type(DOM::Document::Type::HTML);
@@ -6315,73 +4762,33 @@ GC::Ptr<DOM::Document> Document::container_document() const
     return node_navigable->container_document();
 }
 
-// https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#document-requests
 URL::Origin Document::site_for_cookies() const
 {
-    // Note: This algorithm only applies when the entire chain of documents from top-document to document are all active.
-    auto document_navigable = navigable();
-
-    // NB: A pending document can fetch Link header preloads before activation.
-    if (!document_navigable)
-        document_navigable = navigable_awaiting_activation();
-    if (!document_navigable)
-        return URL::Origin::create_opaque();
-
-    // NB: Ancestors may be hosted by another process, so their documents are read through their navigables. This
-    //     document is read directly, since it may not be its navigable's active document yet.
-    auto origin_for_cookies = [&](HTML::Navigable const& navigable) -> Optional<URL::Origin> {
-        if (&navigable == document_navigable.ptr())
-            return has_flag(active_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedOrigin) ? url().origin() : origin();
-        if (has_flag(navigable.active_document_sandboxing_flag_set(), HTML::SandboxingFlagSet::SandboxedOrigin))
-            return navigable.active_document_url().map([](auto const& url) { return url.origin(); });
-        return navigable.active_document_origin();
-    };
-
-    // 1. Let top-document be the active document in document's navigable's top-level traversable.
-    auto top_document_navigable = document_navigable->top_level_traversable();
-
-    // 2. Let top-origin be the origin of top-document's URI if top-document's sandboxed origin browsing context flag
-    //    is set, and top-document's origin otherwise.
-    auto top_origin = origin_for_cookies(top_document_navigable);
-    if (!top_origin.has_value())
-        return URL::Origin::create_opaque();
-
-    // 3. Let documents be a list consisting of the active documents of document's inclusive ancestor navigables.
-    // 4. For each item in documents:
-    for (GC::Ptr<HTML::Navigable> item = document_navigable; item; item = item->parent()) {
-        // 1. Let origin be the origin of item's URI if item's sandboxed origin browsing context flag is set, and
-        //    item's origin otherwise.
-        auto origin = origin_for_cookies(*item);
-
-        // 2. If origin is not same-site with top-origin, return an origin set to an opaque origin.
-        if (!origin.has_value() || !origin->is_same_site(*top_origin))
-            return URL::Origin::create_opaque();
-    }
-
-    // 5. Return top-origin.
-    return top_origin.release_value();
+    Optional<URL::Origin> site_for_cookies;
+    RustFFI::rust_dom_document_site_for_cookies(this, &site_for_cookies, [](void* site_for_cookies, void const* origin) {
+        *static_cast<Optional<URL::Origin>*>(site_for_cookies) = URL::RustIntegration::origin_from_ffi(*static_cast<URL::FFI::FfiOrigin const*>(origin));
+    });
+    return site_for_cookies.release_value();
 }
 
 GC::Ptr<HTML::LocalNavigable> Document::navigable() const
 {
-    return m_navigable.ptr();
+    auto const* navigable = m_document_core.node_navigable;
+    return navigable ? static_cast<HTML::LocalNavigable*>(navigable->ptr()) : nullptr;
 }
 
 void Document::set_navigable(GC::Ptr<HTML::LocalNavigable> navigable)
 {
-    if (m_navigable == navigable)
-        return;
+    RustFFI::rust_dom_document_set_node_navigable(this, navigable.ptr());
+}
 
-    GC::Ptr<Page> previous_page = m_navigable ? &m_navigable->page() : nullptr;
-    m_navigable = navigable.ptr();
-    if (navigable)
-        m_navigable_awaiting_activation = nullptr;
-    invalidate_full_activity();
+void Document::node_navigable_did_change(GC::Ptr<HTML::Navigable> previous_navigable, GC::Ptr<HTML::Navigable> navigable)
+{
     HTML::main_thread_event_loop().document_navigable_did_change({});
-    rendering_pending_document_changed(*this);
     rendering_pending_document_changed(*this);
 
     // NB: A page without user edits keeps none as a document without any comes or goes.
+    GC::Ptr<Page> previous_page = previous_navigable ? &previous_navigable->page() : nullptr;
     if (previous_page) {
         previous_page->update_needs_beforeunload_check();
         if (had_user_edits() || previous_page->had_user_edits())
@@ -6515,8 +4922,8 @@ void Document::schedule_accumulated_visual_context_update(Layout::BegunRead cons
 {
     if (auto* layout_node = element.unsafe_layout_node(read))
         schedule_accumulated_visual_context_update(*layout_node, scope);
-    element.for_each_synthetic_pseudo_element([&](CSS::PseudoElement, SyntheticPseudoElement const& pseudo_element) {
-        if (auto* pseudo_element_layout_node = pseudo_element.unsafe_layout_node(read))
+    element.for_each_synthetic_pseudo_element([&](CSS::PseudoElement pseudo_element) {
+        if (auto* pseudo_element_layout_node = element.pseudo_element_unsafe_layout_node(read, pseudo_element))
             schedule_accumulated_visual_context_update(*pseudo_element_layout_node, scope);
     });
 }
@@ -6680,18 +5087,18 @@ RustFFI::StepsToFireBeforeunloadResult Document::steps_to_fire_beforeunload(bool
 
 bool Document::has_active_view_transition() const
 {
-    return m_view_transitions && web_rust_document_has_active_view_transition(*this);
+    return m_document_core.view_transitions && web_rust_document_has_active_view_transition(*this);
 }
 
 void Document::perform_pending_transition_operations()
 {
-    if (m_view_transitions)
+    if (m_document_core.view_transitions)
         web_rust_document_perform_pending_transition_operations(*this);
 }
 
 void Document::update_view_transition_pseudo_element_styles()
 {
-    if (m_view_transitions)
+    if (m_document_core.view_transitions)
         web_rust_document_update_view_transition_pseudo_element_styles(*this);
 }
 
@@ -6807,7 +5214,7 @@ void Document::republish_custom_property_environments_for_style_update(Layout::B
     if (!m_custom_property_environments_need_republishing)
         return;
     m_custom_property_environments_need_republishing = false;
-    style_computer().style_engine().republish_element_custom_property_environments(read, *this);
+    CSS::StyleEngineFFI::rust_css_republish_element_custom_property_environments(this, &read);
 }
 
 void Document::sync_custom_property_registrations_to_rust()
@@ -6849,8 +5256,8 @@ void Document::sync_custom_property_registrations_to_rust()
             .specified_initial_value = registration->initial_value ? registration->initial_value->rust_style_value_data() : nullptr,
         });
     }
-    auto const& document_url = serialized_url();
-    auto const& document_base_url = serialized_base_url();
+    auto document_url = serialized_url();
+    auto document_base_url = serialized_base_url();
     CSS::ComputedValuesFFI::FfiCustomPropertyRegistryContext context {
         .document_url = document_url.bytes().data(),
         .document_url_length = document_url.bytes().size(),
@@ -6872,24 +5279,39 @@ void Document::build_registered_properties_cache()
 
     HTML::note_rendering_trace_event("registered properties cache rebuilt"sv);
 
-    HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> cached_registered_properties_from_css_property_rules;
+    Vector<CSS::Parser::ValueParserFFI::NativeStyleSheet const*> style_sheets;
     style_scope().for_each_active_css_style_sheet([&](CSS::StyleSheetState const& style_sheet) {
-        style_sheet.for_each_effective_rule_data(TraversalOrder::Preorder, [&](CSS::RustRuleView const& rule, Utf16View) {
-            if (rule.type() != CSS::RustRule::Type::Property)
-                return;
-            auto property = CSS::Parser::ValueParserFFI::rust_property_rule_view(rule.property());
+        style_sheets.append(style_sheet.native_sheet().handle());
+    });
+
+    // https://drafts.css-houdini.org/css-properties-values-api/#determining-registration
+    // If the document has multiple valid @property rules for the same name, the last one in stylesheet order "wins".
+    // https://drafts.csswg.org/css-cascade-5/#layering
+    // At-rules (such as @keyframes, @font-face, @page, etc.) that are defined inside cascade layers also use the layer
+    // order when resolving collisions or cascading.
+    struct Registrations {
+        HashMap<Utf16FlyString, CSS::CustomPropertyRegistration> registrations;
+        HashMap<Utf16FlyString, size_t> layer_precedences;
+    } from_rules;
+    CSS::Parser::ValueParserFFI::rust_style_sheets_visit_property_rules(style_sheets.span(), &from_rules,
+        [](void const* context, CSS::Parser::ValueParserFFI::NativeRuleView const* rule, size_t layer_precedence) {
+            auto& [registrations, layer_precedences] = *static_cast<Registrations*>(const_cast<void*>(context));
+            auto property = CSS::Parser::ValueParserFFI::rust_property_rule_view(CSS::RustRuleView { *rule }.property());
             auto name = Utf16FlyString::from_utf16({ reinterpret_cast<char16_t const*>(property.name.utf16), property.name.length });
+            if (auto precedence = layer_precedences.get(name); precedence.has_value() && *precedence > layer_precedence)
+                return;
+            layer_precedences.set(name, layer_precedence);
             RefPtr<CSS::StyleValue const> initial_value;
             if (property.initial_value)
                 initial_value = CSS::StyleValue::adopt_rust_style_value_data(CSS::StyleValueFFI::rust_style_value_retain(static_cast<CSS::StyleValueFFI::StyleValueData const*>(property.initial_value)));
-            cached_registered_properties_from_css_property_rules.set(name, CSS::CustomPropertyRegistration {
-                                                                               .property_name = name,
-                                                                               .syntax = CSS::Parser::RustSyntaxHandle { CSS::Parser::ValueParserFFI::rust_syntax_retain(property.syntax) },
-                                                                               .inherit = property.inherits,
-                                                                               .initial_value = move(initial_value),
-                                                                           });
+            registrations.set(name, CSS::CustomPropertyRegistration {
+                                        .property_name = name,
+                                        .syntax = CSS::Parser::RustSyntaxHandle { CSS::Parser::ValueParserFFI::rust_syntax_retain(property.syntax) },
+                                        .inherit = property.inherits,
+                                        .initial_value = move(initial_value),
+                                    });
         });
-    });
+    auto cached_registered_properties_from_css_property_rules = move(from_rules.registrations);
 
     auto registrations_changed = cached_registered_properties_from_css_property_rules != m_cached_registered_properties_from_css_property_rules;
     m_cached_registered_properties_from_css_property_rules = move(cached_registered_properties_from_css_property_rules);
@@ -6918,26 +5340,16 @@ void Document::ensure_cookie_version_index(URL::URL const& new_url, URL::URL con
     m_cookie_version_index = {};
 }
 
-// https://html.spec.whatwg.org/multipage/dom.html#ancestor-origins-list-creation-steps
-GC::Ref<HTML::DOMStringList> Document::ancestor_origins_list_creation_steps() const
+// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
+Optional<Vector<URL::Origin>> Document::internal_ancestor_origin_objects_list() const
 {
-    // 1. Let ancestorOrigins be document's internal ancestor origin objects list.
-    auto& ancestor_origins = m_internal_ancestor_origin_objects_list;
-
-    // 2. Assert: ancestorOrigins is not null.
-    VERIFY(ancestor_origins.has_value());
-
-    // 3. Let output be « ».
-    Vector<Utf16String> output;
-
-    // 4. For each origin of ancestorOrigins:
-    for (auto const& origin : ancestor_origins.value()) {
-        // 1. Append the serialization of origin to output.
-        output.append(Utf16String::from_utf8(origin.serialize()));
-    }
-
-    // 5. Return a new DOMStringList object whose associated list is output.
-    return HTML::DOMStringList::create(move(output));
+    Vector<URL::Origin> list;
+    auto has_list = RustFFI::rust_dom_document_internal_ancestor_origin_objects_list(this, &list, [](void* list, URL::FFI::FfiOrigin const* origin) {
+        static_cast<Vector<URL::Origin>*>(list)->append(URL::RustIntegration::origin_from_ffi(*origin));
+    });
+    if (!has_list)
+        return {};
+    return list;
 }
 
 Utf16View to_string(SetNeedsLayoutReason reason)
@@ -6976,44 +5388,22 @@ Utf16View to_string(InvalidateLayoutTreeReason reason)
     VERIFY_NOT_REACHED();
 }
 
-Utf16View to_string(UpdateLayoutReason reason)
-{
-    switch (reason) {
-#define ENUMERATE_UPDATE_LAYOUT_REASON(e, reads_layout_geometry) \
-    case UpdateLayoutReason::e:                                  \
-        return #e##sv;
-        ENUMERATE_UPDATE_LAYOUT_REASONS(ENUMERATE_UPDATE_LAYOUT_REASON)
-#undef ENUMERATE_UPDATE_LAYOUT_REASON
-    }
-    VERIFY_NOT_REACHED();
-}
-
-Utf16View to_string(PartialRelayoutEscapeReason reason)
-{
-    switch (reason) {
-#define ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASON(e) \
-    case PartialRelayoutEscapeReason::e:            \
-        return #e##sv;
-        ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASONS(ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASON)
-#undef ENUMERATE_PARTIAL_RELAYOUT_ESCAPE_REASON
-    }
-    VERIFY_NOT_REACHED();
-}
-
 void Document::add_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport> rule)
 {
     m_pending_css_import_rules.set(rule);
-    set_rendering_pending(*this, RenderingPendingReason::StyleSheetLoads, m_number_of_pending_style_sheet_requests + m_pending_css_import_rules.size());
+    set_rendering_pending(*this, RenderingPendingReason::StyleSheetLoads, number_of_pending_style_sheets());
 }
 
 void Document::remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport> rule)
 {
     m_pending_css_import_rules.remove(rule);
-    set_rendering_pending(*this, RenderingPendingReason::StyleSheetLoads, m_number_of_pending_style_sheet_requests + m_pending_css_import_rules.size());
+    set_rendering_pending(*this, RenderingPendingReason::StyleSheetLoads, number_of_pending_style_sheets());
     if (m_pending_css_import_rules.is_empty()) {
         set_rendering_pending(*this, RenderingPendingReason::NeedsRenderingUpdate, 1);
         page().client().request_frame_for(*this);
     }
+    if (!has_pending_style_sheet_requests())
+        CSS::web_css_font_computer_did_change_environment(font_computer());
 }
 
 }
@@ -7025,12 +5415,11 @@ extern "C" {
 // Called by the Rust bindings of Document, see Bindings/Rust/src/dom/document.rs.
 WEB_API Document* web_dom_document_create_for_constructor(HTML::Window*);
 WEB_API Document* web_dom_document_create_for_parse_html(HTML::EnvironmentSettingsObject*);
-WEB_API void web_dom_document_set_origin_for_parse_html(Document*, HTML::EnvironmentSettingsObject*);
 WEB_API void web_dom_document_parse_html_from_a_string(Document*, FlatPtr html, void* configuration);
 
 Document* web_dom_document_create_for_constructor(HTML::Window* window)
 {
-    return Document::create_for_constructor(*window).ptr();
+    return Document::create(window->page(), *window).ptr();
 }
 
 // NB: settings is the relevant settings object of the interface object, see Document.parseHTML() and
@@ -7045,18 +5434,10 @@ Document* web_dom_document_create_for_parse_html(HTML::EnvironmentSettingsObject
     return document.ptr();
 }
 
-void web_dom_document_set_origin_for_parse_html(Document* document, HTML::EnvironmentSettingsObject* settings)
-{
-    // AD-HOC: Setting the origin to match that of the associated document matches the behavior of existing browsers.
-    auto* window = as_if<HTML::Window>(settings->global_object_impl());
-    VERIFY(window);
-    document->set_origin(window->associated_document().origin());
-}
-
 void web_dom_document_parse_html_from_a_string(Document* document, FlatPtr html, void* configuration)
 {
     auto string = Utf16String::from_raw(html);
-    document->parse_html_from_a_string(string.utf16_view(), configuration);
+    document->parse_html_from_a_string(string, configuration);
 }
 }
 
@@ -7068,19 +5449,11 @@ namespace Web::DOM {
 // of Document run, see Bindings/Rust/src/dom/document.rs.
 extern "C" {
 Document* web_dom_document_entry_document();
-bool web_dom_document_is_same_origin(Document const*, Document const*);
-HTML::LocalNavigable* web_dom_document_node_navigable(Document const*);
 void web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(Document*);
-void web_dom_document_abort_pending_navigation_parser_for_open(Document*);
-bool web_dom_document_is_fully_active(Document const*);
-void web_dom_document_run_the_url_and_history_update_steps_for_open(Document*, Document const* entry_document);
 void web_dom_document_set_was_initial_about_blank_opened(Document*);
 void web_dom_document_set_no_quirks_mode(Document*);
-void web_dom_document_reset_load_completion_for_open(Document*);
 void web_dom_document_set_page_showing(Document*, bool);
 void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document*);
-void web_html_navigable_inform_the_navigation_api_about_aborting_navigation(HTML::LocalNavigable*);
-bool web_html_navigable_ongoing_navigation_is_navigation_id(HTML::LocalNavigable const*);
 }
 
 // NB: The entry global object's associated Document. The entry global object is the global object of the entry
@@ -7092,34 +5465,9 @@ Document* web_dom_document_entry_document()
     return &entry_window->associated_document();
 }
 
-bool web_dom_document_is_same_origin(Document const* document, Document const* other)
-{
-    return document->origin() == other->origin();
-}
-
-HTML::LocalNavigable* web_dom_document_node_navigable(Document const* document)
-{
-    return document->navigable().ptr();
-}
-
 void web_dom_document_erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated(Document* document)
 {
     document->erase_all_event_listeners_and_handlers_of_relevant_global_object_if_associated();
-}
-
-void web_dom_document_abort_pending_navigation_parser_for_open(Document* document)
-{
-    document->abort_pending_navigation_parser_for_open();
-}
-
-bool web_dom_document_is_fully_active(Document const* document)
-{
-    return document->is_fully_active();
-}
-
-void web_dom_document_run_the_url_and_history_update_steps_for_open(Document* document, Document const* entry_document)
-{
-    document->run_the_url_and_history_update_steps_for_open(*entry_document);
 }
 
 void web_dom_document_set_was_initial_about_blank_opened(Document* document)
@@ -7130,11 +5478,6 @@ void web_dom_document_set_was_initial_about_blank_opened(Document* document)
 void web_dom_document_set_no_quirks_mode(Document* document)
 {
     document->set_quirks_mode(QuirksMode::No);
-}
-
-void web_dom_document_reset_load_completion_for_open(Document* document)
-{
-    document->reset_load_completion_for_open();
 }
 
 void web_dom_document_set_page_showing(Document* document, bool value)
@@ -7148,19 +5491,48 @@ void web_dom_document_set_navigation_id_for_webdriver_bidi_for_open(Document* do
         document->set_during_loading_navigation_id_for_webdriver_bidi(Utf16String::from_utf8(Crypto::generate_random_uuid()));
 }
 
-void web_html_navigable_inform_the_navigation_api_about_aborting_navigation(HTML::LocalNavigable* navigable)
-{
-    navigable->inform_the_navigation_api_about_aborting_navigation();
-}
-
-bool web_html_navigable_ongoing_navigation_is_navigation_id(HTML::LocalNavigable const* navigable)
-{
-    return navigable->ongoing_navigation().has<Utf16String>();
-}
-
 }
 
 // NB: What Rust/src/html/document_lifecycle.rs asks of C++.
+namespace Web::DOM {
+
+extern "C" {
+
+// Called by Bindings/Rust/src/html/history_step_application.rs.
+void web_dom_document_restore_persisted_state(Document*, HTML::SessionHistoryEntry*, bool suppress_scrolling);
+void web_dom_document_schedule_persisted_state_restoration_retry(Document*, HTML::SessionHistoryEntry*);
+void web_dom_document_invoke_webdriver_bidi_navigation_committed(Document*);
+void web_dom_document_is_ready_for_webdriver_bidi_scripts(Document*);
+
+void web_dom_document_restore_persisted_state(Document* document, HTML::SessionHistoryEntry* entry, bool suppress_scrolling)
+{
+    if (auto navigable = document->navigable())
+        navigable->restore_persisted_state_from_session_history_entry(*entry, suppress_scrolling);
+}
+
+void web_dom_document_schedule_persisted_state_restoration_retry(Document* document, HTML::SessionHistoryEntry* entry)
+{
+    if (auto navigable = document->navigable())
+        navigable->schedule_persisted_state_restoration_retry(*entry);
+}
+
+void web_dom_document_invoke_webdriver_bidi_navigation_committed(Document* document)
+{
+    if (!WebDriver::BiDi::is_active())
+        return;
+    if (auto navigable = document->navigable())
+        WebDriver::BiDi::navigation_event(*navigable, "browsingContext.navigationCommitted"sv, document->during_loading_navigation_id_for_webdriver_bidi(), document->url());
+}
+
+void web_dom_document_is_ready_for_webdriver_bidi_scripts(Document* document)
+{
+    if (WebDriver::BiDi::is_active() && document->navigable())
+        WebDriver::BiDi::document_is_ready_for_scripts(*document);
+}
+}
+
+}
+
 namespace Web::DOM::RustFFI {
 
 void web_dom_document_run_lifecycle_operation(Node* document, DocumentLifecycleOperation operation)
@@ -7171,6 +5543,44 @@ void web_dom_document_run_lifecycle_operation(Node* document, DocumentLifecycleO
 bool web_dom_document_answer_lifecycle_query(Node* document, DocumentLifecycleQuery query)
 {
     return as<Document>(*document).answer_lifecycle_query(query);
+}
+
+void web_dom_document_layout_state(Node* document, DocumentLayoutState* state)
+{
+    *state = as<Document>(*document).layout_state();
+}
+
+void web_dom_document_pending_work(Node* document, DocumentPendingWork* work)
+{
+    *work = as<Document>(*document).pending_work();
+}
+
+bool web_dom_document_layout_step(Node* document, DocumentLayoutStep step)
+{
+    return as<Document>(*document).take_layout_step(step);
+}
+
+void web_dom_document_flush_throttled_animation_style_update_for_node(Node* document, Node* node)
+{
+    as<Document>(*document).flush_throttled_animation_style_update_for_node(*node);
+}
+
+bool web_dom_document_pending_tree_build_may_reconcile_stale_list_above(Node* document, u32 const* inherited_from, size_t inherited_from_length)
+{
+    return as<Document>(*document).pending_tree_build_may_reconcile_stale_list_above({ inherited_from, inherited_from_length });
+}
+
+void web_dom_document_viewport_and_page_facts(Node* node, ViewportAndPageFacts* facts)
+{
+    auto& document = as<Document>(*node);
+    auto& client = document.page().client();
+    facts->device_pixels_per_css_pixel = client.device_pixels_per_css_pixel();
+    facts->zoom_level = client.zoom_level();
+    auto viewport = document.viewport_rect();
+    facts->viewport_x = viewport.x().raw_value();
+    facts->viewport_y = viewport.y().raw_value();
+    facts->viewport_width = viewport.width().raw_value();
+    facts->viewport_height = viewport.height().raw_value();
 }
 
 bool web_dom_document_make_disappear_all_web_sockets(Node* document)
@@ -7186,19 +5596,6 @@ bool web_dom_document_cancel_navigation_fetch(Node* document)
 bool web_dom_document_cancel_other_fetches(Node* document)
 {
     return as<Document>(*document).cancel_other_fetches();
-}
-
-bool web_dom_document_was_created_via_cross_origin_redirects(Node* document)
-{
-    return as<Document>(*document).was_created_via_cross_origin_redirects();
-}
-
-void web_dom_document_set_previous_document_unload_timing(Node* document, double unload_event_start_time, double unload_event_end_time)
-{
-    as<Document>(*document).set_previous_document_unload_timing({
-        .unload_event_start_time = unload_event_start_time,
-        .unload_event_end_time = unload_event_end_time,
-    });
 }
 
 double web_dom_document_unload_event_time(Node* old_document, Node* new_document)
@@ -7219,9 +5616,31 @@ void web_dom_document_set_unload_of_replaced_document(Node* document, void* unlo
     };
 }
 
-void web_html_fire_a_page_transition_event(Node* document, size_t event_name, bool persisted)
+// The longest that a document waits for the embedder to release its held parser start.
+static constexpr auto parser_start_hold_cap = AK::Duration::from_seconds(1);
+
+void* web_dom_document_start_parser_start_hold_cap(Node* document)
 {
-    HTML::relevant_window(*document).fire_a_page_transition_event(Utf16FlyString::from_raw(event_name), persisted);
+    // NB: The embedder releases a held parser start long before this, so this only bounds the wait for one that never
+    //     does. Tests never depend on it.
+    if (HTML::Window::in_test_mode())
+        return nullptr;
+    auto timer = Platform::Timer::create_single_shot(GC::Heap::the(), parser_start_hold_cap, GC::create_function(GC::Heap::the(), GC::captures(GC::Weak { as<Document>(*document) }), [](auto& document) {
+        if (document)
+            document->release_held_parser_start();
+    }));
+    timer->start();
+    return timer.ptr();
+}
+
+void* web_dom_document_create_active_refresh_timer(Node* document, u32 time, void const* url_record, bool meta_is_given)
+{
+    URL::URL url;
+    url.set_from_rust(*static_cast<URL::FFI::RustUrl const*>(url_record));
+    return Platform::Timer::create_single_shot(GC::Heap::the(), AK::Duration::from_seconds(time), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { as<Document>(*document) }, move(url), meta_is_given), [](auto& document, auto& url_record, auto& meta_is_given) {
+        auto rust_url_record = url_record.to_rust();
+        RustFFI::rust_html_declarative_refresh_came_due(document.ptr(), &rust_url_record, meta_is_given);
+    })).ptr();
 }
 
 bool web_html_fire_beforeunload(Node* document, bool* return_value_is_empty)
@@ -7247,10 +5666,9 @@ bool web_html_confirm_unload(Node* document, void const* check_id)
     return page.did_request_before_unload(*static_cast<HTML::CrossProcessId const*>(check_id), source, *HTML::relevant_agent(*document).event_loop);
 }
 
-void web_dom_document_for_each_descendant_navigable(Node* document, void* context, ReceiveNavigable receive)
+void web_dom_document_node_navigable_changed(Node* document, HTML::Navigable* previous_navigable, HTML::Navigable* navigable)
 {
-    for (auto& navigable : as<Document>(*document).descendant_navigables())
-        receive(context, navigable.ptr());
+    as<Document>(*document).node_navigable_did_change(previous_navigable, navigable);
 }
 
 void web_html_local_navigable_for_each_child_navigable(HTML::LocalNavigable* navigable, void* context, ReceiveNavigable receive)
@@ -7259,19 +5677,14 @@ void web_html_local_navigable_for_each_child_navigable(HTML::LocalNavigable* nav
         receive(context, child_navigable.ptr());
 }
 
-void web_html_local_navigable_stop_ongoing_navigation(HTML::LocalNavigable* navigable)
-{
-    navigable->stop_ongoing_navigation();
-}
-
 void web_html_request_remote_document_abort(Node* document, HTML::Navigable* navigable)
 {
     document->document().page().client().page_did_request_remote_document_abort(navigable->id());
 }
 
-void web_html_run_after_all_destruction(void* after_all_destruction)
+void web_html_run_function(void* function)
 {
-    static_cast<GC::Function<void()>*>(after_all_destruction)->function()();
+    static_cast<GC::Function<void()>*>(function)->function()();
 }
 
 void* web_html_start_destruction_timeout()

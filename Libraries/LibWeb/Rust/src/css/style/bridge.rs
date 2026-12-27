@@ -55,7 +55,6 @@ use super::input_types::InputKey;
 #[cfg(test)]
 use super::input_types::InputValue;
 use super::input_types::TreeRelations;
-use super::instrumentation::Counter;
 use super::pipeline::rule_store::RuleID;
 use super::pipeline::rule_store::SheetID;
 use super::tree::StyleNodeID;
@@ -779,6 +778,8 @@ impl LayoutTreeRebuildRoot {
     pub(crate) const PSEUDO_ELEMENTS: Self = Self(0);
     pub(crate) const SELF: Self = Self(1);
     pub(crate) const SELF_UNLESS_DOCUMENT_ELEMENT_OR_BODY: Self = Self(2);
+    /// The principal box appears or disappears while every sibling box keeps its kind.
+    pub(crate) const BOX_PRESENCE_CHANGE: Self = Self(3);
     pub(crate) const PARENT: Self = Self(4);
 
     pub(crate) const fn from_raw(raw: u8) -> Self {
@@ -1133,12 +1134,10 @@ impl super::projection_writes::ProjectionWrites<'_> {
         let Some(node) = StyleNodeID::from_raw(delta.node) else {
             return;
         };
-        let arriving = self.projection.arrival_is_pending(node);
-        self.record_feature(
+        self.apply_feature(
             node,
             decode_feature_key(delta),
             decode_feature_value(delta.new_kind, delta.new_atom),
-            arriving,
         );
     }
 
@@ -1147,8 +1146,7 @@ impl super::projection_writes::ProjectionWrites<'_> {
         let Some(node) = StyleNodeID::from_raw(delta.node) else {
             return;
         };
-        let arriving = self.projection.arrival_is_pending(node);
-        self.record_state(node, decode_state_fact(delta.fact), delta.new_value, arriving);
+        self.record_state(node, decode_state_fact(delta.fact), delta.new_value);
     }
 }
 
@@ -1246,8 +1244,6 @@ impl StyleEngine {
             // host: the host says only that the node has one.
             let new_block =
                 (delta.new_block != 0).then(|| DeclarationBlockID::new(self.retained.next_declaration_block_version()));
-            self.retained.counters.bump(Counter::RawMutationRecords);
-            self.retained.counters.bump(Counter::ElementDeclarationDeltas);
             if block(delta.old_block) != new_block {
                 self.host.element_inputs.note_declaration(node);
             }
@@ -1255,34 +1251,9 @@ impl StyleEngine {
     }
 }
 
-/// Keeps the store behind an environment an element holds, and what a child inherits of it,
-/// `inheritable` with its store: the engine resolves the environments of an element's children
-/// over it, and substitutes the element's own values under an animation overlay.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread, and `store` and
-/// `inheritable_store` null or live raw `Arc` pointers to a `CustomPropertyStore`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_note_custom_property_environment(
-    host: &DocumentHost,
-    identity: u64,
-    store: *const c_void,
-    inheritable: u64,
-    inheritable_store: *const c_void,
-) {
-    use super::custom_property_environments::retained_store;
-    let write = super::engine_calls::EngineWrite::NoteCustomPropertyEnvironment {
-        identity,
-        // SAFETY: Guaranteed by the caller.
-        store: unsafe { retained_store(store) },
-        inheritable,
-        // SAFETY: Guaranteed by the caller.
-        inheritable_store: unsafe { retained_store(inheritable_store) },
-    };
-    super::engine_calls::queue(host, write);
-}
-
-/// [`style_engine_note_custom_property_environment`] on `engine`.
+/// Keeps the store behind an environment an element holds, and what a child inherits of it, `inheritable` with its
+/// store: the engine resolves the environments of an element's children over it, and substitutes the element's own
+/// values under an animation overlay.
 pub fn note_custom_property_environment(
     engine: &mut StyleEngine,
     identity: u64,
@@ -1294,19 +1265,6 @@ pub fn note_custom_property_environment(
     engine
         .custom_property_environments
         .note_inheritable(identity, inheritable, inheritable_store);
-}
-
-/// The environment a child inherits from one the engine resolved: itself, unless a registration
-/// keeps some of its custom properties from inheriting.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_inheritable_custom_property_environment(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    identity: u64,
-) -> u64 {
-    with_engine(read, host, |engine| {
-        engine.custom_property_environments.inheritable(identity)
-    })
 }
 
 #[derive(Clone, Default)]
@@ -1544,61 +1502,6 @@ fn queue_presentational_hints(
     has_transitions
 }
 
-/// Installs the record of a style the host made outside the engine, as for a layout node, holding
-/// `payloads`, every computed group, with the inherited bits `inherited_bits` and the effective
-/// zoom's bits `effective_zoom_bits` beside the inherited ones, and answers its identity. Nothing holds the record yet: the
-/// host pins it before the engine sweeps its records again.
-///
-/// # Safety
-/// `host` must be a live document host, on its document's thread. `payloads` must point at
-/// `count` readable group payloads, which must remain live for this call. `source_record` must
-/// be null for an anonymous layout style or be a style record the caller holds, which the
-/// installed record derives from.
-/// `custom_property_store` must be null or the live store `custom_property_environment` resolves
-/// to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_install_host_style_record(
-    host: &DocumentHost,
-    read: &crate::render_state::BegunRead,
-    payloads: *const *const c_void,
-    count: usize,
-    inherited_bits: u32,
-    effective_zoom_bits: u32,
-    reset_bits: u32,
-    custom_property_environment: u64,
-    counter_style_environment_identity: u64,
-    source_record: *const c_void,
-    custom_property_store: *const c_void,
-) -> u64 {
-    assert!(!payloads.is_null() && count == crate::css::table_group_builder::group_index::COUNT);
-    let bits = crate::css::computed_value_types::StyleBits {
-        inherited: crate::css::computed_value_types::InheritedSetValues {
-            bits: crate::css::computed_value_types::InheritedBits(inherited_bits),
-            effective_zoom_bits,
-        },
-        reset: crate::css::computed_value_types::ResetBits(reset_bits),
-    };
-    // SAFETY: Guaranteed by the caller.
-    let payloads =
-        &unsafe { crate::css::computed_values::StyleGroups::retained(ak::slice_from_raw_parts(payloads, count), bits) };
-    // SAFETY: Guaranteed by the caller.
-    let source_record = unsafe { source_record.cast::<super::pipeline::Record>().as_ref() };
-    with_engine(read, host, |engine| {
-        let record = match source_record {
-            Some(source) => engine.install_record_derived(source, payloads, Some(counter_style_environment_identity)),
-            None => engine.install_initial_derived_record(payloads, counter_style_environment_identity),
-        };
-        // The store is what the environment resolves to; an engine-computed environment builds on it.
-        // SAFETY: Guaranteed by the caller.
-        unsafe {
-            engine
-                .custom_property_environments
-                .retain_raw(custom_property_environment, custom_property_store);
-        }
-        record.raw()
-    })
-}
-
 /// The record of the document's own style, whose computed values are `values`, with the flags
 /// and dependency flags its computation settled, which no element holds and which holds the
 /// default groups until [`intern_document_style`] builds its own.
@@ -1832,9 +1735,6 @@ mod tests {
         assert!(transaction.has_no_element_inputs());
         assert!([root, child, grandchild].into_iter().all(|node| arrived(&engine, node)));
         engine.release_transaction(transaction);
-
-        assert_eq!(engine.counters().get(Counter::RawMutationRecords), 3);
-        assert_eq!(engine.counters().get(Counter::TreeDeltas), 3);
 
         let later_arrival = [FfiTreeDelta {
             node: nodes[3],
@@ -2172,11 +2072,6 @@ mod tests {
             vec![node1]
         );
         engine.release_transaction(transaction);
-
-        assert_eq!(engine.counters().get(Counter::TreeDeltas), 4);
-        assert_eq!(engine.counters().get(Counter::LocalFeatureDeltas), 1);
-        assert_eq!(engine.counters().get(Counter::StateDeltas), 1);
-        assert_eq!(engine.counters().get(Counter::ElementDeclarationDeltas), 1);
     }
 
     #[test]

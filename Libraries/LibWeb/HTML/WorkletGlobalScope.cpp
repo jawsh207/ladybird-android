@@ -10,7 +10,10 @@ namespace Web::HTML {
 
 GC_DEFINE_ALLOCATOR(WorkletGlobalScope);
 
-WorkletGlobalScope::WorkletGlobalScope() = default;
+WorkletGlobalScope::WorkletGlobalScope()
+{
+    set_event_target_core_flag(event_target_core_flag);
+}
 
 WorkletGlobalScope::~WorkletGlobalScope() = default;
 

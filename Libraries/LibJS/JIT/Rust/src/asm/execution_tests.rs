@@ -307,7 +307,7 @@ fn integer_operations_with_immediates() {
 fn overflow_checking_arithmetic() {
     type Emit = fn(&mut MacroAssembler, Gpr, Gpr, Gpr, super::Label);
     type Reference = fn(u64, u64) -> Option<u64>;
-    let operations: [(&str, Emit, Reference); 5] = [
+    let operations: [(&str, Emit, Reference); 7] = [
         (
             "branch_add32_overflow",
             |m, d, l, r, o| m.branch_add32_overflow(d, l, r, o),
@@ -334,6 +334,16 @@ fn overflow_checking_arithmetic() {
                     .checked_mul(low32(b) as i32)
                     .map(|v| u64::from(v as u32))
             },
+        ),
+        (
+            "branch_mul32_imm_overflow(4)",
+            |m, d, l, _, o| m.branch_mul32_imm_overflow(d, l, 4, o),
+            |a, _| (low32(a) as i32).checked_mul(4).map(|v| u64::from(v as u32)),
+        ),
+        (
+            "branch_mul32_imm_overflow(-1000)",
+            |m, d, l, _, o| m.branch_mul32_imm_overflow(d, l, -1000, o),
+            |a, _| (low32(a) as i32).checked_mul(-1000).map(|v| u64::from(v as u32)),
         ),
         (
             "branch_add32_imm_overflow(-7)",
@@ -452,7 +462,7 @@ fn evaluate_comparison(condition: Condition, width: Width, lhs: u64, rhs: u64) -
 #[test]
 fn branches_on_the_high_word() {
     for condition in [Condition::Equal, Condition::NotEqual] {
-        for tag in [0u16, 0x7ff9, 0xfffa, 0xffff] {
+        for tag in [0u16, 0x7ff9, 0xff7f, 0xff80, 0xfff9, 0xfffa, 0xffff] {
             for temp in [RAX, RDI] {
                 let code = assemble(|masm| {
                     let taken = masm.new_label();
@@ -684,6 +694,43 @@ fn additions_to_memory() {
 }
 
 #[test]
+fn sums_stored_to_memory() {
+    type Store = extern "sysv64" fn(*mut u64, u64, u64);
+    let code = assemble(|masm| {
+        masm.store_sum64(&StoreAddress::outside_heap(Address::new(RDI, 8)), RSI, RDX);
+        masm.ret();
+    });
+    // SAFETY: The code implements `Store`.
+    let function: Store = unsafe { code.function() };
+    for lhs in VALUES {
+        for rhs in VALUES {
+            let mut memory = [1u64, 2, 3];
+            function(memory.as_mut_ptr(), lhs, rhs);
+            assert_eq!(memory, [1, lhs.wrapping_add(rhs), 3], "{lhs:#x} {rhs:#x}");
+        }
+    }
+}
+
+#[test]
+fn flipped_bits_of_48_bit_values() {
+    type Flip = extern "sysv64" fn(u64) -> u64;
+    for imm in [0xfff9_0100_0000_0000, 0xfff9 << 48, 0xfff9_0500_0000_0000, 0] {
+        for output in [RAX, RDI] {
+            let code = assemble(|masm| {
+                masm.xor64_imm_of_u48(output, RDI, imm);
+                masm.move64(RAX, output);
+                masm.ret();
+            });
+            // SAFETY: The code implements `Flip`.
+            let function: Flip = unsafe { code.function() };
+            for value in VALUES.map(|value| value & 0xffff_ffff_ffff) {
+                assert_eq!(function(value), value ^ imm, "{value:#x} {imm:#x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn loads_and_stores_of_128_bit_constants() {
     type Store = extern "sysv64" fn(*mut u64);
     let first = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
@@ -858,8 +905,9 @@ fn loads_and_stores() {
                     let offset = (16 + index as i64 * scale_bytes + i64::from(displacement)) as usize;
                     let mut expected = read(&memory, offset, size);
                     if sign_extend {
-                        let shift = 64 - 8 * size;
-                        expected = (((expected << shift) as i64) >> shift) as u64;
+                        // NB: These loads extend to 32 bits, with zeros above.
+                        let shift = 32 - 8 * size;
+                        expected = u64::from((((expected as u32) << shift).cast_signed() >> shift).cast_unsigned());
                     }
                     // SAFETY: Offsets stay inside `memory`.
                     let base = unsafe { memory.as_mut_ptr().add(16) };
@@ -1202,6 +1250,40 @@ fn double_conversions() {
         }
     }
 
+    let code = assemble(|masm| {
+        let large = masm.new_label();
+        let may_branch = masm.branch_double_to_int32_modular(RAX, XMM0, large);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        assert!(may_branch);
+        masm.bind(large);
+        masm.move_imm64(RAX, 0);
+        masm.move_imm64(RDX, 1);
+        masm.ret();
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let to_int32: FromDoublePair = unsafe { code.function() };
+    let int64_end = 2f64.powi(63);
+    let ends = [
+        int64_end,
+        -int64_end,
+        int64_end.next_down(),
+        -int64_end.next_down(),
+        int64_end * 2.0,
+    ];
+    for value in DOUBLES.iter().copied().chain(ends) {
+        let result = to_int32(value);
+        if value.abs() < int64_end {
+            assert_eq!(
+                (result.value, result.status),
+                (u64::from(value as i64 as u32), 0),
+                "{value}"
+            );
+        } else {
+            assert_eq!(result.status, 1, "{value}");
+        }
+    }
+
     let from_float_bits = assemble(|masm| {
         masm.move_float_bits_to_double(XMM3, RDI);
         masm.move_double(XMM0, XMM3);
@@ -1241,6 +1323,32 @@ fn double_conversions() {
         } else {
             assert_eq!(bits, u64::from(expected.to_bits()), "{value}");
         }
+    }
+
+    let code = assemble(|masm| {
+        let (fail, nan) = (masm.new_label(), masm.new_label());
+        masm.branch_convert_double_to_int32_or_nan(RAX, XMM0, fail, nan);
+        masm.move_imm64(RDX, 0);
+        masm.ret();
+        for (label, status) in [(fail, 1), (nan, 2)] {
+            masm.bind(label);
+            masm.move_imm64(RAX, 0);
+            masm.move_imm64(RDX, status);
+            masm.ret();
+        }
+    });
+    // SAFETY: The code implements `FromDoublePair`.
+    let function: FromDoublePair = unsafe { code.function() };
+    for (value, status) in [
+        (7.0, 0),
+        (0.0, 0),
+        (-0.0, 1),
+        (0.5, 1),
+        (4e9, 1),
+        (f64::NAN, 2),
+        (-f64::NAN, 2),
+    ] {
+        assert_eq!(function(value).status, status, "{value}");
     }
 
     let code = assemble(|masm| {

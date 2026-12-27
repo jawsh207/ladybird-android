@@ -286,14 +286,6 @@ CSSPixelPoint point_to_local(Layout::Node const& node, CSSPixelPoint point, Layo
     return local;
 }
 
-// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
-CSSPixelPoint mouse_event_offset(Layout::Node const& node, CSSPixelPoint viewport_position)
-{
-    CSSPixelPoint offset;
-    Layout::RustFFI::render_state_mouse_event_offset(node.document_host(), committed_row_slot(node), viewport_mapping(node.document()), viewport_position, &offset);
-    return offset;
-}
-
 Optional<String> grid_layout_json(Layout::Node const& node, UniqueNodeID container_node_id)
 {
     Optional<String> result;
@@ -319,23 +311,6 @@ DOM::NodeIdentity node_identity_of(Layout::RustFFI::FfiNodeIdentity identity)
     if (identity.is_document)
         return DOM::NodeIdentity::of_document();
     return DOM::NodeIdentity::of_style_node(CSS::StyleNodeID { identity.style_node });
-}
-
-void push_highlight_pseudo_styles(DOM::Element const& element)
-{
-    auto* arena = const_cast<DOM::Document&>(element.document()).layout_node_arena_if_created();
-    if (!arena)
-        return;
-    Layout::RustFFI::render_state_sync_highlight_pseudo_styles(arena->host(), element.style_node_id().value(), element.style_record_identity(CSS::PseudoElement::Selection).value(), element.style_record_identity(CSS::PseudoElement::SearchText).value(), element.style_record_identity(CSS::PseudoElement::SearchTextCurrent).value(), element.style_record_identity(CSS::PseudoElement::SpellingError).value());
-    Vector<u32, 4> names;
-    Vector<u64, 4> style_records;
-    if (auto const* styles = element.custom_highlight_styles()) {
-        for (auto const& [name, style] : *styles) {
-            names.append(name.value());
-            style_records.append(style.record().value());
-        }
-    }
-    Layout::RustFFI::render_state_sync_custom_highlight_pseudo_styles(arena->host(), element.style_node_id().value(), names.span(), style_records.span());
 }
 
 class BoxViewRepaintAccess {
