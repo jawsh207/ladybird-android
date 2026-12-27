@@ -614,6 +614,7 @@ void PageClient::compositor_process_lost()
     page().notify_all_webgl_contexts_lost();
     page().detach_all_media_element_video_sinks_after_compositor_lost();
 
+    m_compositor_context_that_gave_opportunities = {};
     m_compositor_rendering_opportunity_outstanding = false;
     m_compositor_watchdog_deadline = 0;
     m_frame_timer->stop();
@@ -640,6 +641,7 @@ void PageClient::compositor_process_reconnected(bool replaced_another_connection
         page().restore_lost_webgl_contexts();
     page().prepare_canvas_contexts_for_compositing();
     page().restore_all_media_element_video_sinks();
+    m_compositor_context_that_gave_opportunities = {};
     m_compositor_rendering_opportunity_outstanding = false;
     m_compositor_watchdog_deadline = 0;
     m_frame_timer->stop();
@@ -865,7 +867,7 @@ void PageClient::request_rendering_opportunity_if_needed()
 
     if (auto context = rendering_opportunity_context(); context.has_value() && context->request_rendering_opportunity(m_maximum_frames_per_second)) {
         m_compositor_rendering_opportunity_outstanding = true;
-        schedule_compositor_watchdog();
+        schedule_compositor_watchdog(m_compositor_context_that_gave_opportunities == context->id());
         return;
     }
 
@@ -891,10 +893,16 @@ void PageClient::schedule_local_rendering_opportunity()
     m_frame_timer->restart(AK::Duration::from_seconds_f64(delay / 1000));
 }
 
-void PageClient::schedule_compositor_watchdog()
+void PageClient::schedule_compositor_watchdog(bool compositor_gave_opportunities_before)
 {
     VERIFY(!m_frame_timer->is_active());
     auto delay = 4.0 * m_last_rendering_opportunity_frame_interval;
+    // NB: A Compositor that gave opportunities before is most likely busy with what the page drew. It answers once it has
+    //     gone through that, as it takes messages in order. A page that drew on without it, as one that keeps drawing into
+    //     a canvas can, would hand it ever more work, and nothing would scroll until all of that was done.
+    static constexpr double shortest_wait_for_busy_compositor_in_milliseconds = 1000;
+    if (compositor_gave_opportunities_before)
+        delay = max(delay, shortest_wait_for_busy_compositor_in_milliseconds);
     m_compositor_watchdog_deadline = Web::HighResolutionTime::unsafe_shared_current_time() + delay;
     m_frame_timer_purpose = FrameTimerPurpose::CompositorWatchdog;
     m_frame_timer->restart(AK::Duration::from_seconds_f64(delay / 1000));
@@ -956,6 +964,8 @@ void PageClient::frame_timer_fired()
 
 void PageClient::rendering_opportunity(i64 frame_time_nanoseconds, double frame_interval_milliseconds, double display_interval_milliseconds, Compositing::RenderingOpportunityFrameTime frame_time_kind)
 {
+    if (auto context = rendering_opportunity_context(); context.has_value())
+        m_compositor_context_that_gave_opportunities = context->id();
     if (!m_compositor_rendering_opportunity_outstanding)
         return;
 

@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- A page that has just drawn a lot into a large canvas, such as an animation, can be scrolled at once. It could take
+  seconds before.
+
 ## 0.4.4.2 (2026-12-27)
 
 ### Changed
