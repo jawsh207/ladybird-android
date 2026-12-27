@@ -10,10 +10,12 @@
 #include <AK/ScopeGuard.h>
 #include <AK/TemporaryChange.h>
 #include <Hub/LaunchArguments.h>
+#include <LibCore/File.h>
 #include <LibCore/Process.h>
 #include <LibCore/Promise.h>
 #include <LibGfx/Bitmap.h>
 #include <LibIPC/ThreadSafeMessagePoster.h>
+#include <LibTest/TemporaryDirectory.h>
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
@@ -37,6 +39,7 @@
 #include <UI/Qt/Popover.h>
 #include <UI/Qt/RemoteDownloads.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/Tab.h>
 #include <UI/Qt/VerticalTextCursor.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WindowControlButton.h>
@@ -3393,6 +3396,135 @@ TEST_CASE(close_other_tabs_spares_a_tab_pinned_while_waiting_for_confirmation)
     EXPECT(QTest::qWaitFor([&] { return !prompting_tab; }));
     EXPECT_EQ(window.tab_count(), 2);
     EXPECT_EQ(window.tab_at(0), pending);
+}
+
+static QFileDialog* show_open_file_picker(Tab& tab)
+{
+    bool returned = false;
+    // Lets the test fail, rather than hang, if the picker runs an event loop of its own.
+    QTimer::singleShot(0, &tab, [&returned] {
+        if (auto* dialog = QApplication::activeModalWidget(); dialog && !returned)
+            dialog->close();
+    });
+    tab.open_file();
+    returned = true;
+    QApplication::processEvents();
+    auto* picker = tab.findChild<QFileDialog*>();
+    VERIFY(picker && QTest::qWaitForWindowExposed(picker));
+    return picker;
+}
+
+TEST_CASE(closing_a_tab_closes_its_open_file_picker)
+{
+    auto& window = new_window_with_blank_tabs(2);
+    auto cleanup = delete_after_test(window);
+    QPointer tab = window.current_tab();
+    QPointer picker = show_open_file_picker(*tab);
+    tab->request_close();
+    EXPECT(QTest::qWaitFor([&] { return !tab; }));
+    EXPECT(!picker);
+}
+
+TEST_CASE(open_file_loads_the_chosen_file)
+{
+    Test::TemporaryDirectory directory { "TestBrowserUI"sv };
+    auto path = directory.path().append("page.html"sv).string();
+    auto file = TRY_OR_FAIL(Core::File::open(path, Core::File::OpenMode::Write));
+    TRY_OR_FAIL(file->write_until_depleted("<title>Chosen</title>"sv));
+    file->close();
+
+    auto& window = new_window_with_blank_tabs(1);
+    auto cleanup = delete_after_test(window);
+    auto* tab = window.current_tab();
+    QPointer canceled_picker = show_open_file_picker(*tab);
+    canceled_picker->reject();
+    VERIFY(QTest::qWaitFor([&] { return !canceled_picker; }));
+    EXPECT_EQ(tab->view().url(), URL::about_blank());
+
+    QPointer picker = show_open_file_picker(*tab);
+    picker->setFocus();
+    picker->selectFile(qstring_from_ak_string(path));
+    static_cast<QDialog&>(*picker).accept();
+    EXPECT(QTest::qWaitFor([&] { return tab->view().title() == "Chosen"_utf16; }));
+    EXPECT(QTest::qWaitFor([&] { return !picker; }));
+}
+
+static constexpr auto page_that_asks_in_fullscreen = R"~~~(
+    <!doctype html>
+    <link rel="icon" href="data:,">
+    <title>window</title>
+    <input type="file">
+    <script>
+        const questions = {
+            "/alert": () => alert(),
+            "/confirm": () => confirm(),
+            "/prompt": () => prompt(),
+            "/file": () => document.querySelector("input").click(),
+            "/popup": () => open("about:blank", "", "width=200,height=200"),
+        };
+        addEventListener("fullscreenchange", () => document.title = document.fullscreenElement ? "fullscreen" : "window");
+        addEventListener("keydown", () => {
+            if (document.fullscreenElement)
+                questions[location.pathname]();
+            else
+                document.documentElement.requestFullscreen();
+        });
+    </script>
+)~~~"sv;
+
+static BrowserWindow& new_window_with_fullscreen_page(Test::PageServer const& server, StringView path)
+{
+    auto& window = Application::the().new_window({ server.url("127.0.0.1"sv, path) });
+    VERIFY(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+    press_key_in_page(window);
+    VERIFY(QTest::qWaitFor([&] { return window.view().title() == "fullscreen"_utf16; }));
+    EXPECT(window.isFullScreen());
+    return window;
+}
+
+TEST_CASE(a_page_leaves_fullscreen_when_it_asks_the_user_something)
+{
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = page_that_asks_in_fullscreen }; } };
+
+    for (auto path : { "/alert"sv, "/confirm"sv, "/prompt"sv }) {
+        auto& window = new_window_with_fullscreen_page(server, path);
+        auto cleanup = delete_after_test(window);
+        press_key_in_page(window);
+        auto& dialog = dialog_of_page(window);
+        VERIFY(QTest::qWaitFor([&] { return dialog.is_open(); }));
+        EXPECT(!window.isFullScreen());
+        dialog.dismiss();
+        EXPECT(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+    }
+
+    {
+        auto& window = new_window_with_fullscreen_page(server, "/file"sv);
+        auto cleanup = delete_after_test(window);
+        press_key_in_page(window);
+        VERIFY(QTest::qWaitFor([&] { return window.findChild<QFileDialog*>(); }));
+        EXPECT(!window.isFullScreen());
+        window.findChild<QFileDialog*>()->reject();
+        EXPECT(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+    }
+}
+
+TEST_CASE(a_page_leaves_fullscreen_when_it_opens_a_popup_window)
+{
+    Test::PageServer server { [](StringView) { return Test::PageResponse { .body = page_that_asks_in_fullscreen }; } };
+    auto& window = new_window_with_fullscreen_page(server, "/popup"sv);
+    auto cleanup = delete_after_test(window);
+    auto windows_before = QApplication::topLevelWidgets();
+    press_key_in_page(window);
+    EXPECT(QTest::qWaitFor([&] { return window.view().title() == "window"_utf16; }));
+    EXPECT(!window.isFullScreen());
+
+    BrowserWindow* popup = nullptr;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (!windows_before.contains(widget) && is<BrowserWindow>(widget))
+            popup = as<BrowserWindow>(widget);
+    }
+    EXPECT(popup);
+    delete popup;
 }
 
 TEST_CASE(a_tab_cannot_be_pinned_until_it_refuses_to_close)

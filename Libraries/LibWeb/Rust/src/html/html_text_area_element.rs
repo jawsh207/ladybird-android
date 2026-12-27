@@ -15,9 +15,11 @@
 //! that differs from the raw value, in its TextAreaCore, along with the value before the first user edit that no change
 //! event has committed yet, and the parts of the shadow tree that shows the value.
 
+use crate::css::selector::PseudoElementType;
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, fire_an_event};
 use crate::dom::entry_node::EntryNode;
+use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::editing::history::forget_steps_for;
 use crate::html::text_control::reveal_cursor_in_control_if_pending;
@@ -38,7 +40,6 @@ use crate::dom::element_objects::PayloadClass;
 use crate::dom::element_objects::RustPayload;
 use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps::ChildrenChangeKind;
-use crate::dom::hooks;
 use crate::dom::layout_invalidation::LayoutUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_update;
 use crate::dom::layout_invalidation::set_needs_repaint;
@@ -59,7 +60,7 @@ use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
 use crate::html::constraint_validation::VALIDITY_TOO_LONG;
 use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
-use crate::html::focus::{FocusTrigger, last_focus_trigger, meets_focusable_area_rendering_requirements};
+use crate::html::focus::{FocusTrigger, last_focus_trigger};
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::non_negative_attribute;
 use crate::html::html_element::set_attribute_value;
@@ -575,14 +576,6 @@ fn text_area_step(_: &mut MainThread<'_>, text_area: NodeRef, step: TextAreaStep
     unsafe { web_html_text_area_step(text_area, step) };
 }
 
-/// https://html.spec.whatwg.org/multipage/interaction.html#the-tabindex-attribute:the-textarea-element
-/// https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
-/// https://html.spec.whatwg.org/multipage/semantics-other.html#concept-element-disabled
-pub(crate) fn is_focusable(main_thread: &mut MainThread<'_>, text_area: NodeRef) -> bool {
-    !is_disabled_form_control(main_thread, text_area)
-        && meets_focusable_area_rendering_requirements(main_thread, text_area)
-}
-
 pub(crate) fn focus_change_steps(main_thread: &mut MainThread<'_>, text_area: NodeRef, has_focus: bool) {
     if has_focus {
         let document = text_area.document();
@@ -760,11 +753,7 @@ fn create_placeholder_element_if_needed(main_thread: &mut MainThread<'_>, text_a
         .parent()
         .expect("the element that holds the text of a textarea has a parent");
     append(main_thread, parent, placeholder_element);
-    hooks::set_associated_shadow_host_pseudo_element(
-        main_thread,
-        placeholder_element,
-        hooks::ShadowHostPseudoElement::Placeholder,
-    );
+    set_associated_shadow_host_pseudo_element(main_thread, placeholder_element, PseudoElementType::Placeholder);
 
     let placeholder_text_node = create_text(main_thread, text_area, placeholder);
     core.placeholder_text_node.set(Some(placeholder_text_node.pointer()));

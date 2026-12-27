@@ -12,7 +12,6 @@ use super::math_formatting_context::MathAttributeFacts;
 use super::node_data::{NodeFlag, NodeSlotId};
 use super::svg_formatting_context::{FfiFloatPoint, FfiSvgTextPosition, SvgAttributeFacts};
 use super::tree_mutation::{HostCalls, HostWorkDue, OwedHostWork};
-use super::used_values::FfiCssPixelPoint;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::style::NaturalSize;
 use crate::css::style::tree::StyleNodeID;
@@ -64,14 +63,9 @@ pub(crate) enum LayoutChange {
     /// A rendering update whose style update flies began, so the rows that enroll to remember their size from now on
     /// enroll beside it.
     ForgetRowsEnrolledToRememberTheirSize,
-    /// The DOM node identified by `old` took `new`. Its rows, and those of the pseudo-elements `generated_for` lists,
-    /// take the new identity along with their bindings, and the old one leaves every row carrying it. The host clears the
-    /// layout tree update marks the new one's previous holder left as it queues the change.
-    StyleNodeChanged {
-        old: StyleNodeID,
-        new: Option<StyleNodeID>,
-        generated_for: SmallVec<[u8; 4]>,
-    },
+    /// The nodes these identities named left the document, and other nodes may take the identities: they leave every
+    /// row and table that carries them.
+    ForgetStyleNodes(SmallVec<[StyleNodeID; 4]>),
     /// The elements registered under one anchor name in one tree scope, in tree order. The scope is named by the
     /// identity of its shadow host, or none for the document tree; no element forgets the name.
     SetAnchorNameElements {
@@ -207,7 +201,7 @@ impl LayoutChange {
             | Self::ForgetRowsEnrolledToRememberTheirSize
             | Self::ForceParallelLayout
             | Self::VerifyReusedLayouts => RowWrite::None,
-            Self::StyleNodeChanged { .. } => RowWrite::Identities,
+            Self::ForgetStyleNodes(_) => RowWrite::Identities,
             Self::SetNodeFlag { flag, .. } if *flag as u32 & NodeFlag::IDENTITY != 0 => RowWrite::Identities,
             Self::SetNodeStyle { .. } => RowWrite::NamedStyles,
             Self::SetNeedsLayoutUpdate { .. }
@@ -300,18 +294,10 @@ impl LayoutChange {
                 skips_rows_enrolled_since_last_time,
             } => arena.record_last_remembered_sizes(skips_rows_enrolled_since_last_time),
             Self::ForgetRowsEnrolledToRememberTheirSize => arena.forget_rows_enrolled_to_remember_their_size(),
-            Self::StyleNodeChanged {
-                old,
-                new,
-                generated_for,
-            } => {
-                if let Some(new) = new {
-                    arena.move_bound_rows_to_style_node(old, new);
-                    for generated_for in generated_for {
-                        arena.move_bound_pseudo_element_rows_to_style_node(old, generated_for, new);
-                    }
+            Self::ForgetStyleNodes(style_nodes) => {
+                for style_node in style_nodes {
+                    arena.forget_style_node(style_node);
                 }
-                arena.forget_style_node(old);
             }
             Self::SetAnchorNameElements {
                 scope_host,
@@ -380,7 +366,12 @@ impl LayoutChange {
                     arena.install_style_record_in_place_of_derived_style(node, record, payloads);
                 } else {
                     let previous_payloads = arena.slot_is_live(node).then(|| arena.data(node).style.get());
+                    let implicit_anchor_changed_visibility = previous_payloads
+                        .is_some_and(|previous| arena.implicit_anchor_changed_visibility(node, previous, payloads));
                     arena.install_style_record(node, record, payloads, previous_payloads);
+                    if implicit_anchor_changed_visibility && let Some(style_node) = arena.node_style_node(node) {
+                        arena.mark_row_for_relayout_after_style_change(style_node, node);
+                    }
                 }
                 if let Some(previous_record) = previous_record {
                     arena.install_host_style_in_rows_sharing_dom_node_with(
@@ -412,8 +403,6 @@ pub(crate) enum LayoutWrite<'a> {
     /// while the identities still name them: their synthetic pseudo-elements' boxes and their boxes' top layer
     /// placements go, and their boxes are cleared for the parent's rebuild to free. An identity of 0 names no node.
     DetachRemainingRowsForRemoval(&'a [u32]),
-    /// The row takes the derived style record `record` its layout node made.
-    AdoptDerivedNodeStyle { node: NodeSlotId, record: u64 },
     /// The anonymous rows below the row inherit its style again.
     ReinheritAnonymousDescendants { node: NodeSlotId },
     /// The anonymous boxes that give the text of a `display: contents` element its style take it again.
@@ -455,13 +444,6 @@ impl LayoutWrite<'_> {
                 for node in nodes.iter().filter_map(|&node| StyleNodeID::from_raw(node)) {
                     super::tree_builder::detach_remaining_rows_for_removal(host_calls, arena, node);
                 }
-                false
-            }
-            Self::AdoptDerivedNodeStyle { node, record } => {
-                let derived = arena.with_style_engine(|engine| {
-                    crate::css::style::layout_style::DerivedStyleRecord::pin(engine, record)
-                });
-                arena.apply_reinherited_style_record(host_calls, node, derived);
                 false
             }
             Self::ReinheritAnonymousDescendants { node } => {
@@ -521,8 +503,7 @@ pub(crate) fn render_state_set_needs_layout_update(host: &DocumentHost, node: No
     queue(host, LayoutChange::SetNeedsLayoutUpdate { node });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_relayout_element_after_style_change(
+pub(crate) fn render_state_relayout_element_after_style_change(
     host: &DocumentHost,
     style_node: u32,
     rebuilds_layout_tree: bool,
@@ -569,20 +550,14 @@ pub(crate) fn verify_reused_layouts(host: &DocumentHost) {
     queue(host, LayoutChange::VerifyReusedLayouts);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_record_partial_relayout_escape(host: &DocumentHost) {
+pub(crate) fn render_state_record_partial_relayout_escape(host: &DocumentHost) {
     queue(host, LayoutChange::RecordPartialRelayoutEscape);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_relayout_position_options_after_scroll(host: &DocumentHost) {
-    relayout_position_options_after_scroll(host);
 }
 
 /// Marks the boxes laid out with position options for relayout where the host scrolled a box since the last layout
 /// update. A scroll leaves layout up to date until then, or until a geometry read, as hit testing and painting clamp
 /// scroll offsets after the layout they read.
-pub(super) fn relayout_position_options_after_scroll(host: &DocumentHost) {
+pub(crate) fn relayout_position_options_after_scroll(host: &DocumentHost) {
     if !host.take_scrolled_since_layout_update()
         || host
             .known_arena_facts()
@@ -626,44 +601,6 @@ pub extern "C" fn render_state_record_last_remembered_sizes(
     );
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_style_node_changed(
-    host: &DocumentHost,
-    old: u32,
-    new: u32,
-    generated_for: ak::Span<'_, u8>,
-) {
-    style_node_changed(
-        host,
-        StyleNodeID::from_raw(old),
-        StyleNodeID::from_raw(new),
-        generated_for.as_slice(),
-    );
-}
-
-pub(crate) fn style_node_changed(
-    host: &DocumentHost,
-    old: Option<StyleNodeID>,
-    new: Option<StyleNodeID>,
-    generated_for: &[u8],
-) {
-    // A node getting its first identity has no bound rows to move or old identity to forget.
-    // The new identity can still have marks left by a previous holder.
-    if let Some(old) = old {
-        queue(
-            host,
-            LayoutChange::StyleNodeChanged {
-                old,
-                new,
-                generated_for: SmallVec::from_slice(generated_for),
-            },
-        );
-    }
-    if let Some(new) = new {
-        host.write_marks(super::tree_update_marks::LayoutTreeUpdateMarkWrite::Clear(new));
-    }
-}
-
 pub(crate) fn set_anchor_name_elements(
     host: &DocumentHost,
     scope_host: Option<StyleNodeID>,
@@ -678,17 +615,8 @@ pub(crate) fn set_anchor_name_elements(
     queue(host, change);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_implicit_anchor_element(host: &DocumentHost, element: u32, anchor: u32) {
-    if let Some(element) = StyleNodeID::from_raw(element) {
-        queue(
-            host,
-            LayoutChange::SetImplicitAnchorElement {
-                element,
-                anchor: StyleNodeID::from_raw(anchor),
-            },
-        );
-    }
+pub(crate) fn set_implicit_anchor_element(host: &DocumentHost, element: StyleNodeID, anchor: Option<StyleNodeID>) {
+    queue(host, LayoutChange::SetImplicitAnchorElement { element, anchor });
 }
 
 pub(crate) fn set_element_scroll_offset(host: &DocumentHost, element: StyleNodeID, offset: CssPixelPoint) {
@@ -710,17 +638,12 @@ pub(crate) fn set_writing_suggestion(host: &DocumentHost, text: Option<StyleNode
     queue(host, LayoutChange::SetWritingSuggestion(suggestion));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_pseudo_element_scroll_offset(
+pub(crate) fn set_pseudo_element_scroll_offset(
     host: &DocumentHost,
-    generator: u32,
+    generator: StyleNodeID,
     generated_for: u8,
-    offset: FfiCssPixelPoint,
+    offset: CssPixelPoint,
 ) {
-    let Some(generator) = StyleNodeID::from_raw(generator) else {
-        return;
-    };
-    let offset: CssPixelPoint = offset.into();
     if offset != CssPixelPoint::default() {
         host.note_scrolled_box();
     }

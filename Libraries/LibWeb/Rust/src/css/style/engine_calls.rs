@@ -16,6 +16,7 @@ use super::bridge::{
     FfiDemandedPseudoElement, FfiElementDeclarationDelta, FfiLocalFeatureDelta, FfiPseudoElementRecordDemand,
     FfiRecordDemand, FfiRecordDemandAnswer, borrow,
 };
+use super::custom_property_environments::{environment_identity, retained_store};
 use super::font_resolution::{FontResolverHost, PublishedFontFaces};
 use super::identities::MintedElements;
 use super::inputs::RetainedCustomPropertyData;
@@ -26,6 +27,7 @@ use super::publication::RecordDemand;
 use super::random_bases::ParkedBaseValues;
 use super::tree::{StyleNodeID, TextArrival, TreeScopeID};
 use super::{HashMap, StyleAtomID};
+use crate::css::custom_properties::CustomPropertyStore;
 use crate::css::transition::{FfiTransitionAction, FfiTransitionInput, TransitionDecision};
 use crate::platform::font_plugin::FontPlugin;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
@@ -355,72 +357,52 @@ pub(super) fn queue(host: &DocumentHost, write: EngineWrite) {
     host.queue_change(ArenaChange::Engine(write));
 }
 
-/// Keeps the custom-property environment an element now holds, named by `identity`: for the element's animation
-/// overlay, and the environment `base` its style resolved to beneath it. A null `data` is none.
-///
-/// # Safety
-/// `host` must be a live document host, and `data` null or a live `Web::CSS::CustomPropertyData`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_element_custom_property_data(
+pub(crate) fn set_element_custom_property_data(
     host: &DocumentHost,
-    node: u32,
-    data: *const c_void,
-    identity: u64,
+    node: StyleNodeID,
+    data: Option<Arc<CustomPropertyStore>>,
     is_animation_overlay: bool,
-    base: u64,
 ) {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
     host.engine_memo()
         .held
         .borrow_mut()
-        .follow_element(node, HeldEnvironment::new(data, is_animation_overlay));
-    // SAFETY: Guaranteed by the caller.
-    let data = (!data.is_null()).then(|| unsafe { RetainedCustomPropertyData::retain(data) });
+        .follow_element(node, HeldEnvironment::new(data.as_ref(), is_animation_overlay));
     let write = EngineWrite::ElementCustomPropertyData {
         node,
-        data,
-        identity,
-        sampled_over: is_animation_overlay.then_some(base),
+        identity: data.as_ref().map_or(0, environment_identity),
+        sampled_over: sampled_over(data.as_ref(), is_animation_overlay),
+        data: data.map(RetainedCustomPropertyData::new),
     };
     host.queue_change(ArenaChange::Engine(write));
 }
 
-/// Keeps the custom-property environment one of an element's synthetic pseudo-elements now holds, named by
-/// `identity`: for the pseudo-element's animation overlay, the environment `base` its style resolved to beneath it. A
-/// null `data` is none.
-///
-/// # Safety
-/// `host` must be a live document host, and `data` null or a live `Web::CSS::CustomPropertyData`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_set_pseudo_element_custom_property_data(
+pub(crate) fn set_pseudo_element_custom_property_data(
     host: &DocumentHost,
-    node: u32,
+    node: StyleNodeID,
     pseudo: u8,
-    data: *const c_void,
-    identity: u64,
+    data: Option<Arc<CustomPropertyStore>>,
     is_animation_overlay: bool,
-    base: u64,
 ) {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
     host.engine_memo().held.borrow_mut().follow_pseudo_element(
         node,
         pseudo,
-        HeldEnvironment::new(data, is_animation_overlay),
+        HeldEnvironment::new(data.as_ref(), is_animation_overlay),
     );
-    // SAFETY: Guaranteed by the caller.
-    let data = (!data.is_null()).then(|| unsafe { RetainedCustomPropertyData::retain(data) });
     let write = EngineWrite::PseudoElementCustomPropertyData {
         node,
         pseudo,
-        data,
-        identity,
-        sampled_over: is_animation_overlay.then_some(base),
+        identity: data.as_ref().map_or(0, environment_identity),
+        sampled_over: sampled_over(data.as_ref(), is_animation_overlay),
+        data: data.map(RetainedCustomPropertyData::new),
     };
     host.queue_change(ArenaChange::Engine(write));
+}
+
+fn sampled_over(data: Option<&Arc<CustomPropertyStore>>, is_animation_overlay: bool) -> Option<u64> {
+    is_animation_overlay.then(|| {
+        data.and_then(|data| data.chain_parent())
+            .map_or(0, environment_identity)
+    })
 }
 
 /// Mint the identity of the document itself.
@@ -524,38 +506,8 @@ pub(crate) fn with_engine_and_arena<R>(
     })
 }
 
-/// The custom-property environment an element holds, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_element_custom_property_data(host: &DocumentHost, node: u32) -> *const c_void {
-    held_environment(host, node, None).data()
-}
-
-/// The custom-property environment one of an element's synthetic pseudo-elements holds, or null.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_pseudo_element_custom_property_data(
-    host: &DocumentHost,
-    node: u32,
-    pseudo: u8,
-) -> *const c_void {
-    held_environment(host, node, Some(pseudo)).data()
-}
-
-/// Whether the custom-property environment an element holds, or one of its synthetic pseudo-elements of the kind
-/// `pseudo` where it is not `u8::MAX`, is the overlay of what the holder's own animations sample.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_custom_property_data_is_animation_overlay(
-    host: &DocumentHost,
-    node: u32,
-    pseudo: u32,
-) -> bool {
-    let pseudo = pseudo as u8;
-    held_environment(host, node, (pseudo != u8::MAX).then_some(pseudo)).is_animation_overlay()
-}
-
-fn held_environment(host: &DocumentHost, node: u32, pseudo: Option<u8>) -> HeldEnvironment {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return HeldEnvironment::NONE;
-    };
+/// The custom-property environment that lies over the one of the record.
+pub(crate) fn held_environment(host: &DocumentHost, node: StyleNodeID, pseudo: Option<u8>) -> HeldEnvironment {
     let held = host.engine_memo().held.borrow();
     match pseudo {
         None => held.element(node),
@@ -592,14 +544,10 @@ pub unsafe extern "C" fn style_engine_viewport_dependent_nodes(
 }
 
 /// Has the engine keep the random base values of the keys that name the element whose style node `node` was, as the
-/// element loses it, in a slot the element holds, or answers null where no element has any.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_park_element_random_base_values(host: &DocumentHost, node: u32) -> *const c_void {
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return std::ptr::null();
-    };
+/// element loses it, in a slot the element holds, or answers none where no element has any.
+pub(crate) fn park_element_random_base_values(host: &DocumentHost, node: StyleNodeID) -> Option<ParkedBaseValues> {
     if !host.element_random_base_values_may_exist() {
-        return std::ptr::null();
+        return None;
     }
     let slot = ParkedBaseValues::default();
     queue(
@@ -609,38 +557,12 @@ pub extern "C" fn style_engine_park_element_random_base_values(host: &DocumentHo
             slot: Arc::clone(&slot),
         },
     );
-    Arc::into_raw(slot).cast()
+    Some(slot)
 }
 
-/// Gives the element's new style node `node` the random base values it kept in `slot`, which the call takes.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on its document's thread, and `slot` a slot
-/// [`style_engine_park_element_random_base_values`] answered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_unpark_element_random_base_values(
-    host: &DocumentHost,
-    node: u32,
-    slot: *const c_void,
-) {
-    // SAFETY: Guaranteed by the caller.
-    let slot = unsafe { ParkedBaseValues::from_raw(slot.cast()) };
-    let Some(node) = StyleNodeID::from_raw(node) else {
-        return;
-    };
-    host.queue_change(ArenaChange::Engine(EngineWrite::UnparkRandomBaseValues { node, slot }));
-}
-
-/// Lets go of a slot of random base values the element that held it no longer needs.
-///
-/// # Safety
-///
-/// `slot` must be a slot [`style_engine_park_element_random_base_values`] answered.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_release_random_base_values(slot: *const c_void) {
-    // SAFETY: Guaranteed by the caller.
-    drop(unsafe { ParkedBaseValues::from_raw(slot.cast()) });
+/// Gives the element's new style node `node` the random base values it kept in `slot`.
+pub(crate) fn unpark_element_random_base_values(host: &DocumentHost, node: StyleNodeID, slot: ParkedBaseValues) {
+    queue(host, EngineWrite::UnparkRandomBaseValues { node, slot });
 }
 
 /// Answer a read of one element's style the host makes before the next style update.
@@ -701,6 +623,7 @@ fn ask_record_demand(
 pub(crate) struct EngineMemo {
     /// The custom-property environments the engine holds for elements.
     pub(crate) held: std::cell::RefCell<HeldEnvironments>,
+    pub(crate) style_computer: super::style_computer::StyleComputer,
     /// The element style inputs the engine defers.
     pub(crate) deferred: std::cell::RefCell<DeferredInputs>,
     /// The transition baselines the host recorded in the engine.
@@ -818,6 +741,7 @@ impl Default for EngineMemo {
         Self {
             held: Default::default(),
             deferred: Default::default(),
+            style_computer: Default::default(),
             baselines: Default::default(),
             atoms: Default::default(),
             identities: Default::default(),
@@ -853,8 +777,8 @@ impl HeldEnvironment {
     const IS_ANIMATION_OVERLAY: usize = 1;
     pub(crate) const NONE: Self = Self(0);
 
-    pub(crate) fn new(data: *const c_void, is_animation_overlay: bool) -> Self {
-        let address = data.expose_provenance();
+    pub(crate) fn new(data: Option<&Arc<CustomPropertyStore>>, is_animation_overlay: bool) -> Self {
+        let address = data.map_or(std::ptr::null(), Arc::as_ptr).expose_provenance();
         debug_assert_eq!(
             address & Self::IS_ANIMATION_OVERLAY,
             0,
@@ -1049,70 +973,33 @@ pub extern "C" fn style_engine_transition_baseline(
     baseline.flatten().map_or(std::ptr::null(), std::sync::Arc::as_ptr)
 }
 
-/// Whether the engine has a style update pending, which the host knows without asking where it wrote nothing
-/// since its last job.
-/// Hands the host every custom-property environment the engine holds for an element, with the element's style node,
-/// for the host to name again what each hands down. The callbacks run outside the engine, so each may queue a write
-/// to it or ask it.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_for_each_element_custom_property_environment(
+pub(super) fn element_custom_property_environments(
     host: &DocumentHost,
     read: &BegunRead,
-    context: *mut c_void,
-    callback: extern "C" fn(*mut c_void, u32, *const c_void),
-) {
-    // The engine keeps each environment alive while an element holds it, and nothing moves one on before the
-    // callbacks have run.
-    let held: Vec<(u32, *const c_void)> = with_engine(read, host, |engine| {
+) -> Vec<(StyleNodeID, Arc<CustomPropertyStore>)> {
+    with_engine(read, host, |engine| {
         let retained = &engine.retained;
         let lying_over = &retained.element_custom_property_data;
         let mut named = super::fast_hash::FastSet::default();
         lying_over
             .iter()
-            .map(|(node, held)| (node.raw(), held.data.data()))
+            .map(|(&node, held)| (node, held.data.data()))
             .chain(
                 retained
                     .computed_group_sets
                     .installed_custom_property_environments()
                     .filter(|&(node, environment)| environment != 0 && !lying_over.contains_key(&node))
                     .filter(|&(_, environment)| named.insert(environment))
-                    .map(|(node, environment)| (node.raw(), std::ptr::with_exposed_provenance(environment as usize))),
+                    .map(|(node, environment)| (node, std::ptr::with_exposed_provenance(environment as usize))),
             )
+            // SAFETY: The engine, or the record the engine holds, keeps the store alive.
+            .filter_map(|(node, data)| Some((node, unsafe { retained_store(data) }?)))
             .collect()
-    });
-    for (node, data) in held {
-        callback(context, node, data);
-    }
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_begin_composition_settling(host: &DocumentHost, read: &BegunRead, node: u32) {
-    let node = StyleNodeID::from_raw(node).expect("a composition settles for an element");
-    with_engine(read, host, |engine| engine.begin_composition_settling(node));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_composition_settling(host: &DocumentHost, read: &BegunRead) {
-    with_engine(read, host, |engine| engine.end_composition_settling());
-}
-
-/// Note that the host kept `record` as the style of `node`, which the installation it takes told it to clear.
-///
-/// # Safety
-/// `record` must be null or a record the host holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn style_engine_keep_descendant_style(
-    host: &DocumentHost,
-    read: &BegunRead,
-    node: u32,
-    record: *const super::pipeline::Record,
-) {
-    let node = StyleNodeID::from_raw(node).expect("a kept style is an element's");
-    // SAFETY: Guaranteed by the caller.
-    let record = unsafe { super::bridge::retain_host_record(record.cast()) };
-    with_engine(read, host, |engine| engine.keep_descendant_style(node, record));
-}
-
+/// Whether the engine has a style update pending, which the host knows without asking where it wrote nothing
+/// since its last job.
 #[unsafe(no_mangle)]
 pub extern "C" fn style_engine_has_pending_transaction(host: &DocumentHost, read: &BegunRead) -> bool {
     match host.known_engine_facts() {
@@ -1231,14 +1118,6 @@ pub(crate) fn may_have_styles_decided_by_size_containers(host: &DocumentHost, re
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_may_have_styles_decided_by_size_containers(
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> bool {
-    may_have_styles_decided_by_size_containers(host, read)
-}
-
 /// What the document's style engine holds on the heap, by owner, with the elements the document holds and those of them
 /// holding a style record, past what `sizer` has counted already.
 pub(crate) fn memory_report(
@@ -1320,7 +1199,7 @@ pub(crate) unsafe fn decide_transitions(
     };
     let (mut actions, custom_properties) = with_engine_and_arena(read, host, |engine, arena| {
         let reference_box =
-            crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), element_box);
+            crate::painting::ffi::committed_transform_reference_box_size(&arena.paintable_rows(), element_box);
         (
             decision.decide(engine, reference_box, existing),
             decision.decide_custom_properties(engine, existing),

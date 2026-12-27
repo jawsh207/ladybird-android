@@ -23,6 +23,7 @@ use libwebcommon_rust::mime_sniff::resource::{SniffingContext, sniff};
 use super::box_kinds;
 use super::embed;
 use super::event_loop::task::{TaskSource, queue_an_element_task, queue_an_element_task_with_discard_steps};
+use super::image::CORS_SETTING_NO_CORS;
 use super::image_provider::{ElementImage, absent_natural_size, shared_resource_request_for_url};
 use super::link::code_points;
 use super::navigable::{NavigateParams, NavigationHistoryBehavior, inclusive_ancestor_navigables_with_url};
@@ -35,10 +36,11 @@ use super::presentational_hints::{attribute, attribute_in_no_namespace, has_attr
 use crate::css::style::bridge::ElementBoxKind;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
 use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
+use crate::dom::document::is_fully_active;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::{Element, as_element};
 use crate::dom::element_objects::{PayloadClass, RustPayload, payload_class};
-use crate::dom::hooks::{self, IsSubtreeRoot};
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
@@ -267,7 +269,7 @@ fn queue_element_task_to_run_object_representation_steps(main_thread: &mut MainT
 
     // AD-HOC: If the document isn't fully active, this task will never run, and we will indefinitely delay the load
     //         event.
-    if !hooks::is_fully_active(main_thread, document) {
+    if !is_fully_active(document) {
         return;
     }
 
@@ -325,7 +327,7 @@ fn run_object_representation_steps(main_thread: &mut MainThread<'_>, object: Nod
     //    fallback.
     // FIXME: Handle the element being in the stack of open elements.
     // FIXME: Handle the element not being rendered.
-    if !object.document_core().has_browsing_context() || !hooks::is_fully_active(main_thread, object.document()) {
+    if !object.document_core().has_browsing_context() || !is_fully_active(object.document()) {
         run_object_representation_fallback_steps(main_thread, object);
         return;
     }
@@ -695,7 +697,7 @@ fn load_image(main_thread: &mut MainThread<'_>, object: NodeRef) {
     let delayer = DocumentLoadEventDelayer::new(object.document());
     core.load_event_delayers_for_resource_loads.borrow_mut().push(delayer);
 
-    let request = shared_resource_request_for_url(object.document(), &url);
+    let request = shared_resource_request_for_url(object.document(), &url, CORS_SETTING_NO_CORS);
     core.image.set_resource_request(object, Some(request));
     // An image representation has a box only once the new request has image data.
     record_element_facts(main_thread, object, ELEMENT_FACTS_BOX_KIND);

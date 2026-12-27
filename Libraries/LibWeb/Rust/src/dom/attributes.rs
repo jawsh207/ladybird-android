@@ -63,6 +63,7 @@ use super::slots::IsSlotName;
 use super::strings::BorrowedString;
 use super::strings::FlyStringField;
 use super::strings::StringField;
+use super::strings::ascii_literal_hash;
 use super::strings::ascii_lowercase_short_raw;
 use super::strings::raw_strings_equal;
 use super::strings::string_hash;
@@ -1035,6 +1036,11 @@ pub(crate) unsafe fn name_filter_bit(name: usize) -> u64 {
     1 << (unsafe { string_hash(name) } % 64)
 }
 
+/// The bit name_filter_bit() gives for the name `name`, for constants.
+pub(crate) const fn literal_name_filter_bit(name: &str) -> u64 {
+    1 << (ascii_literal_hash(name) % 64)
+}
+
 /// Adds `bits` to the subtree name filter of the element and of its inclusive ancestor elements, as DOM::Element's
 /// add_to_subtree_name_filter() does.
 pub(super) fn add_to_subtree_name_filter(element: NodeRef, bits: u64) {
@@ -1957,18 +1963,6 @@ pub unsafe extern "C" fn rust_dom_element_set_inline_declarations(
         .data();
     // SAFETY: Guaranteed by the caller.
     unsafe { data.set_inline_declarations(declarations, are_shareable) };
-}
-
-/// Takes the declarations of `element`'s style attribute out of its data, and gives them back, whose ownership passes
-/// to the caller, or null where it has none. Elements that share the data keep theirs.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_take_inline_declarations(element: EntryNode<'_>) -> *mut DeclarationBlock {
-    let (_, element) = element.enter();
-    element
-        .element_core()
-        .expect("only an element has a style attribute")
-        .data()
-        .take_inline_declarations()
 }
 
 /// Replaces what the declarations of `element`'s style attribute hold with what `source` holds, where the element has

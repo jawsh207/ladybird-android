@@ -111,6 +111,9 @@ pub(crate) fn used_display_of_node(data: &NodeData, display: FfiDisplay) -> FfiD
 /// The display the box of `kind`, with construction flags `flags`, uses for `display`, the computed display of its
 /// element or pseudo-element.
 pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDisplay) -> FfiDisplay {
+    if matches!(kind, NodeKind::BreakNode | NodeKind::WordBreakOpportunityNode) {
+        return FfiDisplay::inline();
+    }
     // https://svgwg.org/svg2-draft/painting.html#RenderingMarkers
     // ‘marker’ elements are available for referencing even when the display property on the ‘marker’ element or any of
     // its ancestors is set to none.
@@ -119,6 +122,10 @@ pub(crate) fn used_display_of_box(kind: NodeKind, flags: u32, display: FfiDispla
     }
     use crate::css::css_enums::{display_inside, display_outside};
     let flow = |outside| FfiDisplay::outside_and_inside(outside, display_inside::FLOW, false);
+    // NB: A line break opportunity stays one whatever its display, so it is never a table or a part of one.
+    if kind == NodeKind::WordBreakOpportunityNode {
+        return flow(display_outside::INLINE);
+    }
     // https://drafts.csswg.org/css-content-3/#content-property
     // NB: A `display: contents` pseudo-element is an inline box holding its contents.
     if display.is_contents() {
@@ -685,6 +692,20 @@ pub(crate) fn detach_remaining_rows_for_removal(
             arena.set_needs_full_layout_tree_update(true);
         }
         arena.note_boxes_removed_ahead_of_layout();
+        // NB: The boxes of the pseudo-elements of a `display: contents` element stand in the child list of another box.
+        //     They are gone before that list is planned again, so the plan drops nothing that would lay the box out.
+        if arena.bound_row(node).is_invalid() {
+            for generated_for in [GENERATED_FOR_BEFORE, GENERATED_FOR_AFTER] {
+                let row = arena.bound_pseudo_element_row(node, generated_for);
+                if row.is_invalid() {
+                    continue;
+                }
+                let list_box = list_box_of_entry(arena, arena.list_entry_top_row(row));
+                if !list_box.is_invalid() {
+                    arena.set_needs_layout_update_for_child_list_change(list_box, true);
+                }
+            }
+        }
         clear_synthetic_pseudo_element_boxes(host_calls, arena, node);
     }
     let row = arena.bound_row(node);
@@ -1885,6 +1906,11 @@ enum FirstLetterSearch {
 
 // https://drafts.csswg.org/css-pseudo-4/#first-letter-application
 fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode) -> FirstLetterSearch {
+    if !node_facts::has_flag(host.data(block), NodeFlag::Anonymous)
+        && node_facts::node_is_flex_or_grid_container(host.style(block))
+    {
+        return FirstLetterSearch::Blocked;
+    }
     // NB: This walks a block container's inline descendants looking for the first-letter text. If the block has block
     //     children instead of inline, recurses into each in-flow block child in turn.
     if node_facts::has_flag(host.data(block), NodeFlag::ChildrenAreInline) {

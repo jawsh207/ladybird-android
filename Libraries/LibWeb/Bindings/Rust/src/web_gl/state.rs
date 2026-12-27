@@ -13,7 +13,8 @@ use core::ops::Deref;
 use std::collections::HashMap;
 
 use ak::Utf16String;
-use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, Trace, Visitor, Vm};
+use libgc_api::visitor::EdgeStores;
+use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, RecordedCell, Trace, Visitor, Vm};
 
 use super::buffer_source::{NumberList, list_bytes};
 use super::canvas::texture_image_frame;
@@ -106,6 +107,10 @@ unsafe impl<V: Version> Trace for RenderingContext<V> {
     fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         self.state.trace(visitor);
     }
+
+    fn edge_stores() -> EdgeStores {
+        EdgeStores::of_field(|context: &Self| &context.state)
+    }
 }
 
 impl<V: Version> Wrappable for RenderingContext<V> {
@@ -135,7 +140,7 @@ pub(crate) enum VertexArrayBinding {
     Oes(Ref<WebGLVertexArrayObjectOES>),
 }
 
-pub(crate) type Binding<T> = Cell<Option<Ref<T>>>;
+pub(crate) type Binding<T> = RecordedCell<Option<Ref<T>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VertexAttribValueType {
@@ -160,6 +165,14 @@ pub(crate) enum TextureTargets {
     Texture3D,
 }
 
+/// Whether the page lost the context with WEBGL_lose_context, which keeps it lost until the page calls restoreContext().
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LossByPage {
+    None,
+    UntilRestoreContext,
+    RestoreContextCalled,
+}
+
 /// Where a texture upload reads its pixels from.
 #[derive(Clone, Copy)]
 pub(crate) enum UploadSource<'a> {
@@ -174,7 +187,7 @@ pub(crate) struct ContextState {
     pub(crate) proxy: Proxy<RemoteContext>,
     #[gc(untraced)]
     version: WebGLVersion,
-    context_ref: Cell<Option<ContextRef>>,
+    context_ref: RecordedCell<Option<ContextRef>>,
     realm: Gc<Realm>,
     canvas_cell: ForeignCellSlot,
     #[gc(untraced = "canvas_cell keeps the canvas alive")]
@@ -196,6 +209,8 @@ pub(crate) struct ContextState {
     context_lost: Cell<bool>,
     #[gc(untraced)]
     context_restore_requested: Cell<bool>,
+    #[gc(untraced)]
+    loss_by_page: Cell<LossByPage>,
     #[gc(untraced)]
     context_generation: Cell<u64>,
 
@@ -247,7 +262,7 @@ pub(crate) struct ContextState {
     pub(crate) any_samples_passed: Binding<WebGLQuery>,
     pub(crate) any_samples_passed_conservative: Binding<WebGLQuery>,
     pub(crate) transform_feedback_primitives_written: Binding<WebGLQuery>,
-    pub(crate) current_vertex_array: Cell<Option<VertexArrayBinding>>,
+    pub(crate) current_vertex_array: RecordedCell<Option<VertexArrayBinding>>,
     /// The type of the current value of each vertex attribute that the last vertexAttrib*() call set to integers:
     /// Every other attribute's current value is floats.
     #[gc(untraced)]
@@ -284,7 +299,7 @@ impl ContextState {
         Self {
             proxy: parameters.proxy,
             version: parameters.version,
-            context_ref: Cell::new(None),
+            context_ref: RecordedCell::new(None),
             realm: parameters.realm,
             canvas_cell,
             canvas: parameters.canvas,
@@ -294,6 +309,7 @@ impl ContextState {
             error: Cell::new(GL_NO_ERROR),
             context_lost: Cell::new(false),
             context_restore_requested: Cell::new(false),
+            loss_by_page: Cell::new(LossByPage::None),
             context_generation: Cell::new(0),
             unpack_state: Cell::new(PixelUnpackState::default()),
             unpack_flip_y: Cell::new(false),
@@ -302,27 +318,27 @@ impl ContextState {
             enabled_compressed_texture_formats: RefCell::new(Vec::new()),
             enabled_extensions: GcRefCell::new(Vec::new()),
             enabled_empty_extensions: RefCell::new(Vec::new()),
-            array_buffer_binding: Cell::new(None),
+            array_buffer_binding: RecordedCell::new(None),
             default_vertex_array: VertexArrayState::new(defer_gc),
-            current_program: Cell::new(None),
-            draw_framebuffer_binding: Cell::new(None),
-            renderbuffer_binding: Cell::new(None),
+            current_program: RecordedCell::new(None),
+            draw_framebuffer_binding: RecordedCell::new(None),
+            renderbuffer_binding: RecordedCell::new(None),
             texture_2d_units: IndexedBindings::new(defer_gc),
             texture_cube_map_units: IndexedBindings::new(defer_gc),
-            uniform_buffer_binding: Cell::new(None),
-            read_framebuffer_binding: Cell::new(None),
-            copy_read_buffer_binding: Cell::new(None),
-            copy_write_buffer_binding: Cell::new(None),
-            transform_feedback_buffer_binding: Cell::new(None),
-            pixel_pack_buffer_binding: Cell::new(None),
-            pixel_unpack_buffer_binding: Cell::new(None),
+            uniform_buffer_binding: RecordedCell::new(None),
+            read_framebuffer_binding: RecordedCell::new(None),
+            copy_read_buffer_binding: RecordedCell::new(None),
+            copy_write_buffer_binding: RecordedCell::new(None),
+            transform_feedback_buffer_binding: RecordedCell::new(None),
+            pixel_pack_buffer_binding: RecordedCell::new(None),
+            pixel_unpack_buffer_binding: RecordedCell::new(None),
             texture_2d_array_units: IndexedBindings::new(defer_gc),
             texture_3d_units: IndexedBindings::new(defer_gc),
-            transform_feedback_binding: Cell::new(None),
-            any_samples_passed: Cell::new(None),
-            any_samples_passed_conservative: Cell::new(None),
-            transform_feedback_primitives_written: Cell::new(None),
-            current_vertex_array: Cell::new(None),
+            transform_feedback_binding: RecordedCell::new(None),
+            any_samples_passed: RecordedCell::new(None),
+            any_samples_passed_conservative: RecordedCell::new(None),
+            transform_feedback_primitives_written: RecordedCell::new(None),
+            current_vertex_array: RecordedCell::new(None),
             current_vertex_attrib_value_types: RefCell::new(HashMap::new()),
             max_vertex_attribs: Cell::new(None),
             max_combined_texture_image_units: Cell::new(None),
@@ -376,9 +392,13 @@ impl ContextState {
     /// context has no effect, so after the one CONTEXT_LOST_WEBGL, getError() returns NO_ERROR.
     // TODO: The specification of glGetError allows for a queue of errors, which this could keep.
     pub(crate) fn set_error(&self, error: u32) {
-        if self.context_lost.get() {
-            return;
+        if !self.context_lost.get() {
+            self.set_error_even_if_lost(error);
         }
+    }
+
+    /// The methods of WEBGL_lose_context generate their errors on a lost context, too.
+    pub(crate) fn set_error_even_if_lost(&self, error: u32) {
         if self.error.get() == GL_NO_ERROR {
             self.error.set(error);
         }
@@ -887,15 +907,38 @@ impl ContextState {
         self.context_restore_requested.set(requested);
     }
 
+    /// Returns false if the context was lost already.
+    pub(crate) fn mark_lost_by_page(&self) -> bool {
+        if !self.mark_lost() {
+            return false;
+        }
+        self.loss_by_page.set(LossByPage::UntilRestoreContext);
+        self.proxy.destroy_context();
+        true
+    }
+
+    /// Returns false if the page did not lose the context, or has not canceled the "webglcontextlost" event of the loss.
+    pub(crate) fn allow_restoring_context_lost_by_page(&self) -> bool {
+        if self.loss_by_page.get() == LossByPage::None || !self.context_restore_requested.get() {
+            return false;
+        }
+        self.loss_by_page.set(LossByPage::RestoreContextCalled);
+        true
+    }
+
     pub(crate) fn wants_restoring(&self) -> bool {
-        self.context_lost.get() && self.context_restore_requested.get()
+        self.context_lost.get()
+            && self.context_restore_requested.get()
+            && self.loss_by_page.get() != LossByPage::UntilRestoreContext
     }
 
     /// The new replayer context has no GL objects: the page creates its objects anew once told of the restore.
-    pub(crate) fn restore(&self, transport: RemoteContext, supported_opengl_extensions: Vec<Vec<u8>>) {
+    pub(crate) fn restore(&self, vm: &Vm, transport: RemoteContext, supported_opengl_extensions: Vec<Vec<u8>>) {
         self.proxy.restore(transport);
         self.supported_opengl_extensions.replace(supported_opengl_extensions);
-        self.enabled_extensions.replace(Vec::new());
+        self.enabled_extensions
+            .borrow_mut(vm)
+            .retain(EnabledExtension::stays_enabled_when_context_is_lost);
         self.enabled_empty_extensions.replace(Vec::new());
         self.enabled_compressed_texture_formats.replace(Vec::new());
 
@@ -908,6 +951,7 @@ impl ContextState {
 
         self.context_lost.set(false);
         self.context_restore_requested.set(false);
+        self.loss_by_page.set(LossByPage::None);
         self.error.set(GL_NO_ERROR);
     }
 

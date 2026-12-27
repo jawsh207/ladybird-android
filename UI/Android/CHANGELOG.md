@@ -10,7 +10,13 @@ explains how releases are made.
 ### Changed
 - Pages are laid out on one thread, which is faster on phones than waking others for it.
 
+## 0.4.4.1 (2026-12-26)
+
+### Changed
+- The Ladybird engine as of 26 December 2026, with faster scripts and many fixes to how pages are laid out.
+
 ### Fixed
+- Pages leave more room on phones that give apps little address space, where they might have crashed.
 - A page that opens with a playing video could stay blank until something else on it changed.
 
 ## 0.4.4 (2026-12-26)

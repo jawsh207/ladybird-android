@@ -31,7 +31,7 @@ use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::layout::node_facts::{kind_and_style_make_scroll_container, kind_is_text};
 use crate::layout::render_state_row_scroll_offset;
-use crate::layout::shell_reads::{layout_row_bound_to_style_node, layout_row_containing_block_if_live};
+use crate::layout::shell_reads::layout_row_containing_block_if_live;
 use crate::painting::ffi::{
     FfiOptionalOverflowData, is_scroll_snap_container, layout_row_paintable_maximum_scroll_offset,
     layout_row_paintable_minimum_scroll_offset, layout_row_paintable_wheel_scrollable_axes,
@@ -149,7 +149,11 @@ fn style_node_id(main_thread: &MainThread<'_>, element: NodeRef) -> u32 {
 }
 
 fn row_of(host: &DocumentHost, read: &BegunRead, style_node: u32) -> Option<NodeSlotId> {
-    Some(layout_row_bound_to_style_node(host, read, style_node)).filter(|row| !row.is_invalid())
+    let style_node = StyleNodeID::from_raw(style_node)?;
+    let identities = host.row_identities(read);
+    identities
+        .bound_row(style_node)
+        .filter(|&row| identities.shell_facts(row).is_some())
 }
 
 fn is_scroll_container(host: &DocumentHost, read: &BegunRead, row: NodeSlotId) -> bool {
@@ -325,16 +329,10 @@ fn record_size_container_query_dependents(document: NodeRef, container: u32) {
 
 /// Has a scroll-state() query of a style ask about `container`, whose snapshot it reads. The container is snapshotted
 /// from the first query on, so a container queried for the first time reads no state until the next snapshot.
-///
-/// # Safety
-///
-/// The element must be live, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_css_scroll_state_container_queried(container: EntryNode<'_>) {
-    let (mut main_thread, container) = container.enter();
+pub(crate) fn scroll_state_container_queried(main_thread: &mut MainThread<'_>, container: NodeRef) {
     let document = container.document();
-    let id = unique_id(&mut main_thread, container);
-    let state = ensure_scroll_state(&mut main_thread, document);
+    let id = unique_id(main_thread, container);
+    let state = ensure_scroll_state(main_thread, document);
     // SAFETY: Nothing borrows the containers across a call out of this module, and publishing calls nothing outside it.
     let entry = unsafe { &mut *state.containers.get() }
         .entry(id)
@@ -347,8 +345,8 @@ pub unsafe extern "C" fn rust_css_scroll_state_container_queried(container: Entr
     if entry.element.get().is_none() {
         entry.element.set(Some(container.pointer()));
     }
-    if entry.published_style_node_id != style_node_id(&main_thread, container) {
-        entry.published_style_node_id = publish_scroll_state(&main_thread, container, entry.snapshot);
+    if entry.published_style_node_id != style_node_id(main_thread, container) {
+        entry.published_style_node_id = publish_scroll_state(main_thread, container, entry.snapshot);
     }
     set_has_containers(document, state);
 }
@@ -411,10 +409,6 @@ pub(crate) fn did_scroll_relatively(
     }
 }
 
-// https://github.com/whatwg/html/pull/11613
-/// Snapshots the scroll state of the containers, or only of those not snapshotted yet, invalidating the styles that
-/// queried a state that changed. Returns whether any did.
-///
 /// # Safety
 ///
 /// The document must be live, `read` a read of it, and the call must be made on the main thread.
@@ -425,7 +419,18 @@ pub unsafe extern "C" fn rust_css_snapshot_post_layout_state(
     new_containers_only: bool,
 ) -> bool {
     let (mut main_thread, document) = document.enter();
-    let main_thread = &mut main_thread;
+    snapshot_post_layout_state(&mut main_thread, document, read, new_containers_only)
+}
+
+// https://github.com/whatwg/html/pull/11613
+/// Snapshots the scroll state of the containers, or only of those not snapshotted yet, invalidating the styles that
+/// queried a state that changed. Returns whether any did.
+pub(crate) fn snapshot_post_layout_state(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    read: &BegunRead,
+    new_containers_only: bool,
+) -> bool {
     let host = document
         .document_core()
         .style_engine_host()

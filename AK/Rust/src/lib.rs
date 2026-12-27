@@ -48,6 +48,7 @@ mod zone_map;
 pub use column::{Column, ColumnFull};
 pub use fast_hash::FastHasher;
 pub use generic_lexer::GenericLexer;
+pub use region::address_space_size;
 pub use row_block::{RowBlock, RowBlockFull, RowList};
 pub use scope_guard::ScopeGuard;
 pub use slice::{Span, SpanMut, slice_from_raw_parts, slice_from_raw_parts_mut};
@@ -59,6 +60,7 @@ pub use zone_bit_set::ZoneBitSet;
 pub use zone_map::{ZoneMap, ZoneSet};
 
 use core::mem::MaybeUninit;
+use core::ops::Range;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -108,7 +110,7 @@ pub enum Utf16StringUnits<'a> {
     Utf16(&'a [u16]),
 }
 
-impl Utf16StringUnits<'_> {
+impl<'a> Utf16StringUnits<'a> {
     #[inline]
     pub fn len(self) -> usize {
         match self {
@@ -127,6 +129,21 @@ impl Utf16StringUnits<'_> {
         match self {
             Self::Ascii(units) | Self::Latin1(units) => u16::from(units[index]),
             Self::Utf16(units) => units[index],
+        }
+    }
+
+    pub fn substring(self, range: Range<usize>) -> Utf16StringUnits<'a> {
+        match self {
+            Self::Ascii(units) => Self::Ascii(&units[range]),
+            Self::Latin1(units) => {
+                let units = &units[range];
+                if units.is_ascii() {
+                    Self::Ascii(units)
+                } else {
+                    Self::Latin1(units)
+                }
+            }
+            Self::Utf16(units) => Self::Utf16(&units[range]),
         }
     }
 
@@ -564,6 +581,36 @@ impl Utf16String {
         let bytes = unsafe { crate::slice_from_raw_parts(storage.cast_const(), length) };
         assert_eq!(bytes.is_ascii(), is_ascii, "an ASCII string holds ASCII bytes");
         result
+    }
+
+    /// Creates a string of `length` ASCII code units from its pieces, which come in order from the last one to the first,
+    /// copying each piece into the string's storage directly. Returns None once a piece is not ASCII, and for lengths
+    /// that AK stores without an allocation.
+    pub fn from_ascii_pieces_in_reverse<'a>(
+        length: usize,
+        pieces: impl IntoIterator<Item = Utf16StringUnits<'a>>,
+    ) -> Option<Self> {
+        if length < size_of::<usize>() {
+            return None;
+        }
+        let result = Self::create_uninitialized(length, StorageKind::one_byte(true));
+        let storage = result.long_storage();
+        let mut start = length;
+        for piece in pieces {
+            let Utf16StringUnits::Ascii(units) = piece else {
+                return None;
+            };
+            start = start
+                .checked_sub(units.len())
+                .expect("the pieces add up to the length of the string");
+            // SAFETY: The allocation has space for `length` bytes, and the piece fits in front of those written so far.
+            unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), storage.add(start), units.len()) };
+        }
+        assert_eq!(start, 0, "the pieces add up to the length of the string");
+        // SAFETY: Every byte of the allocation is written.
+        let bytes = unsafe { crate::slice_from_raw_parts(storage.cast_const(), length) };
+        assert!(bytes.is_ascii(), "the ASCII pieces are ASCII");
+        Some(result)
     }
 
     /// Creates a string in AK's native representation from `pieces` one after the other, choosing canonical one-byte
@@ -1344,6 +1391,17 @@ pub const fn has_short_ascii_storage(raw: usize) -> bool {
     raw & STATIC_STRING_TAG == SHORT_STRING_FLAG
 }
 
+/// The first ASCII byte of a raw string that holds its bytes inline in the word, or 0 if it is empty.
+#[inline]
+pub const fn first_byte_of_short_ascii_storage(raw: usize) -> u8 {
+    debug_assert!(has_short_ascii_storage(raw));
+    if cfg!(target_endian = "little") {
+        raw.to_ne_bytes()[1]
+    } else {
+        raw.to_ne_bytes()[0]
+    }
+}
+
 /// Whether a raw string is a static string, which has no reference count and has its data in the table of static
 /// strings.
 #[inline]
@@ -1515,6 +1573,14 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn ladybird_utf16_string_unref(_raw: usize) {
         unreachable!("the tests of the ak crate make no string with a reference count");
+    }
+
+    #[test]
+    fn substring_of_latin1_units_without_non_ascii_units_is_ascii() {
+        let units = Utf16StringUnits::Latin1(b"caf\xe9s");
+        assert!(matches!(units.substring(0..3), Utf16StringUnits::Ascii(b"caf")));
+        assert!(matches!(units.substring(3..5), Utf16StringUnits::Latin1(b"\xe9s")));
+        assert!(units.substring(5..5).is_empty());
     }
 
     #[test]

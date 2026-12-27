@@ -36,7 +36,7 @@ use crate::css::cascaded_properties::{CascadeOrigin, CascadedPropertyStore};
 use crate::css::computed_longhand_table::{
     HIGHLIGHT_COLOR_IS_CURRENT_COLOR, HIGHLIGHT_COLORS_AUTHORED, LonghandTableFlags,
 };
-use crate::css::css_pixels::{CssPixelRect, CssPixels};
+use crate::css::css_pixels::{CssPixelSize, CssPixels};
 use crate::css::display::FfiDisplay;
 use crate::css::media_features::FfiViewportSize;
 use crate::css::property_metadata::longhands_for_shorthand;
@@ -660,15 +660,6 @@ pub(crate) fn style_reads_counter_style_environment(
             }
             _ => false,
         }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_reads_counter_style_environment(
-    content: Option<&StyleValueData>,
-    list_style_type: Option<&StyleValueData>,
-    is_pseudo: bool,
-) -> bool {
-    style_reads_counter_style_environment(content, list_style_type, is_pseudo)
 }
 
 /// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
@@ -1788,15 +1779,9 @@ impl<'a> ParentSnapshot<'a> {
         {
             return Some(entry.value_handle());
         }
-        // NB: A value reading currentcolor is inherited as specified, to resolve against the inheriting element's own
-        //     color, except in the color property, whose currentcolor is the inherited value and so resolved where
-        //     it computes.
         if property_id != crate::css::property_metadata::property_id::COLOR {
-            for (property, value) in self.longhands.inheritance_dependent_values() {
-                if property == property_id && crate::css::style_value::retained_value_depends_on_current_color(value) {
-                    return Some(value);
-                }
-            }
+            let value = self.longhands.effective_value(None, property_id);
+            return Some(value).filter(|value| !value.pointer().is_null());
         }
         self.longhands.handle(property_id)
     }
@@ -1991,27 +1976,11 @@ fn retained_new(value: StyleValueData) -> RetainedStyleValueData {
     RetainedStyleValueData::from_arc(StyleValueArc::new(value))
 }
 
-/// Store what a drive found for one longhand: its computed value, and the value its inheritance depends on, if it
-/// does. That's the specified value, except for a value that reads currentcolor: An inheriting element takes its
-/// computed value, which keeps currentcolor to resolve against that element's own color, and whose lengths are
-/// absolute (resolved against this element's font, as inheritance requires).
 fn store_driven_value(writer: &mut GroupValuesWriter<'_>, entry: ComputedStoreEntry) {
-    use crate::css::property_metadata::property_id as prop;
-    let inheritance_dependent_value = entry.inheritance_dependent.then(|| match &entry.computed {
-        NativeValue::StyleValue(computed)
-            if entry.property_id != prop::COLOR
-                && crate::css::style_value::retained_value_depends_on_current_color(entry.data)
-                && !value_depends_on_inherited_info_for_property(entry.data.data(), entry.property_id) =>
-        {
-            RetainedStyleValueData::from_arc(computed.clone())
-        }
-        _ => entry.data.clone(),
-    });
-    writer.set_inheritance_dependent_value(entry.property_id, inheritance_dependent_value);
-    store_computed_value(writer, entry);
-}
-
-fn store_computed_value(writer: &mut GroupValuesWriter<'_>, entry: ComputedStoreEntry) {
+    writer.set_inheritance_dependent_value(
+        entry.property_id,
+        entry.inheritance_dependent.then(|| entry.data.clone()),
+    );
     let computed = match entry.computed {
         NativeValue::Unchanged => {
             writer.set_or_keep_equal(entry.property_id, entry.data);
@@ -2056,8 +2025,11 @@ struct DriveZoom {
     parent_effective_zoom: f64,
     zoom: f64,
     root_effective_zoom: f64,
-    /// FIXME: Zoom SVG content as a whole, instead of leaving the lengths of SVG elements unzoomed.
+    /// NB: The content of an outermost <svg> element is zoomed as a whole by its viewport transform, so only the
+    ///     outermost <svg> element's own lengths are zoomed.
     applies_to_lengths: bool,
+    /// Whether the element is an outermost <svg> element, whose font metrics are unzoomed like those of its content.
+    is_outermost_svg: bool,
 }
 
 /// AD-HOC: The effective zoom is kept within a range where the lengths it multiplies, and the unscaled values that
@@ -2092,9 +2064,25 @@ impl DriveZoom {
         }
     }
 
+    /// The zoom of one property. The values of an outermost <svg> element that its content inherits are unzoomed, as
+    /// the content is zoomed as a whole: they compute at an effective zoom of 1, undoing the zoom of those the element
+    /// inherits in turn.
+    fn for_property(self, property_id: u16) -> Self {
+        if self.is_outermost_svg && crate::css::property_metadata::property_is_inherited(property_id) {
+            return Self {
+                zoom: 1.0 / self.parent_effective_zoom,
+                is_outermost_svg: false,
+                ..self
+            };
+        }
+        self
+    }
+
     fn is_identity(self) -> bool {
-        !self.applies_to_lengths
-            || (self.zoom == 1.0 && self.parent_effective_zoom == 1.0 && self.root_effective_zoom == 1.0)
+        if !self.applies_to_lengths {
+            return self.root_effective_zoom == 1.0;
+        }
+        self.zoom == 1.0 && self.parent_effective_zoom == 1.0 && self.root_effective_zoom == 1.0
     }
 
     /// The context the lengths of a value resolve against. The lengths of a value inherited from the parent are
@@ -2115,9 +2103,19 @@ impl DriveZoom {
             ideographic_advance: metrics.ideographic_advance * factor,
         };
         let mut context = *context;
+        // NB: The lengths of SVG content are not zoomed, but its root font metrics, which are those of the document
+        //     element, are zoomed by that element's effective zoom, and must be unzoomed to match the content's own.
+        if !self.applies_to_lengths {
+            context.root_font_metrics = scaled(context.root_font_metrics, 1.0 / self.root_effective_zoom);
+            return context;
+        }
         let own_zoom = self.own_zoom();
         context.zoom = if inherited { own_zoom } else { self.effective_zoom() };
-        if font_metrics_are_parents && own_zoom != 1.0 {
+        if self.is_outermost_svg {
+            // NB: An outermost <svg> element keeps its font metrics unzoomed for its content, so its own lengths
+            //     take its effective zoom on them as well.
+            context.font_metrics = scaled(context.font_metrics, self.effective_zoom());
+        } else if font_metrics_are_parents && own_zoom != 1.0 {
             context.font_metrics = scaled(context.font_metrics, own_zoom);
         }
         // NB: The root font metrics are those of the document element, zoomed by its effective zoom.
@@ -2297,14 +2295,24 @@ pub(crate) unsafe fn drive_property_computation(
     // computed values of zoom.
     // NB: A drive that does not compute zoom reads what an earlier phase computed.
     let mut zoom = DriveZoom {
-        parent_effective_zoom: snapshot.map_or(1.0, |snapshot| f64::from(snapshot.longhands.effective_zoom())),
+        // NB: The content of an outermost <svg> element is zoomed as a whole by its viewport transform, so the zoom of
+        //     the content, and of HTML in a foreignObject in it, starts over from 1.
+        parent_effective_zoom: if environment.box_type_input.is_svg_element
+            && !environment.box_type_input.is_outermost_svg_element
+        {
+            1.0
+        } else {
+            snapshot.map_or(1.0, |snapshot| f64::from(snapshot.longhands.effective_zoom()))
+        },
         zoom: used_zoom(writer.get(prop::ZOOM).and_then(RetainedStyleValueData::optional_data)),
         root_effective_zoom: if environment.root_effective_zoom > 0.0 {
             environment.root_effective_zoom
         } else {
             1.0
         },
-        applies_to_lengths: !environment.box_type_input.is_svg_element,
+        applies_to_lengths: !environment.box_type_input.is_svg_element
+            || environment.box_type_input.is_outermost_svg_element,
+        is_outermost_svg: environment.box_type_input.is_outermost_svg_element,
     };
     let mut pending_overflow_x_store: Option<ComputedStoreEntry> = None;
     let mut pending_effective_color_scheme: i16 = -1;
@@ -2336,6 +2344,7 @@ pub(crate) unsafe fn drive_property_computation(
 
     // The partial order already includes exactly the selected longhands and their required inputs.
     for &property_id in computation_order {
+        let property_zoom = zoom.for_property(property_id);
         if BACKGROUND_LAYER_LONGHANDS.contains(&property_id) {
             writer.set_uncoordinated_background_value(property_id, None);
         }
@@ -2403,10 +2412,10 @@ pub(crate) unsafe fn drive_property_computation(
             && (!has_winning_declaration || new_font_size_includes_cascaded_value)
         {
             // NB: The recascade walks the ancestors. The inherited result still takes this element's own zoom.
-            if zoom.length_zoom() != 1.0 {
+            if property_zoom.length_zoom() != 1.0 {
                 let recascaded = writer.get(property_id).and_then(|value| {
                     if let StyleValueData::Length { value, unit } = value.data() {
-                        Some((value * zoom.length_zoom(), *unit))
+                        Some((value * property_zoom.length_zoom(), *unit))
                     } else {
                         None
                     }
@@ -2502,24 +2511,24 @@ pub(crate) unsafe fn drive_property_computation(
         //     element's effective zoom as they compute. A drive that resolves no lengths has nothing to zoom.
         let zooms_value = length_resolution_context.is_some()
             && if use_initial {
-                zoom.length_effective_zoom() != 1.0
+                property_zoom.length_effective_zoom() != 1.0
             } else {
-                zoom.length_zoom() != 1.0 && inherit_fetch_attempted
+                property_zoom.length_zoom() != 1.0 && inherit_fetch_attempted
             };
         let requires_computation = property_requires_computation_level(property_id) >= required_level || zooms_value;
 
         let mut zoomed_length_resolution_context;
         let length_resolution_context = match length_resolution_context {
             Some(context)
-                if !zoom.is_identity()
+                if !property_zoom.is_identity()
                     || computed_writing_mode.is_some_and(|writing_mode| {
                         context.subject_inline_axis_is_horizontal != (writing_mode == writing_mode::HORIZONTAL_TB)
                     }) =>
             {
-                zoomed_length_resolution_context = if zoom.is_identity() {
+                zoomed_length_resolution_context = if property_zoom.is_identity() {
                     *context
                 } else {
-                    zoom.context(
+                    property_zoom.context(
                         context,
                         inherit_fetch_attempted && !use_initial,
                         phase == LONGHAND_DRIVE_PHASE_FONT,
@@ -2899,12 +2908,13 @@ pub(crate) unsafe fn drive_property_computation(
                                     // https://drafts.csswg.org/css-viewport/#zoom-property
                                     // NB: The parent's font-size is zoomed by its effective zoom already, so it takes
                                     //     the element's own zoom alone.
-                                    Some((*value * zoom.length_zoom(), math_depth))
+                                    Some((*value * property_zoom.length_zoom(), math_depth))
                                 }
                                 _ => None,
                             },
                             None => Some((
-                                CssPixels::from_raw(initial_font_size_raw).to_double() * zoom.length_effective_zoom(),
+                                CssPixels::from_raw(initial_font_size_raw).to_double()
+                                    * property_zoom.length_effective_zoom(),
                                 0,
                             )),
                         };
@@ -2917,7 +2927,7 @@ pub(crate) unsafe fn drive_property_computation(
                                     inherited_font_size,
                                     inherited_math_depth,
                                     CssPixels::from_raw(default_font_size_raw),
-                                    zoom.length_effective_zoom(),
+                                    property_zoom.length_effective_zoom(),
                                 ) {
                                     Some(ComputedNumber::Unchanged) => {
                                         absolutized.map_or(NativeValue::Unchanged, NativeValue::Px)
@@ -4567,8 +4577,7 @@ pub(crate) enum TimelineScope {
 }
 
 /// Whether `a` and `b` declare the same named timelines, and scope the same timeline names.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animation_values_timeline_declarations_equal(
+pub(crate) fn timeline_declarations_equal(
     a: &crate::css::computed_value_types::AnimationValues,
     b: &crate::css::computed_value_types::AnimationValues,
 ) -> bool {
@@ -4592,10 +4601,7 @@ pub extern "C" fn rust_animation_values_timeline_declarations_equal(
 }
 
 /// Whether `values` declares a named timeline, or scopes timeline names.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animation_values_declare_timelines(
-    values: &crate::css::computed_value_types::AnimationValues,
-) -> bool {
+pub(crate) fn declare_timelines(values: &crate::css::computed_value_types::AnimationValues) -> bool {
     fn declares_name(value: &StyleValueData) -> bool {
         match value {
             StyleValueData::Keyword { keyword } => *keyword != keyword::NONE,
@@ -5111,6 +5117,7 @@ unsafe fn create_document_style_record(
             writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
             parent_writing_mode: crate::css::css_enums::writing_mode::HORIZONTAL_TB,
             is_svg_element: false,
+            is_outermost_svg_element: false,
             parent_display: FfiDisplay::block(),
             is_wbr_element: false,
             disallow_display_contents: false,
@@ -5589,7 +5596,7 @@ impl AnimationSampleInput<'_> {
     fn animation_context(
         &self,
         length_resolution_context: Option<&FfiLengthResolutionContext>,
-        reference_box: Option<CssPixelRect>,
+        reference_box: Option<CssPixelSize>,
     ) -> crate::css::animation::FfiAnimationContext<'_> {
         let mut context = crate::css::animation::FfiAnimationContext {
             allow_discrete: length_resolution_context.is_some(),
@@ -5676,6 +5683,11 @@ impl FfiHostAnimationSample {
                 crate::css::style::bridge::retain_host_record(self.inheritance_parent_record),
             )
         };
+        // NB: What keyframes compute decides the font, so they read no value that follows it.
+        // SAFETY: Guaranteed by the caller: a store lives in the Arc its holders count.
+        let custom_property_store = unsafe {
+            crate::css::custom_properties::CustomPropertyStore::beneath_animated_font_of(self.custom_property_store)
+        };
         AnimationSampleInput {
             style_node: self.style_node,
             record_dependencies: true,
@@ -5686,7 +5698,7 @@ impl FfiHostAnimationSample {
             current_color: working_set_current_color(longhands, working_set.overlay()),
             style_record,
             stores: crate::css::animation::KeyframeStores {
-                substitution: self.custom_property_store,
+                substitution: custom_property_store,
                 base: self.base_custom_property_store,
                 inheritance: self.inheritance_custom_property_store,
             },
@@ -5988,7 +6000,7 @@ pub unsafe extern "C" fn rust_sample_animation_effects_for_commit_styles(
             index: sample.element_box_slot,
         };
         let reference_box =
-            crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), element_box);
+            crate::painting::ffi::committed_transform_reference_box_size(&arena.paintable_rows(), element_box);
         let begin = |engine: &crate::css::style::StyleEngine,
                      working_set: &mut AnimationWorkingSet,
                      composed: SampledEffects,
@@ -6082,7 +6094,8 @@ fn sample_in_engine(
     let element_box = crate::layout::node_data::NodeSlotId {
         index: input.element_box_slot,
     };
-    let reference_box = crate::painting::ffi::committed_transform_reference_box(&arena.paintable_rows(), element_box);
+    let reference_box =
+        crate::painting::ffi::committed_transform_reference_box_size(&arena.paintable_rows(), element_box);
     let composed = host_sampled_effects(input, engine);
     let mut discarded_write = false;
     let mut step = loop {
@@ -6108,14 +6121,29 @@ fn sample_in_engine(
     if discarded_write {
         step.follow_discarded_write();
     }
-    finish_sample_in_engine(input, host, engine, reference_box, step)
+    let mut result = finish_sample_in_engine(input, host, engine, reference_box, step);
+    if result.outcome == FfiHostAnimationSampleOutcome::Evaluated
+        && let Some(node) = crate::css::style::tree::StyleNodeID::from_raw(input.style_node)
+    {
+        let record = host.record().clone();
+        let following = engine
+            .follow_animated_font(node, input.pseudo(), &record, host.overlay_for_mutation())
+            .unwrap_or_default();
+        host.set_custom_properties_following_font(following);
+        // NB: The sample gave the element's other values that follow the font already. Only the end of an animation of
+        //     its custom properties leaves some to compute.
+        if !host.animates_custom_properties() && std::ptr::eq(input.stores.substitution, input.stores.base) {
+            result.custom_properties_trigger_restyle = false;
+        }
+    }
+    result
 }
 
 fn finish_sample_in_engine(
     input: &AnimationSampleInput,
     host: &mut AnimationWorkingSet,
     engine: &mut crate::css::style::StyleEngine,
-    reference_box: Option<CssPixelRect>,
+    reference_box: Option<CssPixelSize>,
     step: AnimationSampleStep,
 ) -> FfiHostAnimationSampleResult {
     match step {
@@ -6293,7 +6321,7 @@ fn begin_animation_sample(
     engine: &crate::css::style::StyleEngine,
     descriptions: &[crate::css::style::effect_descriptions::PublishedEffect],
     composed: SampledEffects,
-    reference_box: Option<CssPixelRect>,
+    reference_box: Option<CssPixelSize>,
     timeline_samples: crate::css::style::animations::AnimationTimelineSamples<'_>,
     random_requests: &std::cell::RefCell<Vec<crate::css::style::random_bases::RandomBaseRequest>>,
 ) -> AnimationSampleStep {
@@ -6458,7 +6486,7 @@ fn finish_animation_sample(
     engine: &mut crate::css::style::StyleEngine,
     sample: ResolvedAnimationSample,
     length_contexts: &FfiAnimationLengthContexts,
-    reference_box: Option<CssPixelRect>,
+    reference_box: Option<CssPixelSize>,
 ) -> FfiHostAnimationSampleResult {
     use crate::css::animation as anim;
 
@@ -6562,6 +6590,7 @@ fn finish_animation_sample(
         && !resolved.uses_tree_counting_function
         && resolved.container_relative_length_unit_mask == 0
         && !resolved.needs_document_base_url
+        && !resolved.reverts_author_styles
         && resolved.unfixed_random_sharings.is_empty();
 
     let has_non_custom_property_animation = resolved.properties.iter().any(|property| property.custom_name_id == 0);
@@ -6687,7 +6716,7 @@ pub(crate) fn sample_without_host(
     engine: &mut crate::css::style::StyleEngine,
     fresh: Option<&[crate::css::style::effect_descriptions::PublishedEffect]>,
     composed: SampledEffects,
-    reference_box: Option<CssPixelRect>,
+    reference_box: Option<CssPixelSize>,
     timeline_samples: crate::css::style::animations::AnimationTimelineSamples<'_>,
 ) -> Result<FfiHostAnimationSampleResult, crate::css::style::engine_sample::NeedsHost> {
     use crate::css::style::engine_sample::NeedsHost;

@@ -7,6 +7,7 @@
 //! The global functions the runtime tests call besides the harness, and the hook that runs the test262 parser tests
 //! instead of the runtime tests.
 
+use core::cell::Cell;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 use std::ffi::{CStr, CString};
@@ -17,9 +18,14 @@ use libjs_rust::api::{
     HostObject, JS_HOST_CLASS_OBJECT, JSCompletion, JSGetCacheMetadata, JSHostClass, JSHostObjectHooks, JSObject,
     JSPropertyKey, JSValue, completion_into_abi, host_data_of, object_from_abi,
 };
+use libjs_rust::bytecode::executable::Executable;
 use libjs_rust::bytecode::flushing::{ALL_FLUSH_LAYERS, FlushLayer};
 use libjs_rust::bytecode::property_access::Strict;
 use libjs_rust::gc::class::{Extends, ExternalMemorySize, GcCell};
+use libjs_rust::gc::embedder_cell::EmbedderClass;
+use libjs_rust::gc::gc_ref_cell::GcRefCell;
+use libjs_rust::gc::owned::{Owned, OwnedRefCell, OwnedSlot};
+use libjs_rust::gc::visitor::{EdgeStores, Trace, Visitor};
 use libjs_rust::interpreter::vm::Vm;
 use libjs_rust::layout::accessor::Accessor;
 use libjs_rust::layout::cell::Gc;
@@ -27,6 +33,7 @@ use libjs_rust::layout::environment::DeclarativeEnvironment;
 use libjs_rust::layout::environment::EnvironmentShape;
 use libjs_rust::layout::environment::GlobalEnvironment;
 use libjs_rust::layout::function_object::NativeFunction;
+use libjs_rust::layout::member::{NullableMember, RecordedCell};
 use libjs_rust::layout::object::Object;
 use libjs_rust::layout::object::TypedArrayBase;
 use libjs_rust::layout::primitive_string::InlineString;
@@ -85,6 +92,7 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
     ("gc", raw_native!(collect_garbage)),
     ("gcYoung", raw_native!(collect_young_garbage)),
     ("classesThatMissStores", raw_native!(classes_that_miss_stores)),
+    ("typesWithWrongEdgeStores", raw_native!(types_with_wrong_edge_stores)),
     ("flushCode", raw_native!(flush_code)),
     ("isCodeFlushed", raw_native!(is_code_flushed)),
     ("parkSourceTexts", raw_native!(park_source_texts)),
@@ -92,6 +100,7 @@ pub const EXPOSED_GLOBAL_FUNCTIONS: &[(&str, RawNativeFunctionPointer)] = &[
         "collectGarbageOnEveryAllocation",
         raw_native!(collect_garbage_on_every_allocation),
     ),
+    ("createRealm", raw_native!(create_realm)),
     ("addEnginePrivateProperty", raw_native!(add_engine_private_property)),
     ("evaluateSource", raw_native!(evaluate_source)),
     ("evaluateModule", raw_native!(evaluate_module)),
@@ -166,6 +175,7 @@ static GET_HOOK: JSHostObjectHooks = JSHostObjectHooks {
     error_data: None,
     get_indexed_value: None,
     has_own_index: None,
+    index_of_object: None,
     preserve_identity: None,
 };
 
@@ -217,6 +227,15 @@ fn as_if<T: GcCell + Extends<Object>>(value: Value) -> Option<Gc<T>> {
         return None;
     }
     value.as_object().downcast::<T>()
+}
+
+/// The global object of a new realm.
+fn create_realm(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let root_execution_context = Realm::initialize_host_defined_realm(vm, None, None)?;
+    let realm = vm.current_realm().expect("the context of the new realm is running");
+    vm.pop_execution_context();
+    drop(root_execution_context);
+    Ok(Value::from_object(realm.global_object()))
 }
 
 fn have_same_shape(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -278,6 +297,7 @@ fn classes_that_miss_stores(vm: &Vm) -> ThrowCompletionOr<Value> {
         DictionaryPropertyTable::CLASS,
         EcmascriptFunctionObject::CLASS,
         EnvironmentShape::CLASS,
+        Executable::CLASS,
         FunctionEnvironment::CLASS,
         GlobalEnvironment::CLASS,
         GlobalSymbolRegistry::CLASS,
@@ -307,6 +327,83 @@ fn classes_that_miss_stores(vm: &Vm) -> ThrowCompletionOr<Value> {
     Ok(Value::from_string(PrimitiveString::create(
         vm,
         Utf16String::from_utf8(&names.join(" ")),
+    )))
+}
+
+/// A value of an embedder that has external memory, and no cells.
+struct WithExternalMemory;
+
+// SAFETY: The value holds no cells.
+unsafe impl Trace for WithExternalMemory {
+    fn trace<'c>(&'c self, _: &mut Visitor<'c>) {}
+
+    fn edge_stores() -> EdgeStores {
+        <()>::edge_stores()
+    }
+}
+
+impl ExternalMemorySize for WithExternalMemory {
+    fn external_memory_size(&self) -> usize {
+        0
+    }
+}
+
+/// The types that are wrong about whether they record every store, of some that hold references in memory that a cell
+/// owns outside the heap, and of some classes of an embedder. The unit tests of LibJS do not build these types.
+#[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
+fn types_with_wrong_edge_stores(vm: &Vm) -> ThrowCompletionOr<Value> {
+    type Pointer = Option<Gc<Object>>;
+    type Pointers = Vec<Gc<Object>>;
+
+    static RECORDED: EmbedderClass<RecordedCell<Pointer>> = EmbedderClass::new("Recorded");
+    static UNRECORDED: EmbedderClass<Cell<Pointer>> = EmbedderClass::new("Unrecorded");
+    static WITHOUT_SIZE: EmbedderClass<WithExternalMemory> = EmbedderClass::new("WithoutSize");
+    static WITH_SIZE: EmbedderClass<WithExternalMemory> = EmbedderClass::new_with_external_memory_size("WithSize");
+
+    let mut wrong = Vec::new();
+    let mut expect = |name: &str, are_recorded: bool, expected: bool| {
+        if are_recorded != expected {
+            wrong.push(name.to_owned());
+        }
+    };
+    macro_rules! expect_types {
+        ($expected:literal: $($type:ty),+ $(,)?) => {
+            $(expect(stringify!($type), <$type>::edge_stores().are_recorded(), $expected);)+
+        };
+    }
+    expect_types!(true:
+        Owned<Pointer>,
+        Owned<OwnedSlot<Pointer>>,
+        Owned<OwnedRefCell<Pointers>>,
+        Owned<(Vec<OwnedSlot<Pointer>>, u32)>,
+        (Owned<OwnedSlot<Pointer>>, NullableMember<Object>),
+        OwnedSlot<u32>,
+    );
+    // Slots that dirty the card they are in, or none, record nothing in memory outside the heap.
+    expect_types!(false:
+        Owned<NullableMember<Object>>,
+        Owned<GcRefCell<Pointers>>,
+        Owned<Cell<Pointer>>,
+        Owned<(OwnedSlot<Pointer>, NullableMember<Object>)>,
+        Owned<Owned<OwnedSlot<Pointer>>>,
+        Owned<OwnedRefCell<Vec<NullableMember<Object>>>>,
+        Owned<GcRefCell<OwnedSlot<Pointer>>>,
+    );
+    // Slots of owned state record nothing without the Owned.
+    expect_types!(false:
+        OwnedSlot<Pointer>,
+        OwnedRefCell<Pointers>,
+        (OwnedSlot<Pointer>, NullableMember<Object>),
+        GcRefCell<OwnedSlot<Pointer>>,
+        Vec<OwnedSlot<Pointer>>,
+    );
+    expect("class Recorded", RECORDED.class().has_write_barriers(), true);
+    expect("class Unrecorded", UNRECORDED.class().has_write_barriers(), false);
+    expect("class WithoutSize", WITHOUT_SIZE.class().has_write_barriers(), true);
+    expect("class WithSize", WITH_SIZE.class().has_write_barriers(), false);
+    Ok(Value::from_string(PrimitiveString::create(
+        vm,
+        Utf16String::from_utf8(&wrong.join(", ")),
     )))
 }
 
@@ -425,8 +522,8 @@ fn run_async_wait_jobs(vm: &Vm) -> ThrowCompletionOr<Value> {
 
 #[allow(clippy::unnecessary_wraps, reason = "native functions return a completion")]
 fn clear_kept_objects(vm: &Vm) -> ThrowCompletionOr<Value> {
-    // VM::finish_execution_generation()
-    vm.head.finish_execution_generation();
+    // NB: Testing that a target dies needs this in the middle of a job.
+    vm.clear_kept_objects();
     Ok(Value::UNDEFINED)
 }
 

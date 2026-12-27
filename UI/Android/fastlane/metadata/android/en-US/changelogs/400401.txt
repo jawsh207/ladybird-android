@@ -1,0 +1,4 @@
+- The Ladybird engine as of 26 December 2026, with faster scripts and many fixes to how pages are laid out.
+
+- Pages leave more room on phones that give apps little address space, where they might have crashed.
+- A page that opens with a playing video could stay blank until something else on it changed.

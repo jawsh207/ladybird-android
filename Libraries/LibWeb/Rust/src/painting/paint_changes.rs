@@ -375,30 +375,12 @@ pub(crate) fn custom_highlight_row_generation(host: &DocumentHost, read: &crate:
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_sync_custom_highlight_pseudo_styles(
-    host: &DocumentHost,
-    element: u32,
-    names: ak::Span<'_, u32>,
-    style_records: ak::Span<'_, u64>,
-) {
-    let Some(element) = StyleNodeID::from_raw(element) else {
-        return;
-    };
-    let style_records = names
-        .as_slice()
-        .iter()
-        .zip(style_records.as_slice())
-        .map(|(&name, &record)| (StyleAtomID(name), record))
-        .collect();
-    queue(
-        host,
-        PaintChange::SyncCustomHighlightPseudoStyles { element, style_records },
-    );
+/// The generation of the `user-select` of the rows.
+pub(crate) fn user_select_generation(host: &DocumentHost, read: &crate::render_state::BegunRead) -> u64 {
+    super::ffi::read_arena(host, read, (), |arena, ()| arena.paint_state().user_select_generation)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_sync_highlight_pseudo_styles(
+pub(crate) fn render_state_sync_highlight_pseudo_styles(
     host: &DocumentHost,
     element: u32,
     selection_style_record: u64,

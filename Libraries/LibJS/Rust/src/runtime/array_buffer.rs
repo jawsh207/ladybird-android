@@ -48,6 +48,7 @@ use crate::runtime::value::same_value;
 use crate::runtime::value_conversions;
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use ak::waiter_list::{self, AgentWaiter, AtomicWaitResult, WaitWord};
+use smallvec::SmallVec;
 
 pub use crate::gc::primitive_storage::cage_base as primitive_storage_cage_base;
 pub use crate::gc::primitive_storage::{OutOfMemory, ZeroFillNewBytes};
@@ -603,6 +604,26 @@ impl DataBlock {
         core::ptr::eq(self.data(), other.data())
     }
 
+    /// The first byte of the element of `size` bytes at `byte_index`, which the block has all bytes of.
+    fn element_at(&self, byte_index: usize, size: usize) -> *mut u8 {
+        assert!(byte_index <= self.size() && size <= self.size() - byte_index);
+        self.data_at(byte_index)
+    }
+
+    /// Loads the element of `size` bytes at `byte_index`, which needs no alignment, as a little-endian integer.
+    fn load(&self, byte_index: usize, size: usize) -> u64 {
+        // SAFETY: The block has the element's bytes.
+        // FIXME: Another agent may access them at the same time if a DataView of a shared block gets here.
+        unsafe { read_element_bits(self.element_at(byte_index, size), size) }
+    }
+
+    /// Stores the low `size` bytes of `value`, little-endian, at `byte_index`, which needs no alignment.
+    fn store(&self, byte_index: usize, size: usize, value: u64) {
+        // SAFETY: The block has the element's bytes.
+        // FIXME: Another agent may access them at the same time if a DataView of a shared block gets here.
+        unsafe { write_element_bits(self.element_at(byte_index, size), size, value) };
+    }
+
     fn atomic_load(&self, byte_index: usize, size: usize, ordering: Ordering) -> u64 {
         match size {
             1 => u64::from(self.atomic_at::<AtomicU8>(byte_index).load(ordering)),
@@ -698,6 +719,10 @@ fn allocate_or_retry_after_gc<T>(heap: &Heap, allocate: impl Fn() -> Result<T, O
     result
 }
 
+/// The views that cache the data offset of a buffer. Most buffers have one view, which needs no storage of its own.
+type CachedViews = SmallVec<[GcWeak<Object>; 1]>;
+const _: () = assert!(size_of::<CachedViews>() == size_of::<Vec<GcWeak<Object>>>());
+
 #[repr(C)]
 #[derive(Trace)]
 pub struct ArrayBuffer {
@@ -715,7 +740,7 @@ pub struct ArrayBuffer {
     /// The views that cache the offset of this buffer's data in the cage, which has to be invalidated once the data
     /// moves or goes away.
     #[gc(untraced)]
-    cached_views: RefCell<Vec<GcWeak<Object>>>,
+    cached_views: RefCell<CachedViews>,
 }
 
 impl ViewWindow {
@@ -829,7 +854,7 @@ impl ArrayBuffer {
             max_byte_length: Cell::new(None),
             shared_store_data_offset: Cell::new(TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID),
             detach_key: RecordedCell::new(Value::UNDEFINED),
-            cached_views: RefCell::new(Vec::new()),
+            cached_views: RefCell::new(CachedViews::new()),
         }
     }
 
@@ -846,7 +871,7 @@ impl ArrayBuffer {
             max_byte_length: Cell::new(None),
             shared_store_data_offset: Cell::new(TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID),
             detach_key: RecordedCell::new(Value::UNDEFINED),
-            cached_views: RefCell::new(Vec::new()),
+            cached_views: RefCell::new(CachedViews::new()),
         }
     }
 
@@ -1324,7 +1349,7 @@ impl ArrayBuffer {
 
     #[inline(never)]
     fn invalidate_cached_typed_array_view_offsets_of_views(&self, vm: &Vm) {
-        let cached_views = self.cached_views.replace(Vec::new());
+        let cached_views = self.cached_views.replace(CachedViews::new());
         for view in cached_views.iter().filter_map(GcWeak::get) {
             // NB: A typed array may view another buffer by now, with which it registered then.
             if let Some((window, buffer)) = ViewWindow::of_view(&view)
@@ -1402,8 +1427,7 @@ impl ArrayBuffer {
         order: Order,
         is_little_endian: bool,
     ) -> Value {
-        let mut raw_value = [0u8; 8];
-        {
+        let raw_value = {
             let data_block = self.data_block.borrow();
 
             // 1. Assert: IsDetachedBuffer(arrayBuffer) is false.
@@ -1439,18 +1463,17 @@ impl ArrayBuffer {
                     } else {
                         Ordering::Relaxed
                     };
-                    let atomic_value = data_block.atomic_load(byte_index, element_size, ordering);
-                    raw_value = atomic_value.to_le_bytes();
+                    data_block.atomic_load(byte_index, element_size, ordering)
                 } else {
-                    data_block.copy_to(byte_index, &mut raw_value[..element_size]);
+                    data_block.load(byte_index, element_size)
                 }
             }
             // 6. Else,
             else {
                 // a. Let rawValue be a List whose elements are bytes from block at indices in the interval from byteIndex (inclusive) to byteIndex + elementSize (exclusive).
-                data_block.copy_to(byte_index, &mut raw_value[..element_size]);
+                data_block.load(byte_index, element_size)
             }
-        }
+        };
 
         // 7. Assert: The number of elements in rawValue is elementSize.
 
@@ -1458,12 +1481,7 @@ impl ArrayBuffer {
         //    NOTE: Done by default parameter at declaration of this function.
 
         // 9. Return RawBytesToNumeric(type, rawValue, isLittleEndian).
-        raw_bytes_to_numeric(
-            vm,
-            element_type,
-            &mut raw_value[..element_type.size()],
-            is_little_endian,
-        )
+        raw_bytes_to_numeric(vm, element_type, raw_value, is_little_endian)
     }
 
     // 25.1.3.18 SetValueInBuffer ( arrayBuffer, byteIndex, type, value, isTypedArray, order [ , isLittleEndian ] ), https://tc39.es/ecma262/#sec-setvalueinbuffer
@@ -1478,12 +1496,14 @@ impl ArrayBuffer {
         order: Order,
         is_little_endian: bool,
     ) {
+        let data_block = self.data_block.borrow();
+
         // 1. Assert: IsDetachedBuffer(arrayBuffer) is false.
-        assert!(!self.is_detached());
+        assert!(!matches!(data_block.byte_buffer, DataBlockStorage::Empty));
 
         // 2. Assert: There are sufficient bytes in arrayBuffer starting at byteIndex to represent a value of type.
-        assert!(byte_index <= self.byte_length());
-        assert!(element_type.size() <= self.byte_length() - byte_index);
+        assert!(byte_index <= data_block.size());
+        assert!(element_type.size() <= data_block.size() - byte_index);
 
         // 3. Assert: value is a BigInt if IsBigIntElementType(type) is true; otherwise, value is a Number.
         if element_type.is_bigint() {
@@ -1499,9 +1519,7 @@ impl ArrayBuffer {
 
         // 7. Let rawBytes be NumericToRawBytes(type, value, isLittleEndian).
         let raw_bytes = numeric_to_raw_bytes(vm, element_type, value, is_little_endian);
-        let raw_bytes = &raw_bytes[..element_type.size()];
-
-        let data_block = self.data_block.borrow();
+        let element_size = element_type.size();
 
         // 8. If IsSharedArrayBuffer(arrayBuffer) is true, then
         if data_block.is_shared == Shared::Yes {
@@ -1521,17 +1539,15 @@ impl ArrayBuffer {
                 } else {
                     Ordering::Relaxed
                 };
-                let mut atomic_value = [0u8; 8];
-                atomic_value[..raw_bytes.len()].copy_from_slice(raw_bytes);
-                data_block.atomic_store(byte_index, raw_bytes.len(), u64::from_le_bytes(atomic_value), ordering);
+                data_block.atomic_store(byte_index, element_size, raw_bytes, ordering);
             } else {
-                data_block.overwrite(byte_index, raw_bytes);
+                data_block.store(byte_index, element_size, raw_bytes);
             }
         }
         // 9. Else,
         else {
             // a. Store the individual bytes of rawBytes into block, starting at block[byteIndex].
-            data_block.overwrite(byte_index, raw_bytes);
+            data_block.store(byte_index, element_size, raw_bytes);
         }
 
         // 10. Return unused.
@@ -1551,20 +1567,12 @@ impl ArrayBuffer {
 
         // The operation performs the read-modify-write atomically on the live buffer bytes (which may be shared cross-agent
         // memory), and returns the bytes that were read.
-        let raw_bytes_read = self.data_block.borrow().atomic_read_modify_write(
-            byte_index,
-            element_type.size(),
-            operation,
-            u64::from_le_bytes(raw_bytes),
-        );
+        let raw_bytes_read =
+            self.data_block
+                .borrow()
+                .atomic_read_modify_write(byte_index, element_type.size(), operation, raw_bytes);
 
-        let mut raw_bytes_read = raw_bytes_read.to_le_bytes();
-        raw_bytes_to_numeric(
-            vm,
-            element_type,
-            &mut raw_bytes_read[..element_type.size()],
-            is_little_endian,
-        )
+        raw_bytes_to_numeric(vm, element_type, raw_bytes_read, is_little_endian)
     }
 
     /// A sequentially consistent compare-exchange on the live block, which returns the bytes it read: the
@@ -1574,18 +1582,12 @@ impl ArrayBuffer {
         &self,
         byte_index: usize,
         element_size: usize,
-        expected_bytes: [u8; 8],
-        replacement_bytes: [u8; 8],
-    ) -> [u8; 8] {
+        expected_bytes: u64,
+        replacement_bytes: u64,
+    ) -> u64 {
         self.data_block
             .borrow()
-            .atomic_compare_exchange(
-                byte_index,
-                element_size,
-                u64::from_le_bytes(expected_bytes),
-                u64::from_le_bytes(replacement_bytes),
-            )
-            .to_le_bytes()
+            .atomic_compare_exchange(byte_index, element_size, expected_bytes, replacement_bytes)
     }
 
     /// waiter_list::atomic_wait() on the word at `byte_index`.
@@ -2162,19 +2164,17 @@ unsafe fn write_element_bits(address: *mut u8, size: usize, bits: u64) {
 }
 
 // 25.1.3.14 RawBytesToNumeric ( type, rawBytes, isLittleEndian ), https://tc39.es/ecma262/#sec-rawbytestonumeric
-pub fn raw_bytes_to_numeric(vm: &Vm, element_type: ElementType, raw_value: &mut [u8], is_little_endian: bool) -> Value {
+/// `raw_bytes` holds the raw bytes as a little-endian integer.
+pub fn raw_bytes_to_numeric(vm: &Vm, element_type: ElementType, raw_bytes: u64, is_little_endian: bool) -> Value {
     // 1. Let elementSize be the Element Size value specified in Table 70 for Element Type type.
     //    NOTE: Used in step 7, but not needed with our implementation of that step.
 
     // 2. If isLittleEndian is false, reverse the order of the elements of rawBytes.
-    if !is_little_endian {
-        assert!(raw_value.len().is_multiple_of(2));
-        raw_value.reverse();
-    }
-
-    let mut bytes = [0u8; 8];
-    bytes[..raw_value.len()].copy_from_slice(raw_value);
-    let little_endian_value = u64::from_le_bytes(bytes);
+    let little_endian_value = if is_little_endian {
+        raw_bytes
+    } else {
+        reverse_raw_bytes(element_type, raw_bytes)
+    };
 
     match element_type {
         // 8. If IsBigIntElementType(type) is true, return the BigInt value that corresponds to intValue.
@@ -2252,8 +2252,8 @@ fn number_from_element_bits(element_type: ElementType, little_endian_value: u64)
 }
 
 // 25.1.3.17 NumericToRawBytes ( type, value, isLittleEndian ), https://tc39.es/ecma262/#sec-numerictorawbytes
-/// The raw bytes in the first Element Size bytes of the result.
-pub fn numeric_to_raw_bytes(vm: &Vm, element_type: ElementType, value: Value, is_little_endian: bool) -> [u8; 8] {
+/// The result holds the raw bytes as a little-endian integer, in its low Element Size bytes.
+pub fn numeric_to_raw_bytes(vm: &Vm, element_type: ElementType, value: Value, is_little_endian: bool) -> u64 {
     assert!(value.is_number() || value.is_bigint());
     let little_endian_bytes: u64 = match element_type {
         ElementType::BigInt64 => value.to_bigint_int64(vm).must() as u64,
@@ -2272,10 +2272,14 @@ pub fn numeric_to_raw_bytes(vm: &Vm, element_type: ElementType, value: Value, is
         }
         _ => number_to_element_bits(element_type, value.to_double(vm).must()),
     };
-    let mut raw_bytes = little_endian_bytes.to_le_bytes();
-    let element_size = element_type.size();
-    if !is_little_endian && element_size >= 2 {
-        raw_bytes[..element_size].reverse();
+    if is_little_endian {
+        little_endian_bytes
+    } else {
+        reverse_raw_bytes(element_type, little_endian_bytes)
     }
-    raw_bytes
+}
+
+/// Reverses the order of the raw bytes of an element, which are the low Element Size bytes of `raw_bytes`.
+fn reverse_raw_bytes(element_type: ElementType, raw_bytes: u64) -> u64 {
+    raw_bytes.swap_bytes() >> (64 - 8 * element_type.size())
 }
