@@ -10,6 +10,12 @@ explains how releases are made.
 ### Changed
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
 
+## 0.4.4.3 (2026-12-27)
+
+### Changed
+- Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
+  background give way to the one on screen, unless they play sound.
+
 ### Fixed
 - A page that has just drawn a lot into a large canvas, such as an animation, can be scrolled at once. It could take
   seconds before.
@@ -17,8 +23,6 @@ explains how releases are made.
 ## 0.4.4.2 (2026-12-27)
 
 ### Changed
-- Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
-  background give way to the one on screen, unless they play sound.
 - Pages that read their layout right after they change, such as many news sites, respond faster.
 - Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
 
