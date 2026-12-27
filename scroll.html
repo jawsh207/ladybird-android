@@ -12,7 +12,8 @@ table{border-collapse:collapse;width:100%}td{border-bottom:1px solid #ccc;paddin
 </style></head><body>
 <div id="bar"><b id="status">Scroll after animation</b><table id="out"></table></div>
 <p>"Full test" moves 600 elements for 15 seconds, then draws 1500 circles for 15 seconds, then asks you to scroll for 15 seconds. "Only scroll" skips the animations, to compare.</p>
-<button id="full">Full test</button><button id="only">Only scroll</button>
+<p>"Big canvas" draws 1500 circles over the whole screen for 15 seconds without clearing it, then asks you to scroll.</p>
+<button id="big">Big canvas</button><button id="full">Full test</button><button id="only">Only scroll</button>
 <div id="stage"></div><div id="long"></div>
 <script>
 "use strict";
@@ -44,36 +45,54 @@ async function circles() {
     });
     $("stage").textContent = ""; return fps;
 }
+// The canvas of the maintainer: the whole screen at its full resolution, never cleared, so that each frame builds on the last.
+async function bigCanvas() {
+    const c = document.createElement("canvas"), dpr = devicePixelRatio;
+    c.style.cssText = "position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:9";
+    c.width = innerWidth * dpr; c.height = innerHeight * dpr; document.body.append(c);
+    const g = c.getContext("2d");
+    const dots = Array.from({ length: 1500 }, (_, i) => ({ x: Math.random() * c.width, y: Math.random() * c.height, a: Math.random() * 6.28, hue: (i * 13) % 360 }));
+    const fps = await animate(() => {
+        g.fillStyle = "rgba(255,255,255,0.35)"; g.fillRect(0, 0, c.width, c.height);
+        for (const d of dots) {
+            d.a += 0.05; d.x = (d.x + Math.cos(d.a) * 4 + c.width) % c.width; d.y = (d.y + Math.sin(d.a) * 4 + c.height) % c.height;
+            g.beginPath(); g.fillStyle = `hsl(${d.hue} 80% 50%)`; g.arc(d.x, d.y, 8 * dpr, 0, 6.283); g.fill();
+        }
+    });
+    c.remove(); return fps;
+}
 async function scrolling() {
     const gaps = [], moves = []; let touches = 0, late = 0, waiting = null, firstMove = null, slowest = 0;
     const touch = e => { touches++; late = Math.max(late, performance.now() - e.timeStamp); waiting = e.timeStamp; };
     // When a scroll follows a touch, and how long it took.
     const scrolled = () => { const t = performance.now(); if (firstMove === null) firstMove = t; if (waiting !== null) { slowest = Math.max(slowest, t - waiting); waiting = null; } };
     addEventListener("touchstart", touch, { passive: true }); addEventListener("scroll", scrolled, { passive: true });
-    const begin = performance.now(); let last = await frame(), y = scrollY;
+    const begin = performance.now(); let early = 0, last = await frame(), y = scrollY;
     while (performance.now() - begin < SECONDS * 1000) {
-        const t = await frame(); gaps.push(t - last); last = t;
+        const t = await frame(); gaps.push(t - last); last = t; if (performance.now() - begin < 5000) early++;
         if (scrollY !== y) { moves.push(gaps[gaps.length - 1]); y = scrollY; }
         $("status").textContent = "SCROLL NOW, up and down! " + Math.ceil(SECONDS - (performance.now() - begin) / 1000);
     }
     removeEventListener("touchstart", touch); removeEventListener("scroll", scrolled);
     const total = moves.reduce((a, b) => a + b, 0);
     show("Frames while scrolling", moves.length ? (moves.length * 1000 / total).toFixed(1) + " fps" : "none");
+    show("Frames in the first 5 s", (early / Math.min(5, SECONDS)).toFixed(1) + " fps");
     show("Longest frame", Math.max(...gaps).toFixed(0) + " ms");
     show("First scroll after", firstMove === null ? "never" : ((firstMove - begin) / 1000).toFixed(1) + " s");
     show("Slowest swipe to scroll", slowest.toFixed(0) + " ms");
     show("Touches / latest seen", touches + " / " + late.toFixed(0) + " ms late");
 }
-async function run(withAnimation) {
-    $("full").disabled = $("only").disabled = true; $("out").textContent = "";
-    if (withAnimation) {
+async function run(kind) {
+    const buttons = [$("big"), $("full"), $("only")]; buttons.forEach(b => b.disabled = true); $("out").textContent = "";
+    if (kind === "Big canvas") show("Big canvas", await bigCanvas());
+    if (kind === "Full test") {
         $("status").textContent = "Moving elements…"; const a = await moving();
         $("status").textContent = "Drawing circles…"; const b = await circles();
         show("600 elements", a); show("1500 circles", b);
     }
     await scrolling();
-    $("status").textContent = (withAnimation ? "Full test" : "Only scroll") + " done. Take a screenshot.";
-    $("full").disabled = $("only").disabled = false;
+    $("status").textContent = kind + " done. Take a screenshot.";
+    buttons.forEach(b => b.disabled = false);
 }
-$("full").onclick = () => run(true); $("only").onclick = () => run(false);
+for (const b of ["big", "full", "only"]) $(b).onclick = () => run($(b).textContent);
 </script></body></html>
