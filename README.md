@@ -52,7 +52,7 @@ The [changelog](UI/Android/CHANGELOG.md) lists what each release brings and what
 
 These numbers are a reference point to measure later releases against, not a verdict. They come from a Samsung Galaxy
 A15 (SM-A156B, 90 Hz screen):
-- Vedalia 0.4.3.1, with upstream Ladybird as of 2026-12-22, measured on 2026-12-25.
+- A test build of Vedalia 0.4.5.1, with upstream Ladybird as of 2026-12-28, measured on 2026-12-28.
 - Chrome 158 and Firefox 161, measured on 2026-12-08.
 - No ad blocking, and Cloudflare's 1.1.1.1 for DNS in every browser.
 - Every browser started with no tabs open and ran three times. The numbers are the averages.
@@ -61,20 +61,22 @@ Browsing the same five pages for about three minutes each time (Wikipedia, BBC N
 
 | | Vedalia | Chrome | Firefox |
 |---|---|---|---|
-| Memory (PSS of all its processes) | 1337 MB | 1219 MB | 1223 MB |
-| CPU time | 231 s | 271 s | 279 s |
-| Battery, as Android estimates it | 11 mAh | 14.1 mAh | 14.0 mAh |
+| Memory (PSS of all its processes) | 1399 MB | 1219 MB | 1223 MB |
+| CPU time | 244 s | 271 s | 279 s |
+| Battery, as Android estimates it | 14.9 mAh | 14.1 mAh | 14.0 mAh |
 
 Frames per second on a test page, out of the screen's 90:
 
 | | Vedalia | Chrome | Firefox |
 |---|---|---|---|
-| 600 elements moved by JavaScript | 16 | 88 | 24 |
-| 1500 circles drawn on a canvas | 12 | 80 | 40 |
-| Scrolling a long article | 83 | 90 | 90 |
+| 600 elements moved by JavaScript | 20 | 88 | 24 |
+| 1500 circles drawn on a canvas | 11.5 | 80 | 40 |
+| Scrolling a long article | 90 | 90 | 90 |
 
-Vedalia uses the least CPU time and battery here, and scrolls at nearly the screen's rate. It uses about 10% more memory
-than Chrome and Firefox, spread over 30 to 32 processes. Animation is still slow.
+Vedalia uses the least CPU time here, and scrolls at the screen's rate. It uses about 15% more memory than Chrome and
+Firefox, spread over 28 processes. Its battery use is about the same as theirs, but its three runs differed a lot, from
+12.9 to 17.3 mAh. Animation is still slow. A test build with [#73](https://github.com/kleops9/ladybird-android/pull/73)
+draws the circles at 22 frames per second.
 
 ## What's here
 
