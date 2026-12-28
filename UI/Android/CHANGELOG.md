@@ -9,6 +9,7 @@ explains how releases are made.
 
 ### Changed
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
+- Games and animations that draw many circles into a canvas run faster.
 
 ## 0.4.4.3 (2026-12-27)
 

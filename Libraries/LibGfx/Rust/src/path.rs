@@ -15,11 +15,13 @@ use crate::geometry::{FloatPoint, FloatRect, FloatSize};
 use crate::matrix::AffineTransform;
 use crate::paint_enums::WindingRule;
 pub use arcs::elliptical_arc_tangent_angles;
+pub use circle::circle_filled_by_serialized_path;
 pub use geometry::PathVerb;
 use geometry::{PathElement, PathGeometry, Segment};
 pub use measure::PathVertex;
 
 mod arcs;
+mod circle;
 mod curves;
 mod encoding;
 pub mod ffi;

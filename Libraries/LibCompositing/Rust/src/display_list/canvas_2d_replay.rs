@@ -23,7 +23,7 @@ use super::replay::{
 use crate::host::{GlyphRunDraw, Gradient, GradientKind, ImageDraw, ImageFrameSource, ImagePattern, Stroke};
 use ak::Span;
 use libgfx_rust::CompositingAndBlendingOperator as Operator;
-use libgfx_rust::path::Path;
+use libgfx_rust::path::{Path, circle_filled_by_serialized_path};
 use libgfx_rust::{
     AffineTransform, CapStyle, Color, CornerRadii, FloatPoint, FloatRect, IntPoint, IntSize, JoinStyle, ScalingMode,
     WindingRule, affine_to_matrix,
@@ -168,10 +168,7 @@ impl Canvas2DState {
             match command_type {
                 DisplayListCommandType::Canvas2DSolidFillPath => {
                     let command: Canvas2DSolidFillPath = read_command(payload);
-                    let shape = Shape::Path {
-                        bytes: span_bytes(payload, command.path_data),
-                        winding_rule: command.winding_rule,
-                    };
+                    let shape = filled_shape(span_bytes(payload, command.path_data), command.winding_rule);
                     let paint = solid_source_over(command.color, command.global_alpha);
                     painter.fill(&shape, &paint);
                 }
@@ -295,10 +292,7 @@ impl Canvas2DState {
     fn fill_path<P: ReplayPainter + ?Sized>(&self, painter: &mut P, command: Canvas2DFillPath, payload: &[u8]) {
         let bytes = span_bytes(payload, command.path_data);
         let draw = draw_of_path(payload, &command.compositing, bytes, 0.0);
-        let shape = Shape::Path {
-            bytes,
-            winding_rule: command.winding_rule,
-        };
+        let shape = filled_shape(bytes, command.winding_rule);
         with_paint(payload, &command.paint, &command.compositing, |paint| {
             self.draw_with_compositing(painter, &draw, paint, |painter, paint| painter.fill(&shape, paint));
         });
@@ -567,6 +561,15 @@ fn canvas_image_draw(dst_rect: FloatRect, src_rect: FloatRect, scaling_mode: Sca
         anti_aliased: false,
         ..Default::default()
     }
+}
+
+/// What the fill of a path covers.
+///
+/// OPTIMIZATION: Scripts often draw many circles. For a path, Skia works out the edges and draws them on their own or into
+///               an atlas first. For a circle, the GPU works out which pixels it covers, and the circles that follow each
+///               other are one draw call.
+fn filled_shape(bytes: &[u8], winding_rule: WindingRule) -> Shape<'_> {
+    circle_filled_by_serialized_path(bytes).map_or(Shape::Path { bytes, winding_rule }, Shape::Ellipse)
 }
 
 fn solid_source_over<'a, R>(color: Color, global_alpha: f32) -> Paint<'a, R> {
