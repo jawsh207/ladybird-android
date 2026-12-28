@@ -30,8 +30,8 @@ cd UI/Android
 ```
 
 On GitHub, every pull request into `android` runs "Android tests" (about 30 minutes with a warm cache). Its job
-`android-tests` has to pass before a merge. "Engine tests" (about an hour) runs too when more than the app changed. A
-failed run of either has its logs as an artifact.
+`android-tests` has to pass before a merge. "Engine tests" (about an hour) runs too when more than the app changed, and
+its job `engine-tests` has to pass as well. A failed run of either has its logs as an artifact.
 
 ## Changes
 

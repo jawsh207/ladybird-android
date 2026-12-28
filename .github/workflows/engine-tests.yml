@@ -6,6 +6,9 @@ name: Engine tests
 #
 # The job fails for any failure that isn't in .github/engine-tests/known-failures.toml. The run's summary lists both.
 #
+# The job engine-tests sums up the others, and is the one to require before merging. It also passes for a pull request
+# that changes nothing that the desktop build has a part in, for which the tests don't run.
+#
 # Upstream's ci.yml can't simply run here: it only runs in upstream's repository, on runners with 16 cores that this
 # repository doesn't have, and it saves its caches only for master. This workflow runs on GitHub's runners with 4 cores,
 # and keeps its own caches, for the android branch. The first build, with nothing cached, takes hours.
@@ -13,18 +16,10 @@ name: Engine tests
 on:
   push:
     branches: [android, upstream-merge]
-  # Only for what the desktop build has a part in, as this takes about 50 minutes. The app has tests of its own
-  # (android-test.yml).
+  # Without "paths": a required check of a workflow that doesn't start would be waited for forever. The job "changes"
+  # looks at the paths instead.
   pull_request:
     branches: [android]
-    paths:
-      - '**'
-      - '!UI/Android/**'
-      - '!Documentation/**'
-      - '!**.md'
-      - '!.github/**'
-      - '.github/engine-tests/**'
-      - '.github/workflows/engine-tests.yml'
   workflow_dispatch:
 
 concurrency:
@@ -35,12 +30,50 @@ permissions:
   contents: read
 
 jobs:
+  # Whether the tests have to run: "yes", "no", or "on-push" for the pull request of upstream-merge, as each push to that
+  # branch has a run already.
+  changes:
+    name: Look at what changed
+    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+    steps:
+      # For a pull request, this is its merge into android, whose first parent is android. The files aren't needed.
+      - uses: actions/checkout@v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+          filter: blob:none
+          sparse-checkout: .github/engine-tests
+
+      - name: Look at what changed
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          IS_UPSTREAM_MERGE: ${{ github.head_ref == 'upstream-merge' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" != pull_request ]; then
+            run=yes
+          elif [ "$IS_UPSTREAM_MERGE" = true ]; then
+            run=on-push
+          else
+            # Only what the desktop build has a part in, as the tests take about 50 minutes. The app has tests of its own
+            # (android-test.yml). A renamed file counts at both of its paths.
+            changed() { git diff --name-only --no-renames HEAD^1 HEAD -- "$@"; }
+            files=$(changed . ':(exclude)UI/Android' ':(exclude)Documentation' ':(exclude,glob)**/*.md' ':(exclude).github')
+            files+=$(changed .github/engine-tests .github/workflows/engine-tests.yml)
+            if [ -n "$files" ]; then run=yes; else run=no; fi
+          fi
+          echo "Run the tests: $run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   test:
-    # A push to upstream-merge already has a run, so its pull request needs none.
-    if: >-
-      (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
-      && (github.event_name != 'pull_request' || github.head_ref != 'upstream-merge'
-          || github.event.pull_request.head.repo.full_name != github.repository)
+    needs: changes
+    if: needs.changes.outputs.run == 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     container:
@@ -178,3 +211,26 @@ jobs:
             ${{ env.SRC }}/Build/release/Tests/LibWeb/test-web/test-dumps/
           retention-days: 7
           if-no-files-found: ignore
+
+  # The check to require before merging. GitHub takes a required job that was skipped as passed, so this one always runs,
+  # and only passes if the tests did or weren't needed. In the pull request of upstream-merge it has another name, as it
+  # would otherwise pass there before the run of the push, which is on the same commit, has tested anything.
+  engine-tests:
+    name: ${{ needs.changes.outputs.run == 'on-push' && 'engine-tests of the push' || 'engine-tests' }}
+    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
+    needs: [changes, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that the tests passed or weren't needed
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RUN: ${{ needs.changes.outputs.run }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "Looking at the changes: $CHANGES. Run the tests: $RUN. Tests: $TEST."
+          case "$CHANGES $RUN $TEST" in
+            "success yes success" | "success no skipped") ;;
+            "success on-push skipped") echo "The run of the push to upstream-merge has the tests." ;;
+            *) exit 1 ;;
+          esac

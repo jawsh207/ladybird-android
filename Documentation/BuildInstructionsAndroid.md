@@ -74,7 +74,8 @@ keyboard, picture-in-picture, how fast the app is, phones' GPU drivers, or the a
 Upstream's own tests run on the desktop build, in [engine-tests.yml](../.github/workflows/engine-tests.yml), for each push
 to `android` and each pull request that changes more than the app. The run fails for any failure that isn't in
 [known-failures.toml](../.github/engine-tests/known-failures.toml), and its summary says how the known ones did. Add one
-there only for a failure that the port didn't cause, with the reason and a link, and take it out once it passes.
+there only for a failure that the port didn't cause, with the reason and a link, and take it out once it passes. Its job
+`engine-tests` sums up the run.
 
 ## How the port works
 
@@ -198,7 +199,9 @@ Two rulesets on GitHub guard the branch `android`:
 - It only takes commits through pull requests, merged with a merge commit, and nobody can delete it or rewrite its
   history. A pull request needs the approval of the port's owner. GitHub doesn't let anyone approve their own, so for
   those the owner can merge without waiting for an approval.
-- `android-tests` has to pass on every pull request. Nobody can go around this one, the owner included.
+- `android-tests` and `engine-tests` have to pass on every pull request. Nobody can go around this one, the owner
+  included. `engine-tests` passes at once for a pull request that changes nothing that the desktop build has a part in,
+  such as one that only changes `UI/Android`.
 
 A pull request doesn't have to be up to date with `android`. The tests run again on `android` after the merge.
 
