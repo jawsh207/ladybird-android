@@ -26,5 +26,20 @@
 
         context.fillStyle = "rgb(1,\f2\r,3)";
         println(`CSS component whitespace -> ${context.fillStyle}`);
+
+        function testColor(color) {
+            context.fillStyle = "#123456";
+            context.fillStyle = color;
+            println(`${JSON.stringify(color)} -> ${context.fillStyle}`);
+        }
+
+        testColor("hsl(210, 50%, 40%)");
+        testColor("HSLA(210, 50%, 40%, 0.25)");
+        testColor("hsl(210deg, 50%, 40%)");
+        testColor("hsl(210 50% 40% / 25%)");
+        testColor("hsl(-150, 50%, 40%)");
+        testColor("hsl(210, 50, 40)");
+        testColor("hsl(210%, 50%, 40%)");
+        testColor("hsl(210, 50%)");
     });
 </script>

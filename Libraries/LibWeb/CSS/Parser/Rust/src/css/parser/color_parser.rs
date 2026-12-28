@@ -8,7 +8,7 @@
 
 use crate::css::calc::{FfiNumericType, simplify_parsed_calculation};
 use crate::css::color_conversion;
-use crate::css::color_resolution::system_color_for_keyword;
+use crate::css::color_resolution::{EMPTY_INPUT, resolve_hue, resolve_with_reference_value, system_color_for_keyword};
 use crate::css::css_enums::{
     channel_keyword, hue_interpolation_method, keyword, keyword_from_ascii_case_insensitive,
     keyword_to_channel_keyword, keyword_to_hue_interpolation_method, keyword_to_polar_color_space,
@@ -134,14 +134,17 @@ fn parse_hex_color(value: &[u16]) -> Option<[u8; 4]> {
     }
 }
 
+fn is_css_whitespace(code_unit: u16) -> bool {
+    u8::try_from(code_unit).is_ok_and(|code_unit| matches!(code_unit, b' ' | b'\n' | b'\t' | b'\x0c' | b'\r'))
+}
+
 fn trim_css_whitespace(mut input: TokenizerInput<'_>) -> TokenizerInput<'_> {
-    let is_whitespace = |code_unit| matches!(code_unit, b' ' | b'\n' | b'\t' | b'\x0c' | b'\r');
     let mut start = 0;
-    while start < input.len() && u8::try_from(input.code_unit_at(start)).is_ok_and(is_whitespace) {
+    while start < input.len() && is_css_whitespace(input.code_unit_at(start)) {
         start += 1;
     }
     let mut end = input.len();
-    while end > start && u8::try_from(input.code_unit_at(end - 1)).is_ok_and(is_whitespace) {
+    while end > start && is_css_whitespace(input.code_unit_at(end - 1)) {
         end -= 1;
     }
     input = input.slice(start..end);
@@ -230,7 +233,7 @@ fn parse_fast_number(input: TokenizerInput<'_>) -> Option<f64> {
     number.is_finite().then_some(number)
 }
 
-fn parse_fast_legacy_rgb_component(input: TokenizerInput<'_>) -> Option<(f64, bool)> {
+fn parse_fast_color_component(input: TokenizerInput<'_>) -> Option<(f64, bool)> {
     let mut input = trim_css_whitespace(input);
     if input.is_empty() {
         return None;
@@ -247,22 +250,34 @@ fn fast_color_byte(value: f64, is_percentage: bool) -> u8 {
     value.clamp(0.0, 255.0).round() as u8
 }
 
-fn parse_fast_legacy_rgb_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
-    let function_name_length = if input.len() >= 4 && input_equals_ascii_case_insensitive(input.slice(0..4), b"rgb(") {
-        4
-    } else if input.len() >= 5 && input_equals_ascii_case_insensitive(input.slice(0..5), b"rgba(") {
-        5
-    } else {
-        return None;
-    };
+/// The three components of a color function, each with whether it is a percentage, and its alpha from 0 to 1.
+type FastColorComponents = ([(f64, bool); 3], f64);
+
+fn fast_alpha((alpha, is_percentage): (f64, bool)) -> f64 {
+    let alpha = if is_percentage { alpha / 100.0 } else { alpha };
+    alpha.clamp(0.0, 1.0)
+}
+
+/// What is between the parentheses of a function with either of the names, which include the opening parenthesis.
+fn fast_function_arguments<'a>(input: TokenizerInput<'a>, function_names: [&[u8]; 2]) -> Option<TokenizerInput<'a>> {
+    let function_name_length = function_names
+        .into_iter()
+        .find(|name| {
+            input.len() >= name.len() && input_equals_ascii_case_insensitive(input.slice(0..name.len()), name)
+        })?
+        .len();
     if input.code_unit_at(input.len() - 1) != u16::from(b')') {
         return None;
     }
+    Some(input.slice(function_name_length..input.len() - 1))
+}
 
+/// The arguments of a color function with commas between them.
+fn parse_fast_legacy_color_components(input: TokenizerInput<'_>) -> Option<FastColorComponents> {
     let mut component_ranges = [(0, 0); 4];
     let mut component_count = 0;
-    let mut component_start = function_name_length;
-    for index in function_name_length..input.len() - 1 {
+    let mut component_start = 0;
+    for index in 0..input.len() {
         if input.code_unit_at(index) != u16::from(b',') {
             continue;
         }
@@ -276,7 +291,7 @@ fn parse_fast_legacy_rgb_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
     if component_count == component_ranges.len() {
         return None;
     }
-    component_ranges[component_count] = (component_start, input.len() - 1);
+    component_ranges[component_count] = (component_start, input.len());
     component_count += 1;
     if !matches!(component_count, 3 | 4) {
         return None;
@@ -285,25 +300,82 @@ fn parse_fast_legacy_rgb_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
     let mut components = [(0.0, false); 4];
     for index in 0..component_count {
         let (start, end) = component_ranges[index];
-        components[index] = parse_fast_legacy_rgb_component(input.slice(start..end))?;
-    }
-    if components[0].1 != components[1].1 || components[0].1 != components[2].1 {
-        return None;
+        components[index] = parse_fast_color_component(input.slice(start..end))?;
     }
 
-    let alpha = if component_count == 4 {
-        let (value, is_percentage) = components[3];
-        let value = if is_percentage { value / 100.0 } else { value };
-        (value * 255.0).clamp(0.0, 255.0).round() as u8
-    } else {
-        255
+    let [first, second, third, alpha] = components;
+    let alpha = if component_count == 4 { fast_alpha(alpha) } else { 1.0 };
+    Some(([first, second, third], alpha))
+}
+
+/// The arguments of a color function with whitespace between them, and a slash before the alpha.
+fn parse_fast_modern_color_components(input: TokenizerInput<'_>) -> Option<FastColorComponents> {
+    let slash = (0..input.len()).find(|&index| input.code_unit_at(index) == u16::from(b'/'));
+    let alpha = match slash {
+        Some(slash) => fast_alpha(parse_fast_color_component(input.slice(slash + 1..input.len()))?),
+        None => 1.0,
     };
+
+    let mut rest = trim_css_whitespace(input.slice(0..slash.unwrap_or(input.len())));
+    let mut components = [(0.0, false); 3];
+    for component in &mut components {
+        let end = (0..rest.len())
+            .find(|&index| is_css_whitespace(rest.code_unit_at(index)))
+            .unwrap_or(rest.len());
+        *component = parse_fast_color_component(rest.slice(0..end))?;
+        rest = trim_css_whitespace(rest.slice(end..rest.len()));
+    }
+    rest.is_empty().then_some((components, alpha))
+}
+
+fn parse_fast_legacy_rgb_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
+    let ([red, green, blue], alpha) =
+        parse_fast_legacy_color_components(fast_function_arguments(input, [b"rgb(", b"rgba("])?)?;
+    if red.1 != green.1 || red.1 != blue.1 {
+        return None;
+    }
     Some([
-        fast_color_byte(components[0].0, components[0].1),
-        fast_color_byte(components[1].0, components[1].1),
-        fast_color_byte(components[2].0, components[2].1),
-        alpha,
+        fast_color_byte(red.0, red.1),
+        fast_color_byte(green.0, green.1),
+        fast_color_byte(blue.0, blue.1),
+        fast_color_byte(alpha * 255.0, false),
     ])
+}
+
+/// NB: A hue with a unit is left to the full parser.
+fn parse_fast_hsl_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
+    let arguments = fast_function_arguments(input, [b"hsl(", b"hsla("])?;
+    let is_legacy = (0..arguments.len()).any(|index| arguments.code_unit_at(index) == u16::from(b','));
+    let ([hue, saturation, lightness], alpha) = if is_legacy {
+        parse_fast_legacy_color_components(arguments)?
+    } else {
+        parse_fast_modern_color_components(arguments)?
+    };
+    // Only the form without commas takes a saturation and a lightness that aren't percentages. They mean the same.
+    if hue.1 || (is_legacy && !(saturation.1 && lightness.1)) {
+        return None;
+    }
+    // The full parser clamps numbers to the range of a float too.
+    let hue = StyleValueData::Number {
+        value: hue.0.clamp(f64::from(f32::MIN), f64::from(f32::MAX)),
+    };
+    // NB: This is the arithmetic of hsl_to_absolutized_rgb(), step for step. Many colors have a channel halfway between
+    //     two bytes, which any other rounding on the way would tip over.
+    let fraction = |(value, is_percentage)| {
+        let value = if is_percentage {
+            StyleValueData::Percentage { value }
+        } else {
+            StyleValueData::Number { value }
+        };
+        Some((resolve_with_reference_value(&value, 100.0, &EMPTY_INPUT)? / 100.0).clamp(0.0, 1.0))
+    };
+    let srgb = color_conversion::hsl_color_to_srgb([
+        resolve_hue(&hue, &EMPTY_INPUT)?,
+        fraction(saturation)?,
+        fraction(lightness)?,
+        alpha,
+    ]);
+    Some(srgb.map(|component| fast_color_byte(component * 255.0, false)))
 }
 
 pub fn parse_simple_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
@@ -326,6 +398,9 @@ pub fn parse_simple_color(input: TokenizerInput<'_>) -> Option<[u8; 4]> {
         return Some([0, 0, 0, 0]);
     }
     if let Some(color) = parse_fast_legacy_rgb_color(input) {
+        return Some(color);
+    }
+    if let Some(color) = parse_fast_hsl_color(input) {
         return Some(color);
     }
     named_color_from_name(input)
@@ -1240,6 +1315,21 @@ mod tests {
             ("rgb(1,2,3,150%)", [1, 2, 3, 255]),
             ("\x0cred\r", [255, 0, 0, 255]),
             ("rgb(1,\x0c2\r,3)", [1, 2, 3, 255]),
+            ("hsl(0, 100%, 50%)", [255, 0, 0, 255]),
+            ("hsl(120,100%,25%)", [0, 128, 0, 255]),
+            ("HSLA(240, 100%, 50%, .5)", [0, 0, 255, 128]),
+            ("hsla(240, 100%, 50%)", [0, 0, 255, 255]),
+            ("hsl(240, 100%, 50%, 25%)", [0, 0, 255, 64]),
+            ("hsl(-120, 100%, 50%)", [0, 0, 255, 255]),
+            ("hsl(480, 100%, 50%)", [0, 255, 0, 255]),
+            ("hsl(200, 0%, 40%)", [102, 102, 102, 255]),
+            ("hsl(0, 200%, 50%, 2)", [255, 0, 0, 255]),
+            ("hsl(0, 100%, 120%, -1)", [255, 255, 255, 0]),
+            (" hsl(\t120\n, 100% , 50% ) ", [0, 255, 0, 255]),
+            ("hsl(120 100% 50%)", [0, 255, 0, 255]),
+            ("hsla( 240\t100%\n50%/.5 )", [0, 0, 255, 128]),
+            ("hsl(240 100% 50% / 25%)", [0, 0, 255, 64]),
+            ("hsl(240 100 50)", [0, 0, 255, 255]),
         ] {
             assert_simple_color(source, Some(expected));
         }
@@ -1261,6 +1351,33 @@ mod tests {
             "\x0bred",
             "red\x0b",
             "rgb(1,\x0b2,3)",
+            "hsl(120deg, 100%, 50%)",
+            "hsl(120deg 100% 50%)",
+            "hsl(120% 100% 50%)",
+            "hsl(none 100% 50%)",
+            "hsl(120 100%)",
+            "hsl(120 100% 50% 1)",
+            "hsl(120 100% 50% /)",
+            "hsl(120 100% 50% / 1 / 1)",
+            "hsl(120 100% / 50%)",
+            "hsl(120, 100% 50%)",
+            "hsl(120 100%, 50%)",
+            "hsl(120 100% 50%, 1)",
+            "hsl(120, 100%, 50% / 1)",
+            "hsl(from red h s l)",
+            "hsl()",
+            "hsl(none, 100%, 50%)",
+            "hsl(120%, 100%, 50%)",
+            "hsl(120, 100, 50%)",
+            "hsl(120, 100%, 50)",
+            "hsl(120, 100%)",
+            "hsl(120, 100%, 50%, 1, 1)",
+            "hsl(120, 100%, 50%,)",
+            "hsl(calc(60 * 2), 100%, 50%)",
+            "hsl(1e999, 100%, 50%)",
+            "hsl(120, 100%, 50%",
+            "hsl (120, 100%, 50%)",
+            "hsl(120, 100%, 50%) trailing",
         ] {
             assert_simple_color(source, None);
         }
