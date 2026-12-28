@@ -3,3 +3,4 @@
 
 - VP9 videos, as on YouTube, play on phones that came with Android 17.
 - When the phone's video decoder fails on a VP9 video, the app decodes the video itself.
+- The app is about a tenth smaller.

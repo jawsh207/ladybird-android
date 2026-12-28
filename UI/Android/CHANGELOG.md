@@ -13,6 +13,9 @@ explains how releases are made.
 - Settings › Advanced has the switches to trust a site whose certificate is self-signed, as a router's often is, or fails
   for another reason, until the app is closed. The error page of such a site named them, but the app didn't have them.
 
+### Changed
+- The app is about a tenth smaller (#25, by @jawsh207).
+
 ### Fixed
 - VP9 videos, as on YouTube, play on phones that came with Android 17 rather than got it as an update. The phone's own
   decoder got no data there, so they stopped with an error.
