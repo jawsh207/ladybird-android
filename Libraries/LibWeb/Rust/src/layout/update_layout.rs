@@ -37,6 +37,7 @@ use crate::painting::recording_slot::FlightLicense;
 use crate::painting::style_queries::{handle_value, is_abstract_image};
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
 use crate::stage::MainThread;
+use crate::stage_thread::StopWord;
 use std::ffi::c_void;
 
 mod main_thread_entries;
@@ -70,6 +71,23 @@ fn read_arena<A, R>(host: &DocumentHost, read: &BegunRead, args: A, answer: fn(&
     host.ask(read, |state| answer(state.arena_mut(), args))
 }
 
+/// See [`LayoutNodeArena::is_in_skipped_contents`].
+pub(crate) fn is_in_skipped_contents(host: &DocumentHost, read: &BegunRead, node: NodeSlotId) -> bool {
+    read_arena(host, read, node, |arena, node| arena.is_in_skipped_contents(node))
+}
+
+/// See [`LayoutNodeArena::awaits_layout_in_skipped_contents`].
+pub(crate) fn awaits_layout_in_skipped_contents(host: &DocumentHost, read: &BegunRead, node: NodeSlotId) -> bool {
+    // OPTIMIZATION: Geometry reads ask this of every box in a document that ever had one skip its contents, as a closed
+    //               details element does. The rows the host has tell that no box around this one does.
+    if host.read_known_rows(|rows, _| rows.is_in_skipped_contents(node)) == Some(false) {
+        return false;
+    }
+    read_arena(host, read, node, |arena, node| {
+        arena.awaits_layout_in_skipped_contents(node)
+    })
+}
+
 /// Whether the committed size of the box `node` of `host`'s document still holds while layout work is pending, in
 /// `read`. See [`LayoutNodeArena::committed_box_size_holds`].
 ///
@@ -85,7 +103,7 @@ pub(crate) fn committed_box_size_holds(
     viewport: CssPixelRect,
     reads_block_size: bool,
 ) -> bool {
-    committed_layout_answers_read(host, read, inherited_from, |arena| {
+    committed_layout_answers_read(host, read, node, inherited_from, |arena| {
         arena.committed_box_size_holds(
             node,
             chain,
@@ -110,7 +128,7 @@ pub(crate) fn committed_box_rect_holds(
     viewport: CssPixelRect,
 ) -> CommittedRect {
     let mut committed_rect = CommittedRect::DoesNotHold;
-    committed_layout_answers_read(host, read, inherited_from, |arena| {
+    committed_layout_answers_read(host, read, node, inherited_from, |arena| {
         committed_rect = arena.committed_box_rect_holds(
             node,
             chain,
@@ -122,12 +140,13 @@ pub(crate) fn committed_box_rect_holds(
     committed_rect
 }
 
-/// Whether the committed layout answers a read of a box, as `holds` says of the boxes. `inherited_from` names the
-/// elements that the element of the box inherits its style through. None of them may be marked to have its box built
-/// again.
+/// Whether the committed layout answers a read of the box `node`, as `holds` says of the boxes. `inherited_from` names
+/// the elements that the element of the box inherits its style through. None of them may be marked to have its box
+/// built again.
 fn committed_layout_answers_read(
     host: &DocumentHost,
     read: &BegunRead,
+    node: NodeSlotId,
     inherited_from: &[u32],
     holds: impl FnOnce(&mut LayoutNodeArena) -> bool,
 ) -> bool {
@@ -138,7 +157,10 @@ fn committed_layout_answers_read(
     };
     host.ask(read, |state| {
         let arena = state.arena_mut();
-        super::tree_builder::pending_build_keeps_boxes_of(arena, inherited_from, checked_generation) && holds(arena)
+        super::tree_builder::pending_build_keeps_boxes_of(arena, inherited_from, checked_generation)
+            // NB: A layout round forgets the changes in skipped contents, which it does not lay out.
+            && !arena.awaits_layout_in_skipped_contents(node)
+            && holds(arena)
     })
 }
 
@@ -758,7 +780,8 @@ pub(crate) struct SealedRound {
 impl SealedRound {
     /// Runs the round over `state` in the frame's flight, where its layout is not up to date. The flight reaches nothing
     /// of the host, so a length only the host resolves leaves the layout for the host to lay out again.
-    pub(crate) fn run(self, state: &mut ArenaHandle) -> Option<FlownRound> {
+    /// A host that waits for the frame, as `stop` says, updates the visual contexts itself.
+    pub(crate) fn run(self, state: &mut ArenaHandle, stop: &StopWord) -> Option<FlownRound> {
         if state
             .arena()
             .layout_is_up_to_date(self.job.facts.document_needs_layout_tree_build)
@@ -767,6 +790,9 @@ impl SealedRound {
         }
         let mut answer = self.job.run(state);
         answer.prepare_committed_layout_for_rendering(state.arena_mut());
+        if !stop.is_said() && answer.committed_layout_of_the_same_tree() {
+            crate::painting::paint_passes::update_visual_contexts_in_flight(state.arena_mut());
+        }
         let rebuilds_tree = self.rebuilds_tree || answer.build.is_some();
         Some(FlownRound { answer, rebuilds_tree })
     }
@@ -853,6 +879,12 @@ impl ClockRound {
 }
 
 impl ClockRound {
+    /// Has the round lay the document out in a viewport of another size.
+    pub(crate) fn set_viewport_size(&mut self, width: crate::layout::CssPixels, height: crate::layout::CssPixels) {
+        self.facts.viewport_inline_size_raw = width.raw_value();
+        self.facts.viewport_block_size_raw = height.raw_value();
+    }
+
     /// The build of what the clock frame marked, where it marked anything. A tree that needs the host's update declines.
     fn marked_build(arena: &LayoutNodeArena) -> Result<Option<TreeBuildJob>, ClockRoundDeclined> {
         if arena.layout_root().is_invalid() || arena.needs_full_layout_tree_update() {
@@ -927,7 +959,11 @@ pub(crate) struct ClockRoundDeclined(pub(crate) &'static str);
 
 /// Seals the round the ticks of a clock lane of `document_host`'s document run, where its layout is up to date in
 /// `read`.
-fn seal_clock_round(main_thread: &MainThread, document_host: &DocumentHost, read: &BegunRead) -> Option<ClockRound> {
+pub(crate) fn seal_clock_round(
+    main_thread: &MainThread,
+    document_host: &DocumentHost,
+    read: &BegunRead,
+) -> Option<ClockRound> {
     let host = document_host.host_tables().layout_update_host.get()?;
     let facts = host.document_facts(main_thread, read);
     if !facts.document_is_active || !host_layout_is_up_to_date(document_host, read, &facts) {
@@ -1093,6 +1129,11 @@ impl LayoutRoundJob {
                 fresh_dom_roots
             };
         }
+        if !built.outcome.needs_another_build_pass {
+            state
+                .arena_mut()
+                .refresh_first_line_styles(super::tree_mutation::HostCalls(work));
+        }
         let end = if built.outcome.needs_another_build_pass {
             BuildEnd::AnotherPass
         } else if has_stale_list_item_counters && !built.rebuilt_whole_tree && built.shows_list_item_counter_value() {
@@ -1118,6 +1159,16 @@ impl LayoutRoundAnswer {
         self.commits
             .iter()
             .any(CommitNotifications::awaits_container_query_evaluation)
+    }
+
+    /// Whether the round committed a layout, of a tree whose viewport the round's build did not replace: the host
+    /// resets the paint state of a replaced tree.
+    fn committed_layout_of_the_same_tree(&self) -> bool {
+        matches!(self.end, LayoutRoundEnd::PartialLayout | LayoutRoundEnd::FullLayout)
+            && self
+                .build
+                .as_ref()
+                .is_none_or(|(replaced_viewport, built)| *replaced_viewport == built.outcome.viewport)
     }
 
     /// Prepares `arena` for rendering where the round committed a layout, as the host's commit of it asks, so that the

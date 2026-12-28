@@ -7,8 +7,7 @@
 //! Lowering of the array ops that `Array.prototype.push` of one value is
 //! built from, the way its own fast path for packed arrays appends.
 
-use super::RegisterList;
-use super::slow_path_calls::slow_path_saved_registers;
+use super::slow_path_calls::slow_path_saved_registers_of;
 use super::{Codegen, Register, register_of};
 use crate::asm::Address;
 use crate::asm::Condition;
@@ -31,10 +30,14 @@ pub const MAX_INPUT_VALUES: usize = 32;
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Calls the splice helper with the inserted values on the native
     /// stack. The receiver, start and delete count are in argument registers.
-    pub(in crate::codegen) fn emit_call_array_splice(&mut self, node: NodeId) {
+    pub(in crate::codegen) fn emit_call_array_splice(&mut self, node: NodeId, returns_removed: bool) {
         let bytes = self.push_input_values(node, 3, 4);
         self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
-        self.masm.call_absolute(self.runtime.array_splice);
+        self.masm.call_absolute(if returns_removed {
+            self.runtime.array_splice
+        } else {
+            self.runtime.array_splice_without_result
+        });
         if bytes != 0 {
             self.masm.add64_imm(M::STACK_POINTER, M::STACK_POINTER, bytes);
         }
@@ -102,18 +105,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let exit = self.exit_site(node);
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
-        let (array, prototype) = (self.input(node, 1), self.temp(node, 0));
+        let array = self.input(node, 1);
 
         self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
-        self.branch_unless_plain_array(array, prototype, exit);
-        self.masm
-            .load8(scratch, &Address::new(array, layout.array_flags as i32));
-        self.masm.branch_test32(
-            Condition::NonZero,
-            scratch,
-            u32::from(layout.array_flag_length_not_writable),
-            exit,
-        );
+        self.branch_unless_plain_array(array, layout.array_flag_length_not_writable, exit);
         // Packed indexed storage, or none yet.
         let known_kind = self.masm.new_label();
         self.masm
@@ -136,9 +131,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Branches to `fail` unless the object at `array` is an array that
     /// can get a new element without any observable step: an extensible
     /// array that does not interfere with indexed access, no proxy target,
-    /// whose prototype chain is the realm's default one without indexed
-    /// properties. Keeps `array`, and clobbers `prototype`.
-    pub(super) fn branch_unless_plain_array(&mut self, array: Gpr, prototype: Gpr, fail: Label) {
+    /// with none of the array flags `other_flags`, whose prototype is the
+    /// realm's `%Array.prototype%`. The code depends on arrays inheriting no
+    /// elements from there (see `assume_arrays_inherit_no_elements()`).
+    pub(super) fn branch_unless_plain_array(&mut self, array: Gpr, other_flags: u8, fail: Label) {
         let scratch = self.pinned.scratch;
         let offsets = self.runtime.offsets;
         let layout = self.runtime.layout;
@@ -154,14 +150,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test32(
             Condition::NonZero,
             scratch,
-            u32::from(layout.array_flag_is_proxy_target),
+            u32::from(layout.array_flag_is_proxy_target | other_flags),
             fail,
         );
-
-        // NB: %Object.prototype% is an immutable prototype exotic object,
-        //     so the chain ends there.
-        self.branch_unless_plain_prototype(array, self.runtime.array_prototype, prototype, fail);
-        self.branch_unless_plain_prototype(prototype, self.runtime.object_prototype, prototype, fail);
+        self.branch_unless_prototype(array, self.runtime.array_prototype, fail);
     }
 
     /// A branch on `BranchCondition::PlainArrayPrototypeChain`: to `target`
@@ -305,18 +297,21 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// unless it is `expected` and has no indexed properties. `dst` may be
     /// `object`.
     pub(super) fn branch_unless_plain_prototype(&mut self, object: Gpr, expected: CellId, dst: Gpr, fail: Label) {
+        self.branch_unless_prototype(object, expected, fail);
+        self.move_cell(dst, expected);
+        self.branch_unless_plain_indexed_object(dst, fail);
+    }
+
+    /// Branches to `fail` unless the prototype of `object` is `expected`.
+    fn branch_unless_prototype(&mut self, object: Gpr, expected: CellId, fail: Label) {
         let scratch = self.pinned.scratch;
-        let offsets = self.runtime.offsets;
-        let layout = self.runtime.layout;
-        self.emit_load_compressed_cell(scratch, &Address::new(object, offsets.object_shape as i32));
+        self.emit_load_compressed_cell(scratch, &Address::new(object, self.runtime.offsets.object_shape as i32));
         self.masm.branch32_memory_cell(
             Condition::NotEqual,
-            &Address::new(scratch, layout.shape_prototype as i32),
+            &Address::new(scratch, self.runtime.layout.shape_prototype as i32),
             expected.compressed(),
             fail,
         );
-        self.move_cell(dst, expected);
-        self.branch_unless_plain_indexed_object(dst, fail);
     }
 
     /// Branches to `fail` unless the object at `object` has a prototype
@@ -379,7 +374,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `CallStoreHoleyElement`: calls `RuntimeInfo::store_holey_element`,
     /// saving the registers the call clobbers.
     pub(in crate::codegen) fn emit_call_store_holey_element(&mut self, node: NodeId) {
-        let saved = slow_path_saved_registers::<M>().iter().collect::<RegisterList<_>>();
+        let saved = slow_path_saved_registers_of::<M>(self.allocation.node(node));
         self.emit_save_across_call(node, &saved);
         // NB: The inputs may be in each other's argument registers, which the saves area holds the values of.
         for (input, argument) in M::ARGUMENT_GPRS.iter().take(3).enumerate() {
@@ -393,6 +388,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             }
         }
         self.masm.call_absolute(self.runtime.store_holey_element);
-        self.emit_restore_after_call(node, &saved);
+        self.emit_restore_registers(&saved, Some(self.allocation.node(node).live_gprs));
+        self.emit_restore_floats(node, None);
     }
 }

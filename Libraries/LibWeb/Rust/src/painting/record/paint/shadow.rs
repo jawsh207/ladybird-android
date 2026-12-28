@@ -7,6 +7,7 @@
 use crate::painting::paint_read::PaintRead;
 use crate::painting::record::trace::Observer;
 
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_pixels::CssPixelRect;
 use crate::css::css_pixels::CssPixels;
 use crate::layout::node_data::NodeSlotId;
@@ -46,14 +47,11 @@ fn adjust_corners_for_spread_distance(corner_radii: &mut CornerRadii, spread_dis
 pub(crate) fn paint_box_shadow<O: Observer>(
     recorder: &mut PaintRecorder<'_, O>,
     paintable: NodeSlotId,
+    style: ComputedValuesView<'_>,
     bordered_content_rect: CssPixelRect,
     borderless_content_rect: CssPixelRect,
     border_radii: BorderRadii,
 ) {
-    let layout_arena = recorder.source;
-    let Some(style) = layout_arena.node_style_if_live(paintable) else {
-        return;
-    };
     let layers = style.effects().box_shadows.as_slice();
     if layers.is_empty() {
         return;
@@ -264,9 +262,12 @@ impl ShadowShapes {
     ) -> Option<Self> {
         let converter = recorder.converter;
         // https://drafts.csswg.org/css-borders-4/#border-shape-shadow-interaction
-        if let Some(border_shape) =
-            crate::painting::border_shape::BorderShape::for_paintable(recorder.source, paintable, &converter)
-        {
+        if let Some(border_shape) = crate::painting::border_shape::BorderShape::for_paintable(
+            recorder.source,
+            paintable,
+            recorder.space_inside(paintable),
+            &converter,
+        ) {
             let (outer, inner) = border_shape.into_shadow_paths();
             return Some(Self {
                 outer,

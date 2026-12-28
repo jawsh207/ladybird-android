@@ -16,9 +16,11 @@ use super::element::{
     sync_custom_highlight_styles,
 };
 use super::element_core::{
-    ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY, ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY,
-    ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS, ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER,
-    ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER, InstalledStyleField,
+    ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION, ELEMENT_STYLE_DEPENDS_ON_SIZE_CONTAINER_QUERY,
+    ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY, ELEMENT_STYLE_DEPENDS_ON_VIEWPORT_METRICS,
+    ELEMENT_STYLE_IS_SIZE_QUERY_CONTAINER, ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER,
+    ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION, ELEMENT_STYLE_USES_CUSTOM_FUNCTION, ELEMENT_STYLE_USES_IF_CSS_FUNCTION,
+    ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION, InstalledStyleField,
 };
 use super::element_steps::run_class_computed_properties_change_steps;
 use super::entry_node::EntryNode;
@@ -31,6 +33,7 @@ use super::node_core::{CPP_NODE_CHILD_STYLE_ARRIVALS_WAIT, CPP_NODE_DESCENDANT_S
 use super::node_ref::{NodeRef, RawNodeRef};
 use super::pseudo_element::{self, ensure_synthetic_pseudo_element, referenced_element, synthetic_pseudo_elements};
 use super::slots::{is_slot, slot_core};
+use super::tree::for_each_shadow_including_descendant;
 use crate::animations::element_animations::AnimationOwnerSlot;
 use crate::css::computed_value_types::AnimationValues;
 use crate::css::custom_properties::CustomPropertyStore;
@@ -39,16 +42,17 @@ use crate::css::selector::PseudoElementType;
 use crate::css::style::arrivals::{queue_change_of_document, record_waiting_children_may_be_revealed};
 use crate::css::style::boundary::StyleChange;
 use crate::css::style::bridge::{
-    ContainerEffectKind, LayoutTreeRebuildRoot, MainEffects, host_record_identity, retain_host_record,
-    style_engine_record_custom_property_environment, take_container_effects,
+    ContainerEffectKind, LayoutTreeRebuildRoot, MainEffects, host_record_custom_property_environment,
+    host_record_identity, retain_host_record, take_container_effects,
 };
 use crate::css::style::computed_style_read::{
     display_is_none, display_is_none_ignoring_animations, has_inclusive_ancestor_hidden_by_display_none,
 };
-use crate::css::style::custom_property_environments::{environment_identity, retained_store};
+use crate::css::style::custom_property_environments::environment_identity;
 use crate::css::style::engine_calls::{
     held_environment, set_element_custom_property_data, set_pseudo_element_custom_property_data,
 };
+use crate::css::style::font_computer::has_flown_style_update;
 use crate::css::style::input_types::{STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE};
 use crate::css::style::pipeline::Record;
 use crate::css::style::reaction_application::Application;
@@ -57,7 +61,7 @@ use crate::css::style::sheet_input;
 use crate::css::style::style_computer::{
     self, engine_custom_property_declarations_over, engine_custom_property_environment, environment_engine_hands_down,
     inheritable_custom_property_environment, is_engine_custom_property_environment, note_custom_property_environments,
-    optional_identity,
+    optional_identity, record_published_style_to_recompute,
 };
 use crate::css::style::style_invalidation::StyleInvalidation;
 use crate::css::style::style_nodes::node_for_style_node;
@@ -154,7 +158,7 @@ impl AbstractElement {
 
     pub(crate) fn installed_custom_property_environment(self, main_thread: &MainThread<'_>) -> u64 {
         self.installed_style(main_thread)
-            .map_or(0, |record| style_engine_record_custom_property_environment(record))
+            .map_or(0, host_record_custom_property_environment)
     }
 
     pub(crate) fn custom_property_data_is_animation_overlay(self, main_thread: &MainThread<'_>) -> bool {
@@ -195,7 +199,7 @@ impl AbstractElement {
 
     /// An element and its synthetic pseudo-elements hold the custom-property environment of their records. The style
     /// engine keeps the ones lying over that; the element keeps no copy of its own. This is the only place they move.
-    fn install_custom_property_data(
+    pub(crate) fn install_custom_property_data(
         self,
         main_thread: &mut MainThread<'_>,
         read: &BegunRead,
@@ -468,23 +472,6 @@ fn may_reuse_layout_node_for_child_list_insertion(main_thread: &MainThread<'_>, 
         })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_set_needs_layout_tree_rebuild_for_animation(
-    element: EntryNode<'_>,
-    read: &BegunRead,
-    rebuild_root: u32,
-) {
-    let (mut main_thread, element) = element.enter();
-    let rebuild_root = u8::try_from(rebuild_root).expect("a rebuild root fits in a byte");
-    set_needs_layout_tree_rebuild(
-        &mut main_thread,
-        read,
-        element,
-        LayoutTreeUpdateReason::KeyframeEffect,
-        LayoutTreeRebuildRoot::from_raw(rebuild_root),
-    );
-}
-
 fn apply_display_contents_style_to_text_boxes(
     main_thread: &MainThread<'_>,
     element: NodeRef,
@@ -671,6 +658,106 @@ fn set_style_depends_on_viewport_metrics(element: NodeRef) {
     }
 }
 
+pub(crate) fn set_style_uses_attr_css_function(element: NodeRef) {
+    set_style_flag(element, ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION);
+}
+
+pub(crate) fn set_style_uses_if_css_function(element: NodeRef) {
+    if set_style_flag(element, ELEMENT_STYLE_USES_IF_CSS_FUNCTION) {
+        // SAFETY: The element is live.
+        unsafe { web_dom_document_add_element_with_viewport_dependent_style(element) };
+    }
+}
+
+// A custom function's declarations may be gated by @media conditions, which a viewport change
+// moves, as it moves an if() condition.
+pub(crate) fn set_style_uses_custom_function(element: NodeRef) {
+    if set_style_flag(element, ELEMENT_STYLE_USES_CUSTOM_FUNCTION) {
+        // SAFETY: The element is live.
+        unsafe { web_dom_document_add_element_with_viewport_dependent_style(element) };
+    }
+}
+
+// A tree-counting function is answered from the element's position among its siblings, so what
+// has to be remembered is on the parent: a child list mutation there moves the answer.
+pub(crate) fn set_style_uses_tree_counting_function(element: NodeRef) {
+    set_style_flag(element, ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION);
+    if let Some(parent) = element.parent()
+        && let Some(core) = parent.element_core()
+    {
+        core.set_flag(ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION, true);
+    }
+}
+
+pub(super) fn invalidate_style_after_children_changed(main_thread: &MainThread<'_>, element: NodeRef) {
+    // NB: The style update that flew counted the children as they were when it was sealed, and a child whose
+    //     style it found to read its place among them is known to only once its drain installs that style.
+    let document = element.document();
+    if has_flown_style_update(document)
+        && let Some(style_node) = element.style_node_id()
+    {
+        sheet_input::host_of(document)
+            .engine_memo()
+            .parents_whose_children_changed_beside_flown_transaction
+            .borrow_mut()
+            .insert(style_node);
+    }
+    restyle_children_reading_sibling_position(main_thread, element);
+}
+
+/// Has the engine recompute the children of `parent` whose style reads their place among their siblings.
+fn restyle_children_reading_sibling_position(main_thread: &MainThread<'_>, parent: NodeRef) {
+    let child_style_uses_tree_counting_function = parent
+        .element_core()
+        .is_some_and(|core| core.flags() & ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION != 0);
+    if !child_style_uses_tree_counting_function {
+        return;
+    }
+    for child in parent.children() {
+        if child
+            .element_core()
+            .is_some_and(|core| core.style_flags() & ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION != 0)
+        {
+            record_published_style_to_recompute(main_thread, child);
+        }
+    }
+}
+
+/// Counts the children again that changed beside the transaction that flew, behind the writes made beside it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_restyle_children_changed_beside_flown_transaction(document: EntryNode<'_>) {
+    let (main_thread, document) = document.enter();
+    let parents = sheet_input::host_of(document)
+        .engine_memo()
+        .parents_whose_children_changed_beside_flown_transaction
+        .take();
+    for parent in parents {
+        if let Some(parent) = node_for_style_node(document, parent.raw()) {
+            restyle_children_reading_sibling_position(&main_thread, parent);
+        }
+    }
+}
+
+pub(crate) fn invalidate_descendant_styles_depending_on_style_container_query(
+    main_thread: &MainThread<'_>,
+    element: NodeRef,
+) {
+    let has_style_flag = |node: NodeRef, flag| node.element_core().is_some_and(|core| core.style_flags() & flag != 0);
+    // Only an element some style container query resolved against can be what a dependent under it
+    // was asking about, and most documents have no style container queries at all.
+    if !has_style_flag(element, ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER) {
+        return;
+    }
+    for_each_shadow_including_descendant(element, &mut |node| {
+        if has_style_flag(node, ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY)
+            && let Some((host, style_node)) = host_of(main_thread, node).zip(node.style_node_id())
+        {
+            let change = StyleChange::RecordContainerQueryInput { node: style_node };
+            queue_change_of_document(host, node.document(), change);
+        }
+    });
+}
+
 /// https://drafts.csswg.org/css-anchor-position-1/#determining
 // Update the anchor name registry when anchor-name changes, from whichever record the element installs.
 fn update_anchor_name_registry(main_thread: &MainThread<'_>, element: NodeRef, old_style: Option<&Arc<Record>>) {
@@ -696,7 +783,11 @@ fn update_anchor_name_registry(main_thread: &MainThread<'_>, element: NodeRef, o
 }
 
 /// What the container conditions the style engine decided for the record read of the containers.
-fn record_engine_container_query_effects(main_thread: &mut MainThread<'_>, read: &BegunRead, element: NodeRef) {
+pub(crate) fn record_engine_container_query_effects(
+    main_thread: &mut MainThread<'_>,
+    read: &BegunRead,
+    element: NodeRef,
+) {
     let document = element.document();
     let Some(style_node) = element.style_node_id() else {
         return;
@@ -749,12 +840,6 @@ fn record_engine_container_query_effects(main_thread: &mut MainThread<'_>, read:
     if taken.depends_on_style {
         set_style_flag(element, ELEMENT_STYLE_DEPENDS_ON_STYLE_CONTAINER_QUERY);
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_record_engine_container_query_effects(element: EntryNode<'_>, read: &BegunRead) {
-    let (mut main_thread, element) = element.enter();
-    record_engine_container_query_effects(&mut main_thread, read, element);
 }
 
 // NB: The render side noted that the element holds the record as it published it, so the swap tells it nothing, but
@@ -859,9 +944,9 @@ pub(crate) fn compose_style_pseudo_element_records(
         }
         // The transition step of a pseudo-element runs where its record is installed, against the record it moved
         // away from, or its starting style where it held none.
-        style_computer::compose_installed_engine_record(main_thread, read, abstract_element, before_change.as_deref());
+        style_computer::compose_installed_engine_record(main_thread, read, abstract_element, before_change.clone());
         if pseudo_elements.transition_steps & bit != 0 {
-            application.sample_transition_step(main_thread, abstract_element, before_change.as_deref());
+            application.sample_transition_step(main_thread, abstract_element, before_change.clone());
             invalidation.merge(application.publish_transition_steps(main_thread));
         }
         // https://drafts.csswg.org/css-animations-2/#owning-element-section
@@ -907,8 +992,8 @@ pub(crate) fn apply_style_main_effects(
     }
 
     // A style change that needs a relayout can change which nodes render and what generated content they have, and so
-    // the accessible names that come from them. Of the changes that need just a repaint, only one of visibility can:
-    // Content that isn't visible is left out of a name that comes from content.
+    // the accessible names that come from them. Of the changes that need just a repaint, only one that hides or shows
+    // content can: Hidden content is left out of a name that comes from content.
     if document.document_core().accessibility_interested() {
         let visibility_changed = || {
             old_style.is_some_and(|old_style| {
@@ -918,8 +1003,13 @@ pub(crate) fn apply_style_main_effects(
                 old_style.computed_values().visibility() != style.computed_values().visibility()
             })
         };
-        if invalidation.needs_relayout() || visibility_changed() {
+        let hides_or_shows_its_subtree =
+            effects.intersects(MainEffects::DISPLAY_NONE_FLIP | MainEffects::CONTENT_VISIBILITY_HIDDEN_FLIP);
+        if invalidation.needs_relayout() || hides_or_shows_its_subtree || visibility_changed() {
             document_accessibility::invalidate_node(main_thread, element);
+        }
+        if hides_or_shows_its_subtree {
+            document_accessibility::invalidate_names_from_subtree(main_thread, element);
         }
     }
 
@@ -1127,7 +1217,7 @@ pub extern "C" fn rust_dom_element_settle_animations_of_flat_tree_subtree(elemen
             .installed_style(main_thread)
             .is_some()
         {
-            style_computer::apply_settled_animation_plan(main_thread, read, element);
+            style_computer::apply_settled_animation_plan(main_thread, read, AbstractElement::of_element(element));
             // The animations a slot change terminated compose no more over the record.
             style_computer::sample_installed_style_if_animated(main_thread, element);
         }
@@ -1295,21 +1385,13 @@ fn replace_installed_style(
     }
 }
 
-/// # Safety
-///
-/// `style` must be null or a style record that the caller holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_set_synthetic_pseudo_element_style(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
+pub(crate) fn set_synthetic_pseudo_element_style(
+    main_thread: &mut MainThread<'_>,
     read: &BegunRead,
-    style: *const c_void,
+    element: NodeRef,
+    pseudo_element: u8,
+    style: Option<Arc<Record>>,
 ) {
-    let (mut main_thread, element) = element.enter();
-    let main_thread = &mut main_thread;
-    let pseudo_element = u8::try_from(pseudo_element).expect("a pseudo-element fits in a byte");
-    // SAFETY: Guaranteed by the caller.
-    let style = unsafe { retain_host_record(style) };
     note_subtree_style_moved(element);
     // NB: As for a pseudo-element's style record, see swap_in_style_record().
     note_style_moved_for_animations(element);
@@ -1346,27 +1428,6 @@ pub(crate) fn refresh_computed_style(
     }
     assert!(pseudo_element::installed_style(element, pseudo_element).is_some());
     replace_synthetic_pseudo_element_style(main_thread, read, element, pseudo_element, style, TellStyleEngine::Yes);
-}
-
-/// # Safety
-///
-/// `style` must be a style record that the caller holds a reference to.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_refresh_computed_style(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-    read: &BegunRead,
-    style: *const c_void,
-) {
-    let (mut main_thread, element) = element.enter();
-    // SAFETY: Guaranteed by the caller.
-    let style = unsafe { retain_host_record(style) }.expect("a composition has a record");
-    refresh_computed_style(
-        &mut main_thread,
-        read,
-        AbstractElement::from_host(element, pseudo_element),
-        style,
-    );
 }
 
 fn republish_clip_path_references_if_needed(
@@ -1523,31 +1584,6 @@ pub(crate) fn play_or_cancel_animations_after_display_property_change(
     unsafe { web_dom_element_play_or_pause_css_animations(element) };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_install_engine_pseudo_element_custom_property_data(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-    read: &BegunRead,
-    environment: u64,
-) {
-    let (mut main_thread, element) = element.enter();
-    AbstractElement::from_host(element, pseudo_element).install_engine_pseudo_element_custom_property_data(
-        &mut main_thread,
-        read,
-        environment,
-    );
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_clear_pseudo_element_custom_property_data(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-    read: &BegunRead,
-) {
-    let (mut main_thread, element) = element.enter();
-    AbstractElement::from_host(element, pseudo_element).set_custom_property_data(&mut main_thread, read, None);
-}
-
 /// The caller takes over a reference to the store.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_dom_element_custom_property_data(element: EntryNode<'_>, pseudo_element: u32) -> *const c_void {
@@ -1564,26 +1600,4 @@ pub extern "C" fn rust_dom_element_custom_property_data_is_animation_overlay(
 ) -> bool {
     let (main_thread, element) = element.enter();
     AbstractElement::from_host(element, pseudo_element).custom_property_data_is_animation_overlay(&main_thread)
-}
-
-/// # Safety
-///
-/// `data` must be null or a live custom-property store.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_element_replace_custom_property_data(
-    element: EntryNode<'_>,
-    pseudo_element: u32,
-    read: &BegunRead,
-    data: *const c_void,
-    is_animation_overlay: bool,
-) {
-    let (mut main_thread, element) = element.enter();
-    // SAFETY: Guaranteed by the caller.
-    let data = unsafe { retained_store(data) };
-    AbstractElement::from_host(element, pseudo_element).install_custom_property_data(
-        &mut main_thread,
-        read,
-        data,
-        is_animation_overlay,
-    );
 }

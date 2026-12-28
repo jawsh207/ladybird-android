@@ -36,8 +36,8 @@ const MAX_PATTERNS: usize = 256;
 /// The most characters of the selection that a title shows for "%s", as the other browser shows.
 const MAX_TITLE_SELECTION_LENGTH: usize = 64;
 
-/// The most characters of the selection that onClicked tells.
-const MAX_SELECTION_TEXT_LENGTH: usize = 64 * 1024;
+/// The most characters of a selection or link label that a menu event reports.
+const MAX_MENU_TEXT_LENGTH: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
@@ -62,13 +62,13 @@ impl Kind {
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/ContextType
 const CONTEXTS: [(&str, u16); 8] = [
     ("page", 1 << 0),
-    ("frame", 1 << 1),
-    ("selection", 1 << 2),
-    ("link", 1 << 3),
-    ("editable", 1 << 4),
-    ("image", 1 << 5),
-    ("video", 1 << 6),
-    ("audio", 1 << 7),
+    ("audio", 1 << 1),
+    ("editable", 1 << 2),
+    ("frame", 1 << 3),
+    ("image", 1 << 4),
+    ("link", 1 << 5),
+    ("selection", 1 << 6),
+    ("video", 1 << 7),
 ];
 
 /// "all" stands for every context of a page, and for BUTTON_CONTEXT.
@@ -78,18 +78,20 @@ const ALL_CONTEXTS: u16 = (1 << 8) - 1;
 /// depends on the manifest, see ExtensionMenus::new().
 const BUTTON_CONTEXT: u16 = 1 << 8;
 
+/// The menu of a tab in the tab strip. "all" does not include this context.
+const TAB_CONTEXT: u16 = 1 << 9;
+const BOOKMARK_CONTEXT: u16 = 1 << 10;
+
 /// The most top-level items of the extension that the menu of its toolbar button shows, as other browsers show.
 const MAX_BUTTON_TOP_LEVEL_ITEMS: usize = 6;
 
 /// The contexts that the other browser takes, but that no menu of this browser is for, so an item for them alone is
 /// never shown.
-const OTHER_CONTEXTS: [&str; 8] = [
+const OTHER_CONTEXTS: [&str; 6] = [
     "action",
-    "bookmark",
     "browser_action",
     "page_action",
     "password",
-    "tab",
     "tools_menu",
     "launcher",
 ];
@@ -102,6 +104,8 @@ struct Item {
     kind: Kind,
     title: String,
     contexts: u16,
+    /// Empty when no view type filter was supplied.
+    view_types: Vec<&'static str>,
     document_patterns: Option<MatchPatternSet>,
     target_patterns: Option<MatchPatternSet>,
     enabled: bool,
@@ -112,18 +116,31 @@ struct Item {
     onclick_document: Option<DocumentKey>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuLocation<'a> {
+    #[default]
+    Page,
+    Button,
+    Tab,
+    Bookmark(&'a str),
+}
+
 /// What a context menu is for, as the Hub knows it.
 #[derive(Debug, Default)]
 pub struct MenuContext<'a> {
-    /// Whether the menu is that of the extension's toolbar button, for the tab that shows the page, rather than one of
-    /// the page.
-    pub for_button: bool,
+    pub location: MenuLocation<'a>,
+    /// The view containing the document. The browser's own tab, bookmark and button menus have none.
+    pub view_type: Option<&'a str>,
+    /// The document that overrode its menu to point to a tab or bookmark.
+    pub original_view_url: Option<&'a str>,
     pub page_url: &'a str,
     /// The URL of the document in a frame that the menu is for, and the ID of the frame. The menu of the page itself
     /// has none, and frame ID 0.
     pub frame_url: Option<&'a str>,
     pub frame_id: u64,
+    pub target_element_id: Option<u64>,
     pub link_url: Option<&'a str>,
+    pub link_text: Option<&'a str>,
     /// The URL of the image, video or audio.
     pub src_url: Option<&'a str>,
     /// "image", "video" or "audio".
@@ -137,14 +154,19 @@ pub struct MenuContext<'a> {
 pub struct PageAccess {
     /// The URL of the page of the tab.
     pub page: bool,
+    /// The extension holds an activeTab grant for the page.
+    pub active_tab: bool,
     /// What comes from the documents that the menu may be for: the link, the media and the selected text.
     pub documents: bool,
 }
 
 impl MenuContext<'_> {
     fn contexts(&self) -> u16 {
-        if self.for_button {
-            return BUTTON_CONTEXT;
+        match self.location {
+            MenuLocation::Button => return BUTTON_CONTEXT,
+            MenuLocation::Tab => return TAB_CONTEXT,
+            MenuLocation::Bookmark(_) => return BOOKMARK_CONTEXT,
+            MenuLocation::Page => {}
         }
         let bit = |name: &str| {
             CONTEXTS
@@ -173,6 +195,59 @@ impl MenuContext<'_> {
             contexts = bit("page");
         }
         contexts
+    }
+
+    // Both onShown and onClicked describe the menu, but only a click can grant activeTab access.
+    fn fill_event_info(&self, info: &mut Map<String, Value>, access: PageAccess, clicked: bool) {
+        if let Some(view_type) = self.view_type {
+            info.insert("viewType".to_owned(), json!(view_type));
+        }
+        if let Some(url) = self.original_view_url {
+            info.insert("frameUrl".to_owned(), json!(url));
+        }
+        if let MenuLocation::Bookmark(id) = self.location {
+            info.insert("bookmarkId".to_owned(), json!(id));
+        }
+        if let Some(media_type) = self.media_type {
+            info.insert("mediaType".to_owned(), json!(media_type));
+        }
+        info.insert("editable".to_owned(), json!(self.editable));
+        if self.location == MenuLocation::Page {
+            info.insert("frameId".to_owned(), json!(self.frame_id));
+        }
+        if access.page {
+            info.insert("pageUrl".to_owned(), json!(self.page_url));
+        }
+        // The user can grant host access in response to the click. The opaque ID alone
+        // does not allow access to the document: a script must be running in it to look up the element.
+        if (access.documents || clicked)
+            && let Some(id) = self.target_element_id
+        {
+            info.insert("targetElementId".to_owned(), json!(id));
+        }
+        // A click on the extension's item with activeTab can still report the clicked link,
+        // media and selection. Its link label always requires access to the source document.
+        if access.documents || (clicked && access.active_tab) {
+            if let Some(frame_url) = self.frame_url {
+                info.insert("frameUrl".to_owned(), json!(frame_url));
+            }
+            if let Some(link_url) = self.link_url {
+                info.insert("linkUrl".to_owned(), json!(link_url));
+                if access.documents
+                    && let Some(label) = self.link_text
+                {
+                    let text: String = label.chars().take(MAX_MENU_TEXT_LENGTH).collect();
+                    info.insert("linkText".to_owned(), json!(text));
+                }
+            }
+            if let Some(src_url) = self.src_url {
+                info.insert("srcUrl".to_owned(), json!(src_url));
+            }
+            if let Some(text) = self.selection_text.filter(|text| !text.is_empty()) {
+                let text: String = text.chars().take(MAX_MENU_TEXT_LENGTH).collect();
+                info.insert("selectionText".to_owned(), json!(text));
+            }
+        }
     }
 }
 
@@ -340,10 +415,31 @@ impl ExtensionMenus {
                     item.contexts |= ALL_CONTEXTS | BUTTON_CONTEXT;
                 } else if name == self.button_context {
                     item.contexts |= BUTTON_CONTEXT;
+                } else if name == "tab" {
+                    item.contexts |= TAB_CONTEXT;
+                } else if name == "bookmark" {
+                    item.contexts |= BOOKMARK_CONTEXT;
                 } else if let Some((_, bit)) = CONTEXTS.iter().find(|(context, _)| *context == name) {
                     item.contexts |= bit;
                 } else if !OTHER_CONTEXTS.contains(&name) {
                     return Err(format!("Invalid enumeration value {context} for contexts"));
+                }
+            }
+        }
+        if let Some(view_types) = properties.get("viewTypes").filter(|value| !value.is_null()) {
+            let Some(view_types) = view_types.as_array().filter(|types| !types.is_empty()) else {
+                return Err("viewTypes is not a nonempty list of view types".to_owned());
+            };
+            item.view_types.clear();
+            for value in view_types {
+                let Some(name) = ["tab", "popup", "sidebar"]
+                    .into_iter()
+                    .find(|&name| value.as_str() == Some(name))
+                else {
+                    return Err(format!("Invalid enumeration value {value} for viewTypes"));
+                };
+                if !item.view_types.contains(&name) {
+                    item.view_types.push(name);
                 }
             }
         }
@@ -389,15 +485,12 @@ impl ExtensionMenus {
                 if self.depth_of(Some(parent)) + height > MAX_DEPTH {
                     return Err(format!("A menu goes at most {MAX_DEPTH} levels deep"));
                 }
-                // NB: As in the other browser, a new item without contexts of its own takes those of its parent.
-                if is_new && properties.get("contexts").is_none_or(Value::is_null) {
+                // When creating or moving an item, omitted contexts are inherited from its parent.
+                if properties.get("contexts").is_none_or(Value::is_null) {
                     item.contexts = self.items[index].contexts;
                 }
             }
             item.parent = parent;
-        }
-        if item.kind != Kind::Separator && item.title.is_empty() {
-            return Err("A menu item that is no separator needs a title".to_owned());
         }
         if item.kind == Kind::Separator
             && !is_new
@@ -467,6 +560,7 @@ impl ExtensionMenus {
                     kind: Kind::Normal,
                     title: String::new(),
                     contexts: CONTEXTS[0].1,
+                    view_types: Vec::new(),
                     document_patterns: None,
                     target_patterns: None,
                     enabled: true,
@@ -539,19 +633,38 @@ impl ExtensionMenus {
         let contexts = context.contexts();
         // NB: As in other browsers, the patterns of documents match the document that the menu is for.
         let document_url = parse_url(context.frame_url.unwrap_or(context.page_url));
+        let original_view_url = context.original_view_url.and_then(parse_url);
         let target_urls: Vec<_> = [context.link_url, context.src_url]
             .into_iter()
             .flatten()
             .filter_map(parse_url)
             .collect();
         let shows = |item: &Item| {
-            item.visible
-                && item.contexts & contexts != 0
-                && item
-                    .document_patterns
-                    .as_ref()
-                    .is_none_or(|patterns| document_url.as_ref().is_some_and(|url| patterns.matches(url)))
-                && item
+            if !item.visible || item.contexts & contexts == 0 {
+                return false;
+            }
+            // Copy as Markdown probes a context by creating an untitled item and immediately removing it.
+            // Keep such entries available for update and removal without showing a blank row in the menu.
+            if item.kind != Kind::Separator && item.title.is_empty() {
+                return false;
+            }
+            if !item.view_types.is_empty() && !context.view_type.is_some_and(|name| item.view_types.contains(&name)) {
+                return false;
+            }
+            // With viewTypes, documentUrlPatterns applies to the document that opened the menu,
+            // even if the extension chose the context of a tab or a bookmark.
+            let bookmark = matches!(context.location, MenuLocation::Bookmark(_));
+            if let Some(patterns) = &item.document_patterns {
+                if !item.view_types.is_empty() && context.original_view_url.is_some() {
+                    if !original_view_url.as_ref().is_some_and(|url| patterns.matches(url)) {
+                        return false;
+                    }
+                } else if !bookmark && !document_url.as_ref().is_some_and(|url| patterns.matches(url)) {
+                    return false;
+                }
+            }
+            bookmark
+                || item
                     .target_patterns
                     .as_ref()
                     .is_none_or(|patterns| target_urls.iter().any(|url| patterns.matches(url)))
@@ -564,7 +677,7 @@ impl ExtensionMenus {
         while let Some(index) = stack.pop() {
             let item = &self.items[index];
             if shows(item) {
-                if context.for_button && item.parent.is_none() {
+                if context.location == MenuLocation::Button && item.parent.is_none() {
                     if shown_top_level_items == MAX_BUTTON_TOP_LEVEL_ITEMS {
                         continue;
                     }
@@ -607,6 +720,32 @@ impl ExtensionMenus {
         Value::Array(items)
     }
 
+    /// The OnShownData of the items actually shown, even if none of the extension's items matched.
+    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/onShown
+    pub fn shown_info(&self, context: &MenuContext, items: &Value, access: PageAccess) -> Value {
+        let mask = context.contexts();
+        let mut contexts = Vec::new();
+        match context.location {
+            MenuLocation::Tab => contexts.push("tab"),
+            MenuLocation::Bookmark(_) => contexts.push("bookmark"),
+            MenuLocation::Button => contexts.extend([self.button_context, "all"]),
+            MenuLocation::Page => {
+                for (name, bit) in CONTEXTS {
+                    if mask & bit != 0 {
+                        contexts.push(name);
+                    }
+                }
+                contexts.push("all");
+            }
+        }
+        let ids: Vec<_> = items.as_array().into_iter().flatten().map(|item| &item["id"]).collect();
+        let mut info = Map::new();
+        info.insert("menuIds".to_owned(), json!(ids));
+        info.insert("contexts".to_owned(), json!(contexts));
+        context.fill_event_info(&mut info, access, false);
+        Value::Object(info)
+    }
+
     /// The document whose onclick runs when the user clicks the item with the ID, see Item::onclick_document.
     pub fn onclick_document(&self, id: &Value) -> Option<DocumentKey> {
         self.items[self.find(id)?].onclick_document
@@ -644,35 +783,7 @@ impl ExtensionMenus {
         if let Some(parent) = &item.parent {
             info.insert("parentMenuItemId".to_owned(), parent.clone());
         }
-        // NB: The menu of the toolbar button is for no document of the page.
-        if !context.for_button {
-            info.insert("viewType".to_owned(), json!("tab"));
-        }
-        if let Some(media_type) = context.media_type {
-            info.insert("mediaType".to_owned(), json!(media_type));
-        }
-        info.insert("editable".to_owned(), json!(context.editable));
-        if !context.for_button {
-            info.insert("frameId".to_owned(), json!(context.frame_id));
-        }
-        if access.page {
-            info.insert("pageUrl".to_owned(), json!(context.page_url));
-        }
-        if access.documents {
-            if let Some(frame_url) = context.frame_url {
-                info.insert("frameUrl".to_owned(), json!(frame_url));
-            }
-            if let Some(link_url) = context.link_url {
-                info.insert("linkUrl".to_owned(), json!(link_url));
-            }
-            if let Some(src_url) = context.src_url {
-                info.insert("srcUrl".to_owned(), json!(src_url));
-            }
-            if let Some(text) = context.selection_text.filter(|text| !text.is_empty()) {
-                let text: String = text.chars().take(MAX_SELECTION_TEXT_LENGTH).collect();
-                info.insert("selectionText".to_owned(), json!(text));
-            }
-        }
+        context.fill_event_info(&mut info, access, true);
         if matches!(item.kind, Kind::Checkbox | Kind::Radio) {
             info.insert("wasChecked".to_owned(), json!(was_checked));
             info.insert("checked".to_owned(), json!(item.checked));
@@ -700,11 +811,15 @@ mod tests {
     }
 
     const PAGE: MenuContext = MenuContext {
-        for_button: false,
+        location: MenuLocation::Page,
+        view_type: Some("tab"),
+        original_view_url: None,
         page_url: "https://a.example/",
         frame_url: None,
         frame_id: 0,
         link_url: None,
+        link_text: None,
+        target_element_id: None,
         src_url: None,
         media_type: None,
         selection_text: None,
@@ -713,6 +828,7 @@ mod tests {
 
     const SEES: PageAccess = PageAccess {
         page: true,
+        active_tab: false,
         documents: true,
     };
 
@@ -728,7 +844,8 @@ mod tests {
     #[test]
     fn the_menu_of_the_toolbar_button_shows_its_own_items_and_at_most_six_at_the_top() {
         let button = MenuContext {
-            for_button: true,
+            location: MenuLocation::Button,
+            view_type: None,
             ..PAGE
         };
         let mut menus = ExtensionMenus::new("browser_action", "");
@@ -817,7 +934,7 @@ mod tests {
             create(&mut menus, json!({ "id": "a", "title": "A" })),
             Err("ID already exists: a".to_owned())
         );
-        assert!(create(&mut menus, json!({ "id": "b" })).is_err());
+        assert!(create(&mut menus, json!({ "id": "b" })).is_ok());
         assert!(create(&mut menus, json!({ "id": 1, "type": "separator" })).is_ok());
         assert_eq!(
             create(&mut menus, json!({ "id": "c", "title": "C", "parentId": 1 })),
@@ -1086,6 +1203,7 @@ mod tests {
         };
         let page_only = PageAccess {
             page: true,
+            active_tab: false,
             documents: false,
         };
         let info = menus.click(&json!("a"), &context, page_only).unwrap();
@@ -1099,7 +1217,7 @@ mod tests {
         create(&mut menus, json!({ "id": "a", "title": "A" })).unwrap();
         assert!(
             menus
-                .handle(DOCUMENT, "update", &[json!("a"), json!({ "title": "" })])
+                .handle(DOCUMENT, "update", &[json!("a"), json!({ "title": 42 })])
                 .is_err()
         );
         assert!(

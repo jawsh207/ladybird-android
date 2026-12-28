@@ -25,6 +25,7 @@
 #include <LibWebView/TabPerformanceStats.h>
 #include <UI/Qt/FindInPageWidget.h>
 #include <UI/Qt/LocationEdit.h>
+#include <UI/Qt/NotificationBar.h>
 #include <UI/Qt/PageDialogs.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/WebContentView.h>
@@ -48,7 +49,6 @@ class BookmarkPopover;
 class BrowserWindow;
 enum class ChromeIcon;
 class MessagePopover;
-class NotificationBar;
 class PagePrompts;
 
 class HyperlinkLabel final : public QLabel {
@@ -73,6 +73,7 @@ struct DeferredTab {
     // The history of a discarded tab, which it restores once it is selected, and the state the Hub keeps for it.
     Optional<WebView::SessionHistorySnapshot> history;
     Optional<u64> discarded_tab_state_id;
+    bool allow_scripts_to_close { false };
     // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
     // it, instead.
     Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
@@ -109,6 +110,10 @@ public:
     void ensure_loaded();
 
     URL::URL url() const;
+    bool is_new_tab_page() const;
+
+    // The Hub keeps a discarded tab's state under the ID of its last view.
+    Optional<u64> last_view_id() const { return is_loaded() ? Optional<u64> { view().view_id() } : m_deferred_tab->discarded_tab_state_id; }
 
     Optional<SessionTabId> session_tab_id() const;
     void set_session_tab_id(SessionTabId);
@@ -120,7 +125,6 @@ public:
     void did_get_real_size() { m_has_had_real_size = true; }
 
     void navigate(URL::URL const&);
-    void load_html(StringView);
 
     void open_file();
 
@@ -142,6 +146,7 @@ public:
     }
     bool has_pending_close_request() const;
     void request_window_close_preflight(Function<void(bool)> on_complete);
+    bool is_window_close_preflight_current() const;
     void cancel_window_close_preflight();
     Function<void()> prepare_for_window_close();
 
@@ -222,9 +227,12 @@ private:
     void initialize(Optional<u64> hub_view_id);
     FindInPageWidget& ensure_find_in_page();
 
-    void dismiss_host_suggestion();
+    void did_start_user_navigation();
+    void dismiss_location_bar_notification();
+    void show_location_bar_notification(QString const&, Vector<NotificationBar::Button>, Function<void()> on_link = {});
     void show_host_suggestion(URL::URL const&);
-    void location_edit_return_pressed(String, Optional<URL::URL>, WebView::OmniboxDestinationKind);
+    void show_location_bar_error(QString const&);
+    void location_edit_return_pressed(String input, WebView::OmniboxDestination);
     virtual void resizeEvent(QResizeEvent*) override;
     virtual void hideEvent(QHideEvent*) override;
     virtual void showEvent(QShowEvent*) override;
@@ -274,7 +282,7 @@ private:
     };
     Optional<SingleWordSearch> m_single_word_search;
     WebView::SingleWordHostLookup m_host_lookup;
-    NotificationBar* m_host_suggestion { nullptr };
+    NotificationBar* m_location_bar_notification { nullptr };
     FindInPageWidget* m_find_in_page { nullptr };
     Optional<WakeLock::DisplaySleepInhibitor> m_screen_display_sleep_inhibitor;
     BrowserWindow* m_window { nullptr };
@@ -289,6 +297,8 @@ private:
     // Whether the view stacks the hover text above the page itself, in place of the hover label.
     bool m_hover_text_is_over_page { false };
     QIcon m_favicon;
+    bool m_has_started_first_load { false };
+    bool m_checking_initial_document { false };
     bool m_is_loading { false };
     bool m_needs_attention { false };
     bool m_is_waiting_for_response { false };

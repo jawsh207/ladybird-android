@@ -30,6 +30,7 @@
 #include <LibGfx/Palette.h>
 #include <LibGfx/Rect.h>
 #include <LibGfx/SystemTheme.h>
+#include <LibIPC/Limits.h>
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/UIEvents/MouseButton.h>
@@ -45,6 +46,7 @@
 #include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/CrashReportReviewWidget.h>
 #include <UI/Qt/FindInPageWidget.h>
+#include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/ReportReview.h>
 #include <UI/Qt/ScreenshotViewer.h>
@@ -1433,6 +1435,12 @@ void WebContentView::dragEnterEvent(QDragEnterEvent* event)
 
     if (!event->mimeData()->hasUrls())
         return;
+
+    // The page gets every file as an attachment of a single message.
+    if (static_cast<size_t>(event->mimeData()->urls().size()) > IPC::MAX_MESSAGE_FD_COUNT) {
+        event->ignore();
+        return;
+    }
 
     enqueue_native_event(Web::DragEvent::Type::DragStart, *event);
     event->acceptProposedAction();
@@ -3324,13 +3332,12 @@ void WebContentView::update_cursor(Gfx::Cursor cursor)
                 return;
             }
             auto const& bitmap = *image_cursor.bitmap.bitmap();
-            auto qimage = image_borrowing_bitmap(bitmap);
+            auto qimage = image_from_bitmap(bitmap);
             if (qimage.isNull()) {
                 dbgln("Failed to set cursor: Null QImage.");
                 return;
             }
-            // NB: QPixmap can share the image's pixels, and the system may draw the cursor after we unmap the bitmap.
-            auto qpixmap = QPixmap::fromImage(qimage.copy());
+            auto qpixmap = QPixmap::fromImage(qimage);
             if (qpixmap.isNull()) {
                 dbgln("Failed to set cursor: Couldn't create QPixmap from QImage.");
                 return;
@@ -3375,6 +3382,10 @@ QPoint WebContentView::map_point_to_global_position(Gfx::IntPoint position) cons
 
 void WebContentView::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
+    if (request.hide_default_items && request.extension_menus.is_empty()) {
+        HubConnection::the().async_view_hide_extension_menu(view_id(), request.id);
+        return;
+    }
     auto& menu = create_context_menu(*this, request);
     execute_context_menu_later(m_context_menu, menu, map_point_to_global_position(request.widget_position));
 }

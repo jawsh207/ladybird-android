@@ -504,7 +504,7 @@ impl<'a> GraphBuilder<'a, '_> {
                     let lhs = self.emit(Op::Float64ToInt32, &[lhs], Some(Repr::Int32));
                     let rhs = self.emit(Op::Float64ToInt32, &[rhs], Some(Repr::Int32));
                     if op == BinaryOp::UnsignedRightShift {
-                        let bits = self.emit(Op::Uint32ShiftRight, &[lhs, rhs], Some(Repr::Int32));
+                        let bits = self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
                         self.emit(Op::Uint32ToFloat64, &[bits], Some(Repr::Float64))
                     } else {
                         self.int32_binary(op, lhs, rhs)
@@ -845,10 +845,22 @@ impl<'a> GraphBuilder<'a, '_> {
                 (rhs, rhs_operand, lhs)
             };
             let executable = &self.function.executable;
-            let interned = executable.string_constants_are_interned
-                && matches!(self.function.layout.slot_kind(string_operand), SlotKind::Constant(_));
+            let (interned, short_string) = match self.function.layout.slot_kind(string_operand) {
+                SlotKind::Constant(index) => (
+                    executable.string_constants_are_interned,
+                    self.snapshot[executable.short_string_constants]
+                        .get(index as usize)
+                        .copied()
+                        .unwrap_or(0),
+                ),
+                _ => (false, 0),
+            };
             let result = self.emit(
-                Op::StringEqualsValue { equal, interned },
+                Op::StringEqualsValue {
+                    equal,
+                    interned,
+                    short_string,
+                },
                 &[string, other],
                 Some(Repr::Bool),
             );
@@ -1195,7 +1207,7 @@ impl<'a> GraphBuilder<'a, '_> {
             let lhs = self.int32_of_operand_on_path(&mut paths, lhs, doubles, booleans);
             let rhs = self.int32_of_operand_on_path(&mut paths, rhs, doubles, booleans);
             let result = if op == BinaryOp::UnsignedRightShift && !int32_results {
-                let bits = self.emit(Op::Uint32ShiftRight, &[lhs, rhs], Some(Repr::Int32));
+                let bits = self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
                 let number = self.emit(Op::Uint32ToFloat64, &[bits], Some(Repr::Float64));
                 self.emit(Op::BoxFloat64, &[number], Some(Repr::Tagged))
             } else {

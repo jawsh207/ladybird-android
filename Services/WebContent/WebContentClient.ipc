@@ -138,10 +138,10 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_unhover_link(Web::PageId page_id) =|
     did_click_link(Web::PageId page_id, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers) =|
     did_middle_click_link(Web::PageId page_id, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers) =|
-    did_request_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id) =|
-    did_request_link_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers, Utf16String selected_text, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename) =|
-    did_request_image_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, ByteString target, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings) =|
-    did_request_media_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString target, unsigned modifiers, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings) =|
+    did_request_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::ContextMenuForInputEventsTarget for_input_events_target, Optional<Utf16String> misspelled_word, Optional<u64> text_fragment_generation_id, String extension_options) =|
+    did_request_link_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned modifiers, Utf16String selected_text, Optional<u64> text_fragment_generation_id, Optional<ByteString> download_filename, String extension_options) =|
+    did_request_image_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, Web::HTML::PreparedNavigationDescriptor navigation, String link_text, unsigned modifiers, bool image_can_be_copied, Optional<Web::HTML::PreparedNavigationDescriptor> link_navigation, Optional<ByteString> link_download_filename, Optional<String> image_mime_type, Web::HTML::ResourceRequestSettings request_settings, String extension_options) =|
+    did_request_media_context_menu(Web::PageId page_id, Web::HTML::CrossProcessId local_root_id, Web::HTML::CrossProcessId navigable_id, Gfx::IntPoint content_position, ByteString target, unsigned modifiers, Web::MediaContextMenu menu, Optional<Web::HTML::PreparedNavigationDescriptor> navigation, Web::HTML::ResourceRequestSettings request_settings, String extension_options) =|
     did_request_alert(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Utf16String message) => async ()
     did_request_before_unload(Web::PageId page_id, Web::HTML::CrossProcessId check_id, String source) => async (bool accepted)
     did_request_confirm(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Utf16String message) => async (bool accepted)
@@ -160,8 +160,8 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_pause_debugger(Web::PageId page_id, WebView::DebuggerPause pause) =|
     did_resume_debugger(Web::PageId page_id) =|
 
-    // The screenshot the Browser asked for won't be taken.
-    did_cancel_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id) =|
+    // The page can already be gone when the process receives the request.
+    did_cancel_screenshot(Compositing::ScreenshotRequestId request_id) =|
 
     did_change_favicon(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<URL::URL> icon_url, Optional<Gfx::ShareableBitmap> favicon, Web::HTML::FaviconChangeCause cause) =|
 
@@ -212,7 +212,6 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_request_service_worker_fetch_channel(Web::PageId page_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) => async (bool should_skip_fetch_events, Optional<IPC::ChannelEnd<ServiceWorkerFetchClientEndpoint>> handle)
     did_fetch_subresource_with_service_worker(Web::PageId page_id, Web::HTML::EnvironmentId client_id, u64 service_worker_id) =|
 
-    did_update_resource_count(Web::PageId page_id, i32 count_waiting) =|
     [NotRouted] did_request_new_web_view(Web::PageId page_id, Web::HTML::ActivateTab activate_tab, Web::HTML::WebViewHints hints, Web::HTML::CrossProcessId current_navigable_id, Utf16String name, bool no_opener, Optional<URL::URL> current_document_base_url) => (Optional<Web::PageId> new_page_id, Optional<Web::HTML::CrossProcessId> root_navigable_id, Optional<Web::HTML::SessionHistoryEntryDescriptor> initial_history_entry, Optional<Web::HTML::EnvironmentId> initial_environment_id, Optional<Web::HTML::CrossProcessId> initial_document_id, Optional<u64> browsing_context_group_id, Web::HTML::WindowType window_type, Web::HTML::VisibilityState system_visibility_state, String handle)
     [NotRouted] did_close_browsing_context(Web::PageId page_id) =|
     did_change_needs_beforeunload_check(Web::PageId page_id, bool needs_beforeunload_check) =|
@@ -242,12 +241,14 @@ endpoint WebContentClient routed by Web::PageId page_id
     did_change_picture_in_picture_player_controls_visibility(Web::PageId page_id, bool shown) =|
     did_request_file(Web::PageId page_id, ByteString path) => async (i32 error, Optional<IPC::File> file)
     did_request_extension_resource(Web::PageId page_id, URL::URL url, ByteString method, Optional<Web::HTML::CrossProcessId> client_document_id, bool has_origin_of_url_unlike_client, Optional<URL::URL> document_url, Optional<URL::URL> url_that_redirected, ByteString web_request_type) => async (Optional<ByteBuffer> data, Vector<HTTP::Header> response_headers)
+    [NotRouted] did_request_extension_frame_info(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) => (Optional<u64> frame_id, Web::HTML::CrossProcessId document_id)
     did_send_extension_api_request(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, String namespace_name, String function_name, String arguments_json) => async (Optional<String> error, Optional<String> result_json)
     // A command of a filter of webRequest.filterResponseData() of the document, see ExtensionWebRequests.h.
     did_control_extension_response_filter(Web::PageId page_id, Web::HTML::CrossProcessId document_id, u64 filter_id, u8 command, u64 argument, ByteBuffer data) =|
     did_reply_to_extension_event(Web::PageId page_id, Web::HTML::CrossProcessId document_id, Optional<String> content_script_extension_uuid, u64 token, bool has_listeners, bool has_response, Optional<String> response_json, Optional<String> error) =|
     did_request_file_for_webdriver(Web::PageId page_id, u64 command_id, ByteString path) => async (i32 error, Optional<IPC::File> file)
-    did_request_color_picker(Web::PageId page_id, Color current_color) =|
+    did_request_color_picker(Web::PageId page_id, u64 request_id, Color current_color) =|
+    did_withdraw_color_picker(Web::PageId page_id) =|
     did_request_date_picker(Web::PageId page_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum) => async (Optional<Utf16String> picked_value)
     did_request_geolocation_position(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id) => async (WebView::GeolocationPositionData position, Optional<u16> error_code)
     did_start_geolocation_position_watch(Web::PageId page_id, u64 request_id, Web::HTML::CrossProcessId document_id) =|

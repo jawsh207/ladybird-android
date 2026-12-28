@@ -17,7 +17,8 @@ use libweb_rust::html::context_menu::{self, ContextMenuPosition};
 use libweb_rust::html::mouse_selection::{MouseSelectionInput, MouseSelectionStep};
 
 use super::contact::PointerInputOutcome;
-use super::{Pointers, dom_node, is_fully_active};
+use super::{Pointers, dom_node, is_connected, is_fully_active, node_document, pointers_of_document};
+use crate::bindings::dom_node::DomNode;
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::CppDocument;
 use crate::page::state::PageState;
@@ -34,6 +35,8 @@ pub(crate) struct ContextMenu {
     /// Where the menu opens in the layout viewport.
     pub(super) viewport_position: FfiCssPixelPoint,
     pub(super) is_opened_by_mouse: bool,
+    /// The raw word of the extension's menus.overrideContext() options, given to C++, or 0 for none.
+    pub(super) extension_options: usize,
 }
 
 /// Laid out as ContextMenuTarget in Page/Pointers.h.
@@ -42,6 +45,7 @@ pub(crate) struct ContextMenuTarget {
     node: *mut c_void,
     image: *mut c_void,
     link: *mut c_void,
+    target_element_id: u64,
 }
 
 /// The text that a context menu is about. Laid out as ContextMenuText in Page/Pointers.h.
@@ -61,6 +65,7 @@ impl ContextMenu {
             position: FfiCssPixelPoint::default(),
             viewport_position: FfiCssPixelPoint::default(),
             is_opened_by_mouse: false,
+            extension_options: 0,
         }
     }
 
@@ -87,11 +92,69 @@ impl ContextMenu {
             node: menu.node.as_ptr().cast(),
             image: as_ptr(menu.image),
             link: as_ptr(menu.link),
+            target_element_id: remember_target(vm, document, menu.target_element),
         })
     }
 }
 
+// Only the latest menu in the document can be looked up. Use a fresh, JS-representable
+// number even for another click on the same element, or in a different process.
+fn remember_target(vm: &Vm, document: DomNode, element: Option<NonNull<NodeCell>>) -> u64 {
+    let Some(pointers) = pointers_of_document(document).filter(|p| p.is_active_document(document)) else {
+        return 0;
+    };
+    // SAFETY: The menu's target is live.
+    pointers
+        .context_menu_target
+        .set(vm, element.map(|node| unsafe { dom_node(node) }));
+    let mut bytes = [0; 8];
+    libcrypto_rust::fill_with_random(&mut bytes).expect("the system provides random bytes");
+    let id = (u64::from_ne_bytes(bytes) >> 12) + 1;
+    pointers.context_menu_target_id.set(id);
+    id
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/menus/getTargetElement
+pub(crate) fn context_menu_target_element(vm: &Vm, document: &CppDocument, id: u64) -> Option<DomNode> {
+    let document = DomNode::from(document.cell());
+    let pointers = pointers_of_document(document)?;
+    if !pointers.is_active_document(document) || pointers.context_menu_target_id.get() != id {
+        return None;
+    }
+    let element = pointers.context_menu_target.get()?;
+    (is_connected(vm, element) && node_document(vm, element) == document).then_some(element)
+}
+
+#[derive(Default)]
+pub(super) struct ContextMenuEvent {
+    options: Option<Utf16String>,
+}
+
+/// The last call by the extension document that is handling the event determines its menu.
+pub(crate) fn override_context_menu(document: &CppDocument, options: Utf16String) {
+    let document = DomNode::from(document.cell());
+    if let Some(pointers) = pointers_of_document(document)
+        && pointers.is_active_document(document)
+        && let Some(mut event) = pointers.context_menu_event.take()
+    {
+        event.options = Some(options);
+        pointers.context_menu_event.set(Some(event));
+    }
+}
+
 impl Pointers {
+    // Associate an override with just this dispatch, including when script handles another event
+    // recursively. Only a menu that actually opens gives the options to C++.
+    pub(super) fn dispatch_context_menu<T>(&self, dispatch: impl FnOnce() -> T) -> (T, Option<Utf16String>) {
+        let outer = self.context_menu_event.replace(Some(ContextMenuEvent::default()));
+        let result = dispatch();
+        let event = self
+            .context_menu_event
+            .replace(outer)
+            .expect("a contextmenu event is in progress");
+        (result, event.options)
+    }
+
     /// Selects what `menu` is about where the mouse opened it: the text of `link`, if there is one, or else the misspelled
     /// word or the text there. Runs script.
     pub(super) fn select_text_for_context_menu(
@@ -151,7 +214,9 @@ impl Pointers {
         let Some(document) = self.active_document.get() else {
             return;
         };
-        let Some(element) = context_menu::maybe_open_keyboard_context_menu(cx, document.cell(), modifiers) else {
+        let (element, options) = self
+            .dispatch_context_menu(|| context_menu::maybe_open_keyboard_context_menu(cx, document.cell(), modifiers));
+        let Some(element) = element else {
             return;
         };
         // SAFETY: The element is connected, so the document keeps it alive.
@@ -165,6 +230,7 @@ impl Pointers {
             document: document.as_ptr(),
             target: element.as_ptr(),
             viewport_position: context_menu::keyboard_context_menu_position(cx, document.cell(), element.cell()).into(),
+            extension_options: options.map_or(0, |json| json.into_raw()),
             ..ContextMenu::none()
         };
     }

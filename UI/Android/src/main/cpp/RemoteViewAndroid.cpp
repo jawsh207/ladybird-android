@@ -395,12 +395,14 @@ void RemoteViewAndroid::file_picker_closed(Vector<Web::HTML::SelectedFile> files
 
 void RemoteViewAndroid::color_picker_update(Color color)
 {
-    HubConnection::the().async_view_color_picker_update(m_view_id, color, Web::HTML::ColorPickerUpdateState::Update);
+    if (m_color_picker_id.has_value())
+        HubConnection::the().async_view_color_picker_update(m_view_id, *m_color_picker_id, color, Web::HTML::ColorPickerUpdateState::Update);
 }
 
 void RemoteViewAndroid::color_picker_closed(Optional<Color> color)
 {
-    HubConnection::the().async_view_color_picker_update(m_view_id, color, Web::HTML::ColorPickerUpdateState::Closed);
+    if (auto picker_id = exchange(m_color_picker_id, {}); picker_id.has_value())
+        HubConnection::the().async_view_color_picker_update(m_view_id, *picker_id, color, Web::HTML::ColorPickerUpdateState::Closed);
 }
 
 void RemoteViewAndroid::date_picker_closed(Optional<Utf16String> value)
@@ -461,21 +463,21 @@ void RemoteViewAndroid::set_presentation_paused(bool paused)
         present();
 }
 
-void RemoteViewAndroid::set_viewport_size(int width, int height)
+void RemoteViewAndroid::set_geometry(Gfx::IntSize viewport_size, double device_pixel_ratio, Gfx::IntSize screen_size)
 {
-    if (width <= 0 || height <= 0)
+    if (viewport_size.is_empty())
         return;
-    m_viewport_size = { width, height };
-    HubConnection::the().async_view_set_viewport(m_view_id, Web::DevicePixelSize { width, height }, m_device_pixel_ratio);
-    update_window_size();
-}
-
-void RemoteViewAndroid::set_device_pixel_ratio(double device_pixel_ratio)
-{
+    // The page hears of these one after another. It must not see a window that is much smaller than the screen in
+    // between, for the reason below.
+    bool screen_shrinks = screen_size.width() < m_screen_size.width() || screen_size.height() < m_screen_size.height();
+    if (screen_shrinks)
+        set_screen_size(screen_size);
+    m_viewport_size = viewport_size;
     m_device_pixel_ratio = device_pixel_ratio;
-    if (!m_viewport_size.is_empty())
-        HubConnection::the().async_view_set_viewport(m_view_id, Web::DevicePixelSize { m_viewport_size.width(), m_viewport_size.height() }, m_device_pixel_ratio);
+    HubConnection::the().async_view_set_viewport(m_view_id, Web::DevicePixelSize { viewport_size.width(), viewport_size.height() }, device_pixel_ratio);
     update_window_size();
+    if (!screen_shrinks)
+        set_screen_size(screen_size);
 }
 
 // Pages read the size of the client window as outerWidth and outerHeight, in CSS pixels. As in Chrome on Android, the
@@ -492,14 +494,14 @@ void RemoteViewAndroid::update_window_size()
     HubConnection::the().async_view_set_window_size(m_view_id, size);
 }
 
-void RemoteViewAndroid::set_screen_size(int width, int height)
+void RemoteViewAndroid::set_screen_size(Gfx::IntSize size)
 {
-    if (width <= 0 || height <= 0 || m_screen_size == Gfx::IntSize { width, height })
+    if (size.is_empty() || m_screen_size == size)
         return;
-    m_screen_size = { width, height };
+    m_screen_size = size;
     // The app shares the phone's one display with the system's bars, and like Chrome on Android, pages are told that
     // all of it is available. Some reject a screen with no room, such as iDEAL's payment page.
-    Web::DevicePixelRect screen { 0, 0, width, height };
+    Web::DevicePixelRect screen { 0, 0, size.width(), size.height() };
     HubConnection::the().async_view_set_screen_rects(m_view_id, { .rects = { screen }, .available_rects = { screen }, .main_screen_index = 0 });
 }
 
@@ -1203,9 +1205,16 @@ void RemoteViewAndroid::did_request_file_picker(Web::HTML::FileFilter const& acc
     env.get()->DeleteLocalRef(jtypes);
 }
 
-void RemoteViewAndroid::did_request_color_picker(Color current_color)
+void RemoteViewAndroid::did_request_color_picker(u64 picker_id, Color current_color)
 {
+    m_color_picker_id = picker_id;
     call_java(s_methods.on_request_color_picker, static_cast<jint>(current_color.with_alpha(255).value()));
+}
+
+void RemoteViewAndroid::did_withdraw_color_picker()
+{
+    if (exchange(m_color_picker_id, {}).has_value())
+        call_java(s_methods.on_withdraw_question, to_underlying(Question::ColorPicker));
 }
 
 void RemoteViewAndroid::did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum, IPC::Reply<Optional<Utf16String>> reply)
@@ -1329,8 +1338,9 @@ void RemoteViewAndroid::did_receive_page_content(u64 request_id, Optional<URL::U
     }
 }
 
-void RemoteViewAndroid::did_request_discard()
+void RemoteViewAndroid::did_request_discard(u64 generation)
 {
+    m_discard_generation = generation;
     call_java(s_methods.on_discard_requested);
 }
 
@@ -1339,7 +1349,7 @@ Optional<u64> RemoteViewAndroid::keep_state_for_discarding()
     auto* hub = HubConnection::the_if_connected();
     if (!hub)
         return {};
-    return hub->view_keep_state_for_discarding(m_view_id);
+    return hub->view_keep_state_for_discarding(m_view_id, m_discard_generation);
 }
 
 void RemoteViewAndroid::restore_state_of_discarded_tab(u64 state_id)
@@ -1351,7 +1361,13 @@ void RemoteViewAndroid::restore_state_of_discarded_tab(u64 state_id)
 void RemoteViewAndroid::decline_discard()
 {
     if (auto* hub = HubConnection::the_if_connected())
-        hub->async_view_decline_discard(m_view_id);
+        hub->async_view_decline_discard(m_view_id, m_discard_generation);
+}
+
+bool RemoteViewAndroid::confirm_extension_close()
+{
+    auto* hub = HubConnection::the_if_connected();
+    return hub && hub->view_confirm_extension_close(m_view_id);
 }
 
 }

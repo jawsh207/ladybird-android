@@ -11,6 +11,7 @@
 #include <AK/kmalloc.h>
 #include <LibIPC/Reply.h>
 #include <LibURL/URL.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 
 #include <QIcon>
 #include <QObject>
@@ -61,6 +62,7 @@ public:
     bool has_pending_close_request() const { return m_already_requested_close; }
     // Asks the page whether it may close, without closing it.
     void request_close_preflight(Function<void(bool approved)> on_complete);
+    bool is_close_preflight_current() const;
     void cancel_close_preflight();
     // Whether the page was asked and leaves it to the user, who has not answered yet.
     bool is_asking_user_to_leave() const;
@@ -75,6 +77,7 @@ private:
     void will_open_javascript_dialog(bool show_page_icon = true);
     // These close what a page asked the user, without an answer.
     void withdraw_javascript_dialog();
+    void withdraw_color_picker();
     void withdraw_date_picker();
     void withdraw_file_picker();
     void show_the_waiting_authentication_request();
@@ -105,6 +108,7 @@ private:
     QPointer<PastePopover> m_paste_popover;
 
     bool m_suppress_javascript_dialogs_until_navigation { false };
+    Vector<Web::HTML::CrossProcessId> m_documents_to_close;
     // The dialogs the current document has shown, and whether the user stopped it from showing more.
     u64 m_javascript_dialogs_shown_by_document { 0 };
     bool m_javascript_dialogs_blocked_for_document { false };

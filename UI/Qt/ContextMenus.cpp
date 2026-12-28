@@ -20,6 +20,7 @@
 
 #include <QGuiApplication>
 #include <QMenu>
+#include <QPointer>
 
 namespace Ladybird {
 
@@ -356,7 +357,7 @@ static QMenu& create_media_context_menu(WebContentView& view, ContextMenuRequest
     return *menu;
 }
 
-void add_extension_menu_items(QMenu& menu, u64 view_id, Vector<WebView::ExtensionMenuItem> const& items)
+static void add_extension_menu_items(QMenu& menu, u64 view_id, Vector<WebView::ExtensionMenuItem> const& items)
 {
     HashMap<u64, QMenu*> submenus;
     for (auto const& item : items) {
@@ -387,18 +388,90 @@ void add_extension_menu_items(QMenu& menu, u64 view_id, Vector<WebView::Extensio
     }
 }
 
-// NB: An extension with one top-level item shows it in the menu itself, and one with more shows them in a submenu of its
-//     name, as other browsers do.
-static void add_extension_items(QMenu& menu, u64 view_id, ContextMenuRequest const& request)
+// A page menu groups multiple top-level items under the extension's name. The menu of the extension's
+// own toolbar button shows them directly after the browser's actions.
+static QList<QAction*> add_extension_menu(QMenu& menu, u64 view_id, bool for_button, WebView::ExtensionMenu const& extension_menu)
 {
-    for (auto const& extension_menu : request.extension_menus) {
-        size_t top_level_count = 0;
-        for (auto const& item : extension_menu.items)
-            top_level_count += item.parent_id.has_value() ? 0 : 1;
-        menu.addSeparator();
-        auto* top_level_menu = top_level_count > 1 ? menu.addMenu(escape_ampersands(qstring_from_ak_string(extension_menu.extension_name))) : &menu;
-        add_extension_menu_items(*top_level_menu, view_id, extension_menu.items);
+    auto start = menu.actions().size();
+    menu.addSeparator();
+    size_t top_level_count = 0;
+    for (auto const& item : extension_menu.items)
+        top_level_count += item.parent_id.has_value() ? 0 : 1;
+    auto* target = !for_button && top_level_count > 1 ? menu.addMenu(escape_ampersands(qstring_from_ak_string(extension_menu.extension_name))) : &menu;
+    add_extension_menu_items(*target, view_id, extension_menu.items);
+    return menu.actions().sliced(start);
+}
+
+static void remove_extension_actions(QMenu& menu, QList<QAction*> const& actions)
+{
+    for (auto* action : actions) {
+        menu.removeAction(action);
+        if (auto* submenu = action->menu())
+            submenu->deleteLater();
+        else
+            action->deleteLater();
     }
+}
+
+u64 allocate_browser_menu_request_id()
+{
+    // Page menus use ViewImplementation's request IDs, which start at 1. Allocate browser
+    // menus from the upper half so Qt knows the ID even if the reply is too large to send.
+    static u64 s_next_request_id = 1ull << 63;
+    return s_next_request_id++;
+}
+
+void add_extension_menus(QMenu& menu, RemoteView& view, ExtensionMenuLocation location, Vector<WebView::ExtensionMenu> const& menus, u64 request_id, Optional<String> overriding_extension)
+{
+    auto view_id = view.view_id();
+    auto start = menu.actions().size();
+    auto add_items = [view_id, location, overriding_extension = move(overriding_extension)](QMenu& menu, WebView::ExtensionMenu const& extension_menu) {
+        if (overriding_extension != extension_menu.extension_id)
+            return add_extension_menu(menu, view_id, location == ExtensionMenuLocation::Button, extension_menu);
+        // An extension that supplied the context of its menu puts its own items first, ungrouped.
+        auto start = menu.actions().size();
+        add_extension_menu_items(menu, view_id, extension_menu.items);
+        menu.addSeparator();
+        auto added = menu.actions().sliced(start);
+        if (start)
+            menu.insertActions(menu.actions().first(), added);
+        return added;
+    };
+    HashMap<String, QList<QAction*>> actions;
+    for (auto const& extension_menu : menus)
+        actions.set(extension_menu.extension_id, add_items(menu, extension_menu));
+
+    view.extension_menu_request_id = request_id;
+    view.on_refresh_extension_menu = [menu = QPointer<QMenu>(&menu), add_items = move(add_items), actions = move(actions)](WebView::ExtensionMenu const& extension_menu) mutable {
+        if (!menu)
+            return;
+
+        // Leave the other extensions' actions and any open submenus in place.
+        QAction* next = nullptr;
+        if (auto old = actions.take(extension_menu.extension_id); old.has_value()) {
+            auto current = menu->actions();
+            next = current.value(current.indexOf(old->last()) + 1);
+            remove_extension_actions(*menu, *old);
+        }
+        if (!extension_menu.items.is_empty()) {
+            auto added = add_items(*menu, extension_menu);
+            if (next)
+                menu->insertActions(next, added);
+            actions.set(extension_menu.extension_id, move(added));
+        }
+        if (menu->isVisible())
+            menu->adjustSize();
+    };
+    auto on_hide = [&menu, start, view_id, request_id, location] {
+        if (auto* hub = HubConnection::the_if_connected())
+            hub->async_view_hide_extension_menu(view_id, request_id);
+        if (auto* view = RemoteView::find(view_id); view && view->extension_menu_request_id == request_id)
+            view->on_refresh_extension_menu = nullptr;
+        // The tab strip reuses its QMenu. Drop the extension entries before the next opening.
+        if (location == ExtensionMenuLocation::Tab)
+            remove_extension_actions(menu, menu.actions().sliced(start));
+    };
+    QObject::connect(&menu, &QMenu::aboutToHide, &menu, move(on_hide), Qt::SingleShotConnection);
 }
 
 static QMenu& create_menu_for_request(WebContentView& view, ContextMenuRequest const& request)
@@ -428,8 +501,8 @@ static QMenu& create_menu_for_request(WebContentView& view, ContextMenuRequest c
 
 QMenu& create_context_menu(WebContentView& view, ContextMenuRequest const& request)
 {
-    auto& menu = create_menu_for_request(view, request);
-    add_extension_items(menu, view.view_id(), request);
+    auto& menu = request.hide_default_items ? *new QMenu(&view) : create_menu_for_request(view, request);
+    add_extension_menus(menu, view, ExtensionMenuLocation::Page, request.extension_menus, request.id, request.overriding_extension);
     return menu;
 }
 

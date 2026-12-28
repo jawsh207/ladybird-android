@@ -1318,9 +1318,21 @@ RefPtr<WebContentPage> CanonicalTraversable::page_hosting(CanonicalNavigable con
 
     // NB: The traversable is the view's root navigable; the process hosting its documents is the view's client
     //     rather than a reporting client recorded in the tree.
-    if (&navigable == this)
-        return display_page();
+    if (&navigable == this) {
+        // An unloaded tab retains the closed page's identity until it needs another page.
+        if (auto page = display_page(); page && page->is_open())
+            return page;
+    }
     return {};
+}
+
+// NB: A history step that was running when the display page closed can go on until crash recovery repeats it. What it
+//     sends to the closed page gets no reply.
+RefPtr<WebContentPage> CanonicalTraversable::page_hosting_or_closed_display_page(CanonicalNavigable const& navigable) const
+{
+    if (auto page = page_hosting(navigable))
+        return page;
+    return &navigable == this ? display_page() : nullptr;
 }
 
 void CanonicalTraversable::did_lose_page(WebContentPage& page, WebContentProcessLost process_lost)
@@ -1458,7 +1470,8 @@ void CanonicalTraversable::did_receive_changing_navigable_history_job_reached_po
     // AD-HOC: The redirects reach targetEntry when its document is activated.
     // NB: A traversal loads the files of an extension only as the entry's document state held them, see
     //     extension_navigation_access().
-    auto started = loader->attempt_to_populate_the_history_entrys_document(*changing_navigable->target_entry, navigable, source_page, source, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file, StartedInBrowserUI::No,
+    auto initiator = source.has_value() ? WebContentPage::NavigationInitiator { source.release_value() } : WebContentPage::NavigationInitiator { WebContentPage::UserAgent {} };
+    auto started = loader->attempt_to_populate_the_history_entrys_document(*changing_navigable->target_entry, navigable, source_page, initiator, allow_POST ? AllowPOST::Yes : AllowPOST::No, may_read_local_file,
         [this, operation_id, navigable_id, job_page = NonnullRefPtr { source_page }](RefPtr<WebContentPage> host) {
             continue_history_navigation_population(operation_id, navigable_id, job_page, move(host));
         });
@@ -1717,13 +1730,14 @@ void CanonicalTraversable::deactivate_a_document_for_cross_document_navigation(H
 
 // The process running a changing navigable's job activated targetEntry's document and applied the continuation's
 // remaining steps.
-void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operation, ChangingNavigable& changing_navigable, NonnullRefPtr<WebContentPage> source_page, Web::HTML::HostedNavigableState activated_navigable_state)
+void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operation, ChangingNavigable& changing_navigable, NonnullRefPtr<WebContentPage> source_page, Web::HTML::HostedNavigableState activated_navigable_state, RefPtr<NavigationLoader> population_loader)
 {
     auto& navigable = changing_navigable.navigable();
     auto& target_entry = *changing_navigable.target_entry;
 
     Optional<Utf16String const&> navigation_id;
-    if (auto navigation = finalized_navigation(operation))
+    auto navigation = finalized_navigation(operation);
+    if (navigation)
         navigation_id = navigation->navigation_id;
     else if (auto reload = m_reload_navigation_ids.find(operation.operation_id); reload != m_reload_navigation_ids.end() && navigable.is_top_level_traversable()) {
         navigation_id = reload->value.id;
@@ -1733,11 +1747,15 @@ void CanonicalTraversable::did_activate_history_entry(HistoryOperation& operatio
     auto replaced_document_id = replaced_document->id();
     // NB: A traversal to another document that it did not have to load starts no navigation either, so extensions learn of
     //     its start as the document becomes active.
-    if (!finalized_navigation(operation) && !changing_navigable.extensions_saw_load_start && target_entry.document_state->populated_document && target_entry.document_state->populated_document.ptr() != replaced_document)
+    if (!navigation && !changing_navigable.extensions_saw_load_start && target_entry.document_state->populated_document && target_entry.document_state->populated_document.ptr() != replaced_document)
         ExtensionWebNavigation::navigation_did_start(navigable, target_entry.url);
     // NB: The page that activated the document hosts it: the job's, which hosts the document the job populated, or else
     //     the navigable's.
-    navigable.did_commit_navigation(target_entry, changing_navigable.history_entry_updates, move(activated_navigable_state), operation.sequence_number, navigation_id, move(source_page));
+    CanonicalNavigable::NavigationTransition transition {
+        .type = operation.algorithm->navigation_type(),
+        .loader = navigation ? navigation->loader() : move(population_loader),
+    };
+    navigable.did_commit_navigation(target_entry, changing_navigable.history_entry_updates, move(activated_navigable_state), operation.sequence_number, navigation_id, move(source_page), move(transition));
 
     // NB: Another operation's job for the document this replaced cannot run: destroying the document drops its tasks.
     //     This operation's job has ended already.
@@ -1910,7 +1928,7 @@ RefPtr<WebContentPage> CanonicalTraversable::changing_job_endpoint(CanonicalNavi
 {
     if (auto const& populated_document = target_document_state.populated_document; populated_document && populated_document->host())
         return populated_document->host();
-    return page_hosting(navigable);
+    return page_hosting_or_closed_display_page(navigable);
 }
 
 // NB: A pending job's navigable is in the tree, so its document's page, or the page holding its container, is there: a
@@ -1984,7 +2002,7 @@ void CanonicalTraversable::check_if_unloading_is_canceled(ApplyHistoryStep& run,
 
 void CanonicalTraversable::queue_navigation_api_state_clear_task(ApplyHistoryStep& run, ChangingNavigable& changing_navigable)
 {
-    auto endpoint = page_hosting(changing_navigable.navigable());
+    auto endpoint = page_hosting_or_closed_display_page(changing_navigable.navigable());
     VERIFY(endpoint);
     add_history_operation_completion_endpoint(run.operation(), *endpoint);
     endpoint->async_queue_navigation_api_state_clear_task(changing_navigable.id);
@@ -2095,25 +2113,29 @@ void CanonicalTraversable::did_attempt_to_populate_the_history_entry_document(We
     if (!navigation || navigation->is_finalizing() || navigation->host() != &source_page)
         return;
 
-    auto is_javascript_url_navigation = navigation->state.has<CanonicalNavigation::EvaluatingJavaScriptURL>();
+    if (navigation->state.has<CanonicalNavigation::EvaluatingJavaScriptURL>()) {
+        // NB: Step 3 clears the ongoing navigation before the Hub knows whether it can accept the document.
+        auto tracked_load_id = navigable->tracked_load_navigation_id();
+        if (parameters.javascript_url_history_entry.has_value() && parameters.document_id.has_value())
+            navigate_to_a_javascript_url(source_page, *navigable, *navigation, parameters);
+        if (!navigation->history_entry) {
+            navigable->did_cancel_navigation(parameters.navigation_id, move(tracked_load_id));
+            return;
+        }
+    }
+
     RefPtr<NavigationLoader> loader;
     if (auto* populating = navigation->state.get_pointer<CanonicalNavigation::Populating>())
         loader = move(populating->loader);
     navigation->page = source_page;
     navigation->state = CanonicalNavigation::Finalizing { move(loader) };
 
-    if (is_javascript_url_navigation) {
-        if (parameters.javascript_url_history_entry.has_value() && parameters.document_id.has_value())
-            navigate_to_a_javascript_url(source_page, *navigable, *navigation, parameters);
-        return;
-    }
-
     if (auto finalizing_loader = navigation->loader(); finalizing_loader && navigation->history_entry)
         navigable->apply_history_entry_updates(*navigation->history_entry, finalizing_loader->history_entry_updates());
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#evaluate-a-javascript:-url
-static NonnullRefPtr<CanonicalDocument> evaluate_javascript_url(CanonicalNavigable& target_navigable, URL::URL const& url, URL::Origin const& new_document_origin, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> const& environment_id)
+static NonnullRefPtr<CanonicalDocument> evaluate_javascript_url(CanonicalNavigable& target_navigable, URL::URL const& url, URL::Origin const& new_document_origin, Web::HTML::TargetSnapshotParams const& target_snapshot_params, Web::HTML::CrossProcessId document_id, Optional<Web::HTML::EnvironmentId> const& environment_id)
 {
     // NB: The renderer runs steps 1-9, and reports only a result that is a String.
 
@@ -2126,16 +2148,14 @@ static NonnullRefPtr<CanonicalDocument> evaluate_javascript_url(CanonicalNavigab
     response->set_url_list({ target_navigable.active_document_url() });
 
     // 11. Let policyContainer be targetNavigable's active document's policy container.
-    // NB: The Hub records only the embedder policy of a document's policy container.
+    // NB: The Hub records only the embedder policy and CSP-derived sandboxing flags of a document's policy container.
     auto policy_container = Web::HTML::PolicyContainer::create();
     policy_container->embedder_policy = target_navigable.active_document().embedder_policy();
 
-    // AD-HOC: Get the target snapshot params. This is missing from the spec, see https://github.com/whatwg/html/issues/12563
-    auto target_snapshot_params = target_navigable.snapshot_target_snapshot_params();
-
     // 12. Let finalSandboxFlags be policyContainer's CSP list's CSP-derived sandboxing flags.
-    // FIXME: Use targetSnapshotParams's sandboxing flags and the CSP-derived sandboxing flags, as LibWeb does.
-    auto final_sandbox_flags = target_navigable.active_document().active_sandboxing_flag_set();
+    // AD-HOC: Include the target's sandbox at navigation start. See https://github.com/whatwg/html/issues/12563
+    auto csp_derived_sandboxing_flags = target_navigable.active_document().csp_derived_sandboxing_flags();
+    auto final_sandbox_flags = target_snapshot_params.sandboxing_flags | csp_derived_sandboxing_flags;
 
     // 13. Let coop be targetNavigable's active document's opener policy.
     auto const& coop = target_navigable.active_document().opener_policy();
@@ -2178,13 +2198,16 @@ static NonnullRefPtr<CanonicalDocument> evaluate_javascript_url(CanonicalNavigab
     };
 
     // 16. Return the result of loading an HTML document given navigationParams.
-    return target_navigable.create_and_initialize_a_document(navigation_params, document_id, CanonicalNavigable::ReuseInitialWindow::Yes, environment_id).document;
+    auto new_document = target_navigable.create_and_initialize_a_document(navigation_params, document_id, CanonicalNavigable::ReuseInitialWindow::Yes, environment_id).document;
+    new_document->set_csp_derived_sandboxing_flags(csp_derived_sandboxing_flags);
+    return new_document;
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
 void CanonicalTraversable::navigate_to_a_javascript_url(WebContentPage& source_page, CanonicalNavigable& target_navigable, CanonicalNavigation& navigation, Web::FinalizeCrossDocumentNavigationHistoryOperationParameters const& parameters)
 {
     auto const& reported_entry = *parameters.javascript_url_history_entry;
+    auto const& target = navigation.state.get<CanonicalNavigation::EvaluatingJavaScriptURL>().target;
 
     // 3. Set the ongoing navigation for targetNavigable to null.
     // AD-HOC: A later navigation may have superseded this one.
@@ -2194,6 +2217,11 @@ void CanonicalTraversable::navigate_to_a_javascript_url(WebContentPage& source_p
     // 4. If initiatorOrigin is not same origin-domain with targetNavigable's active document's origin, then return.
     if (!reported_entry.initiator_origin.is_same_origin_domain(target_navigable.active_document().origin()))
         return;
+
+    // AD-HOC: The new document would inherit initiatorOrigin even though the target requires an opaque origin.
+    if (has_flag(target.target_snapshot_params.sandboxing_flags, Web::HTML::SandboxingFlagSet::SandboxedOrigin))
+        return;
+
     // AD-HOC: Without document.domain, an initiatorOrigin that passes is the active document's origin, so use the Hub's.
     // FIXME: Once document.domain exists, take initiatorOrigin from a source document that the start request names.
     auto const& initiator_origin = target_navigable.active_document().origin();
@@ -2210,7 +2238,7 @@ void CanonicalTraversable::navigate_to_a_javascript_url(WebContentPage& source_p
     // NB: The renderer runs step 5, and step 7 for a null newDocument.
 
     // 6. Let newDocument be the result of evaluating a javascript: URL given targetNavigable, request's URL, initiatorOrigin, userInvolvement, and navigationId.
-    auto new_document = evaluate_javascript_url(target_navigable, navigation.url, initiator_origin, *parameters.document_id, parameters.environment_id);
+    auto new_document = evaluate_javascript_url(target_navigable, navigation.url, initiator_origin, target.target_snapshot_params, *parameters.document_id, parameters.environment_id);
 
     // 8. Assert: initiatorOrigin is newDocument's origin.
     VERIFY(initiator_origin == new_document->origin());
@@ -3196,6 +3224,16 @@ void CanonicalTraversable::definitely_close_top_level_traversable(bool prompt_to
         after_check(Web::HTML::CheckIfUnloadingIsCanceledResult::Continue);
 }
 
+Vector<Web::HTML::CrossProcessId> CanonicalTraversable::active_document_ids() const
+{
+    Vector<Web::HTML::CrossProcessId> ids;
+    for_each_in_inclusive_subtree([&](CanonicalNavigable const& navigable) {
+        ids.append(navigable.active_document().id());
+        return IterationDecision::Continue;
+    });
+    return ids;
+}
+
 // https://html.spec.whatwg.org/multipage/document-sequences.html#definitely-close-a-top-level-traversable
 void CanonicalTraversable::request_close_preflight(Function<void(bool)> on_complete)
 {
@@ -3454,13 +3492,15 @@ void CanonicalTraversable::did_receive_changing_navigable_continuation_applied(W
     if (auto* changing_navigable = operation ? operation->pending_changing_job(navigable_id) : nullptr) {
         auto& navigable = changing_navigable->navigable();
         auto document = move(changing_navigable->populated_document);
+        // Ending the job clears its loader. Retain the transition details for reloads and history loads.
+        auto population_loader = changing_navigable->population_loader();
         // The job ends first, so that activating its document does not end it as one for the document it replaces.
         // NB: A load whose document becomes active does not end with an error for extensions.
         auto extensions_saw_load_start = activated_navigable_state.has_value() && exchange(changing_navigable->extensions_saw_load_start, false);
         operation->algorithm->end_changing_navigable_job(*changing_navigable);
         changing_navigable->extensions_saw_load_start = extensions_saw_load_start;
         if (activated_navigable_state.has_value())
-            did_activate_history_entry(*operation, *changing_navigable, source_page, activated_navigable_state.release_value());
+            did_activate_history_entry(*operation, *changing_navigable, source_page, activated_navigable_state.release_value(), move(population_loader));
         else if (document)
             navigable.abandon_populated_document(changing_navigable->target_entry->document_state, *document);
         if (changing_navigable->hold_parser_start)

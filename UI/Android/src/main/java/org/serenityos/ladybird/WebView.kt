@@ -6,9 +6,11 @@
 
 package org.serenityos.ladybird
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
@@ -37,6 +39,7 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.Scroller
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -243,11 +246,24 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                 pushGeometry(pageWidth, pageHeight)
         }
 
-    /** Device pixels per CSS pixel at the zoom level 1: the screen's, or less for [desktopLayout]. */
+    /** Device pixels per CSS pixel at the zoom level 1: the screen's, or less for [desktopLayout] and picture-in-picture. */
     private fun pageDensity(width: Int = pageWidth): Float {
-        if (!desktopLayout || width <= 0)
+        if (width <= 0)
+            return density
+        if (isInSmallWindow(width))
+            return min(density, density * width / max(screenSize().width(), screenSize().height()))
+        if (!desktopLayout)
             return density
         return min(density, width / DESKTOP_LAYOUT_WIDTH)
+    }
+
+    /**
+     * Whether a view of [width] is in the picture-in-picture window. The activity can hear that it left the window before
+     * or after the view gets its new size, so a view as wide as the screen is out of it.
+     */
+    private fun isInSmallWindow(width: Int): Boolean {
+        val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }.firstNotNullOfOrNull { it as? Activity }
+        return activity?.isInPictureInPictureMode == true && width < min(screenSize().width(), screenSize().height())
     }
 
     private var wheelRemainderX = 0f
@@ -935,11 +951,20 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     // --- Drawing ---
 
+    /**
+     * In picture-in-picture, the page is laid out as if it filled the screen of the phone on its side, and drawn smaller.
+     * Players take a page that is small, or much smaller than the screen, for one that is out of sight: YouTube's leaves
+     * full screen and pauses.
+     */
     private fun pushGeometry(w: Int, h: Int) {
-        impl.setDevicePixelRatio(pageDensity(w))
-        val screen = screenSize()
-        impl.setScreenSize(screen.width(), screen.height())
-        impl.setViewportGeometry(w, h)
+        val screen = if (isInSmallWindow(w)) Rect(0, 0, w, h) else screenSize()
+        impl.setGeometry(w, h, pageDensity(w), screen.width(), screen.height())
+    }
+
+    /** Lays the page out again after the activity went into picture-in-picture, in case the view had its new size before. */
+    fun onEnteredPictureInPicture() {
+        if (impl.isInitialized && pageWidth > 0 && pageHeight > 0)
+            pushGeometry(pageWidth, pageHeight)
     }
 
     /** The size of the display, which pages read as screen.width and its kin, as it is turned now. */

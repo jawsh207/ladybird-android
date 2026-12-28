@@ -15,7 +15,9 @@ use super::effect::{AnimationEffectCell, AnimationEffectId, CompositorAnimationS
 use super::ffi::{FfiKeepAlive, element_tree_order};
 use super::host_timing::{FfiAnimationKind, FfiAnimationTimingState, FfiCompositorAnchorKind};
 use super::keyframes::{KeyframeSet, KeyframeValue};
-use super::throttling::{can_skip_per_frame_animation_tick, can_skip_per_frame_style_update};
+use super::throttling::{
+    can_skip_per_frame_animation_tick, can_skip_per_frame_style_update, is_held_in_skipped_contents,
+};
 use super::timing::{AnimationEffectPhase, AnimationPlayState, TimeValueType};
 use crate::css::absolutize::{Absolutized, ElementFacts, absolutize_with_element_facts};
 use crate::css::computed_value_views::ComputedValuesView;
@@ -554,10 +556,48 @@ impl Pass<'_> {
         )
     }
 
+    /// The box of `target`, where it is rendered: a box in the contents of an element that skips them is not.
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
     fn layout_node(&self, target: FfiCompositorTarget) -> Option<NodeSlotId> {
         // SAFETY: The host answers synchronously.
         let slot = unsafe { (self.host.layout_node)(self.host.context, target) };
-        (slot != NodeSlotId::INVALID).then_some(slot)
+        if slot == NodeSlotId::INVALID {
+            return None;
+        }
+        let rows = self.document_host.fresh_rows(self.read);
+        let mut ancestor = rows.node(slot).map(|row| row.parent);
+        while let Some(row) = ancestor.and_then(|ancestor| rows.node(ancestor)) {
+            if row.skips_contents {
+                return None;
+            }
+            ancestor = Some(row.parent);
+        }
+        Some(slot)
+    }
+
+    /// Whether an element with content-visibility: auto is in the box of `target`, or is its element. Where it is decides
+    /// whether it skips its contents, so rendering updates have to follow a transform that moves it.
+    fn moves_auto_content_visibility(&self, target: FfiCompositorTarget) -> bool {
+        let boxes = self
+            .document_host
+            .host_tables()
+            .boxes_with_auto_content_visibility
+            .borrow();
+        if boxes.is_empty() {
+            return false;
+        }
+        let Some(moved) = self.layout_node(target) else {
+            return false;
+        };
+        let rows = self.document_host.fresh_rows(self.read);
+        boxes.iter().any(|&slot| {
+            core::iter::successors(Some(slot), |&slot| {
+                rows.node(slot)
+                    .map(|row| row.parent)
+                    .filter(|parent| !parent.is_invalid())
+            })
+            .any(|slot| slot == moved)
+        })
     }
 
     fn note_target_layout_node(&mut self, layout_node: NodeSlotId) {
@@ -1828,7 +1868,7 @@ fn update_candidate(
     }
     set_flag(
         EffectFlag::ObservationRelevantCompositorAnimation,
-        transform_affects_observation,
+        transform_affects_observation || (selected_for_transform && pass.moves_auto_content_visibility(target)),
     );
     schedule_next_phase_wakeup(state);
     // OPTIMIZATION: Ordinary rendering updates advance the WebContent timeline without changing compositor
@@ -1871,6 +1911,9 @@ pub unsafe extern "C" fn animations_document_service_compositor_animation_wakeup
     // SAFETY: Guaranteed by the caller, and the borrow ends before any sample is asked for.
     let candidates = candidates_of(unsafe { &mut *animations }, None);
     for (animation, effect) in candidates {
+        if is_held_in_skipped_contents(&animation) {
+            continue;
+        }
         let state = animation.borrow().timing_state(Some(timestamp));
         let Some(current_time) = state.current_time_at_timestamp.get() else {
             continue;

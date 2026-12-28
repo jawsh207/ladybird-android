@@ -147,7 +147,7 @@ extern "C" {
 void web_html_inform_the_navigation_api_about_aborting_navigation(LocalNavigable*);
 void web_html_local_navigable_navigate_to_a_fragment(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, u8 user_involvement, DOM::Element* source_element, ReadonlyBytes const* navigation_api_state, FlatPtr raw_navigation_id, NavigationAPIMethodTracker*, URL::FFI::FfiOrigin const* initiator_origin);
 void web_html_local_navigable_begin_navigation(LocalNavigable*, FfiPreparedNavigation const*);
-void web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, URL::FFI::FfiOrigin const* initiator_origin, SourceSnapshotParams*, SandboxingFlagSet source_sandboxing_flags, u8 user_involvement, DOM::RustFFI::CspNavigationType, FlatPtr raw_navigation_id);
+void web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(LocalNavigable*, URL::FFI::RustUrl const*, HistoryHandlingBehavior, URL::FFI::FfiOrigin const* initiator_origin, SourceSnapshotParams*, SandboxingFlagSet source_sandboxing_flags, TargetSnapshotParams const*, u8 user_involvement, DOM::RustFFI::CspNavigationType, FlatPtr raw_navigation_id);
 }
 
 // AD-HOC: Stopping the network transport of an adopted body is an implementation hook for tearing down a network body
@@ -209,8 +209,6 @@ Vector<GC::Root<LocalNavigable>> LocalNavigable::child_navigables() const
 {
     Vector<GC::Root<LocalNavigable>> results;
     for (auto& entry : all_local_navigables()) {
-        if (entry.current_session_history_entry()->step() == SessionHistoryEntry::Pending::Tag)
-            continue;
         if (entry.parent().ptr() == this)
             results.append(entry);
     }
@@ -359,9 +357,10 @@ bool LocalNavigable::is_script_closable()
     if (!is_top_level_traversable())
         return false;
 
-    // AD-HOC: The browser can keep script from closing a top-level traversable that it opened for itself.
-    if (!page().top_level_traversable_is_closable_by_script())
-        return false;
+    // AD-HOC: The browser can keep script from closing a background page, or let an extension
+    // open a window whose initial tabs remain script-closable as they navigate.
+    if (auto closable = page().top_level_traversable_is_closable_by_script(); closable.has_value())
+        return *closable;
 
     // AD-HOC: Script of an extension's popup can close it, however far the popup navigated.
     if (page().is_extension_popup() || page().is_extension_sidebar())
@@ -394,16 +393,6 @@ RefPtr<SessionHistoryEntry> LocalNavigable::active_session_history_entry() const
 void LocalNavigable::set_active_session_history_entry(RefPtr<SessionHistoryEntry> entry)
 {
     m_local_core.active_session_history_entry = move(entry);
-}
-
-RefPtr<SessionHistoryEntry> LocalNavigable::current_session_history_entry() const
-{
-    return m_local_core.current_session_history_entry;
-}
-
-void LocalNavigable::set_current_session_history_entry(RefPtr<SessionHistoryEntry> entry)
-{
-    m_local_core.current_session_history_entry = move(entry);
 }
 
 // The page the Hub selected to host the navigation's document continues it here.
@@ -466,7 +455,6 @@ static Vector<NonnullRefPtr<SessionHistoryEntry>> retained_session_history_entri
         entries.append(entry.release_nonnull());
     };
 
-    append(navigable.current_session_history_entry());
     append(navigable.active_session_history_entry());
 
     if (auto window = navigable.active_window()) {
@@ -504,9 +492,7 @@ Vector<NonnullRefPtr<SessionHistoryEntry>> LocalNavigable::session_history_entri
 {
     auto retained_entries = retained_session_history_entries(*this);
 
-    // The list is for a continuation that's about to activate target_entry, so that entry is retained as well. It's the
-    // navigable's current entry when its job claims the navigable. But a sync navigation that jumped the queue when the
-    // job was paused takes the current entry over (e.g. a replaceState call from the doc that a navigation is leaving).
+    // The list is for a continuation that's about to activate target_entry, so that entry is retained as well.
     if (retained_entries.find_if([&](auto const& entry) { return entry.ptr() == target_entry.ptr(); }) == retained_entries.end())
         retained_entries.append(move(target_entry));
 
@@ -563,7 +549,7 @@ void LocalNavigable::initialize_navigable(NonnullRefPtr<DocumentState> document_
     document_state->set_document_id(document->unique_id());
 
     // 3. Set navigable's current session history entry to entry.
-    m_local_core.current_session_history_entry = entry;
+    // NB: The UI process alone keeps the current session history entry.
 
     // 4. Set navigable's active session history entry to entry.
     m_local_core.active_session_history_entry = entry;
@@ -626,6 +612,10 @@ void LocalNavigable::activate_history_entry(NonnullRefPtr<SessionHistoryEntry> e
     //     a reconstructed entry only knows by ID.
     m_local_core.active_session_history_entry = entry;
     set_active_document(new_document);
+
+    // AD-HOC: A window size that waits for the next rendering update is newDocument's from its start, rather than one
+    //         that it is resized to.
+    take_held_viewport_size();
 
     // 5. Make active newDocument.
     new_document->make_active();
@@ -1065,6 +1055,7 @@ void LocalNavigable::set_active_document(GC::Ptr<DOM::Document> document)
     if (is_top_level_traversable() && document_changes)
         page().invalidate_compositor_keyboard_scroll_state();
     if (active_document() && active_document() != document) {
+        cancel_queued_javascript_url_navigations();
         // The outgoing document's frame in flight reaches the compositor before any of the new one's.
         (void)presenter();
         // The pending post-scroll hover refresh and scrollend settlement belong to the outgoing document; drop them.
@@ -1567,9 +1558,9 @@ void LocalNavigable::adopt_navigation_started_in_ui_process(Utf16String navigati
     DOM::RustFFI::rust_html_local_navigable_adopt_navigation_started_in_hub_process(this, navigation_id.raw_identity());
 }
 
-void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(URL::URL const& url, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, NavigationSourceSnapshot const& source_snapshot, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(JavaScriptURLTarget const& target, URL::URL const& url, HistoryHandlingBehavior history_handling, URL::Origin const& initiator_origin, NavigationSourceSnapshot const& source_snapshot, UserNavigationInvolvement user_involvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
-    if (has_been_destroyed() || !active_window()) {
+    if (has_been_destroyed() || !active_window() || active_document()->id() != target.document_id) {
         page().client().navigation_population_failed(id(), navigation_id, ResponseBodyAdopted::No);
         return;
     }
@@ -1578,7 +1569,7 @@ void LocalNavigable::navigate_to_a_javascript_url_from_ui_process(URL::URL const
     auto source_snapshot_params = create_source_snapshot_params_from_navigation_source_snapshot(source_snapshot);
     URL::RustIntegration::lend_origin_to_ffi(initiator_origin, [&](auto const& initiator_origin) {
         web_html_local_navigable_navigate_to_a_javascript_url_from_hub_process(this, &rust_url, history_handling, &initiator_origin, source_snapshot_params.ptr(),
-            source_snapshot_params->sandboxing_flags, to_underlying(user_involvement), static_cast<DOM::RustFFI::CspNavigationType>(csp_navigation_type), navigation_id.raw_identity());
+            source_snapshot_params->sandboxing_flags, &target.target_snapshot_params, to_underlying(user_involvement), static_cast<DOM::RustFFI::CspNavigationType>(csp_navigation_type), navigation_id.raw_identity());
     });
 }
 
@@ -1644,7 +1635,7 @@ void LocalNavigable::navigate_to_a_fragment(URL::URL const& url, HistoryHandling
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#evaluate-a-javascript:-url
-GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, Utf16String navigation_id)
+GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const& url, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id)
 {
     VERIFY(active_window());
 
@@ -1663,8 +1654,10 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     // 4. Let baseURL be settings's API base URL.
     auto base_url = settings.api_base_url();
 
-    // 5. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default classic script fetch options.
+    // 5. Let script be the result of creating a classic script given scriptSource, settings, baseURL, and the default script fetch options.
     auto script = HTML::ClassicScript::create("(javascript url)", script_source, settings, base_url);
+
+    auto document_before_evaluation = active_document();
 
     // 6. Let evaluationStatus be the result of running the classic script script.
     // 7. Let result be null.
@@ -1678,7 +1671,7 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     // AD-HOC: As navigate_to_a_javascript_url() goes on for a navigation that a later one superseded, that one can be the
     //         ongoing navigation here, or one the script itself began. It is what the navigable ends on, so the script's
     //         result makes no document.
-    if (!ongoing_navigation().has<Empty>())
+    if (has_been_destroyed() || active_document() != document_before_evaluation || !ongoing_navigation().has<Empty>())
         return nullptr;
 
     // 10. Let response be a new response with
@@ -1694,11 +1687,8 @@ GC::Ptr<PendingDocument> LocalNavigable::evaluate_javascript_url(URL::URL const&
     // 11. Let policyContainer be targetNavigable's active document's policy container.
     auto const& policy_container = active_document()->policy_container();
 
-    // AD-HOC: Get the target snapshot params. This is missing from the spec, see https://github.com/whatwg/html/issues/12563
-    auto target_snapshot_params = snapshot_target_snapshot_params(*this);
-
     // 12. Let finalSandboxFlags be policyContainer's CSP list's CSP-derived sandboxing flags.
-    // AD-HOC: Include targetSnapshotParams's sandboxing flags, as every other navigation does.
+    // AD-HOC: Include the target's sandbox at navigation start. See https://github.com/whatwg/html/issues/12563
     auto final_sandbox_flags = target_snapshot_params.sandboxing_flags | policy_container->csp_list.csp_derived_sandboxing_flags();
 
     // 13. Let coop be targetNavigable's active document's opener policy.
@@ -1856,7 +1846,7 @@ void web_html_local_navigable_request_navigation_start(LocalNavigable*, URL::FFI
 void web_html_local_navigable_navigation_population_failed(LocalNavigable*, FlatPtr raw_navigation_id);
 Fetch::Infrastructure::Request* web_html_create_a_javascript_url_request(URL::FFI::RustUrl const*, SourceSnapshotParams*);
 bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::Infrastructure::Request*, DOM::RustFFI::CspNavigationType, LocalNavigable*);
-PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable*, URL::FFI::RustUrl const*, URL::FFI::FfiOrigin const* new_document_origin, FlatPtr raw_navigation_id);
+PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable*, URL::FFI::RustUrl const*, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id);
 bool web_html_pending_document_origin_is(PendingDocument*, URL::FFI::FfiOrigin const*);
 void web_html_finalize_a_javascript_url_navigation(LocalNavigable*, u8 user_involvement, SessionHistoryEntry* history_entry, PendingDocument*, FlatPtr raw_navigation_id, URL::FFI::FfiOrigin const* initiator_origin, SessionHistoryEntry* entry_to_replace);
 }
@@ -1941,7 +1931,7 @@ void web_html_local_navigable_request_navigation_start(LocalNavigable* navigable
 
 void web_html_local_navigable_navigation_population_failed(LocalNavigable* navigable, FlatPtr raw_navigation_id)
 {
-    navigable->active_browsing_context()->page().client().navigation_population_failed(navigable->id(), Utf16String::from_raw(raw_navigation_id), ResponseBodyAdopted::No);
+    navigable->page().client().navigation_population_failed(navigable->id(), Utf16String::from_raw(raw_navigation_id), ResponseBodyAdopted::No);
 }
 
 Fetch::Infrastructure::Request* web_html_create_a_javascript_url_request(URL::FFI::RustUrl const* url, SourceSnapshotParams* source_snapshot_params)
@@ -1959,9 +1949,9 @@ bool web_html_navigation_request_is_blocked_by_content_security_policy(Fetch::In
     return ContentSecurityPolicy::navigation_request_is_blocked(*request, static_cast<ContentSecurityPolicy::Directives::Directive::NavigationType>(navigation_type), navigable->page());
 }
 
-PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable* navigable, URL::FFI::RustUrl const* url, URL::FFI::FfiOrigin const* new_document_origin, FlatPtr raw_navigation_id)
+PendingDocument* web_html_evaluate_a_javascript_url(LocalNavigable* navigable, URL::FFI::RustUrl const* url, URL::FFI::FfiOrigin const* new_document_origin, TargetSnapshotParams const* target_snapshot_params, FlatPtr raw_navigation_id)
 {
-    return navigable->evaluate_javascript_url(URL::RustIntegration::url_from_ffi(*url), URL::RustIntegration::origin_from_ffi(*new_document_origin), Utf16String::from_raw(raw_navigation_id)).ptr();
+    return navigable->evaluate_javascript_url(URL::RustIntegration::url_from_ffi(*url), URL::RustIntegration::origin_from_ffi(*new_document_origin), *target_snapshot_params, Utf16String::from_raw(raw_navigation_id)).ptr();
 }
 
 bool web_html_pending_document_origin_is(PendingDocument* pending_document, URL::FFI::FfiOrigin const* origin)
@@ -2137,26 +2127,36 @@ Optional<CSSPixelRect> LocalNavigable::to_local_root_viewport_rect(CSSPixelRect 
     return CSSPixelRect { top_left, { bottom_right.x() - top_left.x(), bottom_right.y() - top_left.y() } };
 }
 
-void LocalNavigable::set_viewport_size_after_rendering_update_in_flight(CSSPixelSize size)
+void LocalNavigable::set_viewport_size_for_next_frame(CSSPixelSize size)
 {
-    if (!HTML::main_thread_event_loop().has_rendering_update_in_flight()) {
+    // Give a new document its initial viewport immediately. A hidden page may not have a
+    // rendering opportunity to pick up a resize.
+    auto document = active_document();
+    if (!document || !document->has_been_rendered() || document->hidden()) {
         set_viewport_size(size);
         return;
     }
-    // NB: Only the newest size counts. The sizes between are never shown.
-    m_viewport_size_held_for_rendering_update_in_flight = size;
+
+    // Tasks between frames can read the geometry of the previous frame, even when the
+    // resize arrived after layout finished. Only the next rendering update needs the new size.
+    if (size == m_viewport_size) {
+        m_held_viewport_size.clear();
+        return;
+    }
+    m_held_viewport_size = size;
+    page().client().request_frame();
 }
 
-void LocalNavigable::take_viewport_size_held_for_rendering_update_in_flight()
+void LocalNavigable::take_held_viewport_size()
 {
-    if (auto size = m_viewport_size_held_for_rendering_update_in_flight; size.has_value())
+    if (auto size = m_held_viewport_size; size.has_value())
         set_viewport_size(*size);
 }
 
 void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList invalidate_display_list)
 {
     // NB: A size set now is newer than any held one.
-    m_viewport_size_held_for_rendering_update_in_flight.clear();
+    m_held_viewport_size.clear();
 
     if (m_viewport_size == size && invalidate_display_list == InvalidateDisplayList::No)
         return;
@@ -3010,8 +3010,8 @@ bool LocalNavigable::active_document_opts_out_of_force_dark() const
         return false;
     Layout::ForcedReadScope read { *document };
 
-    auto has_dark_theme = [&](ReadonlySpan<Utf16FlyString> schemes) {
-        if (!lists_a_dark_scheme(schemes) && !document->has_matching_dark_color_scheme_query())
+    auto has_dark_theme = [&](bool lists_a_dark_scheme) {
+        if (!lists_a_dark_scheme && !document->has_matching_dark_color_scheme_query())
             return false;
         if (!m_cached_document_is_already_dark.has_value())
             m_cached_document_is_already_dark = visible_page_background_is_dark(*document, read);
@@ -3023,14 +3023,12 @@ bool LocalNavigable::active_document_opts_out_of_force_dark() const
             return true;
         auto schemes = layout_node.color_schemes();
         if (!schemes.is_empty())
-            return has_dark_theme(schemes);
+            return has_dark_theme(lists_a_dark_scheme(schemes));
     }
 
     if (document->supported_color_schemes_are_only())
         return true;
-    if (auto supported = document->supported_color_schemes(); supported.has_value())
-        return has_dark_theme(supported->span());
-    return has_dark_theme({});
+    return has_dark_theme(document->supports_color_scheme(CSS::preferred_color_scheme_to_utf16_fly_string(CSS::PreferredColorScheme::Dark)));
 }
 
 bool LocalNavigable::force_dark_applies_to_active_document() const
@@ -3331,6 +3329,22 @@ Gfx::IntSize LocalNavigable::viewport_size_in_device_pixels() const
     };
 }
 
+// A background document can be captured before its first rendering update. As in the rendering update, laying out
+// the contents of a newly visible box can give another box inside it its first chance to show its contents.
+static void determine_content_visibility_for_screenshot(DOM::Document& document)
+{
+    if (!document.has_boxes_with_auto_content_visibility())
+        return;
+
+    bool lays_out_shown_contents = true;
+    bool needs_another_pass;
+    do {
+        Layout::ForcedReadScope read { document };
+        needs_another_pass = DOM::RustFFI::rust_dom_determine_content_visibility(&document, read, &lays_out_shown_contents, MonotonicTime::now().nanoseconds());
+        document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+    } while (needs_another_pass);
+}
+
 bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_reason, LayOutFirst lay_out_first)
 {
     // The selection and find-in-page match states the document holds stale decide what this paint has to redo.
@@ -3349,6 +3363,8 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     if (auto document = active_document()) {
         if (lay_out_first == LayOutFirst::Yes)
             document->update_layout(layout_reason);
+        if (layout_reason == DOM::UpdateLayoutReason::ProcessScreenshot)
+            determine_content_visibility_for_screenshot(*document);
         if (CSS::web_css_font_computer_should_defer_initial_paint(document->font_computer()))
             return false;
     }
@@ -3356,20 +3372,21 @@ bool LocalNavigable::paint_next_frame_if_needed(DOM::UpdateLayoutReason layout_r
     return true;
 }
 
-void LocalNavigable::render_screenshot(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin)
+void LocalNavigable::render_screenshot(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, PaintConfig paint_config, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin, ScreenshotCoordinateSpace coordinate_space)
 {
     paint_config.records_whole_document = true;
-    render_screenshot_frame({ request_id, size, paint_config, origin }, move(callback));
+    page().begin_screenshot(request_id, move(callback));
+    render_screenshot_frame({ request_id, size, paint_config, origin, coordinate_space });
 }
 
-void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame, Function<void(Compositor::ScreenshotResult)> callback)
+void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame)
 {
     if (has_been_destroyed() || !has_compositor_context()) {
-        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        page().cancel_screenshot(frame.request_id);
         return;
     }
     if (page().is_compositor_lost()) {
-        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        retry_screenshot_on_compositor_reconnect(frame);
         return;
     }
 
@@ -3379,27 +3396,30 @@ void LocalNavigable::render_screenshot_frame(ScreenshotFrame frame, Function<voi
         return is<RemoteNavigable>(*navigable);
     });
     if (!has_remote_descendant) {
-        commit_screenshot_frame(frame, move(callback));
+        commit_screenshot_frame(frame);
         return;
     }
-    compositor_context().prepare_remote_descendants_for_screenshot(frame.request_id, [weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+    compositor_context().prepare_remote_descendants_for_screenshot(frame.request_id, [weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame] {
         if (!weak_this) {
-            if (weak_page)
-                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
+            if (weak_page && weak_page->is_screenshot_pending(frame.request_id))
+                weak_page->cancel_screenshot(frame.request_id);
             return;
         }
-        weak_this->commit_screenshot_frame(frame, move(callback));
+        weak_this->commit_screenshot_frame(frame);
     });
 }
 
-void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
+void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame)
 {
+    // The Browser can give up while remote descendants prepare their frames.
+    if (!page().is_screenshot_pending(frame.request_id))
+        return;
     if (has_been_destroyed() || !has_compositor_context()) {
-        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        page().cancel_screenshot(frame.request_id);
         return;
     }
     if (page().is_compositor_lost()) {
-        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        retry_screenshot_on_compositor_reconnect(frame);
         return;
     }
 
@@ -3408,8 +3428,19 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Funct
     // from the screenshot, so paint it first as the rendering update would, after preparing the canvases.
     // NB: The wait for the remote descendants lets tasks run, and one can change the document after the layout that
     //     the screenshot was asked for with, so it's laid out again before it's painted.
-    if (auto document = active_document())
+    if (auto document = active_document()) {
         document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        determine_content_visibility_for_screenshot(*document);
+        // NB: A rendering update during the wait has what is outside the viewport skip its contents again, which a
+        //     screenshot of more than the viewport shows.
+        auto viewport_rect = frame.coordinate_space == ScreenshotCoordinateSpace::Document
+            ? present_viewport_rect()
+            : Gfx::IntRect { {}, viewport_size_in_device_pixels() };
+        if (!viewport_rect.contains(Gfx::IntRect { frame.origin, frame.size })) {
+            DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(document.ptr());
+            document->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+        }
+    }
     page().prepare_canvas_contexts_for_compositing();
     auto navigables = hosted_inclusive_descendant_navigables();
     for (auto& navigable : navigables.in_reverse()) {
@@ -3420,52 +3451,37 @@ void LocalNavigable::commit_screenshot_frame(ScreenshotFrame const& frame, Funct
     // A transport that has closed leaves no connection behind, possibly before the page hears of the loss.
     auto wait_for_lost_compositor = [&] {
         page().did_lose_compositor();
-        render_screenshot_frame_once_compositor_reconnects(frame, move(callback));
+        retry_screenshot_on_compositor_reconnect(frame);
     };
     if (!commit_frame(frame.paint_config)) {
         if (!compositor_context().connection()) {
             wait_for_lost_compositor();
             return;
         }
-        fail_screenshot_frame(page(), frame.request_id, move(callback));
+        page().cancel_screenshot(frame.request_id);
         return;
     }
     // The screenshot is of what the compositor composes, so every frame committed before it is presented first.
     main_thread_event_loop().take_committed_frames_in();
-    if (!compositor_context().name_screenshot_frame(frame.request_id, frame.size, frame.origin)) {
+    if (!compositor_context().name_screenshot_frame(frame.request_id, frame.size, frame.origin, frame.coordinate_space == ScreenshotCoordinateSpace::Document)) {
         wait_for_lost_compositor();
         return;
     }
 
     // A compositor that replaces a lost one is told of the frame again, until the Browser has the screenshot.
-    page().hold_screenshot_until_finished(frame.request_id, [weak_this = GC::Weak { *this }, frame](Page& page) {
-        if (!weak_this) {
-            fail_screenshot_frame(page, frame.request_id, {});
-            return;
-        }
-        weak_this->render_screenshot_frame(frame, {});
-    });
-    if (callback)
-        callback(Compositor::ScreenshotResult::FrameNamed);
+    retry_screenshot_on_compositor_reconnect(frame);
+    page().did_name_screenshot_frame(frame.request_id);
 }
 
-void LocalNavigable::render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const& frame, Function<void(Compositor::ScreenshotResult)> callback)
+void LocalNavigable::retry_screenshot_on_compositor_reconnect(ScreenshotFrame const& frame)
 {
-    page().when_compositor_reconnects([weak_this = GC::Weak { *this }, weak_page = GC::Weak { page() }, frame, callback = move(callback)]() mutable {
+    page().set_screenshot_retry(frame.request_id, [weak_this = GC::Weak { *this }, frame](Page& page) {
         if (!weak_this) {
-            if (weak_page)
-                fail_screenshot_frame(*weak_page, frame.request_id, move(callback));
+            page.cancel_screenshot(frame.request_id);
             return;
         }
-        weak_this->render_screenshot_frame(frame, move(callback));
+        weak_this->render_screenshot_frame(frame);
     });
-}
-
-void LocalNavigable::fail_screenshot_frame(Page& page, Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> callback)
-{
-    page.cancel_screenshot(request_id);
-    if (callback)
-        callback(Compositor::ScreenshotResult::Failed);
 }
 
 void LocalNavigable::reset_zoom()

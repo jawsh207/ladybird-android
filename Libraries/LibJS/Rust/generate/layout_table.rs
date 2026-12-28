@@ -29,7 +29,8 @@ use crate::layout::value::*;
 use crate::layout::vm::*;
 use crate::layout_forward::{OwnedSlot, Utf16StringDataHeader};
 use libjs_abi::direct_getter::{DirectGetter, FieldKind};
-use libjs_abi::{PutKind, register, value as nan_box};
+use libjs_abi::feedback::arith_feedback;
+use libjs_abi::{INLINED_CALL_SITE_BIT, PutKind, register, value as nan_box};
 
 /// The imports the static assertions need to name the same types as the table.
 const STATIC_ASSERTIONS_PREAMBLE: &str = "\
@@ -272,7 +273,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("Shape layout");
     field!(w, "SHAPE_REALM", "Shape.realm", "Realm", Shape, realm, 4, "nonnull", "compressed");
-    offset!(w, "SHAPE_PROTOTYPE", Shape, prototype);
+    field!(w, "SHAPE_PROTOTYPE", "Shape.prototype", "Object", Shape, prototype, 4, "nullable", "compressed");
     field!(w, "SHAPE_DICTIONARY_GENERATION", "Shape.dictionary_generation", "u32", Shape, dictionary_generation, 4, "nullable", "scalar");
     w.constant("SHAPE_SIZE", size_of::<Shape>());
 
@@ -288,9 +289,10 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_TYPE", "PropertyLookupCache.entry_type", "u32", PropertyLookupCacheEntry, entry_type, 4, "nullable", "scalar");
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_ADD_OWN_PROPERTY", PropertyLookupCacheEntryType::AddOwnProperty as u32);
     w.constant("PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_MISSING_PROPERTY", PropertyLookupCacheEntryType::GetMissingProperty as u32);
-    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_DICTIONARY_GENERATION", "PropertyLookupCache.shape_dictionary_generation", "u32", PropertyLookupCacheEntry, shape_dictionary_generation, 4, "nullable", "scalar", "cache_details");
+    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROPERTY_OFFSET", "PropertyLookupCache.property_offset", "u32", PropertyLookupCacheEntry, property_offset, 4, "nullable", "scalar", "cache_details");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_WRITES_DATA_PROPERTY", "PropertyLookupCache.writes_data_property", "bool", PropertyLookupCacheEntry, writes_data_property, 1, "nullable", "scalar");
+    field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_BASE_IS_OBJECT", "PropertyLookupCache.base_is_object", "bool", PropertyLookupCacheEntry, base_is_object, 1, "nullable", "scalar");
     offset!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_NEW_SHAPE", PropertyLookupCacheEntry, new_shape);
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_SHAPE", "PropertyLookupCache.shape", "Shape", PropertyLookupCacheEntry, shape, 8, "nullable", "cell", "cache_target");
     field!(w, "PROPERTY_LOOKUP_CACHE_ENTRY_PROTOTYPE", "PropertyLookupCache.prototype", "Object", PropertyLookupCacheEntry, prototype, 8, "nullable", "cell", "cache_target");
@@ -384,6 +386,10 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     w.constant("KEYED_FEEDBACK_INT32_INDEX_PACKED", keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::PACKED);
     w.constant("KEYED_FEEDBACK_INT32_INDEX_HOLEY", keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::HOLEY);
     w.constant(
+        "KEYED_FEEDBACK_INT32_INDEX_HOLE",
+        keyed_feedback_bits::INT32_INDEX | keyed_feedback_bits::HOLEY | keyed_feedback_bits::OUT_OF_BOUNDS,
+    );
+    w.constant(
         "KEYED_FEEDBACK_PRIMITIVE_BASE",
         keyed_feedback_bits::OTHER_KEY | keyed_feedback_bits::OTHER_ELEMENTS,
     );
@@ -447,6 +453,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "REALM_GLOBAL_ENVIRONMENT", "Realm.global_environment", "GlobalEnvironment", Realm, global_environment, 8, "nonnull", "cell");
     field!(w, "REALM_GLOBAL_OBJECT", "Realm.global_object", "Object", Realm, global_object, 8, "nullable", "cell", "global_state");
     field!(w, "REALM_GLOBAL_DECLARATIVE_ENVIRONMENT", "Realm.global_declarative_environment", "DeclarativeEnvironment", Realm, global_declarative_environment, 8, "nullable", "cell", "global_state");
+    field!(w, "REALM_STRING_PROTOTYPE", "Realm.string_prototype", "Object", Realm, string_prototype, 8, "nullable", "cell");
     field!(w, "REALM_ARRAY_ITERATOR_RETURN_WATCHPOINT_SET", "Realm.array_iterator_return_watchpoint_set", "WatchpointSet", Realm, array_iterator_return_watchpoint_set, 8, "nullable", "cell");
 
     w.section("VM layout");
@@ -469,6 +476,7 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     field!(w, "VM_CURRENT_REALM", "VM.current_realm", "Realm", VmHead, current_realm, 8, "nullable", "cell");
     field!(w, "VM_UTF16_STATIC_STRING_DATA", "VM.utf16_static_string_data", "u64", VmHead, utf16_static_string_data, 8, "nonnull", "scalar");
     w.constant("DISPATCH_TABLE_INDEX_MASK", DISPATCH_TABLE_INDEX_MASK);
+    w.constant("INLINED_CALL_SITE_BIT", INLINED_CALL_SITE_BIT);
     offset!(w, "VM_INTERPRETER_STACK_TOP", VmHead, interpreter_stack.top);
     offset!(w, "VM_INTERPRETER_STACK_LIMIT", VmHead, interpreter_stack.limit);
     offset!(w, "VM_INTERPRETER_STACK_NEXT_FRAME_ID", VmHead, interpreter_stack.next_frame_id);
@@ -548,8 +556,8 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_DICTIONARY_GENERATION", GlobalVariableCache, entry.shape_dictionary_generation);
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_SHAPE", GlobalVariableCache, entry.shape);
     offset!(w, "GLOBAL_VARIABLE_CACHE_ENTRY_WRITES_DATA_PROPERTY", GlobalVariableCache, entry.writes_data_property);
-    w.line("field GlobalVariableCache.property_offset u32 GLOBAL_VARIABLE_CACHE_ENTRY_PROPERTY_OFFSET nullable scalar global_cache_details stride GLOBAL_VARIABLE_CACHE_SIZE");
     w.line("field GlobalVariableCache.shape_dictionary_generation u32 GLOBAL_VARIABLE_CACHE_ENTRY_DICTIONARY_GENERATION nullable scalar global_cache_details");
+    w.line("field GlobalVariableCache.property_offset u32 GLOBAL_VARIABLE_CACHE_ENTRY_PROPERTY_OFFSET nullable scalar global_cache_details stride GLOBAL_VARIABLE_CACHE_SIZE");
     w.line("field GlobalVariableCache.shape Shape GLOBAL_VARIABLE_CACHE_ENTRY_SHAPE nullable cell");
     w.line("field GlobalVariableCache.writes_data_property bool GLOBAL_VARIABLE_CACHE_ENTRY_WRITES_DATA_PROPERTY nullable scalar");
     w.line("field GlobalVariableCache.environment_serial_number u64 GLOBAL_VARIABLE_CACHE_ENVIRONMENT_SERIAL nullable scalar");
@@ -673,22 +681,14 @@ pub fn generate(configuration: &LayoutConfiguration) -> LayoutWriter {
 
     w.section("TypedArrayBase layout");
     offset!(w, "TYPED_ARRAY_ELEMENT_SIZE", TypedArrayBase, element_size);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH", TypedArrayBase, window.length);
+    field!(w, "TYPED_ARRAY_INDEXABLE_LENGTH", "Object.typed_array_indexable_length", "u32", TypedArrayBase, window.indexable_length, 4, "nullable", "scalar");
     offset!(w, "TYPED_ARRAY_BYTE_OFFSET", TypedArrayBase, window.byte_offset);
     field!(w, "TYPED_ARRAY_KIND", "Object.typed_array_kind", "u8", TypedArrayBase, kind, 1, "nullable", "scalar");
     field!(w, "TYPED_ARRAY_CACHED_DATA_OFFSET", "Object.typed_array_cached_data_offset", "u64", TypedArrayBase, window.cached_data_offset, 8, "nullable", "scalar");
-    w.hex_constant("TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID", TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID as u64);
     w.hex_constant("HEAP_REGION_OFFSET_MASK", configuration.heap_region_offset_mask);
     let card_shift = 9;
     w.constant("CARD_SHIFT", card_shift);
     let _ = writeln!(w.static_assertions, "const _: () = assert!(libgc_api::layout::CARD_SHIFT == {card_shift});");
-
-    w.section("ByteLength layout");
-    w.constant("BYTE_LENGTH_LENGTH_INDEX", BYTE_LENGTH_LENGTH_INDEX);
-    size!(w, "BYTE_LENGTH_SIZE", ByteLengthSlot);
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_VALUE", TypedArrayBase, window.length.length);
-    w.line("field Object.typed_array_array_length u64 TYPED_ARRAY_ARRAY_LENGTH_VALUE nullable scalar");
-    offset!(w, "TYPED_ARRAY_ARRAY_LENGTH_INDEX", TypedArrayBase, window.length.alternative_index);
 
     w.section("TypedArrayBase::Kind values");
     w.constant("TYPED_ARRAY_KIND_UINT8", typed_array_kind::UINT8);

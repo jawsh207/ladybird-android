@@ -6,10 +6,12 @@
 
 #include "HeadlessTest.h"
 #include "PageServer.h"
+#include <LibCore/AnonymousBuffer.h>
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/Transport.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/BlobURLStore.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
@@ -27,6 +29,8 @@ namespace {
 
 Test::PageResponse respond_with_page(StringView path)
 {
+    if (path == "/held.js"sv)
+        return { .content_type = "text/javascript"sv, .body = "onconnect = () => {};"sv, .hold_last_byte = true };
     if (path == "/worker.js"sv)
         return { .content_type = "text/javascript"sv, .body = "postMessage('running');"sv };
     if (path == "/service-worker.js"sv) {
@@ -90,14 +94,21 @@ Web::HTML::WorkerAgentStartRequest worker_start_request(URL::URL url, Web::HTML:
 template<typename MessageType>
 NonnullOwnPtr<MessageType> receive_from_hub(IPC::Transport& transport)
 {
+    Vector<NonnullOwnPtr<IPC::Message>> connections;
     OwnPtr<MessageType> received;
     VERIFY(Test::spin_until([&] {
         (void)transport.read_as_many_messages_as_possible_without_blocking([&](IPC::Transport::Message&& message) {
             if (received)
                 return;
             auto decoded = WebWorkerServerEndpoint::decode_message(message.bytes.bytes(), message.attachments);
-            if (decoded.is_error() || decoded.value()->message_id() != MessageType::static_message_id())
+            if (decoded.is_error())
                 return;
+            if (decoded.value()->message_id() != MessageType::static_message_id()) {
+                // Dropping ConnectToRequestServer would disconnect the client before the Hub can designate it.
+                if (decoded.value()->message_id() == Messages::WebWorkerServer::ConnectToRequestServer::static_message_id())
+                    connections.append(decoded.release_value());
+                return;
+            }
             decoded.value()->set_request_id(IPC::MessageHeader::read(message.bytes.bytes())->request_id);
             received = adopt_own(static_cast<MessageType&>(*decoded.release_value().leak_ptr()));
         });
@@ -160,6 +171,52 @@ TEST_CASE(data_url_worker_has_a_cross_site_ancestor)
     EXPECT_EQ(worker_has_cross_site_ancestor("data"sv), true);
 }
 
+TEST_CASE(worker_does_not_keep_a_blob_url_entry_of_another_origin)
+{
+    Test::HeadlessTestEnvironment environment { "TestWorkerSettings"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    Test::PageServer server { respond_with_page };
+
+    auto view = Test::create_view();
+    Utf16String title;
+    view->on_title_change = [&](Utf16String const& new_title) { title = new_title; };
+    view->load_from_browser_ui(server.url("localhost"sv, "/"sv));
+    VERIFY(Test::spin_until([&] { return title == "loaded"sv; }));
+    view->on_title_change = nullptr;
+
+    auto& page = view->page();
+    auto& stub = static_cast<WebContentClientStub&>(page.client());
+    auto& store = *page.client().session().blob_url_store;
+    auto const& document = view->traversable().active_document();
+    auto environment_id = document.relevant_global_object().relevant_settings_object().id();
+
+    auto other_origin = URL::Parser::basic_parse("https://victim.example/"sv)->origin();
+    Web::HTML::WorkerAgentOwnerToken owner_token = 0;
+    for (auto const& origin : { document.origin(), other_origin }) {
+        auto body = "postMessage('running');"sv;
+        auto data = MUST(Core::AnonymousBuffer::create_with_size(body.length()));
+        body.bytes().copy_to(Bytes { data.data<u8>(), data.size() });
+        Web::FileAPI::SerializedBlobURLEntry blob_entry {
+            .object = Web::FileAPI::SerializedBlobURLEntry::Blob { .token = 0, .type = "text/javascript"_string, .data = move(data) },
+            .origin = origin,
+            .environment_policy_container = {},
+        };
+        auto entry = store.add_an_entry(move(blob_entry), origin, WeakPtr<WebView::WebContentClient> {});
+        auto worker_url = URL::Parser::basic_parse(entry.url.to_utf8()).release_value();
+        worker_url.set_blob_url_entry(URL::BlobURLEntry { .object = URL::BlobURLEntry::Blob { .token = entry.token, .object = nullptr }, .environment = { .origin = document.origin() } });
+
+        auto channel = MUST((IPC::create_channel<WebWorkerClientEndpoint, WebWorkerServerEndpoint>()));
+        stub.register_dedicated_worker(page.id(), worker_start_request(worker_url, Web::HTML::AgentType::DedicatedWorker, forged_window_settings(environment_id), ++owner_token), move(channel.first));
+        auto transport = MUST(channel.second.handle().create_transport());
+        auto start = receive_from_hub<Messages::WebWorkerServer::StartWorker>(*transport);
+
+        auto is_own_origin = origin == document.origin();
+        EXPECT_EQ(start->url().blob_url_entry().has_value(), is_own_origin);
+        store.remove_entries({ entry.url }, origin, WeakPtr<WebView::WebContentClient> {});
+        EXPECT_EQ(store.resolve(entry.url, entry.token).has_value(), is_own_origin);
+    }
+}
+
 // A worker, and a service worker job, takes the Hub's records of the environment that starts it, which its process
 // names by ID, whatever that process says of it.
 TEST_CASE(worker_settings_are_the_hubs)
@@ -180,7 +237,7 @@ TEST_CASE(worker_settings_are_the_hubs)
     auto const& document = view->traversable().active_document();
     auto environment_id = document.relevant_global_object().relevant_settings_object().id();
     VERIFY(document.relevant_global_object().relevant_settings_object().is_secure_context());
-    auto worker_url = server.url("localhost"sv, "/worker.js"sv);
+    auto worker_url = server.url("localhost"sv, "/held.js"sv);
 
     auto dedicated_channel = MUST((IPC::create_channel<WebWorkerClientEndpoint, WebWorkerServerEndpoint>()));
     stub.register_dedicated_worker(page.id(), worker_start_request(worker_url, Web::HTML::AgentType::DedicatedWorker, forged_window_settings(environment_id), 1), move(dedicated_channel.first));
@@ -195,11 +252,29 @@ TEST_CASE(worker_settings_are_the_hubs)
     auto shared_transport = MUST(shared_start.worker_end()->handle().create_transport());
     auto shared_worker_start = receive_from_hub<Messages::WebWorkerServer::StartWorker>(*shared_transport);
     expect_hub_records(shared_worker_start->outside_settings(), document);
+    VERIFY(server.holds_a_response());
+    VERIFY(shared_worker_start->script_response().has_value());
+    auto const* handle = shared_worker_start->script_response()->body.get_pointer<Web::HTML::NavigationResponseBodyHandle>();
+    VERIFY(handle);
+    EXPECT(handle->request_server_top_level_site == WebView::network_isolation_top_level_site(document.relevant_global_object().relevant_settings_object()));
+
+    // The URL that the shared worker's process claims does not count.
+    WebView::WorkerAgentManager::the().for_each_agent_environment([&](WebView::WebWorkerClient& client, auto const& settings, auto const*, auto agent_type) {
+        if (agent_type != Web::HTML::AgentType::SharedWorker)
+            return;
+        client.did_set_execution_ready_flag(server.url("localhost"sv, "/forged-worker.js"sv));
+        EXPECT(settings.execution_ready_flag());
+        EXPECT(settings.creation_url() == worker_url);
+    });
 
     auto shared_connect = stub.start_worker_agent(page.id(), worker_start_request(worker_url, Web::HTML::AgentType::SharedWorker, forged_window_settings(environment_id), 3));
     VERIFY(shared_connect.agent_id() == shared_start.agent_id());
     auto shared_worker_connect = receive_from_hub<Messages::WebWorkerServer::ConnectSharedWorker>(*shared_transport);
     expect_hub_records(shared_worker_connect->outside_settings(), document);
+
+    // The worker closes without adopting the lease.
+    shared_transport->close();
+    EXPECT(Test::spin_until([&] { return server.held_requests_were_cancelled(); }));
 
     // A service worker registration, whose job waits for the client's DOMContentLoaded.
     auto job = make<Messages::WebContentClient::DidScheduleServiceWorkerJob>(page.id(),

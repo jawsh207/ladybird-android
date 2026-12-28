@@ -11,6 +11,7 @@
 #include <LibURL/ExtensionScheme.h>
 #include <LibURL/Parser.h>
 #include <LibURL/URL.h>
+#include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/Settings.h>
@@ -519,17 +520,22 @@ void ExtensionRegistry::record_blocking_web_request_listeners(Extension const& e
         warnln("Could not keep the webRequest listeners of the extension {} for its next start", extension.id());
 }
 
-URL::URL ExtensionRegistry::new_tab_page_url(IsPrivate is_private, URL::URL const& configured_url) const
+URL::URL ExtensionRegistry::resolve_new_tab_page_url(IsPrivate is_private, URL::URL const& url) const
 {
-    if (is_private == IsPrivate::Yes || configured_url != Settings::default_new_tab_page_url())
-        return configured_url;
+    if (!Settings::allows_new_tab_page_override(is_private, url))
+        return url;
+    return new_tab_page_override().value_or(url);
+}
+
+Optional<URL::URL> ExtensionRegistry::new_tab_page_override() const
+{
     auto page = FFI::web_extensions_registry_new_tab_page(m_registry);
     if (page.length == 0)
-        return configured_url;
+        return {};
     auto url = URL::Parser::basic_parse(StringView { reinterpret_cast<char const*>(page.data), page.length });
     if (!url.has_value() || !extension_for_url(*url))
-        return configured_url;
-    return url.release_value();
+        return {};
+    return url;
 }
 
 RefPtr<Extension> ExtensionRegistry::find_by_id(StringView id) const
@@ -562,15 +568,29 @@ RefPtr<Extension> ExtensionRegistry::extension_for_url(URL::URL const& url) cons
     return extension;
 }
 
-Vector<String> ExtensionRegistry::take_changed_settings(URL::URL const& configured_new_tab_page)
+Vector<String> ExtensionRegistry::take_changed_settings()
 {
-    auto page = new_tab_page_url(IsPrivate::No, configured_new_tab_page);
+    auto const& settings = Application::settings();
+    auto const& configured_new_tab_page = settings.new_tab_page_url();
+    auto const& homepage = configured_new_tab_page.serialize();
+    auto color_scheme = settings.appearance().website_color_scheme;
+    FFI::FfiUserSettings user_settings {
+        .content_blocking = Application::the().content_blocking_enabled(),
+        .global_privacy_control = settings.global_privacy_control() == GlobalPrivacyControl::Yes,
+        .homepage = bytes_of(homepage),
+        .vertical_tabs = settings.tab_settings().vertical_tabs_enabled,
+        .color_scheme = bytes_of(color_scheme == ThemePreference::Light ? "light"sv : color_scheme == ThemePreference::Dark ? "dark"sv
+                                                                                                                            : "auto"sv),
+        .cache_enabled = Application::web_content_options().enable_http_memory_cache == EnableMemoryHTTPCache::Yes
+            || Application::request_server_options().http_disk_cache_mode == HTTPDiskCacheMode::Enabled,
+    };
+    auto page = resolve_new_tab_page_url(IsPrivate::No, configured_new_tab_page);
     auto owner = page == configured_new_tab_page ? nullptr : extension_for_url(page);
     auto url = page.serialize();
     auto owner_id = owner ? owner->id().bytes_as_string_view() : StringView {};
-    Vector<String> settings;
-    FFI::web_extensions_take_changed_settings(bytes_of(url), bytes_of(owner_id), &settings, append_string);
-    return settings;
+    Vector<String> changed;
+    FFI::web_extensions_take_changed_settings(user_settings, bytes_of(url), bytes_of(owner_id), &changed, append_string);
+    return changed;
 }
 
 bool ExtensionRegistry::network_prediction_enabled()

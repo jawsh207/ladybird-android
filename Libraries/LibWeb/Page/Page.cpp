@@ -64,6 +64,7 @@
 #include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/Selection/Selection.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWeb/WebDriver/JSON.h>
@@ -333,6 +334,14 @@ void Page::queue_screenshot_task(Compositing::ScreenshotRequestId request_id, Op
 // The Browser hears from the compositor whether the screenshot was taken.
 static void ignore_screenshot_result(Compositor::ScreenshotResult) { }
 
+// NB: What is outside the viewport may have skipped its contents, which the screenshot shows.
+static void update_layout_for_screenshot_beyond_viewport(DOM::Document& document)
+{
+    document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+    DOM::RustFFI::rust_dom_show_contents_of_auto_content_visibility(&document);
+    document.update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+}
+
 void Page::process_screenshot_requests()
 {
     // Screenshots are of the tab as the view displays it.
@@ -357,7 +366,7 @@ void Page::process_screenshot_requests()
                     return nullptr;
                 // The screenshot reads the node's box as the page's own read of its document's render state.
                 Layout::ForcedReadScope read { dom_node->document() };
-                dom_node->document().update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+                update_layout_for_screenshot_beyond_viewport(dom_node->document());
                 return dom_node->layout_node(read);
             }();
             if (!layout_node || !Painting::has_committed_box(*layout_node)) {
@@ -375,7 +384,7 @@ void Page::process_screenshot_requests()
             navigable->render_screenshot(task.request_id, screenshot_size(rect), paint_config, ignore_screenshot_result, origin);
         } else {
             Layout::ForcedReadScope read { *navigable->active_document() };
-            navigable->active_document()->update_layout(DOM::UpdateLayoutReason::ProcessScreenshot);
+            update_layout_for_screenshot_beyond_viewport(*navigable->active_document());
             auto const* layout_node = navigable->active_document()->layout_node(read);
             VERIFY(layout_node && Painting::has_committed_box(*layout_node));
             auto scrollable_overflow_rect = Painting::scrollable_overflow_rect(*layout_node);
@@ -1516,10 +1525,10 @@ void Page::run_steps_after_dialog_closed()
         on_closed->function()();
 }
 
-void Page::color_picker_update(Optional<Color> picked_color, HTML::ColorPickerUpdateState state)
+void Page::color_picker_update(u64 request_id, Optional<Color> picked_color, HTML::ColorPickerUpdateState state)
 {
     auto color = picked_color.map([](auto const& color) { return color.to_utf16_string_without_alpha().into_raw(); });
-    web_page_color_picker_update(m_state, color.has_value() ? &color.value() : nullptr, state == HTML::ColorPickerUpdateState::Closed);
+    web_page_color_picker_update(m_state, request_id, color.has_value() ? &color.value() : nullptr, state == HTML::ColorPickerUpdateState::Closed);
 }
 
 CSSPixelRect Page::request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, u64 request_id)
@@ -1660,35 +1669,43 @@ void Page::sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Docu
     });
 }
 
-void Page::hold_screenshot_until_finished(Compositing::ScreenshotRequestId request_id, Function<void(Page&)> name_frame_again)
+void Page::begin_screenshot(Compositing::ScreenshotRequestId request_id, Function<void(Compositor::ScreenshotResult)> on_frame)
 {
-    m_screenshots_held_until_finished.set(request_id, move(name_frame_again));
+    m_pending_screenshots.set(request_id, { move(on_frame), {} });
+}
+
+void Page::set_screenshot_retry(Compositing::ScreenshotRequestId request_id, Function<void(Page&)> retry)
+{
+    if (auto it = m_pending_screenshots.find(request_id); it != m_pending_screenshots.end())
+        it->value.retry = move(retry);
+}
+
+void Page::did_name_screenshot_frame(Compositing::ScreenshotRequestId request_id)
+{
+    // A replacement compositor may need the frame again. Answer the caller only the first time.
+    if (auto it = m_pending_screenshots.find(request_id); it != m_pending_screenshots.end()) {
+        if (auto on_frame = move(it->value.on_frame))
+            on_frame(Compositor::ScreenshotResult::FrameNamed);
+    }
 }
 
 void Page::screenshot_finished(Compositing::ScreenshotRequestId request_id)
 {
-    m_screenshots_held_until_finished.remove(request_id);
+    // The Browser can cancel while remote descendants paint or we wait for a new compositor.
+    if (auto pending = m_pending_screenshots.take(request_id); pending.has_value() && pending->on_frame)
+        pending->on_frame(Compositor::ScreenshotResult::Failed);
 }
 
 void Page::cancel_screenshot(Compositing::ScreenshotRequestId request_id)
 {
-    m_screenshots_held_until_finished.remove(request_id);
     client().page_did_cancel_screenshot(request_id);
+    screenshot_finished(request_id);
 }
 
 void Page::cancel_queued_screenshots()
 {
     while (!m_screenshot_tasks.is_empty())
         cancel_screenshot(m_screenshot_tasks.dequeue().request_id);
-}
-
-void Page::when_compositor_reconnects(Function<void()> callback)
-{
-    if (!m_compositor_lost) {
-        callback();
-        return;
-    }
-    m_waiting_for_compositor_reconnection.append(move(callback));
 }
 
 void Page::did_lose_compositor()
@@ -1703,27 +1720,17 @@ void Page::did_reconnect_compositor()
 
 void Page::did_finish_reconnecting_compositor()
 {
-    // The screenshots whose frames the callbacks below name are held anew, and aren't named twice.
-    auto held_screenshots = exchange(m_screenshots_held_until_finished, {});
-
-    // The relaunched process can be lost too, and what hasn't run by then waits again, ahead of anything queued since.
-    auto callbacks = exchange(m_waiting_for_compositor_reconnection, {});
-    for (size_t i = 0; i < callbacks.size(); ++i) {
-        if (m_compositor_lost) {
-            Vector<Function<void()>> still_waiting;
-            for (; i < callbacks.size(); ++i)
-                still_waiting.append(move(callbacks[i]));
-            still_waiting.extend(move(m_waiting_for_compositor_reconnection));
-            m_waiting_for_compositor_reconnection = move(still_waiting);
-            for (auto& [request_id, name_frame_again] : held_screenshots)
-                m_screenshots_held_until_finished.ensure(request_id, [&] { return move(name_frame_again); });
-            return;
-        }
-        callbacks[i]();
+    // A retry can finish a request, install a fresh retry, or lose the replacement compositor.
+    // Leave the other requests in the map so they can still be canceled in the meantime.
+    for (auto request_id : m_pending_screenshots.keys()) {
+        if (m_compositor_lost)
+            break;
+        auto it = m_pending_screenshots.find(request_id);
+        if (it == m_pending_screenshots.end())
+            continue;
+        if (auto retry = move(it->value.retry))
+            retry(*this);
     }
-
-    for (auto& [_, name_frame_again] : held_screenshots)
-        name_frame_again(*this);
 }
 
 void Page::restore_all_media_element_video_sinks()
@@ -1823,7 +1830,7 @@ void Page::copy_context_menu_image()
         return;
     // NB: The copy holds the image's own pixels, which an image shown smaller than its natural size may only have once it
     //     is decoded at its full size, so that waits until the copy is asked for.
-    auto frame = HTML::shown_image_of(*image_element)->default_frame();
+    auto frame = HTML::shown_image_of(*image_element)->default_frame(HTML::up_to_date_vector_image_color_scheme_of(*image_element));
     if (!frame.has_value())
         return;
     auto encoded = Gfx::PNGWriter::encode(*frame->bitmap_sharing_pixels());
@@ -1835,10 +1842,10 @@ void Page::copy_context_menu_image()
     client().page_did_insert_clipboard_item({ move(representations) }, "unspecified"sv, {});
 }
 
-void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation, HTML::ResourceRequestSettings const& request_settings)
+void Page::did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint position, ByteString const& target, unsigned modifiers, MediaContextMenu const& menu, Optional<HTML::PreparedNavigationDescriptor> navigation, HTML::ResourceRequestSettings const& request_settings, String extension_options)
 {
     m_media_context_menu_element_id = media_id;
-    client().page_did_request_media_context_menu(local_root_id, navigable_id, position, target, modifiers, menu, move(navigation), request_settings);
+    client().page_did_request_media_context_menu(local_root_id, navigable_id, position, target, modifiers, menu, move(navigation), request_settings, move(extension_options));
 }
 
 void Page::toggle_media_play_state()
@@ -2014,8 +2021,9 @@ void Page::invalidate_style_for_preference_change()
     if (!has_top_level_traversable())
         return;
 
-    auto invalidate_document = [](DOM::Document& document) {
-        document.record_style_environment_change(DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures);
+    auto changes = DOM::StyleEnvironmentChange::ColorScheme | DOM::StyleEnvironmentChange::MediaFeatures;
+    auto invalidate_document = [changes](DOM::Document& document) {
+        document.record_style_environment_change(changes);
         document.update_favicon(HTML::FaviconChangeCause::MediaQuery);
     };
 
@@ -2033,6 +2041,7 @@ void Page::invalidate_style_for_preference_change()
             }));
         }
     }
+    SVG::redraw_svg_images_for_environment_change(*this, changes);
     m_client->request_frame();
 }
 
@@ -2307,7 +2316,8 @@ void web_page_client_request_spelling_menu_action_for_testing(PageClient&, Spell
 void web_page_client_request_translation(PageClient&, ReadonlySpan<TranslationRunABI>, GC::Cell& unit, void (*on_answer)(GC::Cell*, ReadonlySpan<TranslationRunABI> const*));
 void web_page_client_request_page_translation_for_testing(PageClient&, FlatPtr target_language);
 void web_page_client_close_select_dropdown(DOM::Node&);
-void web_page_client_request_color_picker(DOM::Node& input, u32 color);
+void web_page_client_withdraw_picker(DOM::Node&);
+void web_page_client_request_color_picker(DOM::Node& input, u64 request_id, u32 color);
 void web_page_client_request_date_picker(DOM::Node& input, FlatPtr input_type, FlatPtr value);
 
 bool web_page_translation_viewport_rect(DOM::Node const* document, CSSPixelRect* rect)
@@ -2544,9 +2554,14 @@ void web_page_client_close_select_dropdown(DOM::Node& document)
     document.document().page().client().page_did_close_select_dropdown();
 }
 
-void web_page_client_request_color_picker(DOM::Node& input, u32 color)
+void web_page_client_withdraw_picker(DOM::Node& document)
 {
-    input.document().page().client().page_did_request_color_picker(Color::from_bgra(color));
+    document.document().page().client().page_did_withdraw_picker();
+}
+
+void web_page_client_request_color_picker(DOM::Node& input, u64 request_id, u32 color)
+{
+    input.document().page().client().page_did_request_color_picker(request_id, Color::from_bgra(color));
 }
 
 void web_page_client_request_date_picker(DOM::Node& input, FlatPtr input_type, FlatPtr value)
@@ -2618,7 +2633,7 @@ void web_page_unfullscreen_descendant_documents(DOM::Document& document)
 void web_page_take_held_viewport_size(Page& page)
 {
     if (page.has_local_traversable())
-        page.local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
+        page.local_traversable()->take_held_viewport_size();
 }
 
 // Called by Bindings/Rust/src/page/translation.rs.

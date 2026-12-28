@@ -283,11 +283,16 @@ pub enum ExitKind {
     /// the call, in the executable of the function. Recompiles allocate the
     /// objects among the function's arguments at that call.
     LegacyArgumentsRead,
+    /// An object left a shape that the code relied on objects to keep (see
+    /// `Dependency::StableShape`), so the code was invalidated. No code exits
+    /// with this kind: the runtime records it at the start of the executable.
+    /// Recompiles check shapes again after other code ran instead.
+    UnstableShape,
 }
 
 impl ExitKind {
     /// Every kind, each at the index that is its discriminant.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::NoFeedback,
         Self::NotObject,
         Self::BadShape,
@@ -305,6 +310,7 @@ impl ExitKind {
         Self::Invalidated,
         Self::Interrupted,
         Self::LegacyArgumentsRead,
+        Self::UnstableShape,
     ];
 }
 
@@ -391,16 +397,6 @@ pub enum VirtualObjectDescriptorKind {
     /// latter null for none.
     Closure { sample_slot: SampleSlot },
 }
-
-/// Set in the return pc (`ExecutionContext::caller_return_pc`) of the frame of
-/// a callee that a call in an inlined callee made without the frames of the
-/// inlined calls it is in (see `SiteKind::Call`): the other bits are the
-/// index of the call's site in the code of the caller frame, which runs the
-/// compiled function. The frame's destination
-/// (`ExecutionContext::caller_dst_raw`) is then the low half of the JIT
-/// frame's frame pointer, from which the site's stack slots are, while the
-/// call runs.
-pub const INLINED_CALL_SITE_BIT: u32 = 1 << 31;
 
 /// Where the interpreter resumes a frame after an exit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

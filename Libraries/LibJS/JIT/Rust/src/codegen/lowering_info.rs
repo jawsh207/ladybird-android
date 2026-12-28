@@ -13,6 +13,7 @@
 use super::Codegen;
 use super::DIRECT_CALL_TEMPS;
 use super::SlowPathCall;
+use super::call::PROXY_GET_RECORD_BYTES;
 use super::elements::store_takes_temp;
 use super::probes::PUT_BY_ID_RECORD_BYTES;
 use super::slow_path_call;
@@ -193,6 +194,8 @@ pub enum Record {
     /// The operands of the slow path of its instruction, and the stack arguments of its call, which the frame layout
     /// sizes from the bytecode (see `Codegen::lay_out_frame()`).
     SlowPathOperands,
+    /// Nothing, but the arguments of its `Call` are at the bottom of the machine frame for the call stub.
+    CallArguments,
 }
 
 /// What the lowering of a node needs (see `lowering_info()`).
@@ -347,7 +350,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::PrimitiveToString | Op::ToObject | Op::ArrayCreate => LoweringInfo::runtime_call(node),
         // NB: The inserted values go on the native stack from wherever they
         //     are.
-        Op::CallArraySplice => {
+        Op::CallArraySplice { .. } => {
             let mut info = LoweringInfo::runtime_call(node);
             info.inputs.set_from(3, InputConstraint::Anywhere);
             info
@@ -402,6 +405,10 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
                         OutputConstraint::Return
                     } else {
                         OutputConstraint::None
+                    },
+                    record: match node.op {
+                        Op::CallDirect { is_proxy_get: true, .. } => Record::Bytes(PROXY_GET_RECORD_BYTES),
+                        _ => Record::None,
                     },
                     ..info.with_temps(DIRECT_CALL_TEMPS)
                 }
@@ -464,6 +471,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         | Op::LoadAtomicTypedArrayLength
         | Op::LoadAtomicTypedArrayDataOffset
         | Op::LoadTypedArrayKind
+        | Op::LoadProxyHandler
+        | Op::LoadProxyTarget
         | Op::LoadDateValue => plain,
         Op::TypedArrayDataAddress => LoweringInfo {
             in_place: InPlace::FirstInput,
@@ -471,6 +480,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::CheckTypedArrayStorage => plain,
         Op::CheckBounds => plain.with_immediate(0).with_immediate(1),
+        Op::CheckBothBounds => plain.with_immediate(0),
         Op::LoadElementAt { kind } => plain.with_immediate(1).keeping_typed_array_alive(*kind),
         // The elements or the element address. Stores of integer and tagged constants store immediates.
         Op::StoreElementAt { kind } => {
@@ -517,9 +527,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             output: OutputConstraint::Return,
             ..plain
         },
-        // The tag of an operand, with a bit that tells two of the tags apart set.
         Op::CheckNoAlias => plain,
-        Op::CheckIdentityComparable => plain.with_temps(1),
+        Op::CheckIdentityComparable => plain,
         Op::CheckObject | Op::CheckObjectOrNull => plain,
         // The function object.
         Op::CheckClosure { .. } => plain.with_temps(1),
@@ -609,24 +618,23 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         },
         Op::Float64Min | Op::Float64Max | Op::CallFloat64Function { .. } | Op::Float64Compare { .. } => plain,
         Op::Float64ToInt32 | Op::Float64ToUint8Clamped | Op::CheckFloat64Int32 => plain,
-        Op::Uint32ShiftRight => plain.with_shift_amount(1),
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
         Op::SingleCharacterString => plain,
         Op::SameValue | Op::StrictlyEquals { .. } => plain.saving_registers(),
         // Both string addresses, then their storage words.
+        Op::StringEqualsValue { short_string, .. } if *short_string != 0 => plain.with_temps(1).saving_registers(),
         Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => plain.with_temps(2).saving_registers(),
         // The new rope string, its length and a temp.
         Op::ConcatenateStrings { .. } => plain.with_temps(3).saving_registers(),
         Op::IntegerToString => plain,
-        // The array, then its prototypes.
-        Op::CheckAppendableArray => plain.with_temps(1),
+        Op::CheckAppendableArray => plain,
         Op::LoadElementsLength => plain,
         // The object's elements.
         Op::LoadElementsCapacity | Op::PopElement => plain.with_temps(1),
         Op::AppendElement => plain.with_immediate(2).with_temps(1),
-        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration | Op::OpenPropertyIteration => {
-            plain.saving_registers()
-        }
+        Op::CallArrayPush | Op::CallStoreHoleyElement | Op::OpenArrayIteration => plain.saving_registers(),
+        // The receiver, its shape or an object of its prototype chain, and the keys.
+        Op::OpenPropertyIteration => plain.with_temps(3).saving_registers(),
         Op::LoadArrayIteratorArray | Op::LoadArrayIteratorIndex => plain,
         Op::StoreArrayIteratorIndex | Op::FinishArrayIterator => plain,
         Op::LoadPropertyIteratorKeyCount | Op::LoadPropertyIteratorKey => plain,
@@ -640,8 +648,8 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         // The object, its shape and the cache entry.
         Op::ProbeKeyedCache { .. } => plain.with_temps(3),
         // The object, its shape, the cache entry and the named property storage of property additions.
-        // NB: It calls no runtime function: the subroutine that grows named property storage keeps every register
-        //     but the scratch register, saving the ones it uses in the saves area.
+        // NB: It calls no runtime function: the stub that grows named property storage keeps every register
+        //     but the scratch register, and takes its inputs in the saves area.
         Op::ProbeKeyedStore { .. } | Op::ProbeFieldDefinition { .. } => LoweringInfo {
             uses_saves_area: true,
             ..plain.with_temps(4)
@@ -684,7 +692,6 @@ pub(super) fn zero_extends_int32_output(op: &Op) -> bool {
             | Op::LoadTypedArrayLength
             | Op::StringLength
             | Op::Uint32Min
-            | Op::Uint32ShiftRight
             | Op::UnboxInt32
     )
 }
@@ -694,12 +701,14 @@ pub(super) fn zero_extends_int32_output(op: &Op) -> bool {
 fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> LoweringInfo {
     match condition {
         BranchCondition::Bool
+        | BranchCondition::IdentityComparable
         | BranchCondition::Nullish
         | BranchCondition::Undefined
         | BranchCondition::Object
         | BranchCondition::NonNegativeInt32
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
+        | BranchCondition::IndexInBothBounds
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
@@ -720,10 +729,7 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::Int32(_) | BranchCondition::TaggedEquals { .. } => plain.with_immediate(1),
         // The address of the object.
         BranchCondition::Date => plain.with_temps(1),
-        // The array's prototypes.
-        BranchCondition::HoleFillableArray => plain.with_temps(1),
-        // The tag of an operand, with a bit set.
-        BranchCondition::IdentityComparable => plain.with_temps(1),
+        BranchCondition::HoleFillableArray => plain,
         // The object's prototypes.
         BranchCondition::PlainArrayPrototypeChain => plain.with_temps(1),
         // The object's shape.
@@ -733,8 +739,8 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         BranchCondition::Accessor { getter: None } => plain,
         // The accessor.
         BranchCondition::Accessor { getter: Some(_) } => plain.with_temps(1),
-        // The object, the property iterator cache, and a temp.
-        BranchCondition::PropertyIteratorCacheValid => plain.with_temps(2),
+        // The object's shape or number of elements.
+        BranchCondition::PropertyIteratorCacheValid => plain.with_temps(1),
     }
 }
 
@@ -745,6 +751,7 @@ fn slow_path_record(opcode: crate::bytecode::OpCode, on_values: bool) -> Record 
         Some(SlowPathCall::Record) => Record::SlowPathOperands,
         // NB: Binary slow paths called on values write their result into the record.
         Some(SlowPathCall::BinaryValues) if on_values => Record::Bytes(8),
+        Some(SlowPathCall::JitCall) if on_values && opcode == crate::bytecode::OpCode::Call => Record::CallArguments,
         Some(SlowPathCall::BinaryValues | SlowPathCall::JumpValues | SlowPathCall::JitCall) | None => Record::None,
     }
 }

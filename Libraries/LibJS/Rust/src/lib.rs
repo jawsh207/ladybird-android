@@ -130,6 +130,7 @@ pub mod jit_compile_pool;
 pub mod jit_hints;
 #[cfg(feature = "jit")]
 pub mod jit_options;
+mod json_number;
 #[cfg(not(test))]
 pub mod layout;
 #[cfg(not(test))]
@@ -152,8 +153,6 @@ pub mod random;
 pub mod runtime;
 #[cfg(not(test))]
 pub mod script;
-#[cfg(not(test))]
-pub mod simdjson;
 pub mod slice_block;
 #[cfg(not(test))]
 pub mod source_code;

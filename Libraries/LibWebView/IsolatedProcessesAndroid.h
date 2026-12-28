@@ -31,7 +31,7 @@ WEBVIEW_API void set_exit_handler(Function<void(pid_t, int wait_status)>);
 
 // Has the helper with the PID give way to the ones that run in the foreground, or run like them again. Does nothing for
 // a helper that runs in no isolated process.
-WEBVIEW_API void set_runs_in_background(pid_t, bool);
+WEBVIEW_API ErrorOr<void> set_runs_in_background(pid_t, bool);
 
 // Starts the helper in an isolated process, with the descriptors and environment of the options.
 WEBVIEW_API ErrorOr<Core::Process> spawn(Core::ProcessSpawnOptions const&);

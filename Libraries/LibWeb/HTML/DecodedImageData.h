@@ -35,8 +35,9 @@ public:
 
     Optional<Painting::ImagePaint> image_paint(Painting::ImagePaintRequest const&) const;
 
-    Optional<Gfx::DecodedImageFrame> default_frame(Gfx::IntSize = {}) const;
-    Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize = {}) const;
+    // NB: Only an SVG image reads the size and the color scheme.
+    Optional<Gfx::DecodedImageFrame> default_frame(Gfx::IntSize, CSS::PreferredColorScheme, bool premultiply_alpha = true) const;
+    Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize, CSS::PreferredColorScheme) const;
     Optional<Gfx::DecodedImageFrame> vector_frame(Gfx::IntSize, CSS::PreferredColorScheme) const;
 
     void restart_animation();
@@ -54,7 +55,6 @@ public:
     // renderings apart.
     SVG::SVGSVGElement& svg_root_element() const;
     DOM::Document& svg_document() const;
-    u64 vector_content_identity() const { return facts().vector_content_identity; }
     // Has the image's document keep a rendering of the image for `key`, laid out at the key's CSS size and recorded at
     // css × raster_scale resolution, and answers the document's host, which keeps it, or none where the image has
     // nothing to show. Where it classifies for force dark, the host also learns how force dark treats the rendering.
@@ -74,13 +74,18 @@ private:
 // pixel density of the current request of an img element corrects. None for an element that shows no image there.
 struct ShownImage {
     // The frame to draw the image with at `size`, or at its natural size, if it has one, without a size.
-    Optional<Gfx::DecodedImageFrame> current_frame(Optional<Gfx::IntSize> size = {}) const;
-    Optional<Gfx::DecodedImageFrame> default_frame(Optional<Gfx::IntSize> size = {}) const;
+    Optional<Gfx::DecodedImageFrame> current_frame(CSS::PreferredColorScheme, Optional<Gfx::IntSize> size = {}) const;
+    Optional<Gfx::DecodedImageFrame> default_frame(CSS::PreferredColorScheme, Optional<Gfx::IntSize> size = {}, bool premultiply_alpha = true) const;
 
     GC::Ptr<DecodedImageData> data;
     CSS::SizeWithAspectRatio natural_size;
 };
 WEB_API Optional<ShownImage> shown_image_of(DOM::Element const&);
+// The color scheme in which the element draws an SVG image, in its box or anywhere else.
+WEB_API CSS::PreferredColorScheme vector_image_color_scheme_of(DOM::Element const&);
+// As vector_image_color_scheme_of(), for whatever draws the image outside of a rendering update, e.g. a script: brings the
+// style of an element that shows an SVG image up to date first.
+CSS::PreferredColorScheme up_to_date_vector_image_color_scheme_of(DOM::Element const&);
 // The image an image box shows: that of the generated content it owns once it is handed it, else its element's, which
 // a box that owns an image it has yet to be handed may not have.
 WEB_API Optional<ShownImage> shown_image_of_box(Layout::Node const&);

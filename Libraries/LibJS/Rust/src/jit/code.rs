@@ -11,9 +11,10 @@ use core::ops::ControlFlow;
 
 use ak::Zone;
 use libgc_api::Trace;
+pub use libjs_abi::INLINED_CALL_SITE_BIT;
 use libjs_jit::artifact::{Artifact, FrameView, Layout, Patch, SiteView};
 use libjs_jit::bytecode::{EnvironmentCoordinate, decode_instruction};
-pub use libjs_jit::code::INLINED_CALL_SITE_BIT;
+pub use libjs_jit::code::JitStatus as EntryStatus;
 use libjs_jit::code::{EmbeddedCell, ExitKind};
 use libjs_jit::relocation::{self, CellEncoding};
 
@@ -38,20 +39,6 @@ use crate::layout::property_lookup_cache::PropertyLookupCacheEntryType;
 use crate::layout::realm::Realm;
 use crate::layout::shape::Shape;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-
-/// The status word of what JIT code returns, `libjs_jit::code::JitStatus`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u64)]
-pub enum EntryStatus {
-    /// `value` is the encoded return value. The frame is still the running execution context; the caller pops it like
-    /// the interpreter's Return.
-    Returned = 0,
-    /// Continue interpreting the running execution context at its program counter: an exit wrote the frame state
-    /// back, or a slow path routed an exception to a handler.
-    Resume = 1,
-    /// An exception propagates out of the interpreter invocation, like a slow path returning a negative control word.
-    ExitInterpreter = 2,
-}
 
 /// What JIT code returns, in two registers by the SysV and AAPCS64 ABIs.
 #[repr(C)]
@@ -139,15 +126,15 @@ pub fn speculated_cache_size(cache: &PropertyLookupCache) -> u8 {
 }
 
 /// The property lookup cache that the instruction at `pc` of `bytecode` speculates on (see
-/// `Instruction::speculated_property_lookup_cache()`), if it has one.
+/// `Instruction::property_lookup_cache()`), if it has one.
 fn speculated_property_lookup_cache_index(bytecode: &[u8], pc: u32) -> Option<u32> {
     // NB: A zone takes no memory before it gives some out, and it gives out memory only for the array of an
-    //     instruction, which no instruction that speculates on a property lookup cache has.
+    //     instruction, which no instruction with a property lookup cache has.
     let zone = Zone::new(DECODED_ARRAY_LIMIT, c"LibJS decoded instruction");
     decode_instruction(bytecode, pc, &zone)
         .ok()?
         .instruction
-        .speculated_property_lookup_cache()
+        .property_lookup_cache()
 }
 
 /// The most memory the array of one decoded instruction takes.
@@ -261,7 +248,8 @@ fn entry_at(memory: &ExecutableMemory, offset: u32) -> JitEntry {
 }
 
 impl JitCode {
-    /// Code in `memory` with its entry point at the start, and with `tables`, which have `layout`.
+    /// Code in `memory` with its entry point at the start, and with `tables`, which have `layout`. `embedded_cells` are
+    /// the cells of `Artifact::embedded_cells()`, which no collection moved since the code was compiled.
     pub fn new(
         memory: ExecutableMemory,
         tables: DataMemory,
@@ -271,19 +259,17 @@ impl JitCode {
         defer_gc: &DeferGc<'_>,
     ) -> Self {
         let entry = entry_at(&memory, 0);
-        let mut slots: CellSlots = embedded_cells.iter().map(|cell| (cell.as_ptr() as u64, None)).collect();
-        let (embedded_cells, function_cells, relocated_cells) =
-            split_function_cells(embedded_cells, &mut slots, defer_gc);
         // NB: Inlining a particular function embeds it. For calls guarded by shared
         //     code, exits recover the actual closure from the frame. Drop samples
         //     that no call needs so the snapshot does not retain their environments.
         for snapshot in &mut snapshot_executables {
             if let Some(InlinedFunction::Ecmascript(function)) = snapshot.function
-                && !slots.contains_key(&(function.as_ptr() as u64))
+                && index_of_cell(&embedded_cells, function.upcast()).is_none()
             {
                 snapshot.function = None;
             }
         }
+        let (embedded_cells, function_cells, relocated_cells) = split_function_cells(embedded_cells, defer_gc);
         Self {
             exit_count: Cell::new(0),
             interpreted_frames: RefCell::new(HashMap::default()),
@@ -605,8 +591,12 @@ impl JitCode {
     }
 }
 
-/// Where code keeps each cell it embeds, by the address of the cell, or none for a cell without a place yet.
-type CellSlots = HashMap<u64, Option<CellSlot>>;
+/// The index of `cell` in `embedded_cells`, which are in the order of their addresses.
+fn index_of_cell(embedded_cells: &[Gc<CellHeader>], cell: Gc<CellHeader>) -> Option<usize> {
+    embedded_cells
+        .binary_search_by_key(&cell.as_ptr(), |embedded| embedded.as_ptr())
+        .ok()
+}
 
 /// Cells that belong to ECMAScript functions, each with its function (see `JitCode::function_cells`).
 type FunctionCells = Vec<(Gc<CellHeader>, Gc<CellHeader>)>;
@@ -616,11 +606,8 @@ type FunctionCells = Vec<(Gc<CellHeader>, Gc<CellHeader>)>;
 /// keeps each cell that it embeds, in the order of `embedded_cells`.
 fn split_function_cells(
     mut embedded_cells: Vec<Gc<CellHeader>>,
-    slots: &mut CellSlots,
     _defer_gc: &DeferGc<'_>,
 ) -> (Vec<Gc<CellHeader>>, FunctionCells, Vec<RelocatedCell>) {
-    // The relocation table initially names exactly the embedded cells, with no slots assigned.
-    // Finish testing membership before adding environments that the code does not embed directly.
     let mut function_cells = Vec::new();
     for function in embedded_cells
         .iter()
@@ -636,28 +623,29 @@ fn split_function_cells(
         ]
         .into_iter()
         .flatten()
-        .filter(|cell| slots.contains_key(&(cell.as_ptr() as u64)));
+        .filter(|cell| index_of_cell(&embedded_cells, *cell).is_some());
         for cell in environment.into_iter().chain(embedded_code) {
             function_cells.push((function.upcast(), cell));
         }
     }
     let index = |index: usize| u32::try_from(index).expect("code embeds fewer than 4 G cells");
+    let mut function_slots = vec![None; embedded_cells.len()];
     for (position, &(_, cell)) in function_cells.iter().enumerate() {
-        slots
-            .entry(cell.as_ptr() as u64)
-            .or_default()
-            .get_or_insert(CellSlot::Function(index(position)));
+        // NB: The code may not embed an environment itself.
+        if let Some(embedded) = index_of_cell(&embedded_cells, cell) {
+            function_slots[embedded].get_or_insert(CellSlot::Function(index(position)));
+        }
     }
+    let mut function_slots = function_slots.into_iter();
     let mut retained = 0;
     let mut relocated_cells = Vec::with_capacity(embedded_cells.len());
     embedded_cells.retain(|cell| {
-        let address = cell.as_ptr() as u64;
-        let slot = *slots
-            .get_mut(&address)
-            .expect("every embedded cell has an entry")
-            .get_or_insert(CellSlot::Embedded(index(retained)));
+        let slot = function_slots
+            .next()
+            .flatten()
+            .unwrap_or(CellSlot::Embedded(index(retained)));
         relocated_cells.push(RelocatedCell {
-            held: Cell::new(address),
+            held: Cell::new(cell.as_ptr() as u64),
             slot,
         });
         let is_retained = matches!(slot, CellSlot::Embedded(_));
@@ -963,6 +951,22 @@ impl Executable {
         self.jit_state().exit_sites.borrow().clone()
     }
 
+    /// Notes that an object left a shape that the executable's code relied on objects to keep.
+    pub(super) fn note_unstable_shape(&self) {
+        self.add_jit_exit_site((0, ExitKind::UnstableShape), None);
+    }
+
+    /// Whether code of the executable may rely on objects keeping the shapes that no object left yet (see
+    /// `Dependency::StableShape`). What broke that once, like a constructor that is done with its first object only
+    /// after code that uses it is compiled, tends to happen again in the next run.
+    pub(super) fn may_rely_on_stable_shapes(&self) -> bool {
+        !self
+            .jit_state()
+            .exit_sites
+            .borrow()
+            .contains(&(0, ExitKind::UnstableShape))
+    }
+
     /// Recompiles skip speculations that already failed. A shape check can try again once its property
     /// lookup cache has grown past both the local failure and any failure remembered from another run
     /// (see `jit_hints::keeps_shape_exit()`).
@@ -985,7 +989,7 @@ impl Executable {
     }
 
     /// The property lookup cache that the instruction at `pc` speculates on (see
-    /// `Instruction::speculated_property_lookup_cache()`), if it has one.
+    /// `Instruction::property_lookup_cache()`), if it has one.
     fn speculated_property_lookup_cache(&self, pc: u32) -> Option<&PropertyLookupCache> {
         let index = speculated_property_lookup_cache_index(self.bytecode(), pc)?;
         self.property_lookup_caches().get(index as usize)
