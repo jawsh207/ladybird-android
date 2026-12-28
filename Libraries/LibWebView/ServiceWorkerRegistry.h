@@ -187,6 +187,7 @@ private:
         Vector<String> set_of_event_types_to_handle;
         bool skip_waiting_flag { false };
         bool has_pending_events { false };
+        size_t message_events_being_dispatched { 0 };
 
         Optional<Web::HTML::WorkerAgentId> agent_id;
         RefPtr<WebWorkerClient> process;
@@ -392,6 +393,8 @@ private:
     void service_worker_did_run(Web::HTML::WorkerAgentId, Web::ServiceWorker::RunServiceWorkerResult, Vector<String> event_types_to_handle);
     void service_worker_did_finish_lifecycle_event(Web::HTML::WorkerAgentId, Web::ServiceWorker::ServiceWorkerLifecycleEvent, bool succeeded);
     void dispatch_lifecycle_event(ServiceWorkerRecord&, Web::ServiceWorker::ServiceWorkerLifecycleEvent);
+    void send_message_event(ServiceWorkerRecord&, MessageWaitingForRun);
+    void service_worker_did_dispatch_message_event(Web::HTML::WorkerAgentId);
     void dispatch_message_event(Partition const& sender_partition, Web::ServiceWorker::ServiceWorkerId, Web::ServiceWorker::ServiceWorkerMessageSource, URL::Origin const&, Web::HTML::SerializedTransferRecord);
     void start_heartbeat(ServiceWorkerRecord&);
     void send_heartbeat(ServiceWorkerRecord&);
