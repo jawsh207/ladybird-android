@@ -5,6 +5,8 @@ body:
     attributes:
       value: |
         This is the tracker of Ladybird for Android, an unofficial port. Please report problems with the app here, not to the Ladybird project.
+
+        **Is it a security problem?** Issues are public, so please [report it privately](https://github.com/kleops9/ladybird-android/security/advisories/new) instead.
   - type: textarea
     id: summary
     attributes:
