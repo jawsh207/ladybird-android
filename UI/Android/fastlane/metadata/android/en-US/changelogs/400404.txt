@@ -1,4 +1,0 @@
-- YouTube videos in full screen go on in the small window when you leave the app.
-- The Ladybird engine as of 28 December 2026. Hidden tabs use less memory.
-- Pages are laid out faster on phones with one core much faster than the others.
-- The color picker closes when its page goes away.
