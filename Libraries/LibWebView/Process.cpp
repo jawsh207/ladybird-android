@@ -348,7 +348,8 @@ static bool is_sandboxed_on_android(ProcessType type)
 // can't open the app's files or reach the other helpers' memory. Their file broker opens what their sandbox allows.
 static bool is_isolated_on_android(ProcessType type)
 {
-    return is_sandboxed_on_android(type) && (type == ProcessType::WebContent || type == ProcessType::ImageDecoder);
+    return is_sandboxed_on_android(type)
+        && (type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::MediaServer);
 }
 #endif
 
