@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/kleops9/ladybird-android/security/advisories/new
+    about: Please don't open a public issue for a security problem. Only the maintainer sees a private report.
   - name: Read about Ladybird for Android
     url: https://github.com/kleops9/ladybird-android#readme
     about: What the port is, how to install it, and what doesn't work yet.

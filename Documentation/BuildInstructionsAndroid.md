@@ -44,8 +44,9 @@ Debug builds are optimized with line tables, so backtraces show functions and li
 
 The tests in [UI/Android/src/androidTest](../UI/Android/src/androidTest/java/org/serenityos/ladybird) use the app as a
 person does: they load pages, open and close tabs, go back and forward, type in a form, copy text, change the theme,
-play a video and restart the app with open tabs. The pages come from a server in the test, so they need no internet. On
-the x86_64 emulator:
+play a video and restart the app with open tabs. Another test asks Android whether the processes that read pages are
+isolated from the app, and whether the sandbox is on in every helper. The pages come from a server in the test, so they
+need no internet. On the x86_64 emulator:
 
 ```sh
 UI/Android/build-native.sh x86_64
@@ -74,7 +75,8 @@ keyboard, picture-in-picture, how fast the app is, phones' GPU drivers, or the a
 Upstream's own tests run on the desktop build, in [engine-tests.yml](../.github/workflows/engine-tests.yml), for each push
 to `android` and each pull request that changes more than the app. The run fails for any failure that isn't in
 [known-failures.toml](../.github/engine-tests/known-failures.toml), and its summary says how the known ones did. Add one
-there only for a failure that the port didn't cause, with the reason and a link, and take it out once it passes.
+there only for a failure that the port didn't cause, with the reason and a link, and take it out once it passes. Its job
+`engine-tests` sums up the run.
 
 ## How the port works
 
@@ -133,6 +135,15 @@ Releases are made on GitHub, and every step that signs or publishes something wa
 
 The next version's run waits until the one before it is published or rejected. An approval can wait for 30 days, and
 counts as rejected after that.
+
+A security fix that shouldn't wait for Sunday goes the same way, only faster. Once its prerelease is published, run
+weekly-release.yml by hand with "Security release" on: it then takes the newest prerelease, even if that isn't 24 hours
+old. The tests still have to have passed, and `publish-release` still waits for an approval, so try the prerelease on a
+phone first. If an earlier run of weekly-release.yml is still waiting for its approval, reject that one, as only one runs
+at a time.
+
+[UI/Android/check-advisories.py](../UI/Android/check-advisories.py) tells which of upstream's published security
+advisories the latest release, the newest prerelease and `android` may lack the fix of.
 
 `release.sh` can also build a release on a computer, without publishing it:
 
@@ -198,7 +209,9 @@ Two rulesets on GitHub guard the branch `android`:
 - It only takes commits through pull requests, merged with a merge commit, and nobody can delete it or rewrite its
   history. A pull request needs the approval of the port's owner. GitHub doesn't let anyone approve their own, so for
   those the owner can merge without waiting for an approval.
-- `android-tests` has to pass on every pull request. Nobody can go around this one, the owner included.
+- `android-tests` and `engine-tests` have to pass on every pull request. Nobody can go around this one, the owner
+  included. `engine-tests` passes at once for a pull request that changes nothing that the desktop build has a part in,
+  such as one that only changes `UI/Android`.
 
 A pull request doesn't have to be up to date with `android`. The tests run again on `android` after the merge.
 

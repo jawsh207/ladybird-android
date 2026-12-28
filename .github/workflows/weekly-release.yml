@@ -4,6 +4,9 @@ name: Weekly release
 # a prerelease that is at least 24 hours old, newer than the latest release, and whose commit passed android-tests. The
 # APK is the prerelease's: nothing is built or signed.
 #
+# For a security fix that shouldn't wait, a run by hand can take a prerelease that is younger. Everything else stays:
+# android-tests has to have passed, and the release waits for its approval.
+#
 # "release" waits for an approval in the environment "publish-release", which has no secrets. "fdroid" runs after it, in
 # an environment of its own, as it runs fdroidserver, which has no business near the key that signs the app.
 #
@@ -14,6 +17,11 @@ on:
     # Sundays. GitHub can start scheduled runs hours late, so nothing here goes by the time it runs at.
     - cron: '23 4 * * 0'
   workflow_dispatch:
+    inputs:
+      security_release:
+        description: 'Security release: take the newest prerelease, even if it is not 24 hours old'
+        type: boolean
+        default: false
 
 # One at a time: a run that waits for its approval holds up the next one.
 concurrency:
@@ -44,9 +52,15 @@ jobs:
         id: choose
         env:
           GH_TOKEN: ${{ github.token }}
+          # Empty when the schedule started the run.
+          SECURITY_RELEASE: ${{ inputs.security_release }}
         run: |
           set -euo pipefail
-          version=$(UI/Android/choose-release.py 2> "$RUNNER_TEMP/skipped.md") || { cat "$RUNNER_TEMP/skipped.md"; exit 1; }
+          options=()
+          if [ "$SECURITY_RELEASE" = true ]; then
+            options+=(--security-release)
+          fi
+          version=$(UI/Android/choose-release.py "${options[@]}" 2> "$RUNNER_TEMP/skipped.md") || { cat "$RUNNER_TEMP/skipped.md"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           {
             if [ -n "$version" ]; then
@@ -57,6 +71,9 @@ jobs:
               echo "Approving \`publish-release\` makes the prerelease [$version]($url/tag/v$version) the latest release, and offers it in the F-Droid repository. The APK stays the same."
               echo
               echo "- Published as a prerelease: $(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .published_at)"
+              if [ "$SECURITY_RELEASE" = true ]; then
+                echo "- **This is a security release**, which doesn't wait until the prerelease is 24 hours old. Try it on a phone before approving it."
+              fi
               echo "- Its commit passed \`android-tests\`."
               echo "- The latest release is ${latest#v}. [What changed since then]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$latest...v$version)"
               echo
