@@ -8,7 +8,12 @@ explains how releases are made.
 ## Unreleased
 
 ### Changed
+- The Ladybird engine as of 28 December 2026, with styles for the first line of a text, and hidden tabs that use less
+  memory.
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
+
+### Fixed
+- The color picker closes when its page goes away.
 
 ## 0.4.4.3 (2026-12-27)
 
