@@ -8,12 +8,3 @@
 #   sometimes  true if it also passes now and then, so that passing once doesn't mean it's fixed
 #   reason     why it fails, and whose bug it is
 #   link       where it's shown or followed up
-
-[[failure]]
-test = "Rust/mediaserver_service/lib-mediaserver_service"
-case = "remote_video_decoder::tests::a_server_that_reports_more_failures_than_frames_submitted_is_treated_as_lost"
-sometimes = true
-reason = """A race in upstream's test, seen in 2 of 3 runs. It tells a fake server to fail instead of sending the next \
-frame, but the server can still be decoding an older one. That one uses up the failure, and the test waits until it \
-times out."""
-link = "https://github.com/kleops9/ladybird-android/issues/44"
