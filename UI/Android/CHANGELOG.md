@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Games and animations that draw many circles into a canvas run faster.
+
 ## 0.4.5.1 (2026-12-28)
 
 ### Added
