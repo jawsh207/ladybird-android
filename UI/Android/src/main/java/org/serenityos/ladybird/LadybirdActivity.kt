@@ -492,8 +492,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         if (isInPictureInPictureMode) {
             menuPopup?.dismiss()
             binding.frameRate.isVisible = false
+            activeTab?.view?.onEnteredPictureInPicture()
             return
         }
+        // The page may have left full screen meanwhile.
+        binding.toolbarContainer.isVisible = fullscreenTab == null
         updateFrameRateOverlay()
         // Closing the window stops the activity, and then the video stops too. Opening it again resumes the activity.
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -4354,7 +4357,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     private fun applyFullscreenChrome(fullscreen: Boolean) {
-        binding.toolbarContainer.isVisible = !fullscreen
+        // The small window has no room for it, whatever the page does there.
+        binding.toolbarContainer.isVisible = !fullscreen && !isInPictureInPictureMode
         WindowCompat.getInsetsController(window, window.decorView).apply {
             if (fullscreen) {
                 systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

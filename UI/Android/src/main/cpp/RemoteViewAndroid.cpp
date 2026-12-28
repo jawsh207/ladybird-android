@@ -463,21 +463,21 @@ void RemoteViewAndroid::set_presentation_paused(bool paused)
         present();
 }
 
-void RemoteViewAndroid::set_viewport_size(int width, int height)
+void RemoteViewAndroid::set_geometry(Gfx::IntSize viewport_size, double device_pixel_ratio, Gfx::IntSize screen_size)
 {
-    if (width <= 0 || height <= 0)
+    if (viewport_size.is_empty())
         return;
-    m_viewport_size = { width, height };
-    HubConnection::the().async_view_set_viewport(m_view_id, Web::DevicePixelSize { width, height }, m_device_pixel_ratio);
-    update_window_size();
-}
-
-void RemoteViewAndroid::set_device_pixel_ratio(double device_pixel_ratio)
-{
+    // The page hears of these one after another. It must not see a window that is much smaller than the screen in
+    // between, for the reason below.
+    bool screen_shrinks = screen_size.width() < m_screen_size.width() || screen_size.height() < m_screen_size.height();
+    if (screen_shrinks)
+        set_screen_size(screen_size);
+    m_viewport_size = viewport_size;
     m_device_pixel_ratio = device_pixel_ratio;
-    if (!m_viewport_size.is_empty())
-        HubConnection::the().async_view_set_viewport(m_view_id, Web::DevicePixelSize { m_viewport_size.width(), m_viewport_size.height() }, m_device_pixel_ratio);
+    HubConnection::the().async_view_set_viewport(m_view_id, Web::DevicePixelSize { viewport_size.width(), viewport_size.height() }, device_pixel_ratio);
     update_window_size();
+    if (!screen_shrinks)
+        set_screen_size(screen_size);
 }
 
 // Pages read the size of the client window as outerWidth and outerHeight, in CSS pixels. As in Chrome on Android, the
@@ -494,14 +494,14 @@ void RemoteViewAndroid::update_window_size()
     HubConnection::the().async_view_set_window_size(m_view_id, size);
 }
 
-void RemoteViewAndroid::set_screen_size(int width, int height)
+void RemoteViewAndroid::set_screen_size(Gfx::IntSize size)
 {
-    if (width <= 0 || height <= 0 || m_screen_size == Gfx::IntSize { width, height })
+    if (size.is_empty() || m_screen_size == size)
         return;
-    m_screen_size = { width, height };
+    m_screen_size = size;
     // The app shares the phone's one display with the system's bars, and like Chrome on Android, pages are told that
     // all of it is available. Some reject a screen with no room, such as iDEAL's payment page.
-    Web::DevicePixelRect screen { 0, 0, width, height };
+    Web::DevicePixelRect screen { 0, 0, size.width(), size.height() };
     HubConnection::the().async_view_set_screen_rects(m_view_id, { .rects = { screen }, .available_rects = { screen }, .main_screen_index = 0 });
 }
 

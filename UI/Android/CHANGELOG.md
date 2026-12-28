@@ -16,6 +16,8 @@ explains how releases are made.
 - Pages are laid out faster on phones with one core much faster than the others, such as the Pixel 10 Pro XL.
 
 ### Fixed
+- YouTube videos in full screen go on in the small window when you leave the app. They stopped, and the window showed the
+  address bar.
 - The color picker closes when its page goes away.
 
 ## 0.4.4.3 (2026-12-27)

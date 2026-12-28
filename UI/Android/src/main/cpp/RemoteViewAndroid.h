@@ -77,9 +77,7 @@ public:
 
     void set_surface(ANativeWindow*);
     void set_presentation_paused(bool);
-    void set_viewport_size(int width, int height);
-    void set_device_pixel_ratio(double);
-    void set_screen_size(int width, int height);
+    void set_geometry(Gfx::IntSize viewport_size, double device_pixel_ratio, Gfx::IntSize screen_size);
     void set_has_focus(bool);
     void set_visible(bool);
 
@@ -173,6 +171,7 @@ private:
 
     void present();
     void update_window_size();
+    void set_screen_size(Gfx::IntSize);
     void copy_frame_into_window();
     // Gives the backing store back to the Compositor to paint into, once the system's compositor no longer reads it.
     void release_backing_store_once_not_shown(u64 page_id, i32 bitmap_id);
