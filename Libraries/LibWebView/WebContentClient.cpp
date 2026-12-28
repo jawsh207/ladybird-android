@@ -471,7 +471,7 @@ void WebContentClient::release_memory_of_hidden_tabs()
 static constexpr auto time_hidden_before_running_in_background = AK::Duration::from_seconds(1);
 static constexpr auto time_before_trying_to_run_in_background_again = AK::Duration::from_seconds(10);
 
-static ErrorOr<void> set_process_in_background(pid_t process_id, Core::Platform::RunInBackground in_background)
+static ErrorOr<void> set_scheduled_in_background(pid_t process_id, Core::Platform::RunInBackground in_background)
 {
 #if defined(AK_OS_ANDROID)
     // NB: Only the app can have Android schedule another of its processes differently.
@@ -534,7 +534,7 @@ void WebContentClient::did_change_activity()
     // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
     if (m_runs_in_background && is_open()) {
         // NB: If this fails, the next change tries again.
-        if (auto result = set_process_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
+        if (auto result = set_scheduled_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
             warnln("Could not take WebContent process {} out of the background: {}", pid(), result.error());
         else
             m_runs_in_background = false;
@@ -569,7 +569,7 @@ void WebContentClient::run_in_background_if_possible()
     }
     // NB: Where this fails, it may still have done a part of its work, which has to be undone later.
     m_runs_in_background = true;
-    if (auto result = set_process_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
+    if (auto result = set_scheduled_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
         warnln("Could not put WebContent process {} in the background: {}", pid(), result.error());
 }
 
