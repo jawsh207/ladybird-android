@@ -22,7 +22,7 @@ ErrorOr<void> apply_sandbox(StringView)
 #if defined(AK_OS_ANDROID)
     // AAudio plays and records through the system's audio service, which it talks to over Binder and shares buffers with.
     Sandbox::open_android_binder();
-    TRY(Sandbox::restrict_filesystem_to_android_system());
+    TRY(Sandbox::restrict_filesystem_to_android_system(Sandbox::UsesGPU::No));
     TRY(Sandbox::android_system_service_seccomp_policy().install());
     return {};
 #else

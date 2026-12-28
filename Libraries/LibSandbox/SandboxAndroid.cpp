@@ -98,7 +98,7 @@ void prepare_android_media_codecs()
     });
 }
 
-ErrorOr<void> add_android_device_paths(Vector<PathRule>& paths)
+ErrorOr<void> add_android_device_paths(Vector<PathRule>& paths, UsesGPU uses_gpu)
 {
     TRY(add_android_system_paths(paths));
 
@@ -111,12 +111,16 @@ ErrorOr<void> add_android_device_paths(Vector<PathRule>& paths)
     for (auto path : { "/sys"sv, "/proc/meminfo"sv, "/proc/cpuinfo"sv, "/proc/stat"sv, "/proc/sys/kernel/random/boot_id"sv })
         (void)add_path_if_exists(paths, path, PathRule::Access::ReadOnly);
 
-    // Binder, shared memory and graphics buffers, and the GPUs of the phones that Android runs on: Adreno, Mali and
-    // PowerVR, those with DRM drivers, and the emulator's.
+    // Binder, shared memory and graphics buffers, and what the emulator's graphics buffers are reached through.
     for (auto path : { "/dev/binder"sv, "/dev/hwbinder"sv, "/dev/vndbinder"sv, "/dev/ion"sv, "/dev/dma_heap"sv, "/dev/sw_sync"sv,
-             "/dev/kgsl-3d0"sv, "/dev/mali0"sv, "/dev/mali"sv, "/dev/pvr_sync"sv, "/dev/dri"sv,
              "/dev/goldfish_pipe"sv, "/dev/goldfish_pipe_dprctd"sv, "/dev/goldfish_address_space"sv, "/dev/goldfish_sync"sv, "/dev/qemu_pipe"sv })
         (void)add_path_if_exists(paths, path, PathRule::Access::ReadWrite);
+    // The GPUs of the phones that Android runs on: Adreno, Mali and PowerVR, and those with DRM drivers. Their drivers are
+    // large and take what they're given straight to the kernel, so only the helper that draws gets to them.
+    if (uses_gpu == UsesGPU::Yes) {
+        for (auto path : { "/dev/kgsl-3d0"sv, "/dev/mali0"sv, "/dev/mali"sv, "/dev/pvr_sync"sv, "/dev/dri"sv })
+            (void)add_path_if_exists(paths, path, PathRule::Access::ReadWrite);
+    }
     // Android names its shared memory device after the boot, as /dev/ashmem<ID>, and apps may not list /dev.
     (void)add_path_if_exists(paths, "/dev/ashmem"sv, PathRule::Access::ReadWrite);
     if (int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC); fd >= 0) {
@@ -152,10 +156,10 @@ void prepare_android_graphics_buffers()
     AHardwareBuffer_release(buffer);
 }
 
-ErrorOr<void> restrict_filesystem_to_android_system(Vector<PathRule> paths)
+ErrorOr<void> restrict_filesystem_to_android_system(UsesGPU uses_gpu, Vector<PathRule> paths)
 {
     auto executable_path = TRY(Core::System::current_executable_path());
-    TRY(add_android_device_paths(paths));
+    TRY(add_android_device_paths(paths, uses_gpu));
     TRY(add_path_if_exists(paths, LexicalPath::dirname(executable_path), PathRule::Access::ReadAndExecute));
     TRY(add_loaded_library_directories(paths));
     return restrict_filesystem(paths.span());

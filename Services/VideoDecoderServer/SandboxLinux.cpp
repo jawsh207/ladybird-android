@@ -44,7 +44,7 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(Sandbox::configure_runtime());
     Sandbox::prepare_android_graphics_buffers();
     Sandbox::prepare_android_media_codecs();
-    TRY(Sandbox::restrict_filesystem_to_android_system());
+    TRY(Sandbox::restrict_filesystem_to_android_system(Sandbox::UsesGPU::No));
     TRY(Sandbox::android_system_service_seccomp_policy().install());
     return {};
 #else
