@@ -180,6 +180,51 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    @Test
+    fun picksAColor() = PageServer().use { server ->
+        server.servePage("/color", "Color", body = """
+            <button style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)" onclick="color.showPicker()"></button>
+            <input id="color" type="color" value="#102030" oninput="report('input', value)" onchange="report('color', value)">
+        """)
+        browse(server.url("/color")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("The color picker didn't open", pressButton(SWATCH, timeoutSeconds = 20))
+            server.waitForReport("input", SWATCH)
+            assertTrue("There's no button to press", pressButton(string(android.R.string.ok), timeoutSeconds = 10))
+            server.waitForReport("color", SWATCH)
+        }
+    }
+
+    @Test
+    fun closesTheColorPickerOfAPageThatWentAway() = PageServer().use { server ->
+        server.servePage("/color", "Color", body = """
+            <button style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)" onclick="color.showPicker()"
+                onpointerdown="setTimeout(() => location = '/next', 4000)"></button>
+            <input id="color" type="color">
+        """)
+        server.servePage("/next", "Next", color = "rgb(30, 30, 200)")
+        browse(server.url("/color")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("The color picker didn't open", waitUntil { isOnScreen(SWATCH) })
+            server.waitForReport("shown", "/next")
+            assertTrue("The color picker stayed open", waitUntil { !isOnScreen(SWATCH) })
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+        }
+    }
+
+    /** As the reader view does. */
+    @Test
+    fun showsHtmlOfItsOwn() = PageServer().use { server ->
+        server.servePage("/article", "Article", color = "rgb(200, 30, 30)")
+        browse(server.url("/article")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onPageView(scenario) { it.impl.loadHtml("<!DOCTYPE html><title>Reader</title><body style=\"background: rgb(30, 30, 200)\">") }
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+        }
+    }
+
     /** The page goes away while its menu is open, which the next page must not get the answer of. */
     @Test
     fun closesTheMenuOfAPageThatWentAway() = PageServer().use { server ->
@@ -377,5 +422,10 @@ internal class BrowsingTest : BrowserTest() {
                 waitForPageColor(scenario, Color.rgb(0, 153, 51))
             }
         }
+    }
+
+    private companion object {
+        /** One of the colors that the color picker offers, by the name that a screen reader gets. */
+        const val SWATCH = "#4caf50"
     }
 }

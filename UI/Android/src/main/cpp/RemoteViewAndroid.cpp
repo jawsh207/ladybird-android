@@ -395,12 +395,14 @@ void RemoteViewAndroid::file_picker_closed(Vector<Web::HTML::SelectedFile> files
 
 void RemoteViewAndroid::color_picker_update(Color color)
 {
-    HubConnection::the().async_view_color_picker_update(m_view_id, color, Web::HTML::ColorPickerUpdateState::Update);
+    if (m_color_picker_id.has_value())
+        HubConnection::the().async_view_color_picker_update(m_view_id, *m_color_picker_id, color, Web::HTML::ColorPickerUpdateState::Update);
 }
 
 void RemoteViewAndroid::color_picker_closed(Optional<Color> color)
 {
-    HubConnection::the().async_view_color_picker_update(m_view_id, color, Web::HTML::ColorPickerUpdateState::Closed);
+    if (auto picker_id = exchange(m_color_picker_id, {}); picker_id.has_value())
+        HubConnection::the().async_view_color_picker_update(m_view_id, *picker_id, color, Web::HTML::ColorPickerUpdateState::Closed);
 }
 
 void RemoteViewAndroid::date_picker_closed(Optional<Utf16String> value)
@@ -1203,9 +1205,16 @@ void RemoteViewAndroid::did_request_file_picker(Web::HTML::FileFilter const& acc
     env.get()->DeleteLocalRef(jtypes);
 }
 
-void RemoteViewAndroid::did_request_color_picker(Color current_color)
+void RemoteViewAndroid::did_request_color_picker(u64 picker_id, Color current_color)
 {
+    m_color_picker_id = picker_id;
     call_java(s_methods.on_request_color_picker, static_cast<jint>(current_color.with_alpha(255).value()));
+}
+
+void RemoteViewAndroid::did_withdraw_color_picker()
+{
+    if (exchange(m_color_picker_id, {}).has_value())
+        call_java(s_methods.on_withdraw_question, to_underlying(Question::ColorPicker));
 }
 
 void RemoteViewAndroid::did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum, IPC::Reply<Optional<Utf16String>> reply)
@@ -1329,8 +1338,9 @@ void RemoteViewAndroid::did_receive_page_content(u64 request_id, Optional<URL::U
     }
 }
 
-void RemoteViewAndroid::did_request_discard()
+void RemoteViewAndroid::did_request_discard(u64 generation)
 {
+    m_discard_generation = generation;
     call_java(s_methods.on_discard_requested);
 }
 
@@ -1339,7 +1349,7 @@ Optional<u64> RemoteViewAndroid::keep_state_for_discarding()
     auto* hub = HubConnection::the_if_connected();
     if (!hub)
         return {};
-    return hub->view_keep_state_for_discarding(m_view_id);
+    return hub->view_keep_state_for_discarding(m_view_id, m_discard_generation);
 }
 
 void RemoteViewAndroid::restore_state_of_discarded_tab(u64 state_id)
@@ -1351,7 +1361,13 @@ void RemoteViewAndroid::restore_state_of_discarded_tab(u64 state_id)
 void RemoteViewAndroid::decline_discard()
 {
     if (auto* hub = HubConnection::the_if_connected())
-        hub->async_view_decline_discard(m_view_id);
+        hub->async_view_decline_discard(m_view_id, m_discard_generation);
+}
+
+bool RemoteViewAndroid::confirm_extension_close()
+{
+    auto* hub = HubConnection::the_if_connected();
+    return hub && hub->view_confirm_extension_close(m_view_id);
 }
 
 }

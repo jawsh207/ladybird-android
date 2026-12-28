@@ -2613,7 +2613,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 if (picked == null && didUpdatePage)
                     tab.view?.impl?.colorPickerUpdate(original)
                 tab.view?.impl?.colorPickerClosed(picked)
-            }) { onTabColorPicker(tab, current) }
+            }, tab to WebViewImplementation.QUESTION_COLOR_PICKER) { onTabColorPicker(tab, current) }
     }
 
     /** For an input of type date, month, week, time or datetime-local, in the forms HTML gives their values. */
@@ -5133,13 +5133,25 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun onChooseExtensionToInstall() = extensionFilePicker.launch(arrayOf("*/*"))
 
     /**
-     * What extensions ask of the tabs. The app shows one tab at a time in one window, so it can show another tab, and
-     * the rest it can't do.
+     * What extensions ask of the tabs. The app shows one tab at a time in one window, so it can show another tab or
+     * close one, and the rest it can't do.
      */
     @Suppress("unused")
     private fun onWindowRequest(requestId: Long, kind: Int, viewId: Long) {
+        fun tabOfView() = tabs.firstOrNull { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId == viewId }
+        if (kind == WINDOW_REQUEST_REMOVE_TAB) {
+            // This is called from inside the native code's own callback, and closing the tab frees its view.
+            binding.root.post {
+                val tab = tabOfView()
+                val closes = tab?.view?.impl?.confirmExtensionClose() == true
+                if (tab != null && closes)
+                    closeTab(tab)
+                nativeWindowRequestDone(requestId, if (closes) null else "The tab was not closed")
+            }
+            return
+        }
         if (kind == WINDOW_REQUEST_ACTIVATE_TAB) {
-            val tab = tabs.firstOrNull { it.view?.impl?.takeIf { impl -> impl.isInitialized }?.viewId == viewId }
+            val tab = tabOfView()
             if (tab == null) {
                 nativeWindowRequestDone(requestId, "There is no such tab")
                 return
@@ -5989,8 +6001,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         @JvmStatic
         private external fun nativeAnswerConfirmation(requestId: Long, accepted: Boolean)
 
-        /** The kind of a request of extensions for the tabs that shows a tab, as in WebView::WindowRequest::Kind. */
+        /** The kinds of requests of extensions that show and close a tab, as in WebView::WindowRequest::Kind. */
         private const val WINDOW_REQUEST_ACTIVATE_TAB = 1
+        private const val WINDOW_REQUEST_REMOVE_TAB = 6
         private const val ABOUT_EXTENSIONS = "about:extensions"
         @JvmStatic
         private external fun nativeReportWindow(windowKey: Long, isPrivate: Boolean, isFocused: Boolean, isClosing: Boolean, viewIds: LongArray, currentIndex: Int, width: Int, height: Int)

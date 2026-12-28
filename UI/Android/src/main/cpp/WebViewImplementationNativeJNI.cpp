@@ -221,6 +221,11 @@ LADYBIRD_JNI(void, nativeDeclineDiscard, JNIEnv*, jobject, jlong instance)
     view_from(instance).decline_discard();
 }
 
+LADYBIRD_JNI(jboolean, nativeConfirmExtensionClose, JNIEnv*, jobject, jlong instance)
+{
+    return view_from(instance).confirm_extension_close();
+}
+
 // What a page names a tab by when it opens a view in it, which here is the view's ID in the Hub.
 LADYBIRD_JNI(jlong, nativeViewId, JNIEnv*, jobject, jlong instance)
 {

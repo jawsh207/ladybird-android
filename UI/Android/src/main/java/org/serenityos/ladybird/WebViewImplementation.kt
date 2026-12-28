@@ -50,6 +50,8 @@ class WebViewImplementation(private val view: WebView) {
     fun keepStateForDiscarding(): Long = nativeKeepStateForDiscarding(nativeInstance)
     fun restoreStateOfDiscardedTab(id: Long) = nativeRestoreStateOfDiscardedTab(nativeInstance, id)
     fun declineDiscard() = nativeDeclineDiscard(nativeInstance)
+    /** Whether the tab may close now for an extension, whose request its page has agreed to. */
+    fun confirmExtensionClose(): Boolean = nativeConfirmExtensionClose(nativeInstance)
 
     /** What a page names this tab by when it opens a view in it. */
     val handle: String get() = nativeViewId(nativeInstance).toString()
@@ -370,6 +372,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeKeepStateForDiscarding(instance: Long): Long
     private external fun nativeRestoreStateOfDiscardedTab(instance: Long, id: Long)
     private external fun nativeDeclineDiscard(instance: Long)
+    private external fun nativeConfirmExtensionClose(instance: Long): Boolean
     private external fun nativeSetPresentationPaused(instance: Long, paused: Boolean)
     private external fun nativeSetViewportGeometry(instance: Long, w: Int, h: Int)
     private external fun nativeSetDevicePixelRatio(instance: Long, ratio: Float)
@@ -473,6 +476,7 @@ class WebViewImplementation(private val view: WebView) {
         const val QUESTION_SELECT_DROPDOWN = 1
         const val QUESTION_FILE_PICKER = 2
         const val QUESTION_DATE_PICKER = 3
+        const val QUESTION_COLOR_PICKER = 4
 
         const val COLOR_SCHEME_AUTO = 0
         const val COLOR_SCHEME_DARK = 1

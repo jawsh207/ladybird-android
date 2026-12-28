@@ -124,7 +124,8 @@ public:
     void did_request_select_dropdown(Vector<Web::HTML::SelectItem> const&, IPC::Reply<Optional<u32>>);
     void did_update_select_dropdown(Vector<Web::HTML::SelectItem> const&);
     void did_request_file_picker(Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>);
-    void did_request_color_picker(Color current_color);
+    void did_request_color_picker(u64 picker_id, Color current_color);
+    void did_withdraw_color_picker();
     void did_request_date_picker(Utf16String const& input_type, Utf16String const& value, Utf16String const& minimum, Utf16String const& maximum, IPC::Reply<Optional<Utf16String>>);
     void did_request_permission(u64 answer_id, WebView::PermissionPromptRequest const&);
     void did_cancel_permission_prompt(u64 answer_id);
@@ -132,7 +133,7 @@ public:
     void did_dismiss_passkey_prompt();
     void did_find_in_page(size_t current_match_index, Optional<size_t> total_match_count);
     void did_crash();
-    void did_request_discard();
+    void did_request_discard(u64 generation);
     void did_request_fullscreen_window();
     void did_exit_fullscreen_window();
     void did_take_full_screenshot(u64 request_id, Optional<ByteString> const& path);
@@ -152,6 +153,9 @@ public:
     void restore_state_of_discarded_tab(u64 state_id);
     void decline_discard();
 
+    // Has the Hub commit to closing the tab for an extension, unless its pages changed since they agreed to it.
+    bool confirm_extension_close();
+
 private:
     // What a page asks the user for, mirrored in WebViewImplementation.kt.
     enum class Question : int {
@@ -159,6 +163,7 @@ private:
         SelectDropdown,
         FilePicker,
         DatePicker,
+        ColorPicker,
     };
     // Keeps the reply until the user answered. The Hub takes a question back when the page goes away or asks anew, and
     // then Kotlin stops asking.
@@ -184,6 +189,9 @@ private:
     Optional<IPC::Reply<Optional<u32>>> m_select_dropdown_reply;
     Optional<IPC::Reply<Vector<Web::HTML::SelectedFile>>> m_file_picker_reply;
     Optional<IPC::Reply<Optional<Utf16String>>> m_date_picker_reply;
+    // The Hub's names for the color picker that is open, and for its latest request to discard the tab.
+    Optional<u64> m_color_picker_id;
+    u64 m_discard_generation { 0 };
     WebView::IsPrivate m_is_private { WebView::IsPrivate::No };
     Hub::ViewState m_state;
 
