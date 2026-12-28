@@ -16,6 +16,7 @@
 #include <LibWeb/CSS/Invalidation/ElementStateInvalidator.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
+#include <LibWeb/Compositor/CompositorRustFFI.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/DOM/Event.h>
@@ -43,7 +44,6 @@
 #include <LibWeb/HTML/VideoTrackList.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/Node.h>
@@ -85,133 +85,11 @@ void web_html_media_element_queue_text_track_event_task(HTMLMediaElement&, TextT
 void web_html_media_element_queue_task(HTMLMediaElement&, GC::Cell*, void (*steps)(void*));
 }
 
-class ActiveVideoSink {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-
-    explicit ActiveVideoSink(Compositing::VideoSinkHandle handle)
-        : m_handle(handle)
-    {
-    }
-
-    ~ActiveVideoSink()
-    {
-        unregister();
-    }
-
-    Compositing::VideoSinkHandle handle() const { return m_handle; }
-
-    void register_with(Compositor::CompositorHost& compositor_host)
-    {
-        if (m_compositor_host == &compositor_host)
-            return;
-        unregister();
-        auto presentation_page = MUST(Compositing::VideoFramePresentationPage::create());
-        // Without a compositor to hear of it, the sink is registered when one connects.
-        if (!compositor_host.add_video_sink(m_handle, presentation_page))
-            return;
-        m_compositor_host = &compositor_host;
-        m_frame_counts_of_earlier_pages += exchange(m_frame_counts_of_this_page, {});
-        m_presentation_page = move(presentation_page);
-    }
-
-    void unregister()
-    {
-        if (!m_compositor_host)
-            return;
-        m_compositor_host->remove_video_sink(m_handle);
-        m_compositor_host = nullptr;
-        m_presentation_page = nullptr;
-        m_latest_hold = nullptr;
-        m_hold_for_video_frame_callbacks = nullptr;
-    }
-
-    bool frame_is_up_to_date() const
-    {
-        if (!m_presentation_page)
-            return true;
-        auto presented_frame = m_presentation_page->presented_frame();
-        return presented_frame.has_value() && presented_frame->frame_is_up_to_date;
-    }
-
-    void bring_frame_up_to_date(Optional<MonotonicTime> deadline)
-    {
-        if (m_compositor_host)
-            m_compositor_host->bring_video_sink_up_to_date(m_handle, deadline);
-    }
-
-    Optional<Compositing::CapturedVideoFrame> capture_current_frame()
-    {
-        if (!m_compositor_host || !m_presentation_page)
-            return {};
-        if (m_hold_for_video_frame_callbacks)
-            return Compositing::CapturedVideoFrame { .sink_handle = m_handle, .generation = m_hold_for_video_frame_callbacks->generation(), .hold = m_hold_for_video_frame_callbacks };
-        auto hold = m_latest_hold.strong_ref();
-        if (!hold || hold->generation() != m_presentation_page->current_generation()) {
-            hold = Compositing::VideoFrameHold::hold_current_frame(*m_presentation_page, m_handle, m_compositor_host->video_frame_hold_releaser_for_current_connection());
-            if (!hold)
-                return {};
-            m_latest_hold = *hold;
-        }
-        return Compositing::CapturedVideoFrame { .sink_handle = m_handle, .generation = hold->generation(), .hold = hold };
-    }
-
-    Optional<PresentedVideoFrame> hold_presented_frame_for_video_frame_callbacks()
-    {
-        static constexpr size_t max_attempts_while_frames_are_presented = 8;
-        if (!m_compositor_host || !m_presentation_page)
-            return {};
-        for (size_t attempt = 0; attempt < max_attempts_while_frames_are_presented; attempt++) {
-            auto presented_frame = m_presentation_page->presented_frame();
-            if (!presented_frame.has_value())
-                return {};
-            note_frame_counts(*presented_frame);
-            if (presented_frame->presented_frame_count == 0)
-                return {};
-            auto hold = Compositing::VideoFrameHold::hold_frame_of_generation(*m_presentation_page, m_handle, presented_frame->generation, m_compositor_host->video_frame_hold_releaser_for_current_connection());
-            if (!hold)
-                continue;
-            m_hold_for_video_frame_callbacks = move(hold);
-            return PresentedVideoFrame {
-                .presented_frames = m_frame_counts_of_earlier_pages.presented + presented_frame->presented_frame_count,
-                .media_time = presented_frame->media_time,
-                .presentation_time = presented_frame->presentation_time,
-                .width = presented_frame->width,
-                .height = presented_frame->height,
-            };
-        }
-        return {};
-    }
-
-    void release_frame_held_for_video_frame_callbacks() { m_hold_for_video_frame_callbacks = nullptr; }
-
-    VideoFrameCounts frame_counts()
-    {
-        if (m_presentation_page) {
-            if (auto presented_frame = m_presentation_page->presented_frame(); presented_frame.has_value())
-                note_frame_counts(*presented_frame);
-        }
-        return m_frame_counts_of_earlier_pages + m_frame_counts_of_this_page;
-    }
-
-private:
-    Compositing::VideoSinkHandle m_handle;
-    Compositor::CompositorHost* m_compositor_host { nullptr };
-    RefPtr<Compositing::VideoFramePresentationPage> m_presentation_page;
-    WeakPtr<Compositing::VideoFrameHold> m_latest_hold;
-    RefPtr<Compositing::VideoFrameHold> m_hold_for_video_frame_callbacks;
-    void note_frame_counts(Compositing::VideoFramePresentationPage::PresentedFrame const& presented_frame)
-    {
-        m_frame_counts_of_this_page = { .presented = presented_frame.presented_frame_count, .dropped = presented_frame.dropped_frame_count };
-    }
-
-    VideoFrameCounts m_frame_counts_of_earlier_pages;
-    VideoFrameCounts m_frame_counts_of_this_page;
-};
-
 // What a media element keeps to show and control its playback.
 struct MediaPresentation {
     AK_ALLOC_WITH_KMALLOC;
+
+    ~MediaPresentation() { Compositor::RustFFI::active_video_sink_destroy(active_video_sink); }
 
     // https://html.spec.whatwg.org/multipage/media.html#media-element-event-task-source
     UniqueTaskSource media_element_event_task_source;
@@ -224,7 +102,7 @@ struct MediaPresentation {
     bool is_showing_statistics { false };
 
     RefPtr<Core::Timer> playback_position_update_timer;
-    OwnPtr<ActiveVideoSink> active_video_sink;
+    Compositor::RustFFI::ActiveVideoSink* active_video_sink { nullptr };
     VideoFrameCounts frame_counts_of_released_video_sinks;
     VideoFrameCounts video_frame_counts_at_last_load;
     RefPtr<Core::Timer> video_frame_capture_keepalive_timer;
@@ -613,7 +491,7 @@ bool run_media_step(DOM::Node* node, DOM::RustFFI::MediaStep step, double argume
         release_active_video_sink(self);
         return false;
     case Step::FireChangeAtTextTracks:
-        media_text_tracks(self)->event_target()->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::change));
+        media_text_tracks(self)->event_target()->dispatch_event(DOM::Event::create(HTML::EventNames::change));
         return false;
     case Step::NodeDocumentIsCompletelyLoaded:
         return self.document().readiness() == DocumentReadyState::Complete;
@@ -785,7 +663,7 @@ Optional<Compositing::VideoSinkHandle> video_sink_handle(HTMLMediaElement const&
 {
     if (!presentation(element).active_video_sink)
         return {};
-    return presentation(element).active_video_sink->handle();
+    return Compositing::VideoSinkHandle { Compositor::RustFFI::active_video_sink_handle(presentation(element).active_video_sink) };
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#media-data
@@ -795,10 +673,11 @@ bool media_data_is_cors_cross_origin(HTMLMediaElement const& element)
     return has_media_flag(element, DOM::RustFFI::MEDIA_DATA_IS_CORS_CROSS_ORIGIN);
 }
 
-Optional<Compositing::CapturedVideoFrame> capture_current_video_frame(HTMLMediaElement const& element)
+Compositor::RustFFI::ActiveVideoSink const* video_sink_to_capture(HTMLMediaElement const& element)
 {
-    if (!presentation(element).active_video_sink)
-        return {};
+    auto const* video_sink = presentation(element).active_video_sink;
+    if (!video_sink)
+        return nullptr;
     presentation(element).video_frame_was_recently_captured = true;
     presentation(element).video_frame_capture_keepalive_timer->restart();
 
@@ -807,38 +686,39 @@ Optional<Compositing::CapturedVideoFrame> capture_current_video_frame(HTMLMediaE
     //     sink will be kept ticking for a certain time, so subsequent captures won't block. Tests wait without a
     //     bound, so that a sink that never catches up times the test out rather than depending on load.
     static constexpr auto capture_catch_up_limit = AK::Duration::from_milliseconds(500);
-    if (media_ready_state(element) >= MediaReadyState::HaveCurrentData && !presentation(element).active_video_sink->frame_is_up_to_date()) {
+    if (media_ready_state(element) >= MediaReadyState::HaveCurrentData && !Compositor::RustFFI::active_video_sink_frame_is_up_to_date(video_sink)) {
         sync_video_sink_ticking(element);
-        Optional<MonotonicTime> deadline;
-        if (!Window::in_test_mode())
-            deadline = MonotonicTime::now() + capture_catch_up_limit;
-        presentation(element).active_video_sink->bring_frame_up_to_date(deadline);
+        auto deadline_in_nanoseconds = (MonotonicTime::now() + capture_catch_up_limit).nanoseconds();
+        Compositor::RustFFI::active_video_sink_bring_frame_up_to_date(video_sink, Window::in_test_mode() ? nullptr : &deadline_in_nanoseconds);
     }
-    return presentation(element).active_video_sink->capture_current_frame();
+    return video_sink;
 }
 
 VideoFrameCounts video_frame_counts(HTMLMediaElement const& element)
 {
     auto frame_counts = presentation(element).frame_counts_of_released_video_sinks;
-    if (presentation(element).active_video_sink)
-        frame_counts += presentation(element).active_video_sink->frame_counts();
+    if (auto const* video_sink = presentation(element).active_video_sink) {
+        auto [presented, dropped] = Compositor::RustFFI::active_video_sink_frame_counts(video_sink);
+        frame_counts += { presented, dropped };
+    }
     return frame_counts;
 }
 
-Optional<PresentedVideoFrame> hold_presented_video_frame_for_callbacks(HTMLMediaElement& element)
+Optional<Compositor::RustFFI::FfiPresentedVideoFrame> hold_presented_video_frame_for_callbacks(HTMLMediaElement& element)
 {
     if (!presentation(element).active_video_sink)
         return {};
-    auto presented_frame = presentation(element).active_video_sink->hold_presented_frame_for_video_frame_callbacks();
-    if (presented_frame.has_value())
-        presented_frame->presented_frames += presentation(element).frame_counts_of_released_video_sinks.presented;
+    Compositor::RustFFI::FfiPresentedVideoFrame presented_frame {};
+    if (!Compositor::RustFFI::active_video_sink_hold_presented_frame_for_video_frame_callbacks(presentation(element).active_video_sink, &presented_frame))
+        return {};
+    presented_frame.presented_frames += presentation(element).frame_counts_of_released_video_sinks.presented;
     return presented_frame;
 }
 
 void release_presented_video_frame_held_for_callbacks(HTMLMediaElement& element)
 {
     if (presentation(element).active_video_sink)
-        presentation(element).active_video_sink->release_frame_held_for_video_frame_callbacks();
+        Compositor::RustFFI::active_video_sink_release_frame_held_for_video_frame_callbacks(presentation(element).active_video_sink);
 }
 
 static void attach_selected_video_track_sink(HTMLMediaElement& element, u64 track_identifier)
@@ -850,7 +730,7 @@ static void attach_selected_video_track_sink(HTMLMediaElement& element, u64 trac
         if (auto* video_element = as_if<HTMLVideoElement>(&self))
             set_intrinsic_video_dimensions(*video_element, size);
     }));
-    presentation(element).active_video_sink = make<ActiveVideoSink>(handle);
+    presentation(element).active_video_sink = Compositor::RustFFI::active_video_sink_create(handle.value());
     presentation(element).video_sink_is_ticking = {};
     if (auto* video_element = as_if<HTMLVideoElement>(&element))
         element.document().start_observing_video_viewport_intersection(*video_element);
@@ -866,23 +746,26 @@ void add_current_video_sink(HTMLMediaElement& element)
 {
     if (!presentation(element).active_video_sink)
         return;
-    if (auto navigable = element.document().navigable(); navigable && navigable->has_compositor_context())
-        presentation(element).active_video_sink->register_with(element.document().page().compositor_host());
+    auto navigable = element.document().navigable();
+    if (!navigable || !navigable->has_compositor_context())
+        return;
+    // Without a compositor to hear of it, the sink is registered when one connects.
+    if (auto* connection = element.document().page().compositor_host().compositor_connection())
+        Compositor::RustFFI::active_video_sink_register_with(presentation(element).active_video_sink, connection);
 }
 
 void detach_video_sink_edge(HTMLMediaElement& element)
 {
     if (!presentation(element).active_video_sink)
         return;
-    presentation(element).active_video_sink->unregister();
+    Compositor::RustFFI::active_video_sink_unregister(presentation(element).active_video_sink);
 }
 
 static void release_active_video_sink(HTMLMediaElement& element)
 {
     auto handle = video_sink_handle(element);
-    if (presentation(element).active_video_sink)
-        presentation(element).frame_counts_of_released_video_sinks += presentation(element).active_video_sink->frame_counts();
-    presentation(element).active_video_sink.clear();
+    presentation(element).frame_counts_of_released_video_sinks = video_frame_counts(element);
+    Compositor::RustFFI::active_video_sink_destroy(exchange(presentation(element).active_video_sink, nullptr));
     if (has_playback_manager(element) && handle.has_value())
         playback_manager_of(element).disable_video_sink_by_handle(handle.value());
     if (auto* video_element = as_if<HTMLVideoElement>(&element)) {
@@ -896,7 +779,8 @@ VideoFrameCounts video_frame_counts_since_last_load(HTMLMediaElement const& elem
     return video_frame_counts(element) - presentation(element).video_frame_counts_at_last_load;
 }
 
-static bool video_sink_should_tick(HTMLMediaElement const& element, DocumentWasLaidOut document_was_laid_out)
+// Gives nothing if that depends on where a video is that no rendering update has observed yet.
+static Optional<bool> video_sink_should_tick(HTMLMediaElement const& element, DocumentWasLaidOut document_was_laid_out)
 {
     Layout::ForcedReadScope read { element.document() };
     if (presentation(element).video_frame_was_recently_captured)
@@ -930,12 +814,14 @@ void sync_video_sink_ticking(HTMLMediaElement const& element, DocumentWasLaidOut
         return;
 
     auto should_tick = video_sink_should_tick(element, document_was_laid_out);
-    if (presentation(element).video_sink_is_ticking == should_tick)
+    // NB: A video attached beside a rendering update in flight is first observed by the next one. Its sink stays
+    //     undecided until then, since the input of one that doesn't tick can end without being decoded.
+    if (!should_tick.has_value() || presentation(element).video_sink_is_ticking == should_tick)
         return;
     presentation(element).video_sink_is_ticking = should_tick;
 
     if (has_playback_manager(element))
-        playback_manager_of(element).set_video_sink_ticking(handle.value(), should_tick);
+        playback_manager_of(element).set_video_sink_ticking(handle.value(), *should_tick);
 }
 
 // Visible documents re-evaluate sink ticking in a rendering update, once layout has settled. Hidden documents skip
@@ -1027,19 +913,19 @@ void web_html_media_element_queue_text_track_event_task(HTMLMediaElement& elemen
     GC::Ref event_target = static_cast<DOM::EventTarget&>(*target);
     if (task == TextTrackEventTask::AddTrack || task == TextTrackEventTask::RemoveTrack) {
         GC::Ref track = *static_cast<TextTrack*>(other);
-        queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track), [](auto& task, auto& target, auto& track, HTMLMediaElement& self) {
+        queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track), [](auto& task, auto& target, auto& track, HTMLMediaElement&) {
             auto const& name = task == TextTrackEventTask::AddTrack ? HTML::EventNames::addtrack : HTML::EventNames::removetrack;
-            target->dispatch_event(create_track_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), name, track));
+            target->dispatch_event(create_track_event(name, track));
         }));
         return;
     }
     GC::Ptr track_element = static_cast<HTMLTrackElement*>(static_cast<GC::Cell*>(other));
-    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track_element), [](auto& task, auto& target, auto& track_element, HTMLMediaElement& self) {
+    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(task, event_target, track_element), [](auto& task, auto& target, auto& track_element, HTMLMediaElement&) {
         auto const& name = task == TextTrackEventTask::Enter ? HTML::EventNames::enter : task == TextTrackEventTask::Exit ? HTML::EventNames::exit
                                                                                                                           : HTML::EventNames::cuechange;
-        target->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), name));
+        target->dispatch_event(DOM::Event::create(name));
         if (track_element)
-            track_element->dispatch_event(DOM::Event::create(HTML::relevant_settings_object(self), HTML::EventNames::cuechange));
+            track_element->dispatch_event(DOM::Event::create(HTML::EventNames::cuechange));
     }));
 }
 
@@ -1184,8 +1070,8 @@ bool web_html_media_element_release_active_video_sink(HTMLMediaElement* element)
 
 void web_html_media_element_queue_track_list_change_event(HTMLMediaElement& element, DOM::EventTarget& list)
 {
-    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { list }), [](auto& list, HTMLMediaElement& element) {
-        list->dispatch_event(DOM::Event::create(EventNames::change, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element))));
+    queue_a_media_element_task(element, GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { list }), [](auto& list, HTMLMediaElement&) {
+        list->dispatch_event(DOM::Event::create(EventNames::change));
     }));
 }
 

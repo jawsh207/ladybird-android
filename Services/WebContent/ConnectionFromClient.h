@@ -149,7 +149,7 @@ private:
     virtual void set_ongoing_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void adopt_held_navigation(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigate_to_a_fragment(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, Web::HTML::UserNavigationInvolvement, Utf16String navigation_id) override;
-    virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
+    virtual void navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget target, URL::URL url, Web::HTML::HistoryHandlingBehavior, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id) override;
     virtual void navigation_ended(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void navigation_params_creation_started(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
     virtual void clear_pending_resource_timing_start_time_of_container(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Utf16String navigation_id) override;
@@ -329,7 +329,7 @@ private:
     virtual void run_javascript(Web::PageId page_id, String) override;
 
     virtual void did_open_dialog_in_another_process(Web::PageId page_id, Web::Page::PendingDialog dialog, Utf16String message) override;
-    virtual void color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
+    virtual void color_picker_update(Web::PageId page_id, u64 request_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) override;
 
     virtual void request_translation_language_sample(Web::PageId page_id, IPC::Reply<Web::TranslationLanguageSample> reply) override;
     virtual void start_translation(Web::PageId page_id, String source_language, String target_language) override;
@@ -350,6 +350,7 @@ private:
     virtual void toggle_media_controls_state(Web::PageId page_id) override;
 
     virtual void take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId, bool from_the_viewport) override;
+    virtual void take_tab_screenshot(Web::PageId, Compositing::ScreenshotRequestId, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect) override;
     virtual void take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId, Web::UniqueNodeID node_id) override;
     virtual void screenshot_finished(Web::PageId page_id, Compositing::ScreenshotRequestId) override;
 

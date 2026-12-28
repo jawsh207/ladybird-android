@@ -93,7 +93,7 @@ impl AnonymousBuffer {
         Ok(buffer)
     }
 
-    // Memory with these bytes that no process with a handle to it can change, except on Windows.
+    // Memory with these bytes that no process with a handle to it can change.
     pub fn create_immutable(bytes: &[u8]) -> io::Result<Self> {
         Ok(Self {
             shared_memory: Some((bytes.len() as u64, platform::create_immutable_shared_memory(bytes)?)),
@@ -305,9 +305,11 @@ mod platform {
     }
 
     pub fn map(file: &OwnedFd, size: usize, access: Access) -> io::Result<NonNull<u8>> {
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = libc::MAP_SHARED;
         // Sealed first, or the holder could shrink it after the check.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
+        let flags = {
             // SAFETY: F_GET_SEALS only reads the seals of the open file.
             let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
             if seals < 0 {
@@ -319,7 +321,14 @@ mod platform {
             {
                 return Err(io::Error::last_os_error());
             }
-        }
+            // Older kernels refuse to share a mapping of a file that is sealed against writing, even a read-only one.
+            // Nothing can change such a file, so a private mapping shows the same pages.
+            if seals & libc::F_SEAL_WRITE != 0 && matches!(access, Access::ReadOnly) {
+                libc::MAP_PRIVATE
+            } else {
+                libc::MAP_SHARED
+            }
+        };
         // fstat() rather than the standard library's metadata(), which tries statx() first, and the sandboxes of
         // the helper processes allow only the former.
         // SAFETY: A zeroed stat is a valid one for the call to overwrite.
@@ -347,21 +356,8 @@ mod platform {
             Access::ReadOnly => libc::PROT_READ,
             Access::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
         };
-        let map_with = |flags| {
-            // SAFETY: This maps an open file wherever the system chooses.
-            unsafe { libc::mmap(std::ptr::null_mut(), size, protection, flags, file.as_raw_fd(), 0) }
-        };
-        #[allow(unused_mut)]
-        let mut address = map_with(libc::MAP_SHARED);
-        // Linux before 6.7 refuses to map a write-sealed memfd shared, even read-only. Its contents can't change, so a
-        // private mapping reads the same bytes.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if address == libc::MAP_FAILED
-            && matches!(access, Access::ReadOnly)
-            && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        {
-            address = map_with(libc::MAP_PRIVATE);
-        }
+        // SAFETY: This maps an open file wherever the system chooses.
+        let address = unsafe { libc::mmap(std::ptr::null_mut(), size, protection, flags, file.as_raw_fd(), 0) };
         if address == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -392,7 +388,11 @@ mod platform {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::NonNull;
 
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Foundation::{DuplicateHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE,
         PrefetchVirtualMemory, UnmapViewOfFile, WIN32_MEMORY_RANGE_ENTRY,
@@ -402,14 +402,20 @@ mod platform {
     use super::Access;
 
     pub fn create_shared_memory(size: usize) -> io::Result<OwnedHandle> {
+        // SAFETY: The section gets no security attributes.
+        unsafe { create_section(size, std::ptr::null()) }
+    }
+
+    // The attributes must be null or valid for the call.
+    unsafe fn create_section(size: usize, attributes: *const SECURITY_ATTRIBUTES) -> io::Result<OwnedHandle> {
         // CreateFileMapping rejects a zero-size mapping backed by INVALID_HANDLE_VALUE, so allocate at least one byte
         // and track the logical size separately.
         let section_size = size.max(1) as u64;
-        // SAFETY: This makes an unnamed section in the paging file, and reads nothing through the null pointers.
+        // SAFETY: This makes an unnamed section in the paging file, and the caller vouches for the attributes.
         let section = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                std::ptr::null(),
+                attributes,
                 PAGE_READWRITE,
                 (section_size >> 32) as u32,
                 section_size as u32,
@@ -424,9 +430,59 @@ mod platform {
     }
 
     pub fn create_immutable_shared_memory(bytes: &[u8]) -> io::Result<OwnedHandle> {
-        let buffer = super::AnonymousBuffer::create_with_bytes(bytes)?;
-        let (_, section) = buffer.shared_memory.expect("a created buffer has memory");
-        Ok(section)
+        // A read-only handle only protects a section that has an access list. This one lets its owner read, and also
+        // keeps the owner from changing the list.
+        let access_list: Vec<u16> = "D:P(A;;GR;;;OW)\0".encode_utf16().collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: The string ends in a NUL, and the descriptor is freed below.
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                access_list.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        // SAFETY: The attributes and their descriptor are valid for the call.
+        let section = unsafe { create_section(bytes.len(), &raw const attributes) };
+        // SAFETY: The descriptor came from the conversion, and nothing uses it afterwards.
+        unsafe { LocalFree(descriptor) };
+
+        let buffer = super::AnonymousBuffer {
+            shared_memory: Some((bytes.len() as u64, section?)),
+        };
+        buffer
+            .map_read_write()?
+            .copy_from(0, bytes)
+            .expect("the mapping has room for the bytes");
+        let (_, section) = buffer.shared_memory.expect("the buffer was made with memory");
+
+        let mut read_only_section = std::ptr::null_mut();
+        // SAFETY: This duplicates an open handle within the process.
+        let duplicated = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                section.as_raw_handle(),
+                GetCurrentProcess(),
+                &raw mut read_only_section,
+                FILE_MAP_READ,
+                0,
+                0,
+            )
+        };
+        if duplicated == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: The handle is new, and nothing else owns it.
+        Ok(unsafe { OwnedHandle::from_raw_handle(read_only_section) })
     }
 
     pub fn map(section: &OwnedHandle, size: usize, access: Access) -> io::Result<NonNull<u8>> {
@@ -489,12 +545,26 @@ mod tests {
     #[test]
     fn an_immutable_buffer_is_not_mapped_for_writing() {
         // Every helper gets a descriptor of the font catalog. None of them may change the catalog that the others read.
-        // On Linux the descriptor stays read-write and seals refuse writable mappings, elsewhere it is opened read-only.
+        // On Linux the descriptor stays read-write and seals refuse writable mappings, elsewhere it is read-only.
         let buffer = AnonymousBuffer::create_immutable(b"hello").unwrap();
         let duplicate = duplicate_anonymous_buffer(&buffer).unwrap();
         assert_eq!(duplicate.map_read_only().unwrap().to_vec(), b"hello");
-        #[cfg(unix)]
         assert!(duplicate.map_read_write().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_an_immutable_buffer_is_mapped_private() {
+        for (buffer, permissions) in [
+            (AnonymousBuffer::create_immutable(b"hello").unwrap(), "r--p"),
+            (AnonymousBuffer::create_with_bytes(b"hello").unwrap(), "r--s"),
+        ] {
+            let mapping = buffer.map_read_only().unwrap();
+            let start = format!("{:x}-", mapping.as_ptr() as usize);
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let line = maps.lines().find(|line| line.starts_with(&start)).unwrap();
+            assert_eq!(line.split(' ').nth(1), Some(permissions));
+        }
     }
 
     #[test]

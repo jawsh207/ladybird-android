@@ -17,7 +17,7 @@ use crate::css::style_value::{
     GridTrackSizeListPayload, PositionPayload, RatioPayload, RectPayload, ScrollbarColorPayload, ShadowPayload,
     TransformationPayload,
 };
-use ak::math;
+use libgfx_rust::trigonometry;
 pub(crate) use libweb_css_parser::css::table_group_builder::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -1142,26 +1142,26 @@ pub(crate) fn transformation_to_matrix(
         functions::SKEW => {
             if count == 1 {
                 let mut matrix = matrix_identity();
-                matrix[1] = math::tan(get_value(0));
+                matrix[1] = trigonometry::tan(get_value(0));
                 return matrix;
             }
             if count == 2 {
                 let mut matrix = matrix_identity();
-                matrix[1] = math::tan(get_value(0));
-                matrix[4] = math::tan(get_value(1));
+                matrix[1] = trigonometry::tan(get_value(0));
+                matrix[4] = trigonometry::tan(get_value(1));
                 return matrix;
             }
         }
         functions::SKEW_X => {
             if count == 1 {
                 let mut matrix = matrix_identity();
-                matrix[1] = math::tan(get_value(0));
+                matrix[1] = trigonometry::tan(get_value(0));
                 return matrix;
             }
         }
         functions::SKEW_Y if count == 1 => {
             let mut matrix = matrix_identity();
-            matrix[4] = math::tan(get_value(0));
+            matrix[4] = trigonometry::tan(get_value(0));
             return matrix;
         }
         _ => {}
@@ -3148,8 +3148,16 @@ fn build_box_group(
             None => none,
         }
     };
-    let contain_intrinsic_width = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_WIDTH);
-    let contain_intrinsic_height = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_HEIGHT);
+    let mut contain_intrinsic_width = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_WIDTH);
+    let mut contain_intrinsic_height = contain_intrinsic_size_for(property_id::CONTAIN_INTRINSIC_HEIGHT);
+    // INTEROP: content-visibility: auto makes contain-intrinsic-size gain auto, so that an element that starts skipping
+    //          its contents keeps the size it was last rendered with, as in other engines.
+    //          https://github.com/w3c/csswg-drafts/issues/8407
+    if matches!(values.value(property_id::CONTENT_VISIBILITY), Some(StyleValueData::Keyword { keyword: code }) if *code == keyword::AUTO)
+    {
+        contain_intrinsic_width.has_auto = true;
+        contain_intrinsic_height.has_auto = true;
+    }
 
     let aspect_ratio = match values.value(property_id::ASPECT_RATIO) {
         Some(StyleValueData::ValueList { values: list, .. }) => {

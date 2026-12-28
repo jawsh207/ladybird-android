@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixelSize, CssPixels};
+use crate::css::css_pixels::{CssPixelRect, CssPixelSize, CssPixels};
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{DomPaintFact, NodeSlotId};
 use crate::layout::query::inline_cursor::{CaretPosition, InlineCursor, InlineLine, LineEdge, OppositeRun};
@@ -12,11 +12,14 @@ use crate::layout::script_entries::FfiCaretPosition;
 use crate::layout::svg_formatting_context;
 use crate::layout::used_values::FfiCssPixelPoint;
 use crate::layout::used_values::FfiCssPixelRect;
+use crate::painting::hit_test::to_css_point;
 use crate::painting::paint_changes::{PaintChange, queue};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::paintable_data::*;
 use crate::painting::paintable_rows::{PaintableRowsRead, with_inline_pieces};
+use crate::painting::space::{PagePoint, PageRect, PlacedContext, Space};
 use crate::painting::visual_animation_builder::CompositorAnimationEffectState;
+use crate::painting::visual_context::ClipBehavior;
 use crate::render_state::{DocumentHost, RenderWait};
 use std::ffi::c_void;
 
@@ -48,6 +51,7 @@ pub(crate) fn read_arena<A, R>(
 }
 
 /// Clears the committed box of `layout_node` and invalidates the ancestors that held it.
+#[track_caller]
 pub(crate) fn paintable_cleared_from_node(arena: &mut LayoutNodeArena, layout_node: NodeSlotId) {
     // NB: A box can stay in the tree after it gives up its committed box, until its parent's rebuild frees it, and a
     //     layout before that keeps the fragments of its ancestors that hold it.
@@ -84,28 +88,11 @@ pub struct FfiPhysicalResizeAxes {
     pub vertical: bool,
 }
 
-/// Copies the row in `slot` to `row`, where it is populated. The host reads it from the rows it holds where they still
-/// read as the arena, and asks otherwise.
 #[unsafe(no_mangle)]
-pub extern "C" fn render_state_paintable_row(host: &DocumentHost, slot: NodeSlotId, row: &mut PaintableData) -> bool {
-    let known = host.read_known_rows(|rows, _| {
-        rows.paintable
-            .paintable_row_is_populated(slot)
-            .then(|| *rows.paintable.paintable_data(slot))
-    });
-    let answer = known.unwrap_or_else(|| {
-        read_arena(host, node_read(), slot, |arena, slot| {
-            let paintable_rows = arena.paintable_rows();
-            paintable_rows
-                .paintable_row_is_populated(slot)
-                .then(|| *paintable_rows.paintable_data(slot))
-        })
-    });
-    let Some(answer) = answer else {
-        return false;
-    };
-    *row = answer;
-    true
+pub extern "C" fn render_state_row_has_stacking_context(host: &DocumentHost, slot: NodeSlotId) -> bool {
+    host.read_rows(node_read(), false, |rows| {
+        rows.paintable_row_is_populated(slot) && rows.paintable_data(slot).establishes_stacking_context()
+    })
 }
 
 /// Whether the row in `slot` is populated, which the host answers without asking where it knows.
@@ -212,13 +199,13 @@ pub struct FfiOptionalOverflowData {
 impl FfiOptionalOverflowData {
     /// The scrollable overflow of the row in `slot` of `rows`, whose overflow is measured.
     fn of(rows: &impl GeometryRead, slot: NodeSlotId) -> Self {
-        let Some(rect) = crate::painting::paintable_geometry::scrollable_overflow_rect(rows, slot) else {
+        let Some(rect) = crate::painting::paintable_geometry::page_scrollable_overflow_rect(rows, slot) else {
             return Self::default();
         };
         Self {
             has_value: true,
             value: crate::painting::paintable_data::FfiOverflowData {
-                rect: rect.into(),
+                rect: rect.on_page().into(),
                 has_scrollable_overflow: crate::painting::paintable_geometry::has_scrollable_overflow(rows, slot),
             },
         }
@@ -287,14 +274,17 @@ pub(crate) fn render_state_paintable_is_transformable(host: &DocumentHost, slot:
     })
 }
 
-/// The transform reference box of the box in `slot`, where the box was laid out.
+/// The transform reference box of the box in `slot` on the page, where the box was laid out.
 pub(crate) fn committed_transform_reference_box(rows: &impl PaintRead, slot: NodeSlotId) -> Option<CssPixelRect> {
     if !rows.paintable_row_is_populated(slot) {
         return None;
     }
     let style = rows.node_style_if_live(slot)?;
     Some(crate::painting::visual_context::node_values::transform_reference_box(
-        style, rows, slot,
+        style,
+        rows,
+        slot,
+        Space::PAGE,
     ))
 }
 
@@ -401,6 +391,57 @@ pub enum FfiRecordingLanding {
 }
 
 /// The part of `rect`, in the viewport, that the content clips of the containing blocks of the box in `slot` leave.
+/// Maps `rect`, on the page, of what the box in `slot` paints, into the viewport.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_rect_to_viewport(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
+    rect: FfiCssPixelRect,
+    space: crate::painting::viewport_mapping::ViewportSpace,
+    out: &mut FfiCssPixelRect,
+) {
+    let viewport_mapping = viewport_mapping.resolve();
+    let viewport_mapping = viewport_mapping.mapping();
+    *out = host.read_rows(node_read(), false, |rows| {
+        viewport_mapping
+            .rect_to_viewport(rows, slot, PageRect::new(rect.into()), space)
+            .into()
+    });
+}
+
+/// Maps `point`, in the viewport, to where on the page the box in `slot` paints what shows there, or gives false where
+/// the box paints nothing or its transforms hide the point. Clips are ignored: C++ maps points over a box it hit or captured, and the
+/// corners of a rect it clipped already.
+#[unsafe(no_mangle)]
+pub extern "C" fn render_state_point_to_page(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    viewport_mapping: crate::painting::viewport_mapping::FfiViewportMapping<'_>,
+    point: FfiCssPixelPoint,
+    space: crate::painting::viewport_mapping::ViewportSpace,
+    out: &mut FfiCssPixelPoint,
+) -> bool {
+    let viewport_mapping = viewport_mapping.resolve();
+    let viewport_mapping = viewport_mapping.mapping();
+    let page_point = host.read_rows(node_read(), false, |rows| {
+        if !rows.paintable_row_is_populated(slot) {
+            return None;
+        }
+        viewport_mapping.point_to_page(
+            PlacedContext::of_box(rows, slot),
+            point.into(),
+            space,
+            ClipBehavior::Ignore,
+        )
+    });
+    let Some(page_point) = page_point else {
+        return false;
+    };
+    *out = to_css_point(page_point).into();
+    true
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn render_state_visible_rect_in_containing_blocks(
     host: &DocumentHost,
@@ -432,7 +473,7 @@ pub extern "C" fn document_host_has_boxes_with_auto_content_visibility(host: &Do
 pub(crate) fn inline_paintable_first_piece_position(
     host: &DocumentHost,
     inline_paintable: NodeSlotId,
-) -> Option<CssPixelPoint> {
+) -> Option<PagePoint> {
     if !crate::layout::shell_reads::row_is_fragmented_inline(host, inline_paintable) {
         return None;
     }
@@ -448,12 +489,12 @@ pub(crate) fn inline_paintable_first_piece_position(
             } else {
                 piece.shrunken_by_present_edges(border_rect, border_widths)
             };
-            let root_position = crate::painting::paintable_geometry::absolute_line_root_position(
+            let root_position = crate::painting::paintable_geometry::page_line_root_position(
                 &paintable_rows,
                 root,
                 piece.line_index as usize,
             );
-            position = Some(CssPixelPoint::new(rect.x + root_position.x, rect.y + root_position.y));
+            position = Some(root_position.translated_by(rect.location()));
             false
         });
         position

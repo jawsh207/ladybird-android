@@ -506,24 +506,6 @@ static void repaint_layout_node_after_style_change(Layout::NodeWithStyle const& 
         Painting::repaint_after_style_change(layout_node, invalidation);
 }
 
-void Element::set_style_uses_if_css_function()
-{
-    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION))
-        return;
-    set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_IF_CSS_FUNCTION);
-    document().add_element_with_viewport_dependent_style(*this);
-}
-
-// A custom function's declarations may be gated by @media conditions, which a viewport change
-// moves, as it moves an if() condition.
-void Element::set_style_uses_custom_function()
-{
-    if (has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION))
-        return;
-    set_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION);
-    document().add_element_with_viewport_dependent_style(*this);
-}
-
 u64 Element::animation_style_generation() const
 {
     return RustFFI::rust_dom_element_animation_style_generation(this);
@@ -532,22 +514,6 @@ u64 Element::animation_style_generation() const
 bool Element::has_custom_highlight_styles() const
 {
     return rare_data() && RustFFI::rust_dom_element_has_custom_highlight_styles(this);
-}
-
-void Element::invalidate_descendant_styles_depending_on_style_container_query()
-{
-    // Only an element some style container query resolved against can be what a dependent under it
-    // was asking about, and most documents have no style container queries at all.
-    if (!has_element_style_flag(RustFFI::ELEMENT_STYLE_IS_STYLE_QUERY_CONTAINER))
-        return;
-
-    for_each_shadow_including_descendant([](auto& node) {
-        auto* element = as_if<Element>(node);
-        if (!element || !element->style_depends_on_style_container_query())
-            return TraversalDecision::Continue;
-        element->document().style_computer().style_engine().record_container_query_input_change(element->style_node_id());
-        return TraversalDecision::Continue;
-    });
 }
 
 GC::Ref<DOMTokenList> Element::class_list()
@@ -681,7 +647,7 @@ void Element::did_update_inline_style()
         RustFFI::rust_editing_history_notify_dom_mutation(&document());
 
     if (!has_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY))
-        document().mark_style_attribute_dirty(*this);
+        CSS::StyleEngineFFI::style_engine_mark_style_attribute_dirty(this);
     set_element_state_flag(RustFFI::ELEMENT_STATE_STYLE_ATTRIBUTE_IS_DIRTY, true);
     // The style attribute is appended when it is next synchronized, but a selector query may skip this subtree before.
     add_to_subtree_name_filter(name_filter_bit(HTML::AttributeNames::style));
@@ -858,11 +824,6 @@ void RustFFI::web_dom_element_clone_inline_style(Node* node, Node* copy)
     as<Element>(*copy).clone_inline_style_from(as<Element>(*node));
 }
 
-void RustFFI::web_dom_element_mark_style_attribute_dirty(Node* element)
-{
-    element->document().mark_style_attribute_dirty(as<Element>(*element));
-}
-
 void RustFFI::web_dom_element_require_namespace_style_sheet(Node* node)
 {
     auto& element = as<Element>(*node);
@@ -952,19 +913,6 @@ void RustFFI::web_dom_document_did_change_timeline_declarations(Node* document)
 void RustFFI::web_dom_document_schedule_scroll_container_resnap(Node* document)
 {
     as<Document>(*document).schedule_scroll_container_resnap();
-}
-
-void RustFFI::web_dom_element_invalidate_style_after_children_changed(Node* node)
-{
-    auto& element = as<Element>(*node);
-    auto& style_engine = element.document().style_computer().style_engine();
-
-    // NB: The style update that flew counted the children as they were when it was sealed, and a child whose
-    //     style it found to read its place among them is known to only once its drain installs that style.
-    if (element.document().has_flown_style_update()) [[unlikely]]
-        style_engine.note_children_changed_beside_flown_transaction(element.style_node_id());
-    if (element.child_style_uses_tree_counting_function())
-        style_engine.restyle_children_reading_sibling_position(element);
 }
 
 void Element::record_style_environment_change()
@@ -1284,13 +1232,6 @@ CSS::InstalledStyle const& Element::installed_style(Optional<CSS::PseudoElement>
     return m_element_core.installed_style;
 }
 
-void Element::update_animated_properties(Badge<Web::Animations::EffectRef> const&, Optional<CSS::PseudoElement> pseudo_element_type, Web::Animations::EffectRef const& effect, Web::Animations::AnimationUpdateContext& context)
-{
-    if (!has_style(pseudo_element_type))
-        return;
-    context.add_effect({ *this, pseudo_element_type }, effect);
-}
-
 Optional<CSS::PseudoElement> Element::associated_shadow_host_pseudo_element() const
 {
     auto pseudo_element_plus_one = rare_data() ? RustFFI::rust_dom_element_associated_shadow_host_pseudo_element_plus_one(this) : 0;
@@ -1327,12 +1268,6 @@ bool Element::supports_dimension_attributes() const
 static u8 pseudo_element_for_rust(Optional<CSS::PseudoElement> pseudo_element)
 {
     return pseudo_element.has_value() ? to_underlying(*pseudo_element) : NumericLimits<u8>::max();
-}
-
-void Element::replace_custom_property_data(Optional<CSS::PseudoElement> pseudo_element, RefPtr<CSS::CustomPropertyData const> data, CSS::IsAnimationOverlay is_animation_overlay)
-{
-    Layout::ForcedReadScope read { document() };
-    RustFFI::rust_dom_element_replace_custom_property_data(this, pseudo_element_for_rust(pseudo_element), read, data.ptr(), is_animation_overlay == CSS::IsAnimationOverlay::Yes);
 }
 
 RefPtr<CSS::CustomPropertyData const> Element::custom_property_data(Optional<CSS::PseudoElement> pseudo_element) const

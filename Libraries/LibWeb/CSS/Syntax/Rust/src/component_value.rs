@@ -12,7 +12,9 @@ use crate::css_tokenizer::{
     ParserSource, ParserString, ParserToken, ParserTokenKind, SourcePosition, TextDetacher, TokenizerInput,
     filter_code_points, tokens_without_source,
 };
-use crate::serialize::{StringUnits, TextSink, serialize_a_string, serialize_an_identifier};
+use crate::serialize::{
+    StringUnits, TextSink, serialize_a_string, serialize_an_identifier, serialize_component_values_to_utf16,
+};
 use smallvec::SmallVec;
 
 pub const MAXIMUM_COMPONENT_VALUE_NESTING_DEPTH: usize = 256;
@@ -252,7 +254,6 @@ pub fn trim_whitespace(mut values: &[ComponentValue]) -> &[ComponentValue] {
 #[derive(Clone, Copy)]
 pub enum ComponentSerializationMode {
     Normalized,
-    PreserveNumericSource,
     Retokenize,
 }
 
@@ -431,9 +432,6 @@ fn url_source_is_closed(source: &ParserSource) -> bool {
 }
 
 fn serialize_component(sink: &mut TextSink, value: &ComponentValue, mode: ComponentSerializationMode) -> bool {
-    if matches!(mode, ComponentSerializationMode::PreserveNumericSource) && is_numeric(value) {
-        return append_original_source(sink, &value.original_source_text);
-    }
     if matches!(mode, ComponentSerializationMode::Retokenize)
         && (is_numeric(value)
             || matches!(
@@ -475,12 +473,7 @@ fn serialize_component(sink: &mut TextSink, value: &ComponentValue, mode: Compon
                 serialize_an_identifier(sink, &StringUnits::Utf16(name));
                 sink.push_ascii("(");
             }
-            let nested_mode = if matches!(mode, ComponentSerializationMode::PreserveNumericSource) {
-                ComponentSerializationMode::Normalized
-            } else {
-                mode
-            };
-            if !serialize_component_values_into(sink, values, nested_mode) {
+            if !serialize_component_values_into(sink, values, mode) {
                 return false;
             }
             if matches!(mode, ComponentSerializationMode::Retokenize) {
@@ -513,12 +506,7 @@ fn serialize_component(sink: &mut TextSink, value: &ComponentValue, mode: Compon
             } else {
                 sink.push_ascii(normalized_opening);
             }
-            let nested_mode = if matches!(mode, ComponentSerializationMode::PreserveNumericSource) {
-                ComponentSerializationMode::Normalized
-            } else {
-                mode
-            };
-            if !serialize_component_values_into(sink, values, nested_mode) {
+            if !serialize_component_values_into(sink, values, mode) {
                 return false;
             }
             if matches!(mode, ComponentSerializationMode::Retokenize) {
@@ -671,6 +659,25 @@ pub fn consume_a_small_list_of_component_values(
     Ok(values)
 }
 
+/// The text of a contiguous sequence of component values, including comments between the tokens.
+pub fn component_values_source_text(values: &[ComponentValue]) -> SmallVec<[u16; 128]> {
+    match values {
+        [] => return SmallVec::new(),
+        [value] if !value.original_source_text.is_empty() => return value.original_source_text.iter().collect(),
+        [first, .., last] => {
+            if let Some(source) = ParserSource::covering(&first.original_source_text, &last.original_source_text) {
+                return source.iter().collect();
+            }
+        }
+        _ => {}
+    }
+    // NB: Without a shared source, insert comments where needed to keep adjacent tokens separate.
+    SmallVec::from_vec(serialize_component_values_to_utf16(
+        values,
+        ComponentSerializationMode::Retokenize,
+    ))
+}
+
 pub fn component_values_from_source<'a>(
     source: impl Into<TokenizerInput<'a>>,
 ) -> Result<smallvec::SmallVec<[ComponentValue; 8]>, ()> {
@@ -787,10 +794,6 @@ mod tests {
         assert_eq!(
             serialize(&values, ComponentSerializationMode::Normalized).as_deref(),
             Some("a b 1PX url(\"value\") [x 2PX]")
-        );
-        assert_eq!(
-            serialize(&values, ComponentSerializationMode::PreserveNumericSource).as_deref(),
-            Some("a b 1.00PX url(\"value\") [x 2PX]")
         );
         assert_eq!(
             serialize(&values, ComponentSerializationMode::Retokenize).as_deref(),

@@ -11,11 +11,11 @@
 //! what the installation did, from which the engine derives the reactions of the element's children.
 
 use super::StyleNodeID;
-use super::arrivals::web_css_is_in_style_stabilization_epoch;
-use super::bridge::{FfiAnimationInvalidation, FfiAnimationOverlayPublication, MainEffects, host_record_identity};
+use super::bridge::{AnimationOverlayPublication, FfiAnimationInvalidation, MainEffects, host_record_identity};
 use super::computed_style_read::{
     display_is_none_ignoring_animations, has_inclusive_ancestor_hidden_by_display_none, is_in_display_none_subtree,
 };
+use super::document_style::{is_in_style_stabilization_epoch, is_in_style_stabilization_feedback_epoch};
 use super::engine_calls::{has_deferred_element_style_input, with_engine};
 use super::index::StyleAtomID;
 use super::pipeline::Record;
@@ -27,6 +27,7 @@ use super::style_nodes::node_for_style_node;
 use crate::animations::element_animations::AnimationOwnerSlot;
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::selector::PseudoElementType;
+use crate::css::style_compute::AnimationWorkingSet;
 use crate::dom::abstract_element::AbstractElement;
 use crate::dom::character_data::white_space_collapse_changed;
 use crate::dom::cssom_view::document_element;
@@ -50,6 +51,7 @@ use crate::layout::shell_reads::layout_row_bound_shell;
 use crate::render_state::{BegunRead, DocumentHost, RenderWait};
 use crate::stage::MainThread;
 use crate::svg::svg_element;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// A `Web::DOM::Element`, which Rust names by pointer only.
@@ -144,33 +146,12 @@ pub struct FfiStyleReactionCounts {
     pub invalidation: u32,
 }
 
-#[repr(C)]
-pub struct FfiPublishedTransitionStep {
-    pub element: HostElementPtr,
-    pub pseudo_element: u8,
-    pub publication: FfiAnimationOverlayPublication,
-}
-
 unsafe extern "C" {
     fn web_css_run_style_update(application: *mut HostStyleReactionApplication, flown: bool);
     fn web_css_has_pending_style_update(application: *mut HostStyleReactionApplication) -> bool;
     fn web_css_note_style_update_has_reactions(application: *mut HostStyleReactionApplication);
     fn web_css_sample_animations_for_style_update(application: *mut HostStyleReactionApplication);
     fn web_css_begin_style_update_pass(application: *mut HostStyleReactionApplication, first: bool);
-    #[expect(improper_ctypes, reason = "C++ holds the record opaque, by pointer")]
-    fn web_css_sample_transition_step(
-        application: *mut HostStyleReactionApplication,
-        element: RawNodeRef,
-        pseudo_element: u8,
-        before_change: *const Record,
-    );
-    /// Publishes the transition steps sampled, which the application keeps until they are cleared.
-    #[expect(improper_ctypes, reason = "C++ holds the record opaque, by pointer")]
-    fn web_css_publish_transition_steps(
-        application: *mut HostStyleReactionApplication,
-        count: &mut usize,
-    ) -> *const FfiPublishedTransitionStep;
-    fn web_css_clear_transition_steps(application: *mut HostStyleReactionApplication);
     #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
     fn web_css_apply_animated_style_to_layout_node(
         element: RawNodeRef,
@@ -178,10 +159,21 @@ unsafe extern "C" {
         read: &BegunRead,
         invalidation: &FfiAnimationInvalidation,
     );
-    fn web_css_is_in_style_stabilization_feedback_epoch(document: &NodeCell) -> bool;
+    #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
+    fn web_css_repaint_layout_node_after_animated_style_change(
+        element: RawNodeRef,
+        pseudo_element: u8,
+        read: &BegunRead,
+        invalidation: u32,
+    );
     fn web_css_throttled_animation_visibility_changed(document: RawNodeRef);
     #[expect(improper_ctypes, reason = "C++ holds the read opaque, by pointer")]
-    fn web_css_schedule_accumulated_visual_context_update(element: RawNodeRef, read: &BegunRead, structure: bool);
+    fn web_css_schedule_accumulated_visual_context_update(
+        element: RawNodeRef,
+        pseudo_element: u8,
+        read: &BegunRead,
+        structure: bool,
+    );
     fn web_css_request_document_repaint(document: RawNodeRef, invalidate: DisplayListInvalidation);
 }
 
@@ -199,9 +191,55 @@ fn request_document_repaint(_: &mut MainThread<'_>, document: NodeRef, invalidat
     unsafe { web_css_request_document_repaint(document, invalidate) };
 }
 
-fn is_in_style_stabilization_epoch(document: NodeRef) -> bool {
-    // SAFETY: The document is live.
-    unsafe { web_css_is_in_style_stabilization_epoch(document.cell()) }
+pub(crate) fn apply_animated_style_to_layout_node(
+    _: &mut MainThread<'_>,
+    read: &BegunRead,
+    target: AbstractElement,
+    invalidation: &FfiAnimationInvalidation,
+) {
+    // SAFETY: The element is live.
+    unsafe {
+        web_css_apply_animated_style_to_layout_node(
+            target.element,
+            target.pseudo_element_for_host(),
+            read,
+            invalidation,
+        );
+    }
+}
+
+pub(crate) fn repaint_layout_node_after_animated_style_change(
+    _: &mut MainThread<'_>,
+    read: &BegunRead,
+    target: AbstractElement,
+    invalidation: u32,
+) {
+    // SAFETY: The element is live.
+    unsafe {
+        web_css_repaint_layout_node_after_animated_style_change(
+            target.element,
+            target.pseudo_element_for_host(),
+            read,
+            invalidation,
+        );
+    }
+}
+
+pub(crate) fn schedule_accumulated_visual_context_update(
+    _: &mut MainThread<'_>,
+    read: &BegunRead,
+    target: AbstractElement,
+    structure: bool,
+) {
+    // SAFETY: The element is live.
+    unsafe {
+        web_css_schedule_accumulated_visual_context_update(
+            target.element,
+            target.pseudo_element_for_host(),
+            read,
+            structure,
+        );
+    }
 }
 
 fn apply_element_style_invalidation_after_style_change(
@@ -212,10 +250,8 @@ fn apply_element_style_invalidation_after_style_change(
 ) {
     let document = element.document();
     if invalidation.updates_visual_contexts() {
-        // SAFETY: The element is live.
-        unsafe {
-            web_css_schedule_accumulated_visual_context_update(element, read, invalidation.rebuilds_visual_contexts());
-        }
+        let structure = invalidation.rebuilds_visual_contexts();
+        schedule_accumulated_visual_context_update(main_thread, read, AbstractElement::of_element(element), structure);
     }
 
     if invalidation.resnap_scroll_container {
@@ -303,12 +339,19 @@ fn sample_undisplayed_animations_for_read(main_thread: &mut MainThread<'_>, elem
     }
 }
 
+struct SampledTransitionStep {
+    style_node: u32,
+    pseudo_element: Option<u8>,
+    working_set: AnimationWorkingSet,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Application<'a> {
     document: NodeRef,
     host: &'a DocumentHost,
     read: &'a BegunRead,
     host_application: *mut HostStyleReactionApplication,
+    transitions: &'a RefCell<Vec<SampledTransitionStep>>,
 }
 
 impl Application<'_> {
@@ -325,59 +368,69 @@ impl Application<'_> {
 
     pub(crate) fn sample_transition_step(
         self,
-        _: &mut MainThread<'_>,
+        main_thread: &mut MainThread<'_>,
         target: AbstractElement,
-        before_change: Option<&Record>,
+        before_change: Option<Arc<Record>>,
     ) {
-        // SAFETY: The host lends its application for the call that applies the batch, and the element is live.
-        unsafe {
-            web_css_sample_transition_step(
-                self.host_application,
-                target.element,
-                target.pseudo_element_for_host(),
-                before_change.map_or(std::ptr::null(), std::ptr::from_ref),
-            );
+        let working_set = style_computer::sample_transition_step_for_installed_record(
+            main_thread,
+            self.host,
+            self.read,
+            target,
+            before_change,
+        );
+        if let Some(working_set) = working_set {
+            self.transitions.borrow_mut().push(SampledTransitionStep {
+                style_node: target.element.style_node_id().map_or(0, StyleNodeID::raw),
+                pseudo_element: target.pseudo_element,
+                working_set,
+            });
+        }
+    }
+
+    /// The target of `step`, whose element stays in the document while the style update runs.
+    fn target_of(self, step: &SampledTransitionStep) -> AbstractElement {
+        AbstractElement {
+            element: self
+                .node(step.style_node)
+                .expect("an element whose transition step was sampled has a style node"),
+            pseudo_element: step.pseudo_element,
         }
     }
 
     pub(crate) fn publish_transition_steps(self, main_thread: &mut MainThread<'_>) -> StyleInvalidation {
         let mut invalidation = StyleInvalidation::default();
-        let mut count = 0;
-        // SAFETY: The host lends its application for the call that applies the batch.
-        let steps = unsafe { web_css_publish_transition_steps(self.host_application, &mut count) };
-        if count == 0 {
+        let steps = self.transitions.take();
+        if steps.is_empty() {
             return invalidation;
         }
-        // SAFETY: The application keeps the steps until they are cleared below.
-        for step in unsafe { ak::slice_from_raw_parts(steps, count) } {
-            invalidation.merge(self.install_transition_step(main_thread, step));
+        let publications = style_computer::publish_sampled_animation_overlays(
+            main_thread,
+            self.host,
+            self.read,
+            self.document,
+            steps.iter().map(|step| (self.target_of(step), &step.working_set)),
+        );
+        for (step, publication) in steps.iter().zip(publications) {
+            let target = self.target_of(step);
+            invalidation.merge(self.install_transition_step(main_thread, target, publication));
         }
-        // SAFETY: As above.
-        unsafe { web_css_clear_transition_steps(self.host_application) };
         invalidation
     }
 
     fn install_transition_step(
         self,
         main_thread: &mut MainThread<'_>,
-        step: &FfiPublishedTransitionStep,
+        target: AbstractElement,
+        publication: AnimationOverlayPublication,
     ) -> StyleInvalidation {
-        // SAFETY: The host's element starts with its node, and the application keeps it alive with the step.
-        let element = NodeRef::from_cell(unsafe { &*step.element.0.cast::<NodeCell>() }, main_thread);
-        let target = AbstractElement::from_host(element, u32::from(step.pseudo_element));
-        // SAFETY: The publication hands over a reference to its record, which lives in an Arc.
-        let style = unsafe { Arc::from_raw(step.publication.record) };
+        let element = target.element;
+        let style = publication
+            .record
+            .expect("the engine holds the record a transition step was sampled over");
         refresh_computed_style(main_thread, self.read, target, style);
-        // SAFETY: The element is live.
-        unsafe {
-            web_css_apply_animated_style_to_layout_node(
-                element,
-                step.pseudo_element,
-                self.read,
-                &step.publication.invalidation,
-            );
-        }
-        let invalidation = StyleInvalidation::unpack(step.publication.invalidation.invalidation);
+        apply_animated_style_to_layout_node(main_thread, self.read, target, &publication.invalidation);
+        let invalidation = StyleInvalidation::unpack(publication.invalidation.invalidation);
         if target.pseudo_element.is_none() {
             if element.class_id().is_a(NodeClassId::SVGElement) {
                 svg_element::note_paint_resource_description_may_have_changed(element);
@@ -453,7 +506,11 @@ impl StyleSwapsInOrder<'_> {
                 {
                     let target = AbstractElement::of_pseudo_element(element, pseudo_element);
                     let held_before = target.held_style(main_thread);
-                    style_computer::record_transition_baseline_for_later_passes(target, held_before.as_deref());
+                    style_computer::record_transition_baseline_for_later_passes(
+                        main_thread,
+                        target,
+                        held_before.clone(),
+                    );
                 }
                 swap_in_style_record(
                     main_thread,
@@ -472,7 +529,11 @@ impl StyleSwapsInOrder<'_> {
                 let moved = target.installed_style(main_thread).map(std::ptr::from_ref)
                     != held_before.as_ref().map(Arc::as_ptr);
                 if moved {
-                    style_computer::record_transition_baseline_for_later_passes(target, held_before.as_deref());
+                    style_computer::record_transition_baseline_for_later_passes(
+                        main_thread,
+                        target,
+                        held_before.clone(),
+                    );
                 }
             }
         }
@@ -531,11 +592,10 @@ impl Application<'_> {
         let Self {
             document, host, read, ..
         } = self;
-        let may_have_later_passes = is_in_style_stabilization_epoch(document)
-            // SAFETY: The document is live.
-            || unsafe { web_css_is_in_style_stabilization_feedback_epoch(document.cell()) };
+        let may_have_later_passes =
+            is_in_style_stabilization_epoch(document) || is_in_style_stabilization_feedback_epoch(document);
         if may_have_later_passes {
-            style_computer::make_room_for_transition_baselines(document, installation.swaps.len());
+            style_computer::make_room_for_transition_baselines(document, host, installation.swaps.len());
         }
         let mut swaps = StyleSwapsInOrder {
             application: self,
@@ -568,7 +628,7 @@ impl Application<'_> {
             // The transition step compares the style the element held before its swaps with the record they install, so
             // the record it held has to outlive its replacement until the step has read it. A step toward a record that
             // declares no transitions still ends the ones the element runs. An element running transitions has
-            // animations, which the host composes.
+            // animations, which the main thread composes.
             // An element without a style to start transitions from starts them from its starting style.
             let owes_a_transition_step = has(MainEffects::ANIMATED)
                 && element.is_some_and(|element| {
@@ -582,7 +642,7 @@ impl Application<'_> {
             let held_before_swaps = element
                 .filter(|_| needs_baseline)
                 .and_then(|element| AbstractElement::of_element(element).held_style(main_thread));
-            // Only pseudo-elements composed by the host read the previous styles.
+            // Only pseudo-elements composed on the main thread read the previous styles.
             let mut pseudo_element_before_change = [const { None }; COMPUTED_PSEUDO_ELEMENTS.len()];
             let mut pseudo_elements = ComposedPseudoElements {
                 composed: element_effects.pseudo_elements_composed,
@@ -652,7 +712,7 @@ impl Application<'_> {
             // inherit the composition, after it.
             if has(MainEffects::ANIMATED) {
                 if has(MainEffects::ANIMATION_PLAN) {
-                    style_computer::apply_settled_animation_plan(main_thread, read, element);
+                    style_computer::apply_settled_animation_plan(main_thread, read, abstract_element);
                 }
 
                 // NB: The record the element moves from can be one the engine kept for it while the host held none, or
@@ -661,8 +721,8 @@ impl Application<'_> {
                 if in_style_stabilization_epoch {
                     style_computer::record_transition_stabilization_baseline(
                         main_thread,
-                        element,
-                        held_before_swaps.as_deref(),
+                        abstract_element,
+                        held_before_swaps.clone(),
                     );
                 }
 
@@ -688,10 +748,10 @@ impl Application<'_> {
                 if sample_animations {
                     style_computer::sample_installed_style(main_thread, abstract_element);
                 } else {
-                    style_computer::stop_publishing_animated_custom_properties(main_thread, element);
+                    style_computer::stop_publishing_animated_custom_properties(main_thread, read, abstract_element);
                 }
                 if owes_a_transition_step {
-                    self.sample_transition_step(main_thread, abstract_element, held_before_swaps.as_deref());
+                    self.sample_transition_step(main_thread, abstract_element, held_before_swaps.clone());
                 }
                 if !batch {
                     invalidation.merge(self.publish_transition_steps(main_thread));
@@ -920,11 +980,13 @@ pub unsafe extern "C" fn style_engine_update_style(
     drains_flown_transaction: bool,
 ) -> FfiStyleReactionCounts {
     let (mut main_thread, document) = document.enter();
+    let transitions = RefCell::default();
     let application = Application {
         document,
         host: style_engine_host(&document),
         read,
         host_application,
+        transitions: &transitions,
     };
     update_style(&mut main_thread, application, drains_flown_transaction)
 }
@@ -1098,11 +1160,13 @@ pub unsafe extern "C" fn style_engine_read_settled_inheritance_chain(
     mode: FfiStyleUpdateMode,
 ) -> FfiTargetedStyleAnswer {
     let (main_thread, document) = document.enter();
+    let transitions = RefCell::default();
     let application = Application {
         document,
         host: style_engine_host(&document),
         read,
         host_application,
+        transitions: &transitions,
     };
     application.read_settled_inheritance_chain(&main_thread, first, mode)
 }
@@ -1126,11 +1190,13 @@ pub unsafe extern "C" fn style_engine_update_style_for_inheritance_chain(
     invalidation: &mut u32,
 ) -> FfiTargetedStyleAnswer {
     let (mut main_thread, document) = document.enter();
+    let transitions = RefCell::default();
     let application = Application {
         document,
         host: style_engine_host(&document),
         read,
         host_application,
+        transitions: &transitions,
     };
     let mut damage = StyleInvalidation::default();
     let answer = application.update_style_for_inheritance_chain(

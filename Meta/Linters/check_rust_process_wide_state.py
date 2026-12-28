@@ -32,6 +32,7 @@ ALLOWED = {
     "Libraries/LibAllocator/src/process.rs:FREED_AFTER_TEARDOWN": "result of the thread-local destructor test in the allocator unit test binary",
     "Libraries/LibAllocator/src/process.rs:OWNER": "allocation held past thread cache teardown in the allocator unit test binary",
     "Libraries/LibCore/Rust/src/event_loop_handle.rs:CURRENT_THREAD": "per-thread record of the running thread for the ThreadBound values of this copy of the crate, which only that copy's code makes, reaches and drops: no C function takes a ThreadBound or an EventLoopHandle, and a task posted to a Core::EventLoop is run and destroyed through function pointers of the copy that posted it",
+    "Libraries/LibCore/Rust/src/test_support.rs:NEXT_ID": "test stub for LibCore's counter of unique ids, in the cargo test binaries that have no C++ side",
     "Libraries/LibFetch/Rust/src/cpp.rs:HTTP_CACHE": "the HTTP memory cache of the agent on the thread, in the module that only LibFetch's copy of the crate has, under its `cpp` feature; LibWeb's copy leaves the module out",
     "Libraries/LibGfx/Rust/src/fontconfig.rs:CONFIGURATION": "the Fontconfig configuration of the process, in a module that only LibGfx's copy of the crate has, under its `fontconfig` feature",
     "Libraries/LibGfx/Rust/src/system_fonts/matcher_fontconfig.rs:MATCHER": "what matching installed fonts keeps, behind a mutex, in a module that only LibGfx's copy of the crate has, under its `fontconfig` feature",
@@ -65,7 +66,6 @@ ALLOWED = {
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/mod.rs:STARTED": "calls CoIncrementMTAUsage() and MFStartup() once for this copy of the crate; COM counts the users of the multithreaded apartment and Media Foundation counts its startups, so a second copy only counts one more. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/windows_media_foundation_audio_decoder.rs:TRANSFORM_IS_AVAILABLE": "memo of whether Media Foundation activates an AAC decoder, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
     "Libraries/LibMediaCodecs/Rust/src/windows_media_foundation/windows_media_foundation_video_decoder.rs:SUPPORT_BY_CODEC": "memo of whether Media Foundation activates a decoder for each codec, which is the same in every copy; a second copy costs a probe, never an answer. LibWeb's copy, which libmediaclient_rust builds without the platform-decoders feature, leaves the module out",
-    "Libraries/LibMedia/Rust/src/test_stubs.rs:NEXT": "test stub for the C++ counters of video frame ids and video sink handles, in the cargo test binaries that have no C++ side",
     "Libraries/LibIPC/Rust/src/transport_mach_port.rs:IO_THREAD": "the IO thread of the Mach transports that one copy of the crate makes; a transport stays with the thread of its copy, so a second copy that makes transports, as a test binary that also links LibIPC does, only costs a second thread. Its claims on send-possible requests are per copy too, which holds while no two copies send to the same port: WebContent makes transports through LibIPC's copy and, for its AudioServer and MediaServer connections, through LibWeb's, each on ports of its own, and the test binary's two copies send to each other",
     "Libraries/LibIPC/Rust/src/transport_socket.rs:IO_THREAD": "the IO thread of the socket transports that one copy of the crate makes; a transport stays with the thread of its copy, and registers its socket with that thread's poller under a token only that thread hands out, so a second copy that makes transports, as a test binary that also links LibIPC does, only costs a second thread",
     "Libraries/LibIPC/Rust/src/transport.rs:STARTING": "serializes the start of a shared IO thread, and is per copy of the crate with the thread",
@@ -174,13 +174,11 @@ def render_state_entries(reason, entries, crate=RENDER_STATE_CRATE):
 
 RENDER_STATE_ALLOWED = {
     f"{RENDER_STATE_CRATE}/src/css/cascaded_properties.rs:STORE_POOL": SCRATCH,
-    f"{CSS_SYNTAX_CRATE}/src/serialize.rs:SERIALIZATION_SINK": SCRATCH,
     f"{CSS_SYNTAX_CRATE}/src/standalone.rs:FLY_STRINGS": "the standalone compiler and test binaries intern their own fly strings",
     **render_state_entries(
         SCRATCH,
         [
             "css/parser/syntax_parser/structure.rs:CHILDREN",
-            "css/parser/value_parser.rs:UNRESOLVED_SOURCE",
         ],
         CSS_PARSER_CRATE,
     ),
@@ -216,6 +214,7 @@ RENDER_STATE_ALLOWED = {
             "animations/timeline.rs:NEXT",
             "cow_column.rs:NEXT",
             "css/style/font_computer.rs:NEXT_ENVIRONMENT_GENERATION",
+            "css/style/style_computer.rs:LAST_STYLE_CHANGE_GENERATION",
             "css/style_compute/working_set.rs:NEXT_OVERLAY_IDENTITY",
             "css/style_sheet.rs:NEXT_SHEET_IDENTITY",
             "dom/element.rs:LAST_ANIMATION_STYLE_GENERATION",
@@ -356,7 +355,7 @@ RENDER_STATE_ALLOWED = {
         CSS_PARSER_CRATE,
     ),
     f"{RENDER_STATE_CRATE}/src/css/custom_properties.rs:COMPARED_STORES": "per-thread memo of comparing immutable stores; a thread without one only walks their values again",
-    f"{CSS_PARSER_CRATE}/src/css/parser/stylesheet_cache.rs:PARSE_DEPENDENCIES": "per-thread record of the parse running on this thread; scoped to that parse",
+    f"{CSS_PARSER_CRATE}/src/css/parser/stylesheet_cache.rs:DEPENDS_ON_VIEWPORT_SIZE": "viewport dependency scoped to the current parse on this thread",
     f"{CSS_PARSER_CRATE}/src/css/style_value.rs:VALUES": "built-once keyword values, and a replay-only table of the same name",
     f"{CSS_PARSER_CRATE}/src/css/parser/value_parser.rs:LISTS": "built-once immutable lists of initial background values",
     f"{RENDER_STATE_CRATE}/src/painting/recording_slot.rs:RECORDING_HOLD": "a test's hold on the next recording that flies, behind a mutex; only internals arms it",

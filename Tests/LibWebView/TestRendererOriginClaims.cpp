@@ -85,7 +85,7 @@ Utf16String new_navigation_id()
     return Utf16String::from_utf8_without_validation(uuid.bytes());
 }
 
-Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub& stub, Web::PageId page_id, WebView::CanonicalTraversable& traversable, StringView url, Web::HTML::CrossProcessId operation_id)
+Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub& stub, Web::PageId page_id, WebView::CanonicalTraversable& traversable, StringView url, Web::HTML::CrossProcessId operation_id, Optional<String> fragment_directive = {})
 {
     Web::HTML::SessionHistoryEntryIdentity identity {
         .document_state_id = traversable.active_session_history_entry()->document_state->id,
@@ -105,7 +105,7 @@ Web::HTML::SessionHistoryEntryIdentity report_pushed_entry(WebContentClientStub&
                 .scroll_restoration_mode = Web::HTML::ScrollRestorationMode::Auto,
                 .scroll_position_data = {},
                 .directive_state_id = traversable.active_session_history_entry()->directive_state_id,
-                .directive_state_value = {},
+                .directive_state_value = move(fragment_directive),
             },
             .entry_to_replace = {},
             .previous_entry_persisted_state = {},
@@ -412,6 +412,34 @@ TEST_CASE(renderer_javascript_url_initiator_origin_claims)
     outln("PASS: renderers cannot give a javascript: URL's document another type or precursor of its origin");
 }
 
+TEST_CASE(refused_javascript_url_result_ends_the_load)
+{
+    Test::HeadlessTestEnvironment environment { "TestRefusedJavaScriptURLResultEndsTheLoad"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto view = Test::create_view();
+    auto& traversable = view->traversable();
+    auto& stub = static_cast<WebContentClientStub&>(view->page().client());
+    auto active_entry = traversable.active_session_history_entry();
+    size_t loads_finished = 0;
+    view->on_load_finish = [&](auto const&) { ++loads_finished; };
+
+    auto other_origin = URL::Parser::basic_parse("https://other.example/"sv)->origin();
+    auto navigation = report_javascript_url_document(stub, view->page().id(), traversable,
+        javascript_url_history_entry(*view, other_origin, active_entry->identity()), new_renderer_id(*view), new_renderer_id(*view));
+    EXPECT(!navigation->history_entry);
+    EXPECT(!traversable.navigation_with_id(navigation->navigation_id));
+    EXPECT(!traversable.ongoing_navigation_id().has_value());
+    EXPECT(!view->is_loading());
+    wait_for_queued_history_steps(traversable);
+    EXPECT_EQ(loads_finished, 1u);
+    view->on_load_finish = nullptr;
+    EXPECT(traversable.active_session_history_entry() == active_entry);
+
+    auto next = report_javascript_url_document(stub, view->page().id(), traversable,
+        javascript_url_history_entry(*view, traversable.active_document().origin(), active_entry->identity()), new_renderer_id(*view), new_renderer_id(*view));
+    EXPECT(next->history_entry);
+}
+
 TEST_CASE(renderer_javascript_url_entry_to_replace_claims)
 {
     Test::HeadlessTestEnvironment environment { "TestRendererJavaScriptURLEntryToReplaceClaims"sv };
@@ -669,6 +697,19 @@ TEST_CASE(renderer_blob_url_entries_of_other_origins)
     store.remove_entries({ own_entry.url }, own_origin, WeakPtr<WebView::WebContentClient> {});
     VERIFY(store.resolve(own_entry.url, own_entry.token).has_value());
 
+    // A revoked entry that something else holds is only for the processes of its origin.
+    auto held_entry = add_entry(other_origin);
+    WebView::BlobURLHandle handle { store, held_entry.token };
+    store.remove_entries({ held_entry.url }, other_origin, WeakPtr<WebView::WebContentClient> {});
+    VERIFY(store.resolve(held_entry.url, held_entry.token).has_value());
+    auto held_url = blob_url_claiming_origin(held_entry.url.to_utf8(), held_entry.token, own_origin);
+    client.rebind_named_blob_url_entry(held_url);
+    VERIFY(!held_url.blob_url_entry().has_value());
+    auto own_url = blob_url_claiming_origin(own_entry.url.to_utf8(), own_entry.token, other_origin);
+    client.rebind_named_blob_url_entry(own_url);
+    VERIFY(own_url.blob_url_entry().has_value());
+    VERIFY(own_url.origin().is_same_origin(own_origin));
+
     outln("PASS: renderers cannot obtain or keep the blob URL entries of origins they do not host");
 }
 
@@ -694,4 +735,42 @@ TEST_CASE(certificate_warning_is_for_the_current_entry)
     VERIFY(!view->certificate_warning().has_value());
 
     outln("PASS: a certificate warning is only for the current entry's URL");
+}
+
+TEST_CASE(renderer_same_document_url_past_the_limit)
+{
+    Test::HeadlessTestEnvironment environment { "TestSameDocumentURLPastTheLimit"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto view = Test::create_view();
+    auto& traversable = view->traversable();
+    NonnullRefPtr client = view->page().client();
+
+    auto report_fragment = [&](size_t length, size_t directive_length) {
+        auto url = ByteString::formatted("about:blank#{}", ByteString::repeated('a', length));
+        report_pushed_entry(static_cast<WebContentClientStub&>(*client), view->page().id(), traversable, url, new_renderer_id(*view), MUST(String::repeated('b', directive_length)));
+    };
+    auto history_size_before = traversable.session_history().size();
+    report_fragment(2 * MiB, 0);
+    report_fragment(1, 2 * MiB);
+    report_fragment(3, 3);
+    EXPECT(Test::spin_until([&] { return traversable.active_document_url().fragment() == "aaa"sv; }));
+    EXPECT_EQ(traversable.session_history().size(), history_size_before + 1);
+}
+
+TEST_CASE(renderer_input_method_text_past_the_limit)
+{
+    Test::HeadlessTestEnvironment environment { "TestInputMethodTextPastTheLimit"sv };
+    auto app = TRY_OR_FAIL(environment.create_application());
+    auto view = Test::create_view();
+    NonnullRefPtr client = view->page().client();
+
+    static constexpr auto limit = WebView::ViewImplementation::InputMethodState::MAX_SURROUNDING_TEXT_LENGTH;
+    auto report_text = [&](size_t length_before, size_t length_after) {
+        auto text = [](size_t length) { return Utf16String::from_utf8(MUST(String::repeated('a', length))); };
+        static_cast<WebContentClientStub&>(*client).did_update_input_method_state(view->page().id(), {}, true, false, 0, 0, text(length_before), text(length_after), Web::HTML::InputMode::Text);
+    };
+    report_text(limit, limit);
+    EXPECT(client->is_open());
+    report_text(0, limit + 1);
+    EXPECT(!client->is_open());
 }

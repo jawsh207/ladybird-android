@@ -86,7 +86,6 @@
 #include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/XMLSerializer.h>
-#include <LibWeb/HighResolutionTime/TimeOrigin.h>
 #include <LibWeb/Infra/SerializedURL.h>
 #include <LibWeb/IntersectionObserver/IntersectionObserver.h>
 #include <LibWeb/InvalidateDisplayList.h>
@@ -1137,6 +1136,8 @@ void RustFFI::web_dom_set_needs_layout_update(Node* node, LayoutUpdateReason rea
             return SetNeedsLayoutReason::HTMLVideoElementNaturalDimensionsChanged;
         case LayoutUpdateReason::ImplicitAnchorChange:
             return SetNeedsLayoutReason::ImplicitAnchorChange;
+        case LayoutUpdateReason::KeyframeEffect:
+            return SetNeedsLayoutReason::KeyframeEffect;
         case LayoutUpdateReason::MathMLAttributeChange:
             return SetNeedsLayoutReason::MathMLAttributeChange;
         case LayoutUpdateReason::SVGResourceElementAttributeChange:
@@ -1537,7 +1538,7 @@ public:
         switch (step) {
         case RustFFI::FormStep::FireSubmitEvent: {
             auto& form = as<HTML::HTMLFormElement>(*target);
-            auto submit_event = HTML::create_submit_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(form)), HTML::EventNames::submit, { .bubbles = true, .cancelable = true }, other ? &as<HTML::HTMLElement>(*other) : nullptr);
+            auto submit_event = HTML::create_submit_event(HTML::EventNames::submit, { .bubbles = true, .cancelable = true }, other ? &as<HTML::HTMLElement>(*other) : nullptr);
             return form.dispatch_event(*submit_event);
         }
         case RustFFI::FormStep::ShowValidationMessage:
@@ -1569,7 +1570,7 @@ public:
     {
         auto command = Utf16String::adopt_raw(raw_command);
         auto& source_element = as<Element>(*source);
-        auto event = HTML::create_command_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(source_element)), HTML::EventNames::command, { .cancelable = true }, source_element, command);
+        auto event = HTML::create_command_event(HTML::EventNames::command, { .cancelable = true }, source_element, command);
         return target->dispatch_event(event);
     }
 
@@ -1597,7 +1598,7 @@ public:
         auto& element = as<HTML::HTMLElement>(*node);
         auto old_state = old_state_is_open ? "open"_utf16_fly_string : "closed"_utf16_fly_string;
         auto new_state = old_state_is_open ? "closed"_utf16_fly_string : "open"_utf16_fly_string;
-        return element.dispatch_event(HTML::create_toggle_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(element)), HTML::EventNames::beforetoggle, { .cancelable = cancelable }, old_state, new_state, as_if<HTML::HTMLElement>(source)));
+        return element.dispatch_event(HTML::create_toggle_event(HTML::EventNames::beforetoggle, { .cancelable = cancelable }, old_state, new_state, as_if<HTML::HTMLElement>(source)));
     }
 
     static RustFFI::CloseWatcherManager* close_watcher_manager(EventTarget* window)
@@ -1823,7 +1824,7 @@ public:
         switch (step) {
         case RustFFI::DialogStep::QueueCloseEventTask:
             element.queue_an_element_task(HTML::Task::Source::UserInteraction, GC::create_function(GC::Heap::the(), GC::captures(element), [](auto& self) {
-                auto close_event = Event::create(HTML::EventNames::close, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)));
+                auto close_event = Event::create(HTML::EventNames::close);
                 self.dispatch_event(close_event);
             }));
             return;
@@ -1876,7 +1877,7 @@ public:
             // 1. Fire an event named toggle at element, using ToggleEvent, with the oldState attribute initialized to
             //    oldState, the newState attribute initialized to newState, and the source attribute initialized to
             //    source.
-            self.dispatch_event(HTML::create_toggle_event(HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(self)), HTML::EventNames::toggle, {}, old_state, new_state, source));
+            self.dispatch_event(HTML::create_toggle_event(HTML::EventNames::toggle, {}, old_state, new_state, source));
 
             // 2. Set element's popover toggle task tracker to null.
             // NB: libweb_rust sets the details or popover toggle task tracker that `tracker` names to null.
@@ -2000,12 +2001,7 @@ public:
         }
 
         auto& control_element = as<HTML::HTMLElement>(*control);
-        auto click_event = UIEvents::create_mouse_event_from_mouse_event(*event, HighResolutionTime::current_high_resolution_time(HTML::relevant_settings_object(*label)));
-
-        click_event->set_bubbles(true);
-        click_event->set_cancelable(true);
-        click_event->set_composed(true);
-        click_event->set_is_trusted(event->is_trusted());
+        auto click_event = UIEvents::create_click_for_labeled_control(control_element, *event);
 
         // NB: The original values are relative to the label.
         document.update_layout(UpdateLayoutReason::HTMLLabelElementActivationBehavior);
@@ -2237,6 +2233,7 @@ static constexpr RustFFI::DomHooks s_rust_dom_hooks {
         .main_thread_task_generation = [] { return HTML::main_thread_event_loop().task_generation(); },
         .select_step = RustDOMHooks::select_step,
         .show_picker = web_page_show_picker,
+        .close_input_picker = web_page_close_input_picker,
         .request_select_dropdown = web_page_request_select_dropdown,
         .close_select_dropdown = web_page_close_select_dropdown,
         .select_type_ahead = RustDOMHooks::select_type_ahead,

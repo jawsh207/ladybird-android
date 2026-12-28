@@ -191,11 +191,11 @@ void CompositorContextHandle::prepare_remote_descendants_for_screenshot(Composit
     RustFFI::compositor_connection_prepare_remote_descendants_for_screenshot(connection, request_id.value(), m_context_id.value(), answer_receiver([callback = move(callback)](bool) { callback(); }));
 }
 
-bool CompositorContextHandle::name_screenshot_frame(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin)
+bool CompositorContextHandle::name_screenshot_frame(Compositing::ScreenshotRequestId request_id, Gfx::IntSize size, Gfx::IntPoint origin, bool relative_to_document)
 {
     m_host.flush_canvas_2d_stream();
     auto* connection = m_host.compositor_connection();
-    return connection && RustFFI::compositor_connection_name_screenshot_frame(connection, request_id.value(), m_context_id.value(), size, origin);
+    return connection && RustFFI::compositor_connection_name_screenshot_frame(connection, request_id.value(), m_context_id.value(), size, origin, relative_to_document);
 }
 
 Optional<Gfx::FloatRect> CompositorContextHandle::drag_image_for_testing(Gfx::IntPoint pixel, Optional<Gfx::Color>& pixel_color)
@@ -291,39 +291,6 @@ Optional<Snapshot> CompositorHost::snapshot_element(DOM::Document const& documen
     if (!token)
         return {};
     return Snapshot { *connection, token };
-}
-
-bool CompositorHost::add_video_sink(Compositing::VideoSinkHandle video_sink_handle, NonnullRefPtr<Compositing::VideoFramePresentationPage> presentation_page)
-{
-    auto* connection = compositor_connection();
-    if (!connection)
-        return false;
-    auto const& page = presentation_page->buffer();
-    RustFFI::compositor_connection_add_video_sink(connection, video_sink_handle.value(), page.handle().native(), page.size());
-    return true;
-}
-
-void CompositorHost::remove_video_sink(Compositing::VideoSinkHandle video_sink_handle)
-{
-    if (auto* connection = compositor_connection())
-        RustFFI::compositor_connection_remove_video_sink(connection, video_sink_handle.value());
-}
-
-void CompositorHost::bring_video_sink_up_to_date(Compositing::VideoSinkHandle video_sink_handle, Optional<MonotonicTime> deadline)
-{
-    auto deadline_in_nanoseconds = deadline.has_value() ? deadline->nanoseconds() : 0;
-    if (auto* connection = compositor_connection())
-        RustFFI::compositor_connection_bring_video_sink_up_to_date(connection, video_sink_handle.value(), deadline.has_value() ? &deadline_in_nanoseconds : nullptr);
-}
-
-Compositing::VideoFrameHold::ReleaseThroughCompositor CompositorHost::video_frame_hold_releaser_for_current_connection() const
-{
-    auto* connection = compositor_connection();
-    if (!connection)
-        return {};
-    return [connection = NonnullRefPtr { *connection }](Compositing::VideoSinkHandle video_sink_handle, u64 generation) {
-        RustFFI::compositor_connection_release_video_frame_hold(connection, video_sink_handle.value(), generation);
-    };
 }
 
 }

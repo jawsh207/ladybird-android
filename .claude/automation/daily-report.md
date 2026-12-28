@@ -13,12 +13,19 @@ waits, send one line.
      release and sends it to F-Droid,
    - open pull requests whose `android-tests` passed, with what to try on a phone. Name those that start with
      `[SENSITIVE]` first.
-2. **Done:** what was merged or released.
-3. **Failed:** runs of the port's own workflows that failed, with the cause in a few words. Leave out runs that a newer
+2. **Security:** run `UI/Android/check-advisories.py`, which tells which of upstream's published security advisories the
+   latest release may lack the fix of. Leave out those that only concern code that the app doesn't have, such as
+   `UI/Qt`, macOS and Windows, and those without a known fix that are older than a month. Say in one line how many are
+   left, the worst severity, and what brings the fix: a prerelease, `android`, or the open merge of upstream
+   (`UI/Android/check-advisories.py origin/upstream-merge`). For a high or critical one, name it, and suggest a security
+   release, as "Versions and releases" in `Documentation/BuildInstructionsAndroid.md` describes. If the script can't
+   reach upstream, say that it wasn't checked.
+3. **Done:** what was merged or released.
+4. **Failed:** runs of the port's own workflows that failed, with the cause in a few words. Leave out runs that a newer
    push cancelled.
-4. **New:** new issues, and comments by others. For one that may be a vulnerability, say only "look at #<number>".
-5. **Draft replies:** for reporters who wait for an answer, a short and friendly reply in their language for the owner
+5. **New:** new issues, and comments by others. For one that may be a vulnerability, say only "look at #<number>".
+6. **Draft replies:** for reporters who wait for an answer, a short and friendly reply in their language for the owner
    to post. Promise no dates.
-6. **Questions** that only the owner can answer, such as those that pull requests ask.
+7. **Questions** that only the owner can answer, such as those that pull requests ask.
 
 Count draft replies in the 15 lines. If there isn't room, name the issues that still need a reply.

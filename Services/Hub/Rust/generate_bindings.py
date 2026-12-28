@@ -135,6 +135,7 @@ CUSTOM_VIEW_CALLS = {
     "download_translation_languages",
     "prefer_higher_quality_translation",
     "click_extension_menu_item",
+    "hide_extension_menu",
     "dump_gc_graph",
     "paste",
 }
@@ -172,6 +173,10 @@ extern "C" u64 {function}(Service const*, {view_param}ReadonlyBytes, ReadonlySpa
 {signature}
 {{
     auto buffer = MUST(Messages::HubClient::{name}::static_encode({arguments}));
+    if (!ConnectionFromUI::can_send(buffer)) {{
+        Core::deferred_invoke([on_reply = move(on_reply)] {{ on_reply.deliver(IPC::ReplyError::Abandoned); }});
+        return;
+    }}
     auto attachments = IPC::release_raw_attachments(buffer.take_attachments());
     auto terms = on_reply.terms();
     auto call_id = {function}(&service, {view_arg}buffer.data().span(), attachments, take(move(on_reply)), [](void* object, void* value, bool abandoned) {{

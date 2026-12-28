@@ -116,6 +116,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::Object => "Object",
             BranchCondition::ElementsKind(kind) => return write!(f, "ElementsKind {kind:?}"),
             BranchCondition::IndexInBounds => "IndexInBounds",
+            BranchCondition::IndexInBothBounds => "IndexInBothBounds",
             BranchCondition::MagicalLength => "MagicalLength",
             BranchCondition::Extensible => "Extensible",
             BranchCondition::OrdinaryIsExtensible => "OrdinaryIsExtensible",
@@ -275,6 +276,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             inlined_frame_bytes,
             stores_operands,
             target,
+            is_proxy_get,
         } => {
             let site = Site {
                 executable: *executable,
@@ -282,7 +284,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
             };
             let frames = InlinedFrames(*inlined_frame_bytes);
             let stores = if *stores_operands { " storing operands" } else { "" };
-            inputs.after(f, format_args!("CallDirect {site}{frames}{stores} of target {target}"))
+            let trap = if *is_proxy_get { " for a proxy" } else { "" };
+            inputs.after(
+                f,
+                format_args!("CallDirect {site}{frames}{stores} of target {target}{trap}"),
+            )
         }
         Op::CallNative {
             executable,

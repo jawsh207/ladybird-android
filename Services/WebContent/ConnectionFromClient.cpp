@@ -104,6 +104,7 @@
 #include <LibWebCommon/HTML/SelectedFile.h>
 #include <LibWebCommon/Infra/Strings.h>
 #include <LibWebCommon/Loader/UserAgent.h>
+#include <LibWebCommon/Page/Screenshot.h>
 #include <LibWebCommon/WebDriver/Error.h>
 #include <LibWebCommon/WebExtensions/MatchPatternSet.h>
 #include <LibWebCommon/WebView/AccessibilityNodeData.h>
@@ -209,6 +210,7 @@ void ConnectionFromClient::release_memory()
     // NB: This is deferred so that garbage collection runs with as little on the stack as possible.
     Core::deferred_invoke([] {
         is_pending = false;
+        Web::HTML::main_thread_event_loop().release_rendering_of_hidden_documents();
         release_memory_of_this_thread();
     });
 }
@@ -367,10 +369,10 @@ void ConnectionFromClient::navigate_to_a_fragment(Web::PageId page_id, Web::HTML
         page->navigate_to_a_fragment(navigable_id, url, history_handling, user_involvement, move(navigation_id));
 }
 
-void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
+void ConnectionFromClient::navigate_to_a_javascript_url(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::JavaScriptURLTarget target, URL::URL url, Web::HTML::HistoryHandlingBehavior history_handling, URL::Origin initiator_origin, Web::HTML::NavigationSourceSnapshot source_snapshot_params, Web::HTML::UserNavigationInvolvement user_involvement, Web::ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id)
 {
     if (auto page = this->page(page_id); page.has_value()) {
-        page->navigate_to_a_javascript_url(navigable_id, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
+        page->navigate_to_a_javascript_url(navigable_id, target, url, history_handling, initiator_origin, source_snapshot_params, user_involvement, csp_navigation_type, move(navigation_id));
         return;
     }
     async_did_fail_navigation_population(page_id, navigable_id, move(navigation_id), Web::HTML::ResponseBodyAdopted::No);
@@ -533,13 +535,13 @@ void ConnectionFromClient::set_window_handle(Web::PageId page_id, String handle)
     }
 }
 
-// A WebDriver command sees what the commands before it did, such as the viewport they set. The sizes that the windows
-// took while a rendering update was in flight become their sizes before the command runs.
+// A WebDriver command sees what the commands before it did, including window resizes
+// that are waiting for the next rendering opportunity.
 static void take_viewport_sizes_held_for_webdriver_command(PageHost& page_host)
 {
     page_host.for_each_page([](PageClient& page_client) {
         if (page_client.page().has_local_traversable())
-            page_client.page().local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
+            page_client.page().local_traversable()->take_held_viewport_size();
     });
 }
 
@@ -2931,16 +2933,44 @@ void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, Composi
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
+        return async_did_cancel_screenshot(request_id);
 
     page->queue_screenshot_task(request_id, {}, from_the_viewport ? Web::ScreenshotOrigin::Viewport : Web::ScreenshotOrigin::Document);
+}
+
+void ConnectionFromClient::take_tab_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::HTML::CrossProcessId document_id, Optional<Gfx::IntRect> rect)
+{
+    auto client = page(page_id);
+    if (!client.has_value())
+        return async_did_cancel_screenshot(request_id);
+
+    auto& page = client->page();
+    auto document = page.local_top_level_document();
+    if (!document || document->id() != document_id || !document->is_fully_active()) {
+        page.cancel_screenshot(request_id);
+        return;
+    }
+
+    // A background tab has no rendering opportunities. Paint it for the capture without making it visible.
+    auto& navigable = *page.local_traversable();
+    auto area = rect.has_value() ? page.enclosing_device_rect(rect->to_type<Web::CSSPixels>()).to_type<int>() : navigable.present_viewport_rect();
+    if (area.is_empty() || area.width() > Web::maximum_screenshot_dimension || area.height() > Web::maximum_screenshot_dimension
+        || area.width() * area.height() > Web::maximum_tab_capture_pixels) {
+        page.cancel_screenshot(request_id);
+        return;
+    }
+
+    // An explicit rectangle is in the document. Otherwise capture the visible viewport.
+    using Space = Web::HTML::LocalNavigable::ScreenshotCoordinateSpace;
+    Web::HTML::PaintConfig paint_config { .canvas_fill_rect = area };
+    navigable.render_screenshot(request_id, area.size(), paint_config, [](auto) { }, rect.has_value() ? area.location() : Gfx::IntPoint {}, rect.has_value() ? Space::Document : Space::Viewport);
 }
 
 void ConnectionFromClient::take_dom_node_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, Web::UniqueNodeID node_id)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
-        return;
+        return async_did_cancel_screenshot(request_id);
 
     page->queue_screenshot_task(request_id, node_id);
 }
@@ -3837,6 +3867,9 @@ void ConnectionFromClient::update_visibility_state(Web::PageId page_id, Web::HTM
     // 2. Queue a global task on the user interaction task source given document's relevant global object
     //    to update the visibility state of document with newState.
     Web::HTML::queue_global_task(Web::HTML::Task::Source::UserInteraction, Web::HTML::relevant_settings_object(*document), GC::create_function(GC::Heap::the(), GC::captures(visibility_state, document), [](auto& visibility_state, auto& document) {
+        // NB: A window size that waits for the next rendering update would wait until the document is shown again.
+        if (auto navigable = document->navigable(); navigable && visibility_state == Web::HTML::VisibilityState::Hidden)
+            navigable->take_held_viewport_size();
         document->update_the_visibility_state(visibility_state);
     }));
 }
@@ -3881,10 +3914,10 @@ void ConnectionFromClient::did_open_dialog_in_another_process(Web::PageId page_i
         page->page().did_open_dialog_in_another_process(dialog, message);
 }
 
-void ConnectionFromClient::color_picker_update(Web::PageId page_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
+void ConnectionFromClient::color_picker_update(Web::PageId page_id, u64 request_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().color_picker_update(picked_color, state);
+        page->page().color_picker_update(request_id, picked_color, state);
 }
 
 void ConnectionFromClient::set_spell_checking_available(Web::PageId page_id, bool available)

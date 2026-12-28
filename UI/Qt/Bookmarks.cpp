@@ -13,6 +13,7 @@
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
 #include <UI/Qt/ChromeStyle.h>
+#include <UI/Qt/ContextMenus.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/Icon.h>
 #include <UI/Qt/Menu.h>
@@ -314,6 +315,14 @@ QMenu& Bookmarks::create_context_menu(QWidget& parent, ContextMenuType type, Str
 
     menu->addSeparator();
     add_show_bookmarks_bar_menu(*menu);
+    if (type != ContextMenuType::Bar) {
+        if (auto* tab = Application::the().active_tab(); tab && tab->is_loaded()) {
+            auto& view = tab->view();
+            auto request_id = allocate_browser_menu_request_id();
+            auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ViewBookmarkMenuItems>(view.view_id(), request_id, id);
+            add_extension_menus(*menu, view, ExtensionMenuLocation::Bookmark, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
+        }
+    }
     return *menu;
 }
 

@@ -167,10 +167,7 @@ pub fn array_append(
         let rhs_map = source.and_then(|object| object.downcast::<Map>());
         let mut iterator_record = None;
 
-        if (rhs_array.is_some()
-            || source.is_some_and(|object| object.has_parameter_map())
-            || rhs_set.is_some()
-            || rhs_map.is_some())
+        if let Some(source) = source
             && matches!(
                 lhs_array.indexed_storage_kind(),
                 IndexedStorageKind::None | IndexedStorageKind::Packed
@@ -192,8 +189,7 @@ pub fn array_append(
             // OPTIMIZATION: The built-in array iterator yields the packed elements of a simple array
             //               or unmapped arguments whose length still matches the number of elements.
             let realm = current_realm(vm);
-            if let Some(source) = source
-                && uses_builtin_array_iterator(vm, realm, iterator_method)
+            if uses_builtin_array_iterator(vm, realm, iterator_method)
                 && (rhs_array.is_some_and(|array| array.is_simple_packed_array())
                     || is_packed_unmapped_arguments(realm, &source))
                 && source.indexed_packed_element_count() <= u32::MAX - lhs_size
@@ -221,6 +217,16 @@ pub fn array_append(
                     let entry = Array::create_from(vm, realm, &[key, value]);
                     lhs_array.indexed_append(Value::from_object(entry), DEFAULT_ATTRIBUTES);
                 });
+                return SlowPathControl::continue_at(pc + op::ArrayAppend::LENGTH);
+            }
+
+            // OPTIMIZATION: Making a builtin array iterator cannot be observed, so take its steps without one.
+            if makes_builtin_array_iterator(vm, realm, &source, iterator_method) {
+                let mut index = 0.0;
+                while let Some((element, next_index)) = asm_try!(vm, pc, fast_array_mode_step(vm, &source, index)) {
+                    lhs_array.indexed_append(element, DEFAULT_ATTRIBUTES);
+                    index = next_index.as_f64();
+                }
                 return SlowPathControl::continue_at(pc + op::ArrayAppend::LENGTH);
             }
 
@@ -312,6 +318,10 @@ pub fn new_regexp(vm: &Vm, pc: u32, instruction: &op::NewRegExp, values: &mut op
     );
     regexp_object.set_realm(realm);
     regexp_object.set_legacy_features_enabled(true);
+    // OPTIMIZATION: Every RegExp object of the literal has the same pattern and flags, so a new one does not have to look
+    //               its compiled regex up by them.
+    let regex = executable.regex_of_literal(pc, || vm.regex_cache().get(&regexp_object.regex_cache_key()));
+    regexp_object.set_cached_regex(regex);
     values.dst = Value::from_object(regexp_object);
     SlowPathControl::continue_at(pc + op::NewRegExp::LENGTH)
 }
@@ -348,11 +358,11 @@ pub fn new_type_error(
     SlowPathControl::continue_at(pc + op::NewTypeError::LENGTH)
 }
 
-// NB: In fast array mode, GetIterator makes no iterator for an array or typed array whose iteration nothing can
-//     observe. The iterator register holds the index of the next element as a number, and the next register holds the
-//     array. The done register tells when the iteration is done. IteratorNextUnpack, IteratorStep and IteratorToArray
-//     step it like an array iterator, and IteratorClose closes it like one. Other iterator records always hold an
-//     object in the iterator register.
+// NB: In fast array mode, GetIterator makes no iterator for an array, a typed array or another object that iterates
+//     with a builtin array iterator, like a list of DOM nodes. The iterator register holds the index of the next
+//     element as a number, and the next register holds the object. The done register tells when the iteration is done.
+//     IteratorNextUnpack, IteratorStep and IteratorToArray step it like an array iterator, and IteratorClose closes it
+//     like one. Other iterator records always hold an object in the iterator register.
 
 /// The index of the next element in fast array mode, if the iterator register is in that mode.
 fn fast_array_mode_index(iterator_object: Value) -> Option<f64> {
@@ -367,9 +377,7 @@ fn fast_array_mode_array(vm: &Vm, iterable: Value, method: Gc<FunctionObject>) -
         return None;
     }
     let array = iterable.as_object();
-    ((array.downcast::<Array>().is_some() || array.is_typed_array())
-        && makes_builtin_array_iterator(vm, current_realm(vm), &array, method))
-    .then_some(array)
+    makes_builtin_array_iterator(vm, current_realm(vm), &array, method).then_some(array)
 }
 
 /// The next step of an iteration in fast array mode at `index`, like %ArrayIteratorPrototype%.next ( ): the element

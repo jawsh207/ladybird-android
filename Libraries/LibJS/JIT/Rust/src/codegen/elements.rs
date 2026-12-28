@@ -186,29 +186,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// A `LoadTypedArrayLength` node.
     pub(super) fn emit_load_typed_array_length(&mut self, node: NodeId) {
         let (object, output) = (self.input(node, 0), self.output(node));
-        let scratch = self.pinned.scratch;
-        let layout = self.runtime.layout;
-        let done = self.masm.new_label();
-        self.masm.move_imm32(output, 0);
-        self.masm.load64(
-            scratch,
-            &Address::new(object, layout.typed_array_cached_data_offset as i32),
-        );
-        self.masm.branch64_imm(
-            Condition::Equal,
-            scratch,
-            layout.typed_array_cached_data_offset_invalid as i64,
-            done,
-        );
-        self.masm
-            .load64(output, &Address::new(object, layout.typed_array_array_length as i32));
-        // NB: A length of 2^31 or more counts as 2^31, which no int32 index reaches: The bounds check compares the index
-        //     as unsigned, so every index from 0 up is still checked against the length, but no negative one passes.
-        const LENGTH_CAP: u32 = 1 << 31;
-        self.masm
-            .branch64_imm(Condition::BelowOrEqual, output, i64::from(LENGTH_CAP), done);
-        self.masm.move_imm32(output, LENGTH_CAP);
-        self.masm.bind(done);
+        let offset = self.runtime.layout.typed_array_indexable_length as i32;
+        self.masm.load32(output, &Address::new(object, offset));
     }
 
     /// A `CheckBounds` node.
@@ -231,6 +210,21 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.masm.move_imm32(scratch, index as u32);
                 self.masm
                     .branch32_imm(Condition::AboveOrEqual, scratch, count as i32, exit);
+            }
+        }
+    }
+
+    /// A `CheckBothBounds` node.
+    pub(super) fn emit_check_both_bounds(&mut self, node: NodeId) {
+        let exit = self.exit_site(node);
+        let (first, second) = (self.input(node, 1), self.input(node, 2));
+        match self.input_value(node, 0) {
+            InputValue::Register(index) => self.masm.branch32_unless_below_both(index, first, second, exit),
+            InputValue::Constant(index) => {
+                for count in [first, second] {
+                    self.masm
+                        .branch32_imm(Condition::BelowOrEqual, count, index as i32, exit);
+                }
             }
         }
     }

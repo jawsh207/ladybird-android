@@ -133,7 +133,7 @@ impl StyleNodes {
     /// The node an identity the render clock's lanes report names, or none where the identity left its node since the
     /// rendering update the lanes follow took them in last: the identity may name another node by now, which the
     /// lanes, on a fork of the render state from before, never saw.
-    fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
+    pub(super) fn lane_node(&self, style_node: StyleNodeID) -> Option<NodeRef> {
         if self.retired_beside_lanes.borrow().contains(&style_node.raw()) {
             return None;
         }
@@ -199,7 +199,7 @@ impl StyleNodes {
             })
     }
 
-    fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
+    pub(super) fn trace<'c>(&'c self, visitor: &mut Visitor<'c>) {
         // SAFETY: The collector traces while the main thread is stopped, and the main thread never stops while it
         //         changes the tables, as nothing it calls with them borrowed allocates.
         let (elements, texts) = unsafe { (&*self.elements.as_ptr(), &*self.texts.as_ptr()) };
@@ -297,7 +297,7 @@ pub extern "C" fn style_engine_next_numbered_shadow_root(
         .into()
 }
 
-/// Visits each node the document of `host` names by a style node identity.
+/// Visits each node the document of `host` names by a style node identity, and the timer of its style engine.
 ///
 /// # Safety
 ///
@@ -307,7 +307,6 @@ pub extern "C" fn style_engine_next_numbered_shadow_root(
 pub unsafe extern "C" fn style_engine_visit_style_nodes(host: &DocumentHost, visitor: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     host.engine_memo()
-        .style_nodes
         .trace(&mut unsafe { Visitor::from_raw(visitor.cast::<GCVisitor>()) });
 }
 

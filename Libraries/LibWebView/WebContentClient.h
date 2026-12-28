@@ -160,8 +160,8 @@ public:
     void did_exceed_memory_limit() { m_exceeded_memory_limit = true; }
     // A tab that a page of this process belongs to was shown or hidden.
     void did_change_visibility_of_a_tab();
-    // On Android, a process that only has hidden tabs gives way to the others.
-    void update_scheduling_priority();
+    // Something the user may notice, or that other processes may wait for, started or stopped in this process.
+    void did_change_activity();
     enum class HTTPCookieAccess : u8 {
         Allowed,
         // A WebDriver cookie command runs, but for another document, which the renderer may not have heard of yet.
@@ -211,13 +211,18 @@ public:
     // other origins. The user may let the tabs of all origins of a site share processes, which then go by site.
     void note_hosted_document(CanonicalDocument const&);
     bool has_hosted_only_tabs_like(CanonicalDocument const&) const;
-    bool has_hosted_only_tabs_unlike(CanonicalDocument const&) const;
+    // Whether it has hosted a document already, other than tabs like this one and about:blank documents.
+    bool has_hosted_documents_unlike(CanonicalDocument const&) const;
     void register_embedded_page(Web::PageId page_id, CanonicalTraversable&);
     void unregister_embedded_page(Web::PageId page_id);
     Optional<Web::PageId> page_id_for_traversable(CanonicalTraversable const&) const;
     bool holds_part_of_a_tab_in_the_group_of(CanonicalTraversable const&);
     void release_unneeded_representing_pages();
     bool hosts_an_environment_with_storage_key(Web::StorageAPI::StorageKey const&);
+
+    // Whether the process may have the blob URL entries of `origin`, which decides every use of an entry it names.
+    bool may_have_blob_url_entries_of(URL::Origin const&);
+    void rebind_named_blob_url_entry(URL::URL&);
     Optional<CanonicalEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id);
 
     WebContentPage* page(Web::PageId page_id) const;
@@ -295,11 +300,7 @@ public:
 
     pid_t pid() const { return m_child_identity.pid; }
     u64 child_id() const { return m_child_identity.child_id; }
-    void set_child_identity(ChildIdentity identity)
-    {
-        m_child_identity = identity;
-        update_scheduling_priority();
-    }
+    void set_child_identity(ChildIdentity identity) { m_child_identity = identity; }
 
 private:
     bool forget_compositor_context(Web::CompositorContextId);
@@ -318,12 +319,14 @@ private:
     virtual Messages::WebContentClient::DidRequestNamedCookieResponse did_request_named_cookie(URL::URL, String) override;
     virtual Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse did_request_notifications_state_for_testing(Web::PageId) override;
     virtual void did_request_open_extension_popup_for_testing(Web::PageId, String extension_id, IPC::Reply<String>) override;
+    virtual Messages::WebContentClient::DidRequestExtensionFrameInfoResponse did_request_extension_frame_info(Web::PageId, Web::HTML::CrossProcessId) override;
     virtual Messages::WebContentClient::DidRequestExtensionPopupStateForTestingResponse did_request_extension_popup_state_for_testing(Web::PageId) override;
     virtual void did_request_extension_popup_state_change_for_testing(Web::PageId, String state, IPC::Reply<String>) override;
     virtual void did_request_extension_change_for_testing(Web::PageId, String action, String argument, IPC::Reply<String>) override;
     virtual Messages::WebContentClient::DidRequestIsUserVerifyingPlatformAuthenticatorAvailableResponse did_request_is_user_verifying_platform_authenticator_available(Web::PageId) override;
     virtual Messages::WebContentClient::DidRequestVirtualAuthenticatorCommandForTestingResponse did_request_virtual_authenticator_command_for_testing(Web::PageId, String command, String parameters) override;
     virtual Messages::WebContentClient::DidRequestCookieResponse did_request_cookie(Web::PageId page_id, Optional<Web::HTML::EnvironmentId>, URL::URL, HTTP::Cookie::Source) override;
+    virtual void did_cancel_screenshot(Compositing::ScreenshotRequestId) override;
     virtual void did_close_browsing_context(Web::PageId page_id) override;
     virtual Messages::WebContentClient::DidRequestMediaDeviceSaltResponse did_request_media_device_salt(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
     virtual Messages::WebContentClient::DidRequestStorageUsageResponse did_request_storage_usage(Web::PageId page_id, Web::HTML::EnvironmentId environment_id) override;
@@ -497,6 +500,11 @@ private:
     bool all_tabs_are_hidden() const;
     void release_memory_of_hidden_tabs();
     RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
+
+    bool may_run_in_background() const;
+    void run_in_background_if_possible();
+    RefPtr<Core::Timer> m_run_in_background_timer;
+    bool m_runs_in_background { false };
 
     // When this process last got a WebRTCClient, so that it can't make us spawn them in a loop.
     Vector<MonotonicTime> m_webrtc_client_launch_times;

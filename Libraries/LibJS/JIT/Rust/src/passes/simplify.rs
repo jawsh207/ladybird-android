@@ -295,6 +295,7 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         | BranchCondition::PropertyIteratorCacheValid
         | BranchCondition::ElementsKind(_)
         | BranchCondition::IndexInBounds
+        | BranchCondition::IndexInBothBounds
         | BranchCondition::MagicalLength
         | BranchCondition::Extensible
         | BranchCondition::OrdinaryIsExtensible
@@ -479,7 +480,7 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                 Op::UnboxInt32 => boxed(Op::BoxInt32, inputs[0]),
                 // NB: Inlined callees return values that representation
                 //     selection may have found to be boxes, never empty.
-                Op::EmptyToUndefined => graph.is_known_non_empty(inputs[0], 0..0, work).then_some(inputs[0]),
+                Op::EmptyToUndefined => graph.is_known_non_empty(inputs[0], work).then_some(inputs[0]),
                 Op::CheckNonNegativeInt32 => int32_of(graph, inputs[0])
                     .filter(|value| *value >= 0)
                     .map(|_| inputs[0]),

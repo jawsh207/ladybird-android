@@ -40,6 +40,7 @@ pub mod paint_enums;
 pub mod path;
 pub mod png_encoder;
 pub mod sfnt;
+mod simd;
 // NB: LibGfx's copy of the crate has this on every platform. Another copy has it where nothing in it depends on the
 //     features of the crate.
 #[cfg(any(
@@ -52,6 +53,7 @@ pub mod sfnt;
 mod system_fonts;
 pub mod text_layout;
 mod text_shaping;
+pub mod trigonometry;
 pub mod typeface;
 pub mod typeface_source;
 pub mod woff;
