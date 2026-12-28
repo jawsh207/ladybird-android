@@ -165,6 +165,21 @@ impl ContextState {
 
         let row_size = to_usize(source_right - source_left) * BYTES_PER_PIXEL;
         let rows = to_usize(source_bottom - source_top);
+        let copy_rows = |pixels: &mut Vec<u8>| {
+            for row in 0..rows {
+                // SAFETY: The rows of the source rectangle are inside the pixels of the ImageData, and nothing runs
+                //         script while they are copied.
+                pixels.extend_from_slice(unsafe {
+                    ak::slice_from_raw_parts(first_row.as_ptr().add(row * source_pitch), row_size)
+                });
+            }
+        };
+        let written_pixels =
+            self.pixels_worth_keeping(destination_rect, image_data.predefined_color_space().into(), || {
+                let mut pixels = Vec::with_capacity(rows * row_size);
+                copy_rows(&mut pixels);
+                pixels
+            });
         let put = self.record(|recorder| {
             recorder.put_pixels(
                 IntPoint {
@@ -176,15 +191,7 @@ impl ContextState {
                     height: destination_rect.height,
                 },
                 image_data.predefined_color_space().into(),
-                |pixels| {
-                    for row in 0..rows {
-                        // SAFETY: The rows of the source rectangle are inside the pixels of the ImageData, and nothing
-                        //         runs script while they are copied.
-                        pixels.extend_from_slice(unsafe {
-                            ak::slice_from_raw_parts(first_row.as_ptr().add(row * source_pitch), row_size)
-                        });
-                    }
-                },
+                copy_rows,
                 // SAFETY: As above.
                 || unsafe {
                     image_frame_from_pixels(
@@ -206,6 +213,7 @@ impl ContextState {
         }
 
         self.did_draw();
+        self.keep_written_pixels(written_pixels);
 
         Ok(())
     }
@@ -314,6 +322,42 @@ impl<K: CanvasKind> RenderingContext2D<K> {
             height: to_i32(bottom - top),
         };
 
+        let image_data_pixels = image_data.pixels().expect("a new ImageData has room for its pixels");
+
+        // The pixels only cover the part of the source rectangle that is inside the output bitmap.
+        let destination_x = to_usize(left - source_x);
+        let destination_y = to_usize(top - source_y);
+        let destination_pitch = width as usize * BYTES_PER_PIXEL;
+        let row_size = to_usize(i64::from(readback_rect.width)) * BYTES_PER_PIXEL;
+        let rows = to_usize(i64::from(readback_rect.height));
+        assert!(destination_x * BYTES_PER_PIXEL + row_size <= destination_pitch);
+        assert!(destination_y + rows <= height as usize);
+        let destination_of_row = |row: usize| {
+            // SAFETY: The row is inside the pixels of the new ImageData, as asserted above.
+            unsafe {
+                image_data_pixels
+                    .as_ptr()
+                    .add((destination_y + row) * destination_pitch + destination_x * BYTES_PER_PIXEL)
+            }
+        };
+
+        // OPTIMIZATION: What putImageData() wrote to the rectangle last needs no readback.
+        if self.use_written_pixels(
+            readback_rect,
+            image_data.predefined_color_space().into(),
+            |written_pixels| {
+                assert_eq!(written_pixels.len(), rows * row_size);
+                for (row, source) in written_pixels.chunks_exact(row_size).enumerate() {
+                    // SAFETY: The row is inside the pixels of the new ImageData, which the written pixels are not in.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(source.as_ptr(), destination_of_row(row), row_size);
+                    }
+                }
+            },
+        ) {
+            return Ok(image_data);
+        }
+
         // NOTE: If reading back from the Compositor fails (no backing storage or no connection), it's like copying
         //       only transparent black pixels (which is a no-op).
         // NOTE: Internally we must use premultiplied alpha, but ImageData should hold unpremultiplied alpha. This
@@ -338,26 +382,13 @@ impl<K: CanvasKind> RenderingContext2D<K> {
         if readback.width() != readback_rect.width || readback.height() != readback_rect.height {
             return Ok(image_data);
         }
-        let image_data_pixels = image_data.pixels().expect("a new ImageData has room for its pixels");
-
-        // The readback only covers the part of the source rectangle that is inside the output bitmap.
-        let destination_x = to_usize(left - source_x);
-        let destination_y = to_usize(top - source_y);
-        let destination_pitch = width as usize * BYTES_PER_PIXEL;
-        let row_size = to_usize(i64::from(readback_rect.width)) * BYTES_PER_PIXEL;
-        let rows = to_usize(i64::from(readback_rect.height));
-        assert!(destination_x * BYTES_PER_PIXEL + row_size <= destination_pitch);
-        assert!(destination_y + rows <= height as usize);
         assert!(row_size <= readback.pitch());
         for row in 0..rows {
             // SAFETY: The row is inside both the readback and the pixels of the new ImageData, as asserted above, and
             //         the two do not overlap.
             unsafe {
                 let source = readback.pixels().as_ptr().add(row * readback.pitch());
-                let destination = image_data_pixels
-                    .as_ptr()
-                    .add((destination_y + row) * destination_pitch + destination_x * BYTES_PER_PIXEL);
-                core::ptr::copy_nonoverlapping(source, destination, row_size);
+                core::ptr::copy_nonoverlapping(source, destination_of_row(row), row_size);
             }
         }
 

@@ -29,6 +29,7 @@ pub(crate) mod pending_segments;
 pub(crate) mod stream;
 #[cfg(not(test))]
 pub(crate) mod text;
+pub(crate) mod written_pixels;
 
 /// A number of an argument in a float, as the C++ contexts took most of their numbers.
 #[cfg(not(test))]
