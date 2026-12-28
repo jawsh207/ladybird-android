@@ -92,8 +92,7 @@ Like Ladybird itself, Vedalia is alpha software, and isn't ready to be relied on
 - **Reporting a vulnerability:** please [report it privately](https://github.com/kleops9/ladybird-android/security/advisories/new),
   and not as a public issue. [SECURITY.md](SECURITY.md) says what to include.
 - **Who reviews the code:** much of the port is written with Claude Code. [kleops9](https://github.com/kleops9) approves
-  what others contribute and every release. The owner's own changes have no second reviewer. Every change has to pass
-  the app's tests on emulators before it's merged.
+  what others contribute and every release. Every change has to pass the app's tests on emulators before it's merged.
 - **Upstream's security fixes** come with the merges of upstream Ladybird, which are prepared up to three times a week.
   They reach a prerelease first, and the release usually about once a week, so a fix can take more than a week to get to
   the release.

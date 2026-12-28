@@ -15,8 +15,6 @@ project, as its security policy describes, so that it's fixed for everyone.
 A useful report names the app version (Menu › Settings › About Vedalia), your phone and Android version, and includes
 a minimal test case that reproduces the issue.
 
-One person maintains Vedalia in their spare time, so there's no guaranteed time for an answer or a fix.
-
 ## Supported versions
 
 Security fixes only go into new versions, and older ones don't get them separately. A fix reaches a
