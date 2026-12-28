@@ -1477,6 +1477,7 @@ void ServiceWorkerRegistry::finish_update(OngoingUpdate ongoing_update)
             .set_of_event_types_to_handle = {},
             .skip_waiting_flag = false,
             .has_pending_events = false,
+            .message_events_being_dispatched = 0,
             .agent_id = {},
             .process = {},
             .awaited_step = AwaitedStep::None,
@@ -1786,7 +1787,7 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
         if (exchange(worker->activate_event_waits_for_run, false))
             dispatch_lifecycle_event(*worker, ServiceWorkerLifecycleEvent::Activate);
         for (auto& waiting_message : exchange(worker->messages_waiting_for_run, {}))
-            worker->process->async_dispatch_service_worker_message_event(move(waiting_message.source), waiting_message.origin, move(waiting_message.message), lifecycle_event_deadline().to_milliseconds());
+            send_message_event(*worker, move(waiting_message));
         stop_workers_of_partitions_without_clients();
         return;
     }
@@ -1813,7 +1814,7 @@ void ServiceWorkerRegistry::service_worker_did_run(Web::HTML::WorkerAgentId agen
     auto messages_waiting_for_run = exchange(worker->messages_waiting_for_run, {});
     if (!should_skip_event("message"sv, worker->set_of_event_types_to_handle)) {
         for (auto& waiting_message : messages_waiting_for_run)
-            worker->process->async_dispatch_service_worker_message_event(move(waiting_message.source), waiting_message.origin, move(waiting_message.message), lifecycle_event_deadline().to_milliseconds());
+            send_message_event(*worker, move(waiting_message));
     }
 
     // 17. Else, invoke Install algorithm with job, worker, and registration as its arguments.
@@ -1830,7 +1831,9 @@ bool ServiceWorkerRegistry::service_worker_has_no_pending_events(Optional<Servic
     // 1. For each event of worker's set of extended events:
     //    1. If event is active, return false.
     // NB: The worker's process reports whether its set holds an active event.
-    if (worker.has_value() && (*worker)->has_pending_events)
+    // AD-HOC: A message whose event is yet to be dispatched counts as well. The event's listener can answer a client, and
+    //         the client can unregister the worker, before this process hears that the event was extended.
+    if (worker.has_value() && ((*worker)->has_pending_events || (*worker)->message_events_being_dispatched > 0 || !(*worker)->messages_waiting_for_run.is_empty()))
         return false;
 
     // 2. Return true.
@@ -2253,7 +2256,31 @@ void ServiceWorkerRegistry::dispatch_message_event(Partition const& sender_parti
 
     //    2. Queue a task on the DOM manipulation task source to run the following steps:
     // NB: The worker's process queues the task, and ends the event at its deadline.
-    service_worker.process->async_dispatch_service_worker_message_event(move(source), origin, move(message), lifecycle_event_deadline().to_milliseconds());
+    send_message_event(service_worker, { move(source), origin, move(message) });
+}
+
+void ServiceWorkerRegistry::send_message_event(ServiceWorkerRecord& worker, MessageWaitingForRun message)
+{
+    ++worker.message_events_being_dispatched;
+    auto did_dispatch = [weak_this = make_weak_ptr(), agent_id = *worker.agent_id](auto) {
+        // NB: This runs too if the worker's process lets go of the event without dispatching it.
+        if (weak_this)
+            weak_this->service_worker_did_dispatch_message_event(agent_id);
+    };
+    worker.process->async_dispatch_service_worker_message_event(move(message.source), move(message.origin), move(message.message), lifecycle_event_deadline().to_milliseconds(), move(did_dispatch));
+}
+
+void ServiceWorkerRegistry::service_worker_did_dispatch_message_event(Web::HTML::WorkerAgentId agent_id)
+{
+    auto* worker = service_worker_of_agent(agent_id);
+    if (!worker)
+        return;
+    VERIFY(worker->message_events_being_dispatched > 0);
+    --worker->message_events_being_dispatched;
+    if (!service_worker_has_no_pending_events(worker->id))
+        return;
+    stop_workers_of_partitions_without_clients();
+    pending_events_of_service_worker_ended(worker->registration_id);
 }
 
 // https://w3c.github.io/ServiceWorker/#client-postmessage-options
@@ -2438,7 +2465,7 @@ void ServiceWorkerRegistry::stop_idle_workers_of_partition(Partition const& part
     for (auto const& [id, worker] : m_service_workers) {
         if (worker->partition != partition || !worker->process)
             continue;
-        if (worker->awaited_step == AwaitedStep::None && !worker->has_pending_events)
+        if (worker->awaited_step == AwaitedStep::None && service_worker_has_no_pending_events(id))
             idle_workers.append(id);
         else
             has_busy_worker = true;
@@ -3038,6 +3065,7 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
 {
     m_clients_gets_waiting_for_execution_ready.remove_all_matching([&](WaitingClientsGet& waiting_get) { return waiting_get.agent_id == worker.agent_id; });
     m_client_navigations.remove_all_matching([&](ClientNavigation const& navigation) { return navigation.agent_id == worker.agent_id; });
+    auto had_pending_events = !service_worker_has_no_pending_events(worker.id);
     worker.agent_id = {};
     worker.process = nullptr;
     worker.unanswered_heartbeat = false;
@@ -3062,7 +3090,8 @@ void ServiceWorkerRegistry::service_worker_stopped(ServiceWorkerRecord& worker)
 
     // https://w3c.github.io/ServiceWorker/#terminate-service-worker
     // 1.3. Remove all the items from serviceWorker's set of extended events.
-    auto had_pending_events = exchange(worker.has_pending_events, false);
+    worker.has_pending_events = false;
+    worker.message_events_being_dispatched = 0;
     auto registration_id = worker.registration_id;
 
     if (auto timer = move(worker.heartbeat_timer)) {
@@ -3834,6 +3863,7 @@ void ServiceWorkerRegistry::load_stored_registrations(Function<bool(Partition co
                                                  .set_of_event_types_to_handle = move(stored_worker->set_of_event_types_to_handle),
                                                  .skip_waiting_flag = false,
                                                  .has_pending_events = false,
+                                                 .message_events_being_dispatched = 0,
                                                  .agent_id = {},
                                                  .process = {},
                                                  .awaited_step = AwaitedStep::None,

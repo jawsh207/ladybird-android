@@ -212,6 +212,10 @@
     <string name="memory_tagging">内存标记（实验性）</string>
     <string name="memory_tagging_summary">关闭错误使用内存的网页</string>
     <string name="advanced_restart_note">这些更改会在应用关闭并重新打开后生效。</string>
+    <string name="trust_self_signed">询问是否信任自签名证书</string>
+    <string name="trust_self_signed_summary">打开此类网站前先询问，路由器常属于这种情况</string>
+    <string name="trust_invalid">询问是否信任任何未通过验证的证书</string>
+    <string name="trust_invalid_summary">对已过期或属于其他网站的证书也会询问</string>
     <string name="unload_tabs">卸载您没有查看的标签页</string>
     <string name="unload_tabs_summary">%1$s。回到标签页时会重新加载。</string>
     <string name="never">从不</string>

@@ -19,7 +19,8 @@ namespace Sandbox {
 // settings, Binder, shared memory and the GPU's device files. None of it holds anything of the user's.
 [[nodiscard]] ErrorOr<void> add_android_device_paths(Vector<PathRule>& paths);
 // Connects to Binder and starts the thread that serves it. Binder belongs to the process that opens it, so the file
-// broker can't open it for a helper, which has to before its sandbox.
+// broker can't open it for a helper, which has to before its sandbox. Also tells the system's libraries which version of
+// Android the app is made for.
 void open_android_binder();
 // Finds the system's codecs and connects to their services, which a sandboxed helper couldn't: MediaCodec finds the
 // services the first time it creates a codec, by files that the sandbox hides and over the hardware services' Binder,

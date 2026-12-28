@@ -1,0 +1,6 @@
+- Settings › Advanced has switches to trust sites with a self-signed certificate, such as your router's, until you close
+  the app.
+
+- VP9 videos, as on YouTube, play on phones that came with Android 17.
+- When the phone's video decoder fails on a VP9 video, the app decodes the video itself.
+- The app is about a tenth smaller.

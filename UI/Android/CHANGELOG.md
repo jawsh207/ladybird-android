@@ -10,6 +10,21 @@ explains how releases are made.
 ### Changed
 - Games and animations that draw many circles into a canvas run faster.
 
+## 0.4.5.1 (2026-12-28)
+
+### Added
+- Settings › Advanced has the switches to trust a site whose certificate is self-signed, as a router's often is, or fails
+  for another reason, until the app is closed. The error page of such a site named them, but the app didn't have them.
+
+### Changed
+- The app is about a tenth smaller (#25, by @jawsh207).
+
+### Fixed
+- VP9 videos, as on YouTube, play on phones that came with Android 17 rather than got it as an update. The phone's own
+  decoder got no data there, so they stopped with an error.
+- When the phone's decoder fails on a VP9 video, the app decodes it itself from there on, rather than stop the video.
+- A site's service worker is no longer ended while it's still busy with a message, if the site unregisters it then.
+
 ## 0.4.5 (2026-12-28)
 
 This release brings the changes of the prereleases 0.4.3.1 to 0.4.4.3 too. New since 0.4.4.3 are the engine of

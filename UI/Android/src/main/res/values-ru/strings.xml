@@ -212,6 +212,10 @@
     <string name="memory_tagging">Тегирование памяти (экспериментально)</string>
     <string name="memory_tagging_summary">Закрывает страницы, которые неправильно используют память</string>
     <string name="advanced_restart_note">Эти изменения вступят в силу, когда приложение будет закрыто и открыто снова.</string>
+    <string name="trust_self_signed">Предлагать доверять самоподписанным сертификатам</string>
+    <string name="trust_self_signed_summary">Спрашивает перед открытием такого сайта, как часто у роутеров</string>
+    <string name="trust_invalid">Предлагать доверять любому непроверенному сертификату</string>
+    <string name="trust_invalid_summary">Спрашивает и о просроченных, и о выданных для другого сайта</string>
     <string name="unload_tabs">Выгружать вкладки, которые вы не открывали</string>
     <string name="unload_tabs_summary">%1$s. Вкладка перезагрузится, когда вы к ней вернётесь.</string>
     <string name="never">Никогда</string>

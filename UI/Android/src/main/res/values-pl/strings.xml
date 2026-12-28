@@ -212,6 +212,10 @@
     <string name="memory_tagging">Tagowanie pamięci (eksperymentalne)</string>
     <string name="memory_tagging_summary">Zamyka strony, które źle używają pamięci</string>
     <string name="advanced_restart_note">Te zmiany zaczną działać po zamknięciu i ponownym otwarciu aplikacji.</string>
+    <string name="trust_self_signed">Pytaj o zaufanie do certyfikatów z podpisem własnym</string>
+    <string name="trust_self_signed_summary">Pyta przed otwarciem takiej witryny, jak często w routerach</string>
+    <string name="trust_invalid">Pytaj o zaufanie do każdego niezweryfikowanego certyfikatu</string>
+    <string name="trust_invalid_summary">Pyta też o certyfikaty wygasłe i wystawione dla innej witryny</string>
     <string name="unload_tabs">Zwalniaj karty, których nie oglądasz</string>
     <string name="unload_tabs_summary">%1$s. Karta wczyta się ponownie, gdy do niej wrócisz.</string>
     <string name="never">Nigdy</string>

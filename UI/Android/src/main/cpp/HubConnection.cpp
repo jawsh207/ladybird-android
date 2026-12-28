@@ -16,6 +16,7 @@
 #include <LibCore/System.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Transport.h>
+#include <android/api-level.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -161,6 +162,9 @@ ErrorOr<NonnullRefPtr<HubConnection>> HubConnection::launch(ByteString const& na
 
     auto sockets = TRY(Core::System::socketpair(AF_LOCAL, SOCK_STREAM | SOCK_CLOEXEC, 0));
     spawn_options.inherited_handles.append({ "ipc"sv, sockets[1] });
+
+    // The helpers that the system's services work for tell the system's libraries (SandboxAndroid.cpp).
+    TRY(Core::Environment::set("LADYBIRD_TARGET_SDK_VERSION"sv, ByteString::number(android_get_application_target_sdk_version()), Core::Environment::Overwrite::Yes));
 
     // The connections to the isolated processes that the app keeps ready for the Hub's helpers (IsolatedHelperService.kt).
     auto uses_isolated_processes = !getenv("LADYBIRD_DISABLE_SANDBOX");

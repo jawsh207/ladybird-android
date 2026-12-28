@@ -187,6 +187,21 @@ class EngineSettings(private val readJson: () -> String, private val sendChanges
 
     fun setConnectionsPerDownload(count: Int) = setConfigVariable(MAXIMUM_CONNECTIONS_PER_DOWNLOAD, count)
 
+    // --- Certificates ---
+
+    /**
+     * Whether the page of a site with a self-signed certificate, such as a router's, asks if it's to be trusted until the
+     * app is closed. The error page that is there otherwise names this setting, and says it's in Settings, under Advanced.
+     */
+    val offersToTrustSelfSigned get() = section(CONFIG_VARIABLES).optBoolean(OFFER_TO_TRUST_SELF_SIGNED, false)
+
+    fun setOffersToTrustSelfSigned(offers: Boolean) = setConfigVariable(OFFER_TO_TRUST_SELF_SIGNED, offers)
+
+    /** The same for a certificate that fails for any other reason. The engine only asks if [offersToTrustSelfSigned] is on. */
+    val offersToTrustInvalid get() = section(CONFIG_VARIABLES).optBoolean(OFFER_TO_TRUST_INVALID, false)
+
+    fun setOffersToTrustInvalid(offers: Boolean) = setConfigVariable(OFFER_TO_TRUST_INVALID, offers)
+
     // --- Page zoom ---
 
     /** How big pages show, text and images alike, on every site the user hasn't zoomed in or out on themselves. */
@@ -206,6 +221,8 @@ class EngineSettings(private val readJson: () -> String, private val sendChanges
 
         private const val CONFIG_VARIABLES = "configVariables"
         private const val MAXIMUM_CONNECTIONS_PER_DOWNLOAD = "downloads.maximum_connections_per_download"
+        private const val OFFER_TO_TRUST_SELF_SIGNED = "security.certificates.offer_to_trust_self_signed"
+        private const val OFFER_TO_TRUST_INVALID = "security.certificates.offer_to_trust_invalid"
 
         /** The built-in filter lists, as the engine has them: identifier, name, and whether it's for websites of a language. */
         val BUILT_IN_LISTS = listOf(
