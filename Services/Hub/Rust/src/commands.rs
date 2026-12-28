@@ -534,6 +534,10 @@ impl Handler for Rc<Service> {
         view_take_full_screenshot => ViewTakeFullScreenshot,
     }}
 
+    view_commands! { find, push_state {
+        view_load_html => ViewLoadHtml,
+    }}
+
     application_commands! {
         add_web_ui_page => AddWebUiPage,
         send_web_ui_message => SendWebUiMessage,
