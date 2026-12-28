@@ -85,10 +85,24 @@ The Android app is in [UI/Android](UI/Android), and the few changes to the engin
 [Documentation/BuildInstructionsAndroid.md](Documentation/BuildInstructionsAndroid.md) explains how to build it, how it
 works, and how releases are made. Ladybird and this port are under the 2-clause BSD license, in [LICENSE](LICENSE).
 
-As on other systems, documents from different sites run in separate renderer processes. On Android, each runs in an
-isolated process of its own, as image decoding does: Android gives it a user ID of its own, with no permissions and no
-access to the app's data, and a system-call filter confines it further. The GPU, network and media processes run as the
-app itself, inside system-call filters of their own.
+## Security
+
+Like Ladybird itself, Vedalia is alpha software, and isn't ready to be relied on for anything sensitive.
+
+- **Reporting a vulnerability:** please [report it privately](https://github.com/kleops9/ladybird-android/security/advisories/new),
+  and not as a public issue. [SECURITY.md](SECURITY.md) says what to include.
+- **Who reviews the code:** much of the port is written with Claude Code. [kleops9](https://github.com/kleops9) approves
+  what others contribute and every release. Every change has to pass the app's tests on emulators before it's merged.
+- **Upstream's security fixes** come with the merges of upstream Ladybird, which are prepared up to three times a week.
+  They reach a prerelease first, and the release usually about once a week, so a fix can take more than a week to get to
+  the release.
+- **Sandboxing:** as on other systems, documents from different sites run in separate renderer processes. On Android,
+  each runs in an isolated process of its own, as image decoding does: Android gives it a user ID of its own, with no
+  permissions and no access to the app's data, and a system-call filter confines it further. The GPU, network, media,
+  audio, camera and WebRTC processes run as the app's own user, inside system-call filters of their own. The app itself
+  and the Hub, which holds the cookies, have only the sandbox that Android gives every app. Settings › Advanced › Sandbox
+  turns the engine's sandbox off, which is only meant for finding out whether it keeps a page from working.
+  [More about the sandbox on Android](Documentation/ProcessArchitecture.md#sandboxing-on-android)
 
 ---
 

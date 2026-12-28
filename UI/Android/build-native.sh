@@ -34,12 +34,17 @@ if [ ! -f "$BUILD_DIR/CMakeCache.txt" ]; then
         -DLADYBIRD_VCPKG_TYPE=release -DVCPKG_TARGET_ANDROID=ON -DLADYBIRD_CACHE_DIR="$SOURCE_DIR/Build/caches" \
         -DBUILD_SHARED_LIBS=ON -DCMAKE_SKIP_INSTALL_RULES=ON \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo "-DCMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO=RelWithDebInfo;Release;None;NOCONFIG;" \
-        -DCMAKE_CXX_FLAGS=-std=c++23
+        -DCMAKE_CXX_FLAGS=-std=c++23 -DLADYBIRD_ENABLE_RUST_LTO=ON
 fi
 
 # A directory configured before Android had the JIT for JavaScript keeps it off, as CMake remembers an option's default.
 if grep -q '^ENABLE_JS_JIT:BOOL=OFF' "$BUILD_DIR/CMakeCache.txt"; then
     cmake -S . -B "$BUILD_DIR" -DENABLE_JS_JIT=ON
+fi
+
+# A directory configured before the option existed doesn't have it. One that turned it off, to build quicker, keeps it off.
+if ! grep -q '^LADYBIRD_ENABLE_RUST_LTO:' "$BUILD_DIR/CMakeCache.txt"; then
+    cmake -S . -B "$BUILD_DIR" -DLADYBIRD_ENABLE_RUST_LTO=ON
 fi
 
 HELPERS=$(sed -n '/^set(ladybird_helper_processes/,/^)/p' Meta/CMake/ladybird_helper_processes.cmake | grep -v '[()]' | tr -d ' ')
