@@ -20,8 +20,9 @@ use super::summary::{DisplayListSummary, summarize, summary_of_pieces};
 use super::tile_keys::{ChunkPlacedInRasterSpace, ContentHash, RecordTable};
 use super::validate::validate_tape;
 use crate::visual_context::VisualContextTree;
+use libgfx_rust::IntRect;
 use libipc_rust::wire::{Decode, Encode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -105,6 +106,26 @@ impl ListSpan {
     pub fn contains(&self, position: ListPosition) -> bool {
         self.begin <= position && position < self.end
     }
+}
+
+/// For each group, the records and the ink bounds of its runs in those of `chunks` that are not among `other_chunks`.
+fn content_of_groups_only_in<'a>(
+    chunks: &'a [Arc<ListChunk>],
+    other_chunks: &[Arc<ListChunk>],
+    group_count: usize,
+    group_of: &impl Fn(&DisplayListCommandRun) -> Option<usize>,
+) -> Vec<Vec<(&'a [u8], IntRect)>> {
+    let ids_of_other_chunks: HashSet<ChunkId> = other_chunks.iter().map(|chunk| chunk.id).collect();
+    let mut content_of_groups = vec![Vec::new(); group_count];
+    for chunk in chunks.iter().filter(|chunk| !ids_of_other_chunks.contains(&chunk.id)) {
+        for run in chunk.runs() {
+            if let Some(group) = group_of(run) {
+                let records = &chunk.records()[run.offset as usize..(run.offset + run.size) as usize];
+                content_of_groups[group].push((records, run.ink_bounds));
+            }
+        }
+    }
+    content_of_groups
 }
 
 /// A chunk that display lists hold, named by what it holds: its records in memory aligned for every command struct,
@@ -350,6 +371,36 @@ impl DisplayListStorage {
     /// The runs of the list in paint order.
     pub fn runs(&self) -> impl Iterator<Item = &DisplayListCommandRun> + Clone {
         self.chunks_in_paint_order.iter().flat_map(|chunk| chunk.runs().iter())
+    }
+
+    /// For each of `group_count` groups of runs, whether its runs hold other records than in `previous`. `group_of` names
+    /// the group of a run in either list, if it is in one.
+    pub fn groups_that_differ_from(
+        &self,
+        previous: &Self,
+        group_count: usize,
+        group_of: impl Fn(&DisplayListCommandRun) -> Option<usize>,
+    ) -> Vec<bool> {
+        let (chunks, previous_chunks) = (self.chunks(), previous.chunks());
+        let is_same = |(chunk, previous_chunk): &(&Arc<ListChunk>, &Arc<ListChunk>)| chunk.id == previous_chunk.id;
+        let same_at_start = chunks.iter().zip(previous_chunks).take_while(is_same).count();
+        let (chunks, previous_chunks) = (&chunks[same_at_start..], &previous_chunks[same_at_start..]);
+        let same_at_end = chunks
+            .iter()
+            .rev()
+            .zip(previous_chunks.iter().rev())
+            .take_while(is_same)
+            .count();
+        let chunks = &chunks[..chunks.len() - same_at_end];
+        let previous_chunks = &previous_chunks[..previous_chunks.len() - same_at_end];
+
+        let content = content_of_groups_only_in(chunks, previous_chunks, group_count, &group_of);
+        let previous_content = content_of_groups_only_in(previous_chunks, chunks, group_count, &group_of);
+        content
+            .iter()
+            .zip(&previous_content)
+            .map(|(runs, previous_runs)| runs != previous_runs)
+            .collect()
     }
 
     /// The index among the runs of the list of the first run of the chunk at `chunk_index`.
@@ -686,12 +737,53 @@ pub fn receive_packed_chunks(packed: &[u8], sizes: &[PackedChunkSize]) -> Result
 mod tests {
     use super::*;
     use crate::display_list::builder::DisplayListBuilder;
-    use crate::display_list::commands::{EffectNodeIndex, FillRect};
+    use crate::display_list::commands::{EffectNodeIndex, FillRect, SpatialNodeIndex};
     use crate::display_list::test_fixtures::{fill, scroll_bar};
-    use libgfx_rust::{Color, IntRect};
+    use libgfx_rust::Color;
 
     fn fill_rect(y: i32) -> FillRect {
         fill(IntRect::new(0, y, 10, 10), Color::default())
+    }
+
+    #[test]
+    fn only_groups_whose_records_changed_differ() {
+        const UNGROUPED: u32 = 9;
+        // A chunk for each of `chunks`, with a rect at each of its rows in the context of a group.
+        let list_of = |chunks: &[&[(u32, i32)]]| {
+            let mut builder = DisplayListBuilder::new();
+            for chunk in chunks {
+                for &(group, row) in *chunk {
+                    let context = ContextRef {
+                        spatial: SpatialNodeIndex(group),
+                        ..ContextRef::default()
+                    };
+                    builder.append(&fill_rect(row), &[], context);
+                }
+                builder.end_chunk();
+            }
+            DisplayListStorage::of_builder(&builder)
+        };
+        let differing = |list: &DisplayListStorage, previous: &DisplayListStorage| {
+            list.groups_that_differ_from(previous, 3, |run| {
+                (run.context.spatial.0 != UNGROUPED).then_some(run.context.spatial.0 as usize)
+            })
+        };
+        let list = list_of(&[&[(0, 10), (1, 20)], &[(2, 30)], &[(UNGROUPED, 40)]]);
+        assert_eq!(differing(&list, &list), [false, false, false]);
+
+        // Another group that shares a chunk with one that changed does not differ.
+        let one_changed = list_of(&[&[(0, 11), (1, 20)], &[(2, 30)], &[(UNGROUPED, 40)]]);
+        assert_eq!(differing(&one_changed, &list), [true, false, false]);
+
+        let other_content_changed = list_of(&[&[(0, 10), (1, 20)], &[(2, 30)], &[(UNGROUPED, 41)]]);
+        assert_eq!(differing(&other_content_changed, &list), [false, false, false]);
+
+        let one_added_before = list_of(&[&[(UNGROUPED, 0)], &[(0, 10), (1, 20)], &[(2, 30)], &[(UNGROUPED, 40)]]);
+        assert_eq!(differing(&one_added_before, &list), [false, false, false]);
+
+        let one_removed = list_of(&[&[(0, 10), (1, 20)], &[(UNGROUPED, 40)]]);
+        assert_eq!(differing(&one_removed, &list), [false, false, true]);
+        assert_eq!(differing(&list, &one_removed), [false, false, true]);
     }
 
     #[test]

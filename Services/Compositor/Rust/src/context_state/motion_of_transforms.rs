@@ -8,7 +8,9 @@
 
 use super::*;
 use crate::transforms_in_motion::TIME_BETWEEN_CHECKS_OF_TRANSFORMS_IN_MOTION;
+use libcompositing_rust::scrolling::DisplayList;
 use libcompositing_rust::visual_context::VisualContextTree;
+use std::rc::Rc;
 use std::sync::Arc;
 
 impl ContextState {
@@ -28,6 +30,22 @@ impl ContextState {
         if no_check_is_scheduled {
             self.schedule_check_of_transforms_in_motion_if_needed();
         }
+    }
+
+    /// Notes which transforms in motion the page published other content for than `previous_list` has.
+    pub(super) fn note_content_the_page_changed(&mut self, previous_list: Option<Rc<DisplayList>>, now: MonotonicTime) {
+        let Some(previous_list) = previous_list else {
+            return;
+        };
+        let transforms = self.transforms_in_motion.transforms_to_compare_content_of();
+        if transforms.is_empty() {
+            return;
+        }
+        let transforms_with_other_content = self
+            .scene
+            .transforms_with_other_content_than_in(&previous_list, &transforms);
+        self.transforms_in_motion
+            .content_changed(&transforms_with_other_content, now);
     }
 
     /// Answers whether some transform came to rest, which a frame is to raster with the page around it.
@@ -53,7 +71,10 @@ impl ContextState {
             viewport_rect,
             self.scroll_state_snapshot.device_offsets(),
         );
-        let nodes_in_motion = self.transforms_in_motion.choose(&transforms_with_visible_areas);
+        let viewport_area = i64::from(viewport_rect.width) * i64::from(viewport_rect.height);
+        let nodes_in_motion = self
+            .transforms_in_motion
+            .choose(&transforms_with_visible_areas, viewport_area);
         self.scene.set_nodes_in_motion(nodes_in_motion);
     }
 

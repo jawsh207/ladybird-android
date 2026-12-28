@@ -117,6 +117,19 @@ const LARGEST_RASTER_SCALE: i32 = 8;
 
 const DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN: i32 = 256;
 
+/// For each spatial node, the position among `nodes`, which are in the order of their indices, of the nearest one at or
+/// above it.
+fn position_of_node_at_or_above_each(tree: &VisualContextTree, nodes: &[SpatialNodeIndex]) -> Vec<Option<usize>> {
+    let mut position_of_node_at_or_above: Vec<Option<usize>> = vec![None; tree.spatial_nodes.len()];
+    tree.visit_spatial_nodes_parents_first(|index| {
+        position_of_node_at_or_above[index] = nodes
+            .binary_search(&SpatialNodeIndex(index as u32))
+            .ok()
+            .or(position_of_node_at_or_above[tree.spatial_nodes[index].parent.0 as usize]);
+    });
+    position_of_node_at_or_above
+}
+
 /// The raster scale of frames that show the page zoomed by `zoom` at rest: the smallest power of two the zoom does not
 /// pass, so that frames scale their raster down, by at most half.
 fn raster_scale_at_rest_for(zoom: f32) -> i32 {
@@ -314,13 +327,7 @@ impl ContextScene {
         if nodes.is_empty() {
             return Vec::new();
         }
-        let mut position_of_node_at_or_above: Vec<Option<usize>> = vec![None; tree.spatial_nodes.len()];
-        tree.visit_spatial_nodes_parents_first(|index| {
-            position_of_node_at_or_above[index] = nodes
-                .binary_search(&SpatialNodeIndex(index as u32))
-                .ok()
-                .or(position_of_node_at_or_above[tree.spatial_nodes[index].parent.0 as usize]);
-        });
+        let position_of_node_at_or_above = position_of_node_at_or_above_each(tree, &nodes);
         let world = WorldTransforms::new(tree, scroll_offsets, None);
         let near_viewport = viewport_rect
             .inflated_edges(
@@ -358,6 +365,33 @@ impl ContextScene {
             .into_iter()
             .zip(visible_rects)
             .map(|(node, visible_rect)| (node, (visible_rect.width * visible_rect.height) as i64))
+            .collect()
+    }
+
+    /// Those of `nodes` whose content can have layers of its own while their transforms are in motion, and is not what it
+    /// was in `previous_list`.
+    pub fn transforms_with_other_content_than_in(
+        &self,
+        previous_list: &DisplayList,
+        nodes: &[SpatialNodeIndex],
+    ) -> Vec<SpatialNodeIndex> {
+        let (Some(list), Some(tree)) = (&self.display_list, &self.visual_context_tree) else {
+            return Vec::new();
+        };
+        let nodes = nodes_that_can_anchor_spaces_in_motion(tree, nodes);
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let position_of_node_at_or_above = position_of_node_at_or_above_each(tree, &nodes);
+        let content_differs = list
+            .storage()
+            .groups_that_differ_from(previous_list.storage(), nodes.len(), |run| {
+                *position_of_node_at_or_above.get(run.context.spatial.0 as usize)?
+            });
+        nodes
+            .into_iter()
+            .zip(content_differs)
+            .filter_map(|(node, differs)| differs.then_some(node))
             .collect()
     }
 

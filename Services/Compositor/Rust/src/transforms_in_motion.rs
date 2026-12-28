@@ -33,7 +33,8 @@ const SHORTEST_TIME_BETWEEN_CHOICES: Duration = Duration::from_milliseconds(250)
 /// moves about as many as fit doesn't have its layers planned anew all the time.
 const COUNT_THAT_FITS_AGAIN: usize = MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION * 3 / 4;
 
-/// What to do while more transforms in motion show something than can have layers.
+/// What to do while more transforms in motion show something than can have layers, or while layers would save less than
+/// they take.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WhenTooManyShow {
     GiveLayersToLargest,
@@ -50,9 +51,27 @@ impl WhenTooManyShow {
     };
 }
 
+/// Notes a change at `now`, and answers whether the latest changes make up steady motion.
+fn note_change(times_of_latest_changes: &mut VecDeque<MonotonicTime>, now: MonotonicTime) -> bool {
+    if times_of_latest_changes
+        .back()
+        .is_some_and(|&latest_change| now - latest_change > LONGEST_TIME_BETWEEN_TWO_OF_THEM)
+    {
+        times_of_latest_changes.clear();
+    }
+    times_of_latest_changes.push_back(now);
+    if times_of_latest_changes.len() > COUNT_OF_CHANGES_OF_STEADY_MOTION {
+        times_of_latest_changes.pop_front();
+    }
+    times_of_latest_changes.len() == COUNT_OF_CHANGES_OF_STEADY_MOTION
+        && now - times_of_latest_changes[0] <= LONGEST_TIME_THOSE_CHANGES_TAKE
+}
+
 struct ChangingTransform {
     times_of_latest_changes: VecDeque<MonotonicTime>,
     keeps_changing: bool,
+    times_of_latest_changes_of_content: VecDeque<MonotonicTime>,
+    content_keeps_changing: bool,
     time_kept_at_rest: Duration,
     came_to_rest_at: Option<MonotonicTime>,
 }
@@ -62,6 +81,8 @@ impl ChangingTransform {
         Self {
             times_of_latest_changes: VecDeque::from([now]),
             keeps_changing: false,
+            times_of_latest_changes_of_content: VecDeque::new(),
+            content_keeps_changing: false,
             time_kept_at_rest: SHORTEST_TIME_KEPT_AT_REST,
             came_to_rest_at: None,
         }
@@ -72,15 +93,7 @@ impl ChangingTransform {
     }
 
     fn change(&mut self, now: MonotonicTime) {
-        if now - self.latest_change() > LONGEST_TIME_BETWEEN_TWO_OF_THEM {
-            self.times_of_latest_changes.clear();
-        }
-        self.times_of_latest_changes.push_back(now);
-        if self.times_of_latest_changes.len() > COUNT_OF_CHANGES_OF_STEADY_MOTION {
-            self.times_of_latest_changes.pop_front();
-        }
-        let is_steady = self.times_of_latest_changes.len() == COUNT_OF_CHANGES_OF_STEADY_MOTION
-            && now - self.times_of_latest_changes[0] <= LONGEST_TIME_THOSE_CHANGES_TAKE;
+        let is_steady = note_change(&mut self.times_of_latest_changes, now);
         if self.keeps_changing || !is_steady {
             return;
         }
@@ -88,6 +101,18 @@ impl ChangingTransform {
         if self.came_to_rest_at.take().is_some() {
             self.time_kept_at_rest = (self.time_kept_at_rest + self.time_kept_at_rest).min(LONGEST_TIME_KEPT_AT_REST);
         }
+    }
+
+    fn change_content(&mut self, now: MonotonicTime) {
+        self.content_keeps_changing |= note_change(&mut self.times_of_latest_changes_of_content, now);
+    }
+
+    fn content_keeps_changing_at(&self, now: MonotonicTime) -> bool {
+        self.content_keeps_changing
+            && self
+                .times_of_latest_changes_of_content
+                .back()
+                .is_some_and(|&latest_change| now - latest_change < SHORTEST_TIME_KEPT_AT_REST)
     }
 
     /// Answers whether the transform came to rest.
@@ -112,6 +137,7 @@ pub struct TransformsInMotion {
     /// In the order of their indices.
     nodes_in_motion: Vec<SpatialNodeIndex>,
     too_many_show: bool,
+    changing_content_covers_too_much: bool,
     latest_choice: Option<MonotonicTime>,
     latest_note: MonotonicTime,
 }
@@ -163,6 +189,32 @@ impl TransformsInMotion {
         }
     }
 
+    /// The transforms whose content is worth comparing with what it was, for `content_changed()`. There are none where
+    /// layers don't depend on it.
+    pub fn transforms_to_compare_content_of(&self) -> Vec<SpatialNodeIndex> {
+        if WhenTooManyShow::ON_THIS_PLATFORM != WhenTooManyShow::GiveNoLayers {
+            return Vec::new();
+        }
+        self.transforms_that_keep_changing()
+    }
+
+    fn transforms_that_keep_changing(&self) -> Vec<SpatialNodeIndex> {
+        self.changing_transforms
+            .iter()
+            .filter(|(_, transform)| transform.keeps_changing)
+            .map(|(&node, _)| node)
+            .collect()
+    }
+
+    /// Notes that the page published other content for the transforms at `now`.
+    pub fn content_changed(&mut self, nodes: &[SpatialNodeIndex], now: MonotonicTime) {
+        for node in nodes {
+            if let Some(transform) = self.changing_transforms.get_mut(node) {
+                transform.change_content(now);
+            }
+        }
+    }
+
     /// Answers whether some transform came to rest, which a frame is to show rastered with the page around it.
     pub fn check(&mut self, now: MonotonicTime) -> bool {
         self.latest_note = now;
@@ -186,27 +238,31 @@ impl TransformsInMotion {
             }
         } else if self.nodes_in_motion.is_empty() {
             self.too_many_show = false;
+            self.changing_content_covers_too_much = false;
             return None;
         }
         self.latest_choice = Some(now);
-        Some(
-            self.changing_transforms
-                .iter()
-                .filter(|(_, transform)| transform.keeps_changing)
-                .map(|(&node, _)| node)
-                .collect(),
-        )
+        Some(self.transforms_that_keep_changing())
     }
 
     /// Chooses among the transforms that can have layers, each with the area of the viewport it shows something in.
     /// Those in motion already stay so while they keep changing and what else shows fits beside them.
-    pub fn choose(&mut self, transforms_with_visible_areas: &[(SpatialNodeIndex, i64)]) -> &[SpatialNodeIndex] {
-        self.choose_with(transforms_with_visible_areas, WhenTooManyShow::ON_THIS_PLATFORM)
+    pub fn choose(
+        &mut self,
+        transforms_with_visible_areas: &[(SpatialNodeIndex, i64)],
+        viewport_area: i64,
+    ) -> &[SpatialNodeIndex] {
+        self.choose_with(
+            transforms_with_visible_areas,
+            viewport_area,
+            WhenTooManyShow::ON_THIS_PLATFORM,
+        )
     }
 
     fn choose_with(
         &mut self,
         transforms_with_visible_areas: &[(SpatialNodeIndex, i64)],
+        viewport_area: i64,
         when_too_many_show: WhenTooManyShow,
     ) -> &[SpatialNodeIndex] {
         let mut visible: Vec<(SpatialNodeIndex, i64)> = transforms_with_visible_areas
@@ -220,7 +276,27 @@ impl TransformsInMotion {
             MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION
         };
         self.too_many_show = visible.len() > count_that_fits;
-        if self.too_many_show && when_too_many_show == WhenTooManyShow::GiveNoLayers {
+        // A layer whose content keeps changing is rastered at every step all the same. It only saves rastering the page
+        // around it, which takes at most the area of the viewport, and is composited on top. So layers of such content
+        // are not worth it once they cover more than the viewport together, as where they overlap.
+        let area_of_changing_content: i64 = visible
+            .iter()
+            .filter(|(node, _)| {
+                self.changing_transforms
+                    .get(node)
+                    .is_some_and(|transform| transform.content_keeps_changing_at(self.latest_note))
+            })
+            .map(|&(_, area)| area)
+            .sum();
+        let area_worth_layers = if self.changing_content_covers_too_much {
+            viewport_area / 4 * 3
+        } else {
+            viewport_area
+        };
+        self.changing_content_covers_too_much = area_of_changing_content > area_worth_layers;
+        if (self.too_many_show || self.changing_content_covers_too_much)
+            && when_too_many_show == WhenTooManyShow::GiveNoLayers
+        {
             self.nodes_in_motion.clear();
             return &self.nodes_in_motion;
         }
@@ -246,6 +322,7 @@ mod tests {
 
     const FRAME: i64 = 16;
     const NODE: SpatialNodeIndex = SpatialNodeIndex(3);
+    const VIEWPORT_AREA: i64 = 1_000;
 
     fn at(milliseconds: i64) -> MonotonicTime {
         MonotonicTime::from_nanoseconds(milliseconds * 1_000_000)
@@ -301,23 +378,23 @@ mod tests {
         let mut transforms = TransformsInMotion::default();
         let (small, large, hidden) = (SpatialNodeIndex(1), SpatialNodeIndex(2), SpatialNodeIndex(3));
         assert_eq!(
-            transforms.choose(&[(small, 10), (large, 1_000), (hidden, 0)]),
+            transforms.choose(&[(small, 10), (large, 1_000), (hidden, 0)], VIEWPORT_AREA),
             [small, large]
         );
         // One that scrolled out of view stays, until another comes into view.
         assert_eq!(
-            transforms.choose(&[(small, 0), (large, 1_000), (hidden, 0)]),
+            transforms.choose(&[(small, 0), (large, 1_000), (hidden, 0)], VIEWPORT_AREA),
             [small, large]
         );
         assert_eq!(
-            transforms.choose(&[(small, 0), (large, 1_000), (hidden, 5)]),
+            transforms.choose(&[(small, 0), (large, 1_000), (hidden, 5)], VIEWPORT_AREA),
             [large, hidden]
         );
-        assert_eq!(transforms.choose(&[(hidden, 5)]), [hidden]);
+        assert_eq!(transforms.choose(&[(hidden, 5)], VIEWPORT_AREA), [hidden]);
         let more_than_fit: Vec<(SpatialNodeIndex, i64)> = (0..=MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION as u32)
             .map(|index| (SpatialNodeIndex(index), i64::from(index) + 1))
             .collect();
-        let chosen = transforms.choose_with(&more_than_fit, WhenTooManyShow::GiveLayersToLargest);
+        let chosen = transforms.choose_with(&more_than_fit, VIEWPORT_AREA, WhenTooManyShow::GiveLayersToLargest);
         assert_eq!(chosen.len(), MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION);
         assert!(!chosen.contains(&SpatialNodeIndex(0)));
     }
@@ -330,7 +407,11 @@ mod tests {
                 .map(|index| (SpatialNodeIndex(index), 1))
                 .collect();
             transforms
-                .choose_with(&transforms_with_visible_areas, WhenTooManyShow::GiveNoLayers)
+                .choose_with(
+                    &transforms_with_visible_areas,
+                    VIEWPORT_AREA,
+                    WhenTooManyShow::GiveNoLayers,
+                )
                 .len()
         };
         let all_that_fit = MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION;
@@ -347,8 +428,56 @@ mod tests {
         let all_that_fit_show: Vec<(SpatialNodeIndex, i64)> = (0..all_that_fit as u32)
             .map(|index| (SpatialNodeIndex(index), 1))
             .collect();
-        let chosen = transforms.choose_with(&all_that_fit_show, WhenTooManyShow::GiveNoLayers);
+        let chosen = transforms.choose_with(&all_that_fit_show, VIEWPORT_AREA, WhenTooManyShow::GiveNoLayers);
         assert_eq!(chosen.len(), all_that_fit);
+    }
+
+    #[test]
+    fn none_gets_a_layer_where_overlapping_content_keeps_changing_on_a_phone() {
+        let nodes: Vec<SpatialNodeIndex> = (0..4).map(SpatialNodeIndex).collect();
+        let areas_of = |area: i64| -> Vec<(SpatialNodeIndex, i64)> { nodes.iter().map(|&node| (node, area)).collect() };
+        let mut transforms = TransformsInMotion::default();
+        let mut now = 0;
+        let mut move_for = |transforms: &mut TransformsInMotion, frame_count: i64, content_changes: bool| {
+            for _ in 0..frame_count {
+                now += FRAME;
+                transforms.latest_note = at(now);
+                for &node in &nodes {
+                    transforms.transform_changed(node, at(now));
+                }
+                if content_changes {
+                    transforms.content_changed(&nodes, at(now));
+                }
+            }
+        };
+        let count_of_layers = |transforms: &mut TransformsInMotion, area: i64, when: WhenTooManyShow| {
+            transforms.choose_with(&areas_of(area), VIEWPORT_AREA, when).len()
+        };
+
+        // Content that stays the same gets layers, however large.
+        move_for(&mut transforms, 10, false);
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
+        // So does content that changed a few times.
+        move_for(&mut transforms, 3, true);
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
+
+        move_for(&mut transforms, 10, true);
+        assert_eq!(
+            count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveLayersToLargest),
+            4
+        );
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 0);
+        // It gets layers again once it covers clearly less than the viewport.
+        assert_eq!(count_of_layers(&mut transforms, 200, WhenTooManyShow::GiveNoLayers), 0);
+        assert_eq!(count_of_layers(&mut transforms, 180, WhenTooManyShow::GiveNoLayers), 4);
+        assert_eq!(count_of_layers(&mut transforms, 250, WhenTooManyShow::GiveNoLayers), 4);
+        assert_eq!(count_of_layers(&mut transforms, 251, WhenTooManyShow::GiveNoLayers), 0);
+
+        // And once it stays the same for a while.
+        move_for(&mut transforms, 40, false);
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 0);
+        move_for(&mut transforms, 40, false);
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
     }
 
     #[test]
@@ -357,14 +486,14 @@ mod tests {
         assert_eq!(transforms.transforms_to_choose_among(), None);
         let latest_change = move_every_frame(&mut transforms, NODE, 0, 10);
         assert_eq!(transforms.transforms_to_choose_among(), Some(vec![NODE]));
-        transforms.choose(&[(NODE, 1)]);
+        transforms.choose(&[(NODE, 1)], VIEWPORT_AREA);
         assert!(!transforms.check(at(latest_change + 100)));
         assert_eq!(transforms.transforms_to_choose_among(), None);
         assert!(!transforms.check(at(latest_change + 250)));
         assert_eq!(transforms.transforms_to_choose_among(), Some(vec![NODE]));
         assert!(transforms.check(at(latest_change + 1_000)));
         assert_eq!(transforms.transforms_to_choose_among(), Some(Vec::new()));
-        assert!(transforms.choose(&[]).is_empty());
+        assert!(transforms.choose(&[], VIEWPORT_AREA).is_empty());
         assert_eq!(transforms.transforms_to_choose_among(), None);
     }
 }
