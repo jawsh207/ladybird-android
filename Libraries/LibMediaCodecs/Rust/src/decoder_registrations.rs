@@ -108,6 +108,11 @@ pub fn hardware_video_decoders() -> &'static [VideoDecoderRegistration] {
             capabilities: FFmpegVulkanVideoDecoder::capabilities,
             create: FFmpegVulkanVideoDecoder::try_create,
         },
+        #[cfg(target_os = "android")]
+        VideoDecoderRegistration::Functions {
+            capabilities: FFmpegVideoDecoder::capabilities_of_android,
+            create: FFmpegVideoDecoder::try_create_for_android,
+        },
     ];
     DECODERS
 }
