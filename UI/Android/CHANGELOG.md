@@ -9,7 +9,7 @@ explains how releases are made.
 
 ### Changed
 - Games and animations that draw many circles into a canvas run faster.
-- Animations that move large parts of a page and change them at the same time run faster.
+- Pages that change the pixels of a picture over and over, such as photo filters, run faster.
 
 ## 0.4.5.1 (2026-12-28)
 

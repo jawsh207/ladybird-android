@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<script src="../include.js"></script>
+<script>
+    const size = 8;
+    const inner = [1, 2, 5, 4];
+
+    function draw(context) {
+        const gradient = context.createLinearGradient(0, 0, size, size);
+        gradient.addColorStop(0, "rgba(255, 60, 10, 0.1)");
+        gradient.addColorStop(1, "rgba(20, 200, 90, 0.9)");
+        context.fillStyle = gradient;
+        context.fillRect(0, 0, size, size - 1);
+        context.fillStyle = "rgb(1 2 3)";
+        context.fillRect(2, 2, 2, 3);
+    }
+
+    // The pixels of the inner rectangle, read together with those around it, so that they come from the canvas.
+    function readFromCanvas(context) {
+        const [x, y, width, height] = inner;
+        const { data } = context.getImageData(0, 0, size, size);
+        const pixels = [];
+        for (let row = y; row < y + height; ++row)
+            pixels.push(...data.slice((row * size + x) * 4, (row * size + x + width) * 4));
+        return pixels.join();
+    }
+
+    function compare(name, context, change) {
+        for (let round = 0; round < 4; ++round) {
+            const imageData = context.getImageData(...inner);
+            change(imageData.data, round);
+            context.putImageData(imageData, inner[0], inner[1]);
+            // What is changed after it was written is not on the canvas.
+            imageData.data.fill(77);
+        }
+        const pixels = context.getImageData(...inner).data.join();
+        println(`${name}: ${pixels === readFromCanvas(context)}`);
+    }
+
+    const changes = {
+        "moved pixels": data => data.copyWithin(4, 0, data.length - 4),
+        "opaque pixels": (data, round) => {
+            for (let i = 0; i < data.length; ++i)
+                data[i] = i % 4 === 3 ? 255 : (i * 7 + round) % 256;
+        },
+        "transparent colors": data => data.set([50, 100, 200, 0, 0, 0, 0, 0]),
+        "new translucent colors": (data, round) => data.set([255, 201 + round, 3, 7, 90, 91, 92, 93]),
+    };
+
+    test(() => {
+        for (const settings of [{}, { alpha: false }, { colorSpace: "display-p3" }, { willReadFrequently: true }]) {
+            for (const [name, change] of Object.entries(changes)) {
+                const context = new OffscreenCanvas(size, size).getContext("2d", settings);
+                draw(context);
+                compare(`${JSON.stringify(settings)} ${name}`, context, change);
+            }
+        }
+
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = size;
+        const context = canvas.getContext("2d");
+        const writeAndRead = () => {
+            for (let round = 0; round < 3; ++round) {
+                const imageData = context.getImageData(...inner);
+                imageData.data.fill(255);
+                context.putImageData(imageData, inner[0], inner[1]);
+            }
+            return context.getImageData(...inner).data[0];
+        };
+
+        println(`Written: ${writeAndRead()}`);
+        context.clearRect(0, 0, size, size);
+        println(`Cleared: ${context.getImageData(...inner).data[0]}`);
+
+        writeAndRead();
+        context.fillStyle = "rgb(9 9 9)";
+        context.fillRect(0, 0, size, size);
+        println(`Filled: ${context.getImageData(...inner).data[0]}`);
+
+        writeAndRead();
+        context.putImageData(new ImageData(1, 1), inner[0], inner[1]);
+        println(`One pixel written: ${context.getImageData(...inner).data.slice(0, 8)}`);
+
+        writeAndRead();
+        println(`In another color space: ${context.getImageData(...inner, { colorSpace: "display-p3" }).data[0]}`);
+
+        writeAndRead();
+        canvas.width = size;
+        println(`Reset: ${context.getImageData(...inner).data[0]}`);
+    });
+</script>
