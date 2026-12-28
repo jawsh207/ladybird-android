@@ -9,6 +9,7 @@
 #include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/View.h>
+#include <LibURL/ExtensionScheme.h>
 #include <LibWebView/DisplayCaptureManager.h>
 #include <LibWebView/PageHost.h>
 #include <LibWebView/PageTranslation.h>
@@ -188,10 +189,10 @@ void View::did_unregister_view_id()
 }
 
 // NB: The UI may keep the tab, such as when the user sees it after all. It then stays as it is.
-void View::did_request_discard()
+void View::did_request_discard(u64 generation)
 {
     if (auto* ui = ConnectionFromUI::the())
-        ui->send<Messages::HubClient::ViewDiscard>(view_id());
+        ui->send<Messages::HubClient::ViewDiscard>(view_id(), generation);
 }
 
 // A newer dialog or picker of the view took the place of the one that this is the reply for.
@@ -214,6 +215,11 @@ static auto forward_event(View& view)
 
 void View::forward_callbacks_to_ui(bool is_tab)
 {
+    on_refresh_extension_menu = [this](u64 request_id, WebView::ExtensionMenu const& menu) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::ViewRefreshExtensionMenu>(view_id(), request_id, menu);
+    };
+
     on_favicon_change = [this](Optional<Gfx::Bitmap const&> favicon, Optional<URL::URL const&> icon_url) {
         if (auto* ui = ConnectionFromUI::the()) {
             push_state_to_ui();
@@ -484,6 +490,18 @@ void View::forward_callbacks_to_ui(bool is_tab)
     on_withdraw_file_picker = [this] { m_file_picker_replies.cancel_all(); };
     on_request_set_prompt_text = forward_event<Messages::HubClient::ViewRequestSetPromptText>(*this);
     on_before_browser_initiated_navigation = forward_event<Messages::HubClient::ViewBeforeBrowserInitiatedNavigation>(*this);
+    on_history_traversal_from_input = [this](Web::InputEvent const& event) {
+        auto input_id = event.visit(
+            [](Web::PinchEvent const&) -> Optional<u64> { return {}; },
+            [](auto const& event) { return ConnectionFromUI::input_id_of(event.browser_data.ptr()); });
+        // NB: Input that the Hub came up with itself, such as WebDriver's, is nothing the UI knows about.
+        if (!input_id.has_value())
+            return;
+        if (auto* ui = ConnectionFromUI::the()) {
+            push_state_to_ui();
+            ui->send<Messages::HubClient::ViewHistoryTraversalFromInput>(view_id(), *input_id);
+        }
+    };
     on_request_accept_dialog = forward_event<Messages::HubClient::ViewRequestAcceptDialog>(*this);
     on_request_dismiss_dialog = forward_event<Messages::HubClient::ViewRequestDismissDialog>(*this);
     on_request_website_issue_report = forward_event<Messages::HubClient::ViewRequestWebsiteIssueReport>(*this);
@@ -528,6 +546,7 @@ void View::forward_callbacks_to_ui(bool is_tab)
     };
 
     on_request_color_picker = forward_event<Messages::HubClient::ViewRequestColorPicker>(*this);
+    on_withdraw_color_picker = forward_event<Messages::HubClient::ViewWithdrawColorPicker>(*this);
 
     on_request_paste_confirmation = [this](Function<void(bool)> on_answer) {
         auto* ui = ConnectionFromUI::the();
@@ -594,6 +613,7 @@ ViewState View::current_state() const
     ViewState state;
     state.url = url();
     state.displayed_url = displayed_url();
+    state.deferred_first_load = deferred_first_load();
     state.title = title();
     state.handle = handle();
     state.is_loading = is_loading();
@@ -602,6 +622,11 @@ ViewState View::current_state() const
     state.can_navigate_forward = can_navigate_forward();
     state.is_node_picker_active = is_node_picker_active();
     if (has_traversable()) {
+        if (URL::is_extension_scheme(state.url.scheme())) {
+            auto const& creation_url = traversable().active_document().creation_url();
+            if (creation_url != state.url)
+                state.extension_document_url = creation_url;
+        }
         auto& translation = const_cast<View&>(*this).page_translation();
         state.is_translated = translation.is_translated();
         state.translation_offered = translation.is_offered();
@@ -651,6 +676,8 @@ void View::push_state_to_ui()
         return;
 
     auto event = MUST(Messages::HubClient::ViewStateChanged::static_encode(view_id(), current_state()));
+    if (!ConnectionFromUI::can_send(event))
+        return;
     auto attachments = IPC::release_raw_attachments(event.take_attachments());
     FFI::hub_send_view_state(&ui->service(), view_id(), event.data().span(), attachments);
 }

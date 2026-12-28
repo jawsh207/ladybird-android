@@ -40,6 +40,7 @@ use super::rules::{ContainerGateID, RuleIndex};
 use super::sharing::{ParallelCandidates, SharingCache};
 #[cfg(test)]
 use super::write_once::WriteOnce;
+use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::computed_values::{GroupSeed, GroupValueFacts, LonghandID};
 use crate::css::style_compute::RootFontReads;
 use smallvec::SmallVec;
@@ -590,6 +591,8 @@ struct Scratch<'a> {
     /// than it did before.
     reason_answers: Vec<bool>,
     reason_flipped: bool,
+    /// The entries an element rematched for some matches, by those answers.
+    merged_entries: Vec<u32>,
     /// The matches of the element styled last whose container conditions hold, which its cascade
     /// reads in place of `matches` where `gated`.
     applied: Vec<ElementMatch>,
@@ -638,6 +641,24 @@ struct Scratch<'a> {
     pseudo_element_cache_hits: SmallVec<[super::PseudoElementTarget; 2]>,
 }
 
+/// `matched`, shared with the element the thread styled last that matched the same entries, if any:
+/// the siblings of a list mostly match alike. `kept` holds the lists of the elements styled last.
+fn interned(
+    kept: &mut SmallVec<[super::records::MatchList; RARE_FACTS_KEPT]>,
+    matched: impl Iterator<Item = u32> + Clone,
+) -> super::records::MatchList {
+    if let Some(index) = kept.iter().position(|held| held.iter().copied().eq(matched.clone())) {
+        kept[..=index].rotate_right(1);
+        return kept[0].clone();
+    }
+    let matches: super::records::MatchList = std::sync::Arc::new(matched.collect());
+    if kept.len() == RARE_FACTS_KEPT {
+        kept.pop();
+    }
+    kept.insert(0, matches.clone());
+    matches
+}
+
 impl<'a> Scratch<'a> {
     fn new(context: &PassContext<'a>) -> Self {
         let state = context.state;
@@ -648,6 +669,7 @@ impl<'a> Scratch<'a> {
             matches: Vec::new(),
             reason_answers: Vec::new(),
             reason_flipped: false,
+            merged_entries: Vec::new(),
             applied: Vec::new(),
             gated: false,
             container_reads: None,
@@ -732,21 +754,12 @@ impl<'a> Scratch<'a> {
         groups
     }
 
-    /// The entries the element just matched, shared with the element the thread styled last that
-    /// matched the same ones, if any: the siblings of a list mostly match alike.
+    /// The entries the element just matched.
     fn interned_matches(&mut self) -> super::records::MatchList {
-        let matched = || self.matches.iter().map(|matched| matched.entry);
-        let kept = &mut self.kept_match_lists;
-        if let Some(index) = kept.iter().position(|held| held.iter().copied().eq(matched())) {
-            kept[..=index].rotate_right(1);
-            return kept[0].clone();
-        }
-        let matches: super::records::MatchList = std::sync::Arc::new(matched().collect());
-        if kept.len() == RARE_FACTS_KEPT {
-            kept.pop();
-        }
-        kept.insert(0, matches.clone());
-        matches
+        interned(
+            &mut self.kept_match_lists,
+            self.matches.iter().map(|matched| matched.entry),
+        )
     }
 
     /// Forget what the computations of the elements styled before cached, for the next to compute
@@ -791,7 +804,7 @@ impl<'a> Scratch<'a> {
     }
 
     /// Whether every entry of `reasons` that answered other than before for `node` loses each longhand
-    /// it declares to the matches that stay, in the answers `test_reasons` left and the matches
+    /// it declares to the matches that stay, in the answers `test_reasons` left and the entries
     /// `merge_reason_answers` made of them.
     fn flipped_reasons_lose(&self, context: &PassContext<'_>, node: StyleNodeID, reasons: &[u32]) -> bool {
         let Some(before) = context.records.matches_of(node) else {
@@ -799,8 +812,7 @@ impl<'a> Scratch<'a> {
         };
         let mut stayed: SmallVec<[u32; 16]> = SmallVec::new();
         let mut before_index = 0;
-        for matched in &self.matches {
-            let entry = matched.entry;
+        for &entry in &self.merged_entries {
             while before_index < before.len() && before[before_index] < entry {
                 before_index += 1;
             }
@@ -822,10 +834,10 @@ impl<'a> Scratch<'a> {
         all_lose_every_longhand(context.state, context.index, &[], flipped, &stayed)
     }
 
-    /// The matches of `node` from the answers `test_reasons` left: those of `reasons` that hold,
-    /// and its other matches from before.
+    /// The entries `node` matches, from the answers `test_reasons` left: those of `reasons` that
+    /// hold, and the others it matched before.
     fn merge_reason_answers(&mut self, context: &PassContext<'_>, node: StyleNodeID, reasons: &[u32]) {
-        self.matches.clear();
+        self.merged_entries.clear();
         // Both lists are in index order, as the matches have to be.
         let mut kept = context
             .records
@@ -836,16 +848,14 @@ impl<'a> Scratch<'a> {
             .peekable();
         for (&reason, &holds) in reasons.iter().zip(&self.reason_answers) {
             while let Some(entry) = kept.next_if(|&entry| entry < reason) {
-                self.matches.push(self.matcher.element_match(node, entry));
+                self.merged_entries.push(entry);
             }
             kept.next_if_eq(&reason);
             if holds {
-                self.matches.push(self.matcher.element_match(node, reason));
+                self.merged_entries.push(reason);
             }
         }
-        for entry in kept {
-            self.matches.push(self.matcher.element_match(node, entry));
-        }
+        self.merged_entries.extend(kept);
     }
 
     /// Match, cascade and compute `node`, against the whole index where `reasons` is none and only
@@ -914,11 +924,17 @@ impl<'a> Scratch<'a> {
             self.merge_reason_answers(context, node, reasons);
             // NB: Nor does its style move where the entries answering otherwise decide nothing.
             if only_matches_moved && self.flipped_reasons_lose(context, node, reasons) {
-                let matches = self.interned_matches();
+                let matches = interned(&mut self.kept_match_lists, self.merged_entries.iter().copied());
                 if context.records.keep_previous_matching(node, Some(matches)) {
                     return Self::children_are_styled(context, node);
                 }
             }
+            self.matches.clear();
+            self.matches.extend(
+                self.merged_entries
+                    .iter()
+                    .map(|&entry| self.matcher.element_match(node, entry)),
+            );
         }
         let parent = state.projection.parent(node);
         let key = facts
@@ -1313,8 +1329,12 @@ impl<'a> Scratch<'a> {
         let mut kinds = matches.iter().fold(0_u32, |kinds, matched| {
             kinds | 1_u32.checked_shl(u32::from(matched.pseudo_kind)).unwrap_or(0)
         });
-        if element.facts().display().is_list_item() {
-            kinds |= 1 << super::super::publication::pseudo_kind::MARKER;
+        // OPTIMIZATION: A marker that shows nothing generates no box, as in the many lists with `list-style: none`.
+        let marker = 1 << pseudo_kind::MARKER;
+        if element.facts().display().is_list_item() && Self::marker_may_show(context, node, &element, matches) {
+            kinds |= marker;
+        } else {
+            kinds &= !marker;
         }
         if context.state.highlight_observers.kinds_of(node) != 0 {
             for kind in super::HIGHLIGHT_KINDS {
@@ -1366,6 +1386,28 @@ impl<'a> Scratch<'a> {
             }
         }
         Some((pseudo_element_records, element_dependent))
+    }
+
+    /// Whether the `::marker` of `node`, whose record is `element`, may show something: where its list style
+    /// does, or where a rule other than the user agent's, which only sets how the text is laid out, styles it, or an
+    /// animation may.
+    fn marker_may_show(
+        context: &PassContext<'_>,
+        node: StyleNodeID,
+        element: &Record,
+        matches: &[ElementMatch],
+    ) -> bool {
+        let composition = context.records.composition(node);
+        let list_style = ComputedValuesView::of(match &composition {
+            Some(view) => view.payloads,
+            None => &element.payloads,
+        });
+        !list_style.list_style_type_is_none()
+            || list_style.list_style_image_is_set()
+            || context.state.projection.adjustment_facts(node) & bridge::element_adjustment_fact::HAS_ANIMATIONS != 0
+            || matches.iter().any(|matched| {
+                matched.pseudo_kind == pseudo_kind::MARKER && matched.rule.in_user_agent_rules().is_none()
+            })
     }
 
     /// Compute the style of the pseudo-element `target` of `node`, whose record is `element`, from the

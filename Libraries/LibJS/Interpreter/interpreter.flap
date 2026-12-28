@@ -3,8 +3,9 @@
 
 # Typed Flap bytecode semantics for the JavaScript interpreter.
 
+# NB: 7 is what a Call takes up before its arguments, which are a byte each, and what a GetById takes up. The assertion
+#     at get_by_id_cached_accessor() in the runtime checks that.
 inline fn call_length(count: u32) -> u32 {
-    # NB: 7 is what a Call takes up before its arguments, which are a byte each. Any call breaks if it goes out of date.
     let length: u32 = count + 7;
     length
 }
@@ -482,16 +483,26 @@ inline fn return_to_caller(
     }
     let return_pc = exec_ctx.caller_return_pc;
     let destination_index = exec_ctx.caller_dst_raw;
-    let returns_to_native_caller = exec_ctx.returns_to_native_caller;
+    # A caller waiting in native code (JIT code) continues there.
+    if exec_ctx.returns_to_native_caller {
+        # NB: A frame that returns in place keeps its value, see ExecutionContext::returns_in_place().
+        if (return_pc & INLINED_CALL_SITE_BIT) != 0 {
+            values[3] = result;
+            values[1] = Value<Empty>;
+            exit;
+        }
+        caller_frame.program_counter = return_pc;
+        caller_frame.slots[destination_index] = result;
+        let vm = current_vm();
+        vm.running_execution_context = caller_frame;
+        vm.interpreter_stack_top = alias(exec_ctx);
+        exit;
+    }
     caller_frame.program_counter = return_pc;
     caller_frame.slots[destination_index] = result;
     let vm = current_vm();
     vm.running_execution_context = caller_frame;
     vm.interpreter_stack_top = alias(exec_ctx);
-    # A caller waiting in native code (JIT code) continues there.
-    if returns_to_native_caller {
-        exit;
-    }
     exec_ctx = caller_frame;
     let executable = exec_ctx.executable;
     assert(executable != 0);
@@ -674,6 +685,7 @@ inline fn store_relational_result(
     ) else slow;
 }
 
+# Compares two values whose tags are both `lhs_tag`. The callers have compared int32 values already.
 inline fn equality_same_tag(
     lhs: Value,
     rhs: Value,
@@ -685,9 +697,9 @@ inline fn equality_same_tag(
     else slow: Label
 ) {
     match lhs_tag {
-        INT32_TAG | BOOLEAN_TAG => other_compare,
-        OBJECT_TAG | SYMBOL_TAG => other_compare,
         STRING_TAG => string_compare,
+        OBJECT_TAG => object_compare,
+        BOOLEAN_TAG | SYMBOL_TAG => other_compare,
         BIGINT_TAG => bigint_compare,
         _ => check_nullish,
     }
@@ -718,8 +730,17 @@ inline fn equality_same_tag(
         goto slow;
     };
 
+    let object_compare = || {
+        record_arith_feedback(feedback, ARITH_FEEDBACK_OBJECT_PAIR);
+        goto compare_identity;
+    };
+
     let other_compare = || {
-        record_identity_equality_feedback(feedback, lhs_tag);
+        record_arith_feedback(feedback, ARITH_FEEDBACK_OTHER);
+        goto compare_identity;
+    };
+
+    let compare_identity = || {
         guard lhs is not rhs else equal;
         goto not_equal;
     };
@@ -1152,14 +1173,6 @@ inline fn record_arith_feedback(slot: ArithFeedbackIndex, bits: i32) @profiling 
     or8_mem([cage_base, offset], bits);
 }
 
-inline fn record_identity_equality_feedback(slot: ArithFeedbackIndex, tag: ValueTag) @profiling {
-    let mut bits: i32 = ARITH_FEEDBACK_OTHER;
-    if tag == OBJECT_TAG {
-        bits = ARITH_FEEDBACK_OBJECT_PAIR;
-    }
-    record_arith_feedback(slot, bits);
-}
-
 inline fn arith_feedback_bits(value: Value) -> i32 {
     let tag = extract_tag(value);
     let mut bits: i32 = ARITH_FEEDBACK_OTHER;
@@ -1204,6 +1217,15 @@ inline fn record_value_feedback(slot: ValueFeedbackIndex, value: Value) @profili
 # The value buckets of the sites of property lookup caches lie before the
 # others, in reverse order: the bucket of cache 0 is the last of them.
 inline fn record_cache_value_feedback(cache: ProfiledPropertyLookupCacheIndex, value: Value) @profiling {
+    record_cache_value_feedback_with_cage_base(primitive_storage_cage_base(), cache, value);
+}
+
+# For handlers that have the primitive storage cage base at hand already.
+inline fn record_cache_value_feedback_with_cage_base(
+    cage_base: u64,
+    cache: ProfiledPropertyLookupCacheIndex,
+    value: Value
+) @profiling {
     let executable = exec_ctx.executable;
     let index: u64 = alias(load(cache));
     # The complement of i is -(i + 1). Express the bucket address as a
@@ -1211,7 +1233,6 @@ inline fn record_cache_value_feedback(cache: ProfiledPropertyLookupCacheIndex, v
     let bucket_index: u64 = index ^ 0xffffffffffffffff;
     let unmasked: u64 = executable.value_feedback_buckets + bucket_index * 8;
     let offset = and_cage_offset_mask(unmasked);
-    let cage_base = primitive_storage_cage_base();
     store64([cage_base, offset], value);
 }
 
@@ -1270,6 +1291,18 @@ inline fn record_keyed_feedback_with_cage_base(cage_base: u64, slot: KeyedFeedba
     let executable = exec_ctx.executable;
     let keyed_feedback: u64 = cage_base + feedback_offset(executable.keyed_feedback, load(slot), KEYED_FEEDBACK_SIZE);
     or32_mem([keyed_feedback, KEYED_FEEDBACK_BITS], bits);
+}
+
+# Records what a read of a keyed property saw, and the value it got.
+inline fn record_keyed_read_feedback(
+    keyed_slot: KeyedFeedbackIndex,
+    bits: u32,
+    cache: ProfiledPropertyLookupCacheIndex,
+    value: Value
+) @profiling {
+    let cage_base = primitive_storage_cage_base();
+    record_keyed_feedback_with_cage_base(cage_base, keyed_slot, bits);
+    record_cache_value_feedback_with_cage_base(cage_base, cache, value);
 }
 
 inline fn record_typed_array_keyed_feedback(cage_base: u64, slot: KeyedFeedbackIndex, kind: u8) @profiling {
@@ -1339,6 +1372,8 @@ inline fn enter_jit_code_after_catch() @profiling {
 # interpreter otherwise.
 inline fn enter_new_frame(executable: Executable) {
     enter_jit_code_if_any(executable);
+    pb = executable.bytecode_data;
+    switch_dispatch_table(executable);
     pc = 0;
     goto_handler(pc);
 }
@@ -2835,7 +2870,25 @@ handler PutByValue(
                 let indexed_elements = object.indexed_elements;
                 guard indexed_elements != 0 else try_holey_array_slow;
                 guard index < indexed_elements.capacity else try_holey_array_slow;
-                guard indexed_elements[index] is not Value<Empty> else try_holey_array_slow;
+                guard indexed_elements[index] is not Value<Empty> else {
+                    # Filling a hole adds an element, which an array does without anything observing it if it is
+                    # extensible and nothing on its prototype chain has indexed elements or interferes with them.
+                    guard flags has OBJECT_FLAG_HAS_MAGICAL_LENGTH else try_holey_array_slow;
+                    guard flags has OBJECT_FLAG_IS_EXTENSIBLE else try_holey_array_slow;
+                    # The array must have writable length and must not be a proxy target (see array_flags).
+                    guard object.class_bits == 0 else try_holey_array_slow;
+                    # The runtime checks whether the last element fills the last hole.
+                    guard index + 1 < object.indexed_array_like_size else try_holey_array_slow;
+                    let mut prototype = object.shape.prototype;
+                    while prototype != 0 {
+                        guard prototype.indexed_array_like_size == 0 else try_holey_array_slow;
+                        guard prototype.flags lacks OBJECT_FLAG_MAY_INTERFERE else try_holey_array_slow;
+                        prototype = prototype.shape.prototype;
+                    }
+                    record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_INT32_INDEX_HOLE);
+                    indexed_elements[index] = load(src);
+                    dispatch_next;
+                };
                 record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_INT32_INDEX_HOLEY);
                 indexed_elements[index] = load(src);
                 dispatch_next;
@@ -2850,14 +2903,11 @@ handler PutByValue(
         dispatch_next;
     };
 
+    # NB: The indexable length is zero without a cached offset, and a negative key wraps to an index that is not
+    #     below it.
+    guard index < object.typed_array_indexable_length else try_typed_array_slow;
     let cached_offset = object.typed_array_cached_data_offset;
-    guard cached_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID else try_typed_array_slow;
     let elements = primitive_storage_cage_base();
-    # NB: A negative key wraps to an index below a length of 2^32.
-    let signed_index = unbox_i32(key);
-    guard signed_index >= 0 else slow;
-    let element_index: u64 = alias(index);
-    guard element_index < object.typed_array_array_length else slow;
     let typed_array_kind = object.typed_array_kind;
     record_typed_array_keyed_feedback(elements, keyed_feedback, typed_array_kind);
     let source = load(src);
@@ -3008,6 +3058,26 @@ handler GetById(
         call_slow_path(get_by_id_cached_accessor);
     };
 
+    # Calls of getters that are ECMAScript functions run in an inline frame, like those of a Call without arguments.
+    let invoke_ecmascript_getter = |getter: FunctionObject, flags: u16, property_cache: PropertyLookupCache| @cold {
+        guard flags has OBJECT_FLAG_IS_ECMASCRIPT_FUNCTION_OBJECT else invoke_accessor_slow;
+        # The JIT learns the getter of an own property from the slow path.
+        if property_cache.prototype == 0 {
+            guard property_cache.getter == getter else invoke_accessor_slow;
+        }
+        let function: Object = alias(getter);
+        let ecmascript_getter: ECMAScriptFunctionObject = alias(getter);
+        let shared_data = ecmascript_getter.shared_data;
+        let metadata = shared_data.asm_call_metadata;
+        guard metadata has SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_CAN_INLINE_CALL else invoke_accessor_slow;
+        guard metadata lacks SHARED_FUNCTION_INSTANCE_DATA_ASM_CALL_METADATA_FUNCTION_ENVIRONMENT_NEEDED else invoke_accessor_slow;
+        let getter_realm = function.shape.realm;
+        let realm_vm = current_vm();
+        guard getter_realm == realm_vm.current_realm else invoke_accessor_slow;
+        let no_arguments: Sequence<u8> = alias(pb);
+        enter_ecmascript_function_call(function, shared_data.executable, metadata, dst, base, 0, no_arguments, invoke_accessor_slow);
+    };
+
     let invoke_accessor = |accessor_value: Value, receiver_object: Object, property_cache: PropertyLookupCache| @cold {
         let accessor: Accessor = unbox_object(accessor_value);
         let getter = accessor.getter;
@@ -3021,7 +3091,7 @@ handler GetById(
         };
         let function: Object = alias(getter);
         let flags = function.flags;
-        guard flags has OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION else invoke_accessor_slow;
+        guard flags has OBJECT_FLAG_IS_RAW_NATIVE_FUNCTION else invoke_ecmascript_getter(getter, flags, property_cache);
 
         if flags has OBJECT_FLAG_IS_DIRECT_GETTER_FUNCTION {
             # The JIT learns the getter of an own property from the slow path.
@@ -3171,14 +3241,14 @@ handler GetById(
             # An entry of the prototype chain without a prototype is for the value an accessor of the chain keeps on
             # the object.
             let entry_prototype = entry.prototype;
-            guard entry_prototype == 0 else load_polymorphic_value(entry_prototype, entry);
-            goto load_polymorphic_value(object, entry);
+            guard entry_prototype == 0 else load_polymorphic_value(entry_prototype.named_properties, entry);
+            goto load_polymorphic_value(object.named_properties, entry);
         };
-        goto load_polymorphic_value(object, entry);
+        goto load_polymorphic_value(object.named_properties, entry);
     };
 
-    let load_polymorphic_value = |holder: Object, entry: PropertyLookupCache| {
-        let polymorphic_value = holder.named_properties[entry.property_offset];
+    let load_polymorphic_value = |properties: HeapSlots, entry: PropertyLookupCache| {
+        let polymorphic_value = properties[entry.property_offset];
         guard polymorphic_value is not Value<Accessor> else @cold {
             let object: Object = unbox_object(load(base));
             # A getter on a global object may need a different receiver (see accessor_this_value()).
@@ -3196,13 +3266,33 @@ handler GetById(
         dispatch_next;
     };
 
-    guard let Value<Object>(object) = load(base) else try_primitive;
+    # The methods of strings are own data properties of %String.prototype%, whose shape no other object has.
+    let try_string = || {
+        guard let Value<PrimitiveString>(_string) = load(base) else try_primitive;
+        let string_vm = current_vm();
+        let string_prototype = string_vm.current_realm.string_prototype;
+        guard string_prototype != 0 else try_primitive;
+        let string_prototype_shape = string_prototype.shape;
+        guard let string_cache = load_property_lookup_cache(cache) else slow;
+        guard string_cache.shape == string_prototype_shape else try_primitive;
+        guard string_cache.entry_type == PROPERTY_LOOKUP_CACHE_ENTRY_TYPE_GET_OWN_PROPERTY else try_primitive;
+        guard string_cache.shape_dictionary_generation == string_prototype_shape.dictionary_generation else try_primitive;
+        # The runtime notes that a primitive uses the entry.
+        guard string_cache.base_is_object == 0 else try_primitive;
+        let method = string_prototype.named_properties[string_cache.property_offset];
+        guard method is not Value<Accessor> else try_primitive;
+        record_cache_value_feedback(cache, method);
+        store(dst, method);
+        dispatch_next;
+    };
+
+    guard let Value<Object>(object) = load(base) else try_string;
     let shape = object.shape;
     guard let property_cache = load_property_lookup_cache(cache) else slow;
     guard property_cache.shape == shape else try_polymorphic_entries(object, shape);
-    let load_cached_value = |holder: Object, object: Object, property_cache: PropertyLookupCache, shape: Shape| {
+    let load_cached_value = |properties: HeapSlots, object: Object, property_cache: PropertyLookupCache, shape: Shape| {
         guard property_cache.shape_dictionary_generation == shape.dictionary_generation else try_cache;
-        let value = holder.named_properties[property_cache.property_offset];
+        let value = properties[property_cache.property_offset];
         guard value is not Value<Accessor> else invoke_accessor(value, object, property_cache);
         record_cache_value_feedback(cache, value);
         store(dst, value);
@@ -3217,10 +3307,10 @@ handler GetById(
         # An entry of the prototype chain without a prototype is for the value an accessor of the chain keeps on the
         # object.
         let cached_prototype = property_cache.prototype;
-        guard cached_prototype == 0 else load_cached_value(cached_prototype, object, property_cache, shape);
-        goto load_cached_value(object, object, property_cache, shape);
+        guard cached_prototype == 0 else load_cached_value(cached_prototype.named_properties, object, property_cache, shape);
+        goto load_cached_value(object.named_properties, object, property_cache, shape);
     };
-    goto load_cached_value(object, object, property_cache, shape);
+    goto load_cached_value(object.named_properties, object, property_cache, shape);
 }
 
 handler GetByIdWithThis(
@@ -3347,8 +3437,7 @@ handler GetByValue(
         let keyed_value = keyed_object.named_properties[keyed_entry.property_offset];
         guard keyed_value is not Value<Accessor> else slow_without_cache;
         # NB: The runtime recorded multiple keys before the access gave up on its own cache.
-        record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_MULTIPLE_STRING_KEYS);
-        record_cache_value_feedback(cache, keyed_value);
+        record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_MULTIPLE_STRING_KEYS, cache, keyed_value);
         store(dst, keyed_value);
         dispatch_next;
     };
@@ -3399,8 +3488,7 @@ handler GetByValue(
         let signed_code_unit: i32 = alias(code_unit);
         let result: Value = call_helper_with_two_arguments(asm_helper_single_ascii_character_string, current_vm(), signed_code_unit);
         assert(extract_tag(result) == STRING_TAG);
-        record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_PRIMITIVE_BASE);
-        record_cache_value_feedback(cache, result);
+        record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_PRIMITIVE_BASE, cache, result);
         store(dst, result);
         dispatch_next;
     };
@@ -3419,8 +3507,7 @@ handler GetByValue(
                 # bound the access by the buffer that is really being addressed.
                 guard index < indexed_elements.capacity else slow;
                 let value = indexed_elements[index];
-                record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_INT32_INDEX_PACKED);
-                record_cache_value_feedback(cache, value);
+                record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_INT32_INDEX_PACKED, cache, value);
                 store(dst, value);
                 dispatch_next;
             },
@@ -3432,8 +3519,7 @@ handler GetByValue(
                 guard index < indexed_elements.capacity else slow;
                 let value = indexed_elements[index];
                 guard value is not Value<Empty> else slow;
-                record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_INT32_INDEX_HOLEY);
-                record_cache_value_feedback(cache, value);
+                record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_INT32_INDEX_HOLEY, cache, value);
                 store(dst, value);
                 dispatch_next;
             },
@@ -3444,14 +3530,11 @@ handler GetByValue(
 
     # FIXME: Refine object to TypedArray once nominal pointer refinements
     #        can alias their source without adding a move on either backend.
+    # NB: The indexable length is zero without a cached offset, and a negative key wraps to an index that is not
+    #     below it.
+    guard index < object.typed_array_indexable_length else try_typed_array_slow;
     let cached_offset = object.typed_array_cached_data_offset;
-    guard cached_offset != TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID else try_typed_array_slow;
     let elements = primitive_storage_cage_base();
-    # NB: A negative key wraps to an index below a length of 2^32.
-    let signed_index = unbox_i32(key);
-    guard signed_index >= 0 else try_typed_array_slow;
-    let element_index: u64 = alias(index);
-    guard element_index < object.typed_array_array_length else try_typed_array_slow;
     let kind = object.typed_array_kind;
     record_typed_array_keyed_feedback(elements, keyed_feedback, kind);
 
@@ -3585,18 +3668,17 @@ handler GetLength(
 
     guard let Value<Object>(object) = load(base) else not_object;
     if object.flags has OBJECT_FLAG_HAS_MAGICAL_LENGTH {
-        record_keyed_feedback(keyed_feedback, KEYED_FEEDBACK_MAGICAL_LENGTH);
         let length = object.indexed_array_like_size;
         let length_double = || @cold {
             let produced: Value = box_f64(u32_to_f64(length));
-            record_cache_value_feedback(cache, produced);
+            record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_MAGICAL_LENGTH, cache, produced);
             store(dst, produced);
             dispatch_next;
         };
 
         guard length <= INT32_MAX else length_double;
         let produced: Value = box_i32(assume_i32(length));
-        record_cache_value_feedback(cache, produced);
+        record_keyed_read_feedback(keyed_feedback, KEYED_FEEDBACK_MAGICAL_LENGTH, cache, produced);
         store(dst, produced);
         dispatch_next;
     }
@@ -3766,13 +3848,12 @@ inline fn enter_ecmascript_function_call(
     metadata: u64,
     dst: out Operand,
     this_value: in Operand,
-    argument_count: u8,
+    actual_argument_count: u32,
     argument_operand_indices: Sequence<u8>,
     slow: Label
 ) {
     let ecmascript_function: ECMAScriptFunctionObject = alias(function);
     # NB: This form keeps the extra arguments case on the fallthrough path.
-    let actual_argument_count = call_argument_count(argument_count);
     let mut formal_count: u32 = u32(metadata);
     if actual_argument_count > formal_count {
         formal_count = actual_argument_count;
@@ -3851,8 +3932,6 @@ inline fn enter_ecmascript_function_call(
             argument_index = argument_index + 1;
         } while argument_index < formal_count;
     }
-    pb = executable_pointer.bytecode_data;
-    switch_dispatch_table(executable_pointer);
     let direct_vm = current_vm();
     direct_vm.running_execution_context = frame;
     exec_ctx = frame;
@@ -4035,7 +4114,8 @@ handler Call(
     };
     let enter_function = |js_callee: Object, executable: Executable, call_metadata: u64| {
         let argument_operand_indices = &arguments;
-        enter_ecmascript_function_call(js_callee, executable, call_metadata, dst, this_value, argument_count, argument_operand_indices, slow);
+        let actual_argument_count = call_argument_count(argument_count);
+        enter_ecmascript_function_call(js_callee, executable, call_metadata, dst, this_value, actual_argument_count, argument_operand_indices, slow);
     };
     let callee_value = load(callee);
     let mut use_cache: i32 = 0;
@@ -4086,8 +4166,6 @@ handler Call(
         values = exec_ctx.slots;
         let inline_executable = exec_ctx.executable;
         assert(inline_executable != 0);
-        pb = inline_executable.bytecode_data;
-        switch_dispatch_table(inline_executable);
         enter_new_frame(inline_executable);
     };
     let invoke_try_native = |function: Object, flags: u16| {

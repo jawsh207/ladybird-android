@@ -9,6 +9,7 @@
 #include <Hub/HubCalls.h>
 #include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
+#include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
@@ -32,6 +33,10 @@ ConnectionFromUI::ConnectionFromUI(FFI::Service const& service)
             on_done(reply.value().take_error(), reply.value().window_key());
         }));
     });
+    WebView::ExtensionTabs::set_ui_tab_successor_handler([this](u64 tab_id, Optional<u64> successor_id) {
+        send<Messages::HubClient::ViewSetTabSuccessor>(tab_id, successor_id);
+    });
+    WebView::ExtensionIdle::set_ui([this](auto on_done) { FFI::async_extension_idle_time(m_service, m_extension_requests.track(move(on_done))); });
     WebView::ExtensionPlaces::set_ui({
         .search_history = [this](auto const& search, auto on_done) { FFI::async_extension_history_search(m_service, search, m_extension_requests.track(move(on_done))); },
         .read_bookmarks = [this](auto on_done) { FFI::async_extension_bookmarks_read(m_service, m_extension_requests.track(move(on_done))); },
@@ -72,7 +77,9 @@ ConnectionFromUI::~ConnectionFromUI()
     auto& browser_process = Application::the().browser_process();
     browser_process.on_new_tab = nullptr;
     browser_process.on_new_window = nullptr;
+    WebView::ExtensionTabs::set_ui_tab_successor_handler({});
     WebView::ExtensionTabs::set_ui_window_request_handler({});
+    WebView::ExtensionIdle::set_ui({});
     WebView::ExtensionPlaces::set_ui({});
     m_extension_requests.cancel_all();
     s_the = nullptr;
@@ -83,8 +90,19 @@ ConnectionFromUI* ConnectionFromUI::the()
     return s_the;
 }
 
+// NB: The Hub can't go on without the UI, so it doesn't close the connection over a message that's too big to send.
+bool ConnectionFromUI::can_send(IPC::MessageBuffer const& message)
+{
+    if (!message.is_too_big_to_send())
+        return true;
+    warnln("Not sending message {} to the UI, as it's too big", message.header()->message_id);
+    return false;
+}
+
 void ConnectionFromUI::post(IPC::MessageBuffer message)
 {
+    if (!can_send(message))
+        return;
     auto attachments = IPC::release_raw_attachments(message.take_attachments());
     FFI::hub_post_event(&m_service, message.data().span(), attachments);
 }

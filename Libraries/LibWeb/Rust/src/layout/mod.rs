@@ -20,6 +20,7 @@ mod committed_layout_reads;
 mod content_inline_size;
 pub(crate) mod counters;
 pub(crate) mod fc_run_cache;
+pub(crate) mod first_line;
 pub(crate) mod first_paint_text;
 pub(crate) mod flex_formatting_context;
 pub(crate) mod float_shapes;
@@ -135,7 +136,8 @@ use std::ffi::c_void;
 pub(crate) use style_values::StyleValues;
 pub(crate) use tree_builder::{code_point_category_facts, node_kind_for_element_box_kind, skips_contents};
 pub(crate) use update_layout::{
-    ClockRound, ClockRoundDeclined, FfiLayoutUpdateInputs, FlownRound, SealedRound, committed_box_rect_holds,
-    committed_box_size_holds, document_host_update_layout_is_running, run_layout_update,
+    ClockRound, ClockRoundDeclined, FfiLayoutUpdateInputs, FlownRound, SealedRound, awaits_layout_in_skipped_contents,
+    committed_box_rect_holds, committed_box_size_holds, document_host_update_layout_is_running, is_in_skipped_contents,
+    run_layout_update, seal_clock_round,
 };
 pub(crate) use used_values::{BoxMetricCells, BoxMetricCellsMut, FfiCssPixelPoint, FfiCssPixelRect, FfiCssPixelSize};

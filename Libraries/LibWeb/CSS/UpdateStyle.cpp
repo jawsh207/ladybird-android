@@ -9,7 +9,6 @@
 #include <AK/Format.h>
 #include <AK/HashTable.h>
 #include <AK/ScopeGuard.h>
-#include <LibWeb/Animations/AnimationEffect.h>
 #include <LibWeb/Animations/RecordHandles.h>
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
@@ -75,14 +74,10 @@ private:
     GC::Ref<StyleComputer const> m_style_computer;
 };
 
-// The application of style reactions the style engine decides to a document's elements, and the transition steps it
-// sampled and has yet to install.
+// The application of style reactions the style engine decides to a document's elements.
 struct StyleReactionApplication {
     Layout::BegunRead const& read;
     GC::Ref<DOM::Document> document;
-    // OPTIMIZATION: Making a root vector registers it with the heap, and most reads of a style sample no transition.
-    Optional<GC::RootVector<StyleComputer::SampledAnimationOverlay, 1>> transitions {};
-    Vector<StyleEngineFFI::FfiPublishedTransitionStep, 1> published_transition_steps {};
 };
 
 enum class DocumentWithoutBrowsingContext {
@@ -129,8 +124,8 @@ static void apply_document_style_invalidation_after_style_change(DOM::Document& 
 // hands down, which the engine is told again before the transaction derives records under them.
 static void prepare_for_style_engine_transaction(Layout::BegunRead const& read, DOM::Document& document)
 {
-    document.build_registered_properties_cache_for_style_update();
-    document.republish_custom_property_environments_for_style_update(read);
+    StyleEngineFFI::style_engine_update_custom_property_registry_for_style_update(&document);
+    StyleEngineFFI::style_engine_republish_custom_property_environments_for_style_update(&document, &read);
     StyleEngineFFI::rust_css_sweep_custom_property_environments(document.style_computer().style_engine().host());
 }
 
@@ -186,7 +181,7 @@ void StyleEngineFFI::web_css_sample_animations_for_style_update(StyleReactionApp
 void StyleEngineFFI::web_css_begin_style_update_pass(StyleReactionApplication* application, bool first)
 {
     if (first)
-        application->document->build_registered_properties_cache_for_style_update();
+        style_engine_update_custom_property_registry_for_style_update(application->document.ptr());
     application->document->record_style_stabilization_pass(application->read);
 }
 
@@ -212,57 +207,18 @@ static DOM::AbstractElement abstract_element_from_rust(DOM::Node const* element,
     return { originating_element, static_cast<PseudoElement>(pseudo_element) };
 }
 
-void StyleEngineFFI::web_css_sample_transition_step(StyleReactionApplication* application, DOM::Node* element, u8 pseudo_element, Record const* before_change)
+static Layout::NodeWithStyle* unsafe_layout_node_of(DOM::AbstractElement target, Layout::BegunRead const& read)
 {
-    auto const& style_computer = application->document->style_computer();
-    if (auto sample = style_computer.sample_transition_step_for_installed_record(application->read, abstract_element_from_rust(element, pseudo_element), InstalledStyle { before_change }); sample.has_value()) {
-        if (!application->transitions.has_value())
-            application->transitions.emplace();
-        application->transitions->append(sample.release_value());
-    }
-}
-
-StyleEngineFFI::FfiPublishedTransitionStep const* StyleEngineFFI::web_css_publish_transition_steps(StyleReactionApplication* application, size_t* count)
-{
-    auto& steps = application->published_transition_steps;
-    if (application->transitions.has_value() && !application->transitions->is_empty()) {
-        auto const& samples = *application->transitions;
-        Vector<FfiAnimationOverlayPublication, 1> publications;
-        publications.resize(samples.size());
-        application->document->style_computer().publish_sampled_animation_overlays(application->read, samples, publications);
-        steps.ensure_capacity(samples.size());
-        for (size_t i = 0; i < samples.size(); ++i) {
-            auto const& target = samples[i].element;
-            steps.unchecked_append({
-                .element = const_cast<DOM::Element*>(&target.element()),
-                .pseudo_element = pseudo_element_to_ffi(target.pseudo_element()),
-                .publication = publications[i],
-            });
-        }
-    }
-    *count = steps.size();
-    return steps.data();
-}
-
-void StyleEngineFFI::web_css_clear_transition_steps(StyleReactionApplication* application)
-{
-    application->transitions->clear_with_capacity();
-    application->published_transition_steps.clear_with_capacity();
+    if (auto pseudo_element = target.pseudo_element(); pseudo_element.has_value())
+        return target.element().pseudo_element_unsafe_layout_node(read, *pseudo_element);
+    return target.element().unsafe_layout_node(read);
 }
 
 void StyleEngineFFI::web_css_apply_animated_style_to_layout_node(DOM::Node* element, u8 pseudo_element, Layout::BegunRead const* read, FfiAnimationInvalidation const* invalidation)
 {
     auto target = abstract_element_from_rust(element, pseudo_element);
-    auto* layout_node = target.pseudo_element().has_value()
-        ? target.element().pseudo_element_unsafe_layout_node(*read, *target.pseudo_element())
-        : target.element().unsafe_layout_node(*read);
-    if (layout_node)
+    if (auto* layout_node = unsafe_layout_node_of(target, *read))
         layout_node->apply_animated_style(target.element().installed_style(target.pseudo_element()), *invalidation);
-}
-
-bool StyleEngineFFI::web_css_is_in_style_stabilization_feedback_epoch(DOM::Node const* document)
-{
-    return as<DOM::Document>(*document).is_in_style_stabilization_feedback_epoch();
 }
 
 void StyleEngineFFI::web_css_throttled_animation_visibility_changed(DOM::Node* document)
@@ -270,10 +226,26 @@ void StyleEngineFFI::web_css_throttled_animation_visibility_changed(DOM::Node* d
     as<DOM::Document>(*document).throttled_animation_visibility_changed();
 }
 
-void StyleEngineFFI::web_css_schedule_accumulated_visual_context_update(DOM::Node* element, Layout::BegunRead const* read, bool structure)
+void StyleEngineFFI::web_css_repaint_layout_node_after_animated_style_change(DOM::Node* element, u8 pseudo_element, Layout::BegunRead const* read, u32 invalidation)
+{
+    auto* layout_node = unsafe_layout_node_of(abstract_element_from_rust(element, pseudo_element), *read);
+    if (layout_node && Painting::has_committed_box(*layout_node))
+        Painting::repaint_after_style_change(*layout_node, decode_style_invalidation(invalidation));
+}
+
+void StyleEngineFFI::web_css_schedule_accumulated_visual_context_update(DOM::Node* element, u8 pseudo_element, Layout::BegunRead const* read, bool structure)
 {
     auto scope = structure ? DOM::Document::AccumulatedVisualContextUpdateScope::Structure : DOM::Document::AccumulatedVisualContextUpdateScope::Values;
-    element->document().schedule_accumulated_visual_context_update(*read, as<DOM::Element>(*element), scope);
+    auto target = abstract_element_from_rust(element, pseudo_element);
+    if (!target.pseudo_element().has_value()) {
+        element->document().schedule_accumulated_visual_context_update(*read, target.element(), scope);
+        return;
+    }
+
+    // NB: Element-reference pseudo elements (e.g. ::placeholder) are not synthetic, so schedule their
+    //     layout node directly instead of going through the owning element.
+    if (auto* layout_node = unsafe_layout_node_of(target, *read))
+        element->document().schedule_accumulated_visual_context_update(*layout_node, scope);
 }
 
 void StyleEngineFFI::web_css_request_document_repaint(DOM::Node* document, DisplayListInvalidation invalidate)
@@ -282,48 +254,6 @@ void StyleEngineFFI::web_css_request_document_repaint(DOM::Node* document, Displ
     static_assert(to_underlying(DisplayListInvalidation::PaintCommands) == to_underlying(InvalidateDisplayList::PaintCommands));
     static_assert(to_underlying(DisplayListInvalidation::PaintCommandsAndHitTestList) == to_underlying(InvalidateDisplayList::PaintCommandsAndHitTestList));
     Painting::request_document_repaint(as<DOM::Document>(*document), static_cast<InvalidateDisplayList>(invalidate));
-}
-
-void StyleEngineFFI::web_css_make_room_for_transition_baselines(DOM::Node const* document, size_t count)
-{
-    as<DOM::Document>(*document).style_computer().make_room_for_transition_baselines(count);
-}
-
-void StyleEngineFFI::web_css_record_transition_baseline_for_later_passes(DOM::Node const* element, u8 pseudo_element, Record const* before_change)
-{
-    auto target = abstract_element_from_rust(element, pseudo_element);
-    target.document().style_computer().record_transition_baseline_for_later_passes(target.element().style_node_id(), target.pseudo_element(), InstalledStyle { before_change });
-}
-
-void StyleEngineFFI::web_css_record_transition_stabilization_baseline(DOM::Node const* element, Record const* before_change)
-{
-    element->document().style_computer().record_transition_stabilization_baseline(element->style_node_id(), {}, InstalledStyle { before_change });
-}
-
-void StyleEngineFFI::web_css_apply_settled_animation_plan(DOM::Node const* element, Layout::BegunRead const* read)
-{
-    auto target = abstract_element_from_rust(element, NumericLimits<u8>::max());
-    target.document().style_computer().apply_settled_animation_plan(*read, target);
-}
-
-bool StyleEngineFFI::web_css_has_animations_to_compose(DOM::Node const* element, u8 pseudo_element)
-{
-    return element->document().style_computer().has_animations_to_compose(abstract_element_from_rust(element, pseudo_element));
-}
-
-void StyleEngineFFI::web_css_sample_installed_style(DOM::Node const* element, u8 pseudo_element)
-{
-    Animations::AnimationUpdateContext::sample_installed_style(abstract_element_from_rust(element, pseudo_element));
-}
-
-void StyleEngineFFI::web_css_stop_publishing_animated_custom_properties(DOM::Node const* element)
-{
-    element->document().style_computer().stop_publishing_animated_custom_properties(abstract_element_from_rust(element, NumericLimits<u8>::max()));
-}
-
-void StyleEngineFFI::web_css_compose_installed_engine_record(DOM::Node const* element, u8 pseudo_element, Layout::BegunRead const* read, Record const* before_change)
-{
-    element->document().style_computer().compose_installed_engine_record(*read, abstract_element_from_rust(element, pseudo_element), InstalledStyle { before_change });
 }
 
 ContainerLayoutUpToDate lay_out_container_for_style_update(DOM::Document& document)
@@ -507,6 +437,9 @@ static void update_style(Layout::BegunRead const& read, DOM::Document& document,
     constexpr auto assigned_slot_changes = drains_flown_transaction ? DOM::Document::AssignedSlotChanges::FlewPast : DOM::Document::AssignedSlotChanges::Recorded;
     document.settle_elements_whose_assigned_slot_changed(assigned_slot_changes, read);
     if (!applied.had_reactions) {
+        // NB: No element holds the style of its ::first-line, so a change to just the rules for it has no reactions.
+        if (auto* arena = document.layout_node_arena_if_created())
+            Layout::RustFFI::render_state_refresh_line_and_letter_styles(arena->host());
         self_check_a_flown_update();
         return;
     }
@@ -515,7 +448,7 @@ static void update_style(Layout::BegunRead const& read, DOM::Document& document,
     apply_document_style_invalidation_after_style_change(document, decode_style_invalidation(applied.invalidation));
     document.sample_animation_effects_needing_style_update();
     if (auto* arena = document.layout_node_arena_if_created())
-        Layout::RustFFI::render_state_refresh_first_letter_styles(arena->host());
+        Layout::RustFFI::render_state_refresh_line_and_letter_styles(arena->host());
 
     // NB: Where LIBWEB_STYLE_SELFCHECK is set, what the style engine installed is checked against a cold pass once the
     //     update has settled. What was written beside a transaction that flew, such as the fonts that resolve
@@ -581,6 +514,12 @@ static bool answer_style_read(DOM::AbstractElement const& abstract_element, Styl
     VERIFY_NOT_REACHED();
 }
 
+static bool styles_resolve_against_current_viewport(DOM::Document const& document)
+{
+    auto viewport_rect = document.viewport_rect();
+    return StyleEngineFFI::style_engine_viewport_rect_is(document.style_computer().style_engine().host(), &viewport_rect);
+}
+
 // Whether anything is unsettled that a read of a style that an element holds has to wait for. That is all the sources
 // of style work in document_has_style_work() but two:
 // - What the host does not know the engine would answer, as this asks the engine instead.
@@ -599,12 +538,12 @@ static bool document_has_style_work_a_read_waits_for(Layout::BegunRead const& re
         || StyleEngineFFI::style_engine_subtree_arrivals_may_be_due(style_engine.host(), &document, &read)
         || document.has_assigned_slot_change_notes()
         || document.has_dirty_style_attributes()
-        || document.has_unreported_style_attributes_to_report()
+        || StyleEngineFFI::style_engine_has_unreported_style_attributes_to_report(&document)
         || document.needs_highlight_style_update()
         || document.needs_media_rule_evaluation()
         || document.needs_animated_style_update()
         || document.counter_style_scopes_need_update()
-        || style_computer.viewport_rect_for_style_environment() != document.viewport_rect()
+        || !styles_resolve_against_current_viewport(document)
         || !non_author_stylesheets_are_recorded(document)
         || style_engine.has_pending_transaction(read)
         || StyleEngineFFI::style_engine_has_deferred_element_style_inputs(style_engine.host(), &read);
@@ -694,14 +633,14 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
         auto& style_engine = style_computer.style_engine();
         // A form or fieldset with deferred validity states holds no unpublished write yet for the check below to see.
         style_engine.record_deferred_validity_states();
-        if (!document.has_dirty_style_attributes_to_report()
-            && !document.has_unreported_style_attributes_to_report()
+        if (!StyleEngineFFI::style_engine_has_dirty_style_attributes_to_report(&document)
+            && !StyleEngineFFI::style_engine_has_unreported_style_attributes_to_report(&document)
             && !document.has_assigned_slot_change_notes()
             && !document.needs_highlight_style_update()
             && !document.needs_media_rule_evaluation()
             && !document.needs_animated_style_update()
             && !document.counter_style_scopes_need_update()
-            && style_computer.viewport_rect_for_style_environment() == document.viewport_rect()
+            && styles_resolve_against_current_viewport(document)
             && non_author_stylesheets_are_recorded(document)
             && !style_engine.has_flown_style_update()
             && embedding_document_chain_has_no_pending_style_or_layout_work(document)) {
@@ -834,8 +773,9 @@ static bool update_style_for_element(Layout::BegunRead const& read, DOM::Documen
 
     auto read_inheritance_chain = [&] {
         StyleReactionApplication application { read, document };
-        document.style_computer().begin_inheritance_chain_read();
-        ScopeGuard end_inheritance_chain_read = [&] { document.style_computer().end_inheritance_chain_read(); };
+        auto const* host = document.style_computer().style_engine().host();
+        StyleEngineFFI::style_engine_begin_inheritance_chain_read(host);
+        ScopeGuard end_inheritance_chain_read = [&] { StyleEngineFFI::style_engine_end_inheritance_chain_read(host); };
         u32 invalidation = 0;
         auto answer = StyleEngineFFI::style_engine_update_style_for_inheritance_chain(&document, &read, &application, first_element_of_inheritance_chain(abstract_element), static_cast<StyleEngineFFI::FfiStyleUpdateMode>(mode), embedding_document_layout_was_stale, &invalidation);
         apply_document_style_invalidation_after_style_change(document, decode_style_invalidation(invalidation));
@@ -866,41 +806,6 @@ bool StyleEngineFFI::web_css_update_style_for_element(DOM::Node const* element, 
     static_assert(to_underlying(FfiStyleUpdateMode::StopAtDisplayNone) == to_underlying(StyleUpdateMode::StopAtDisplayNone));
     auto abstract_element = abstract_element_from_rust(element, pseudo_element);
     return abstract_element.document().update_style_for_element(abstract_element, static_cast<StyleUpdateMode>(mode));
-}
-
-// Install the style engine's record for a synthetic pseudo-element a CSSOM read asks for, settled against its
-// element's installed record as a style update settles it. A pseudo-element the engine gives no answer for keeps the
-// record it holds.
-static void install_engine_pseudo_element_style(Layout::BegunRead const& read, DOM::AbstractElement target)
-{
-    auto pseudo_element = *target.pseudo_element();
-    auto& element = target.element();
-    auto& style_engine = element.document().style_computer().style_engine();
-    auto answer = StyleEngineFFI::style_engine_answer_pseudo_element_record_demand(style_engine.host(), &read, element.style_node_id().value(), to_underlying(StyleEngine::PseudoElementRecordDemand::CssomRead), to_underlying(*StyleEngine::demanded_pseudo_element(pseudo_element)), 0);
-    if (!answer.is_absent && answer.record.style_record == 0)
-        return;
-    StyleRecordID record { answer.record.style_record };
-    DOM::RustFFI::rust_dom_element_set_synthetic_pseudo_element_style(&element, to_underlying(pseudo_element), &read, answer.record.host_record);
-    // A pseudo-element that generates no box holds the environment its rules declare, if any rule styles it.
-    auto environment = !!record ? InstalledStyle { answer.record.host_record }.custom_property_environment() : answer.custom_property_environment;
-    if (!!record || environment != 0)
-        DOM::RustFFI::rust_dom_element_install_engine_pseudo_element_custom_property_data(&element, to_underlying(pseudo_element), &read, environment);
-    else
-        DOM::RustFFI::rust_dom_element_clear_pseudo_element_custom_property_data(&element, to_underlying(pseudo_element), &read);
-    if (!!record)
-        element.document().style_computer().compose_installed_engine_record(read, target, {});
-}
-
-void StyleEngineFFI::web_css_install_pseudo_element_styles_for_cssom(DOM::Node const* const* elements, size_t count, u8 pseudo_element)
-{
-    auto& document = const_cast<DOM::Document&>(elements[0]->document());
-    Layout::ForcedReadScope read { document };
-    document.begin_style_stabilization_epoch();
-    ScopeGuard end_stabilization_epoch = [&] {
-        document.end_style_stabilization_epoch();
-    };
-    for (auto const* element : ReadonlySpan<DOM::Node const*> { elements, count })
-        install_engine_pseudo_element_style(read, abstract_element_from_rust(element, pseudo_element));
 }
 
 void StyleEngineFFI::web_css_prepare_to_disconnect(DOM::Node const* node)
@@ -936,21 +841,6 @@ bool StyleEngineFFI::web_css_container_query_style_awaits_layout(DOM::Node const
         return false;
     auto& document = abstract_element.document();
     return !document.layout_is_up_to_date() || document.has_style_work(Layout::ForcedReadScope { document });
-}
-
-void const* StyleEngineFFI::web_css_custom_property_registry(DOM::Node const* document)
-{
-    return const_cast<DOM::Document&>(document->document()).rust_custom_property_registry();
-}
-
-u64 StyleEngineFFI::web_css_custom_property_registration_generation(DOM::Node const* document)
-{
-    return document->document().custom_property_registration_generation();
-}
-
-u64 StyleEngineFFI::web_css_style_change_generation(DOM::Node const* document)
-{
-    return document->document().style_computer().style_change_generation();
 }
 
 void StyleEngineFFI::web_css_update_view_transition_pseudo_element_styles(DOM::Node const* document)

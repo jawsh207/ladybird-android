@@ -93,9 +93,11 @@ void resolve_accessibility_bounds(Span<AccessibilityNodeData> nodes)
 template<typename T>
 static ErrorOr<Core::AnonymousBuffer> encode_into_shared_memory(T const& value)
 {
-    IPC::MessageBuffer message;
+    auto message = IPC::MessageBuffer::for_shared_memory();
     IPC::Encoder encoder { message };
     TRY(encoder.encode(value));
+    if (message.is_too_big_to_send())
+        return Error::from_string_literal("Accessibility data is too big to encode");
     auto const& bytes = message.data();
     auto buffer = TRY(Core::AnonymousBuffer::create_with_size(bytes.size()));
     __builtin_memcpy(buffer.data<u8>(), bytes.data(), bytes.size());
@@ -225,28 +227,4 @@ ErrorOr<WebView::AccessibilityNodeData> IPC::decode(Decoder& decoder)
     node.text_style = TRY(decode_shared<WebView::AccessibilityTextStyle>(decoder));
     node.text_geometry = TRY(decode_shared<WebView::AccessibilityTextGeometry>(decoder));
     return node;
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, WebView::EncodedAccessibilityTree const& encoded)
-{
-    return encoder.encode(encoded.buffer);
-}
-
-template<>
-ErrorOr<WebView::EncodedAccessibilityTree> IPC::decode(Decoder& decoder)
-{
-    return WebView::EncodedAccessibilityTree { TRY(decoder.decode<Core::AnonymousBuffer>()) };
-}
-
-template<>
-ErrorOr<void> IPC::encode(Encoder& encoder, WebView::EncodedAccessibilityTreeDelta const& encoded)
-{
-    return encoder.encode(encoded.buffer);
-}
-
-template<>
-ErrorOr<WebView::EncodedAccessibilityTreeDelta> IPC::decode(Decoder& decoder)
-{
-    return WebView::EncodedAccessibilityTreeDelta { TRY(decoder.decode<Core::AnonymousBuffer>()) };
 }

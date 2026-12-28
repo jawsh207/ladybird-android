@@ -5,24 +5,26 @@
  */
 
 use crate::css::color_resolution::EMPTY_INPUT;
+use crate::css::counter_style::normalized_counter_style_name;
 use crate::css::css_enums::{
-    keyword, keyword_from_ascii_case_insensitive, keyword_to_counter_style_name_keyword,
-    keyword_to_counter_style_system, keyword_to_page_size,
+    keyword, keyword_from_ascii_case_insensitive, keyword_to_counter_style_system, keyword_to_page_size,
 };
-use crate::css::css_tokenizer::tokenize_for_parser;
+use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::descriptor_metadata::{DescriptorMetadata, DescriptorSyntax, DescriptorValueType, descriptor_metadata};
 use crate::css::ffi_support::FfiUtf16View;
 use crate::css::parser::arbitrary_substitution::{
     SubstitutionFunctionsPresence, collect_arbitrary_substitution_function_presence, declaration_value_is_valid,
+    descriptor_value_is_valid,
 };
 use crate::css::parser::color_parser::parse_color_value;
-use crate::css::parser::component_value::{ComponentValue, consume_a_list_of_component_values};
+use crate::css::parser::component_value::ComponentValue;
 use crate::css::parser::fonts_parser::parse_font_descriptor;
 use crate::css::parser::token_stream::TokenStream;
 use crate::css::parser::value_parser::{
     FfiValueParsingContext, FfiValueParsingContextKind, FontDescriptorKind, NumericRange, ParseContext, ParseOutcome,
-    is_valid_custom_ident, parse_calculated_numeric_value_with_ranges, parse_css_value, parse_integer_from_stream,
-    parse_length_value, parse_percentage_value, string_style_value, unresolved_value, value_list,
+    declaration_value_with_source, is_valid_custom_ident, parse_calculated_numeric_value_with_ranges, parse_css_value,
+    parse_integer_from_stream, parse_length_from_stream, parse_length_value, parse_percentage_value,
+    string_style_value, unresolved_value, value_list,
 };
 use crate::css::property_metadata::property_id;
 use crate::css::style_compute::FfiLengthResolutionContext;
@@ -76,18 +78,8 @@ fn parse_counter_style_name(_context: &ParseContext, value: &ComponentValue) -> 
     if !is_valid_custom_ident(identifier, &["none"]) {
         return None;
     }
-    let name = if keyword_from_ascii_case_insensitive(identifier)
-        .is_some_and(|keyword| keyword_to_counter_style_name_keyword(keyword).is_some())
-    {
-        identifier
-            .iter()
-            .map(|unit| u16::from(u8::try_from(*unit).unwrap().to_ascii_lowercase()))
-            .collect::<Vec<_>>()
-    } else {
-        identifier.to_vec()
-    };
     Some(StyleValueData::CustomIdent {
-        custom_ident: CssString::from_utf16(&name),
+        custom_ident: normalized_counter_style_name(identifier),
     })
 }
 
@@ -104,7 +96,7 @@ fn parse_symbol(_context: &ParseContext, value: &ComponentValue) -> Option<Style
     })
 }
 
-fn parse_integer_component(
+pub(super) fn parse_integer_component(
     context: &ParseContext,
     value: &ComponentValue,
     accepted_range: NumericRange,
@@ -222,28 +214,18 @@ fn parse_page_size(context: &ParseContext, values: &[ComponentValue]) -> Option<
     if let Some(auto) = parse_keyword(values, "auto") {
         return Some(auto);
     }
-    let values = non_whitespace(values);
-    if (1..=2).contains(&values.len()) {
-        let lengths = values
-            .iter()
-            .map(|value| {
-                parse_length_value(
-                    context,
-                    property_id::CUSTOM,
-                    value,
-                    NumericRange::new(0.0, f64::INFINITY),
-                )
-            })
-            .collect::<Option<Vec<_>>>();
-        if let Some(mut lengths) = lengths {
-            return if lengths.len() == 1 {
-                lengths.pop()
-            } else {
-                Some(value_list(lengths, 0, true))
-            };
+    let mut stream = TokenStream::new(values);
+    if let Some(first) = parse_length_from_stream(context, property_id::CUSTOM, &mut stream, NumericRange::NON_NEGATIVE)
+    {
+        stream.discard_whitespace();
+        if stream.is_empty() {
+            return Some(first);
         }
+        let second = parse_length_from_stream(context, property_id::CUSTOM, &mut stream, NumericRange::NON_NEGATIVE)?;
+        stream.discard_whitespace();
+        return stream.is_empty().then(|| value_list(vec![first, second], 0, true));
     }
-    let keywords = values
+    let keywords = non_whitespace(values)
         .iter()
         .map(|value| keyword_from_ascii_case_insensitive(value.ident()?))
         .collect::<Option<Vec<_>>>()?;
@@ -549,13 +531,19 @@ fn parse_with_metadata(
     values: &[ComponentValue],
     source: &[u16],
 ) -> Option<StyleValueData> {
-    if !metadata.allow_css_wide_keywords
-        && single_non_whitespace(values)
-            .and_then(ComponentValue::ident)
-            .and_then(keyword_from_ascii_case_insensitive)
-            .is_some_and(|keyword| is_css_wide_keyword(&StyleValueData::Keyword { keyword }))
+    if let Some(keyword) = single_non_whitespace(values)
+        .and_then(ComponentValue::ident)
+        .and_then(keyword_from_ascii_case_insensitive)
+        && is_css_wide_keyword(&StyleValueData::Keyword { keyword })
     {
-        return None;
+        if !metadata.allow_css_wide_keywords {
+            return None;
+        }
+        // NB: Descriptors with property syntax already handle CSS-wide keywords
+        //     in the property parser, including custom property values.
+        if !matches!(metadata.syntax, [DescriptorSyntax::Property(_)]) {
+            return Some(StyleValueData::Keyword { keyword });
+        }
     }
     for syntax in metadata.syntax {
         let parsed = match syntax {
@@ -582,7 +570,48 @@ pub(crate) fn parse_descriptor(
     values: &[ComponentValue],
     source: &[u16],
 ) -> Option<ParsedDescriptor> {
+    parse_descriptor_components(context, at_rule, name, values, source, UnicodeRangeComments::Reject)
+}
+
+enum UnicodeRangeComments {
+    Reject,
+    Allow,
+}
+
+fn parse_descriptor_components(
+    context: &ParseContext,
+    at_rule: u8,
+    name: &[u16],
+    values: &[ComponentValue],
+    source: &[u16],
+    comments: UnicodeRangeComments,
+) -> Option<ParsedDescriptor> {
     let metadata = descriptor_metadata(at_rule, name)?;
+    // https://drafts.csswg.org/css-syntax-3/#consume-unicode-range-value
+    // NB: The tokenizer drops comments. A gap in a range's source would split the unicode-range token.
+    if matches!(comments, UnicodeRangeComments::Reject)
+        && matches!(
+            metadata.syntax,
+            [DescriptorSyntax::ValueType(DescriptorValueType::UnicodeRangeTokens)]
+        )
+    {
+        use crate::css::css_tokenizer::ParserSource;
+        use crate::css::parser::component_value::trim_whitespace;
+
+        for range in values.split(ComponentValue::is_comma) {
+            for pair in trim_whitespace(range).windows(2) {
+                let contiguous = match (&pair[0].original_source_text, &pair[1].original_source_text) {
+                    (ParserSource::Shared { range: left, .. }, ParserSource::Shared { range: right, .. }) => {
+                        left.end == right.start
+                    }
+                    _ => pair[0].end_position == pair[1].start_position,
+                };
+                if !contiguous {
+                    return None;
+                }
+            }
+        }
+    }
     let inherited_contexts = context.value_contexts.as_slice();
     let mut value_contexts = Vec::with_capacity(inherited_contexts.len() + 1);
     value_contexts.extend_from_slice(inherited_contexts);
@@ -597,7 +626,7 @@ pub(crate) fn parse_descriptor(
     let mut presence = SubstitutionFunctionsPresence::default();
     collect_arbitrary_substitution_function_presence(values, &mut presence).ok()?;
     let value = if presence.has_any() {
-        if !metadata.allow_arbitrary_substitution_functions {
+        if !metadata.allow_arbitrary_substitution_functions || !descriptor_value_is_valid(name, values) {
             return None;
         }
         unresolved_value(source, values, presence)
@@ -627,27 +656,49 @@ pub extern "C" fn rust_parse_css_descriptor(
     let Some(source) = source.units() else {
         return std::ptr::null();
     };
-    let Ok(values) = consume_a_list_of_component_values(tokenize_for_parser(source)) else {
+    let Some((values, source_units)) = declaration_value_with_source(source) else {
         return std::ptr::null();
     };
     let mut name_units = Vec::with_capacity(name.len());
     name.append_to(&mut name_units);
-    let mut source_units = Vec::with_capacity(source.len());
-    source.append_to(&mut source_units);
     parse_descriptor(context, at_rule, &name_units, &values, &source_units)
         .map(|descriptor| StyleValueArc::into_raw(descriptor.value).cast::<c_void>())
         .unwrap_or(std::ptr::null())
 }
 
+// INTEROP: Keep accepting comments between unicode-range components in CSSStyleDeclaration.setProperty()
+//          as WebKit does. Firefox does not support setting descriptors through this API.
+pub(crate) fn parse_descriptor_for_set_property(at_rule: u8, name: &[u16], source: &[u16]) -> Option<StyleValueArc> {
+    use crate::css::css_tokenizer::tokenize_for_parser;
+    use crate::css::parser::component_value::consume_a_list_of_component_values;
+
+    // NB: The CSSOM already looked up the descriptor's canonical name.
+    if !name.iter().copied().eq("unicode-range".encode_utf16()) {
+        return parse_descriptor_text(at_rule, name, source);
+    }
+    let values = consume_a_list_of_component_values(tokenize_for_parser(source)).ok()?;
+    parse_descriptor_components(
+        &ParseContext::default(),
+        at_rule,
+        name,
+        &values,
+        source,
+        UnicodeRangeComments::Allow,
+    )
+    .map(|descriptor| descriptor.value)
+}
+
 /// The value of the descriptor of the at-rule that the text parses to, in an empty context.
 pub fn parse_descriptor_text(at_rule: u8, name: &[u16], source: &[u16]) -> Option<StyleValueArc> {
-    let values = consume_a_list_of_component_values(tokenize_for_parser(source)).ok()?;
-    parse_descriptor(&ParseContext::default(), at_rule, name, &values, source).map(|descriptor| descriptor.value)
+    let (values, text) = declaration_value_with_source(TokenizerInput::Utf16(source))?;
+    parse_descriptor(&ParseContext::default(), at_rule, name, &values, &text).map(|descriptor| descriptor.value)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{consume_a_list_of_component_values, parse_descriptor, tokenize_for_parser};
+    use super::parse_descriptor;
+    use crate::css::css_tokenizer::tokenize_for_parser;
+    use crate::css::parser::component_value::consume_a_list_of_component_values;
     use crate::css::parser::value_parser::ParseContext;
     use crate::css::style_value::StyleValueData;
     use crate::css::style_value_arc::StyleValueArc;

@@ -11,6 +11,7 @@
 #include <AK/WeakPtr.h>
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/Platform/ProcessPriority.h>
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
 #include <LibDevTools/StorageHelpers.h>
@@ -31,6 +32,7 @@
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
 #include <LibWebView/CanonicalDocument.h>
 #include <LibWebView/CanonicalEnvironmentSettingsObject.h>
+#include <LibWebView/CanonicalSessionHistoryEntry.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/CookieJar.h>
@@ -38,6 +40,7 @@
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionBackgroundPage.h>
+#include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionMenus.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
@@ -55,6 +58,7 @@
 #include <LibWebView/Passkeys.h>
 #include <LibWebView/PermissionManager.h>
 #include <LibWebView/PictureInPictureManager.h>
+#include <LibWebView/ProcessResponsiveness.h>
 #include <LibWebView/RecordingNotificationBackend.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/ScreenCaptureServerControlClient.h>
@@ -158,8 +162,10 @@ bool WebContentClient::has_hosted_only_tabs_like(CanonicalDocument const& docume
         && m_hosted_tabs_are_origin_keyed == document.relevant_global_object().agent().agent_cluster_is_origin_keyed();
 }
 
-bool WebContentClient::has_hosted_only_tabs_unlike(CanonicalDocument const& document) const
+bool WebContentClient::has_hosted_documents_unlike(CanonicalDocument const& document) const
 {
+    if (m_has_hosted_more_than_tabs_of_one_origin)
+        return true;
     // NB: The user may want no tabs to share a process, which makes every other tab unlike the tabs of a process.
     if (Application::the().tab_processes() == TabProcesses::PerTab)
         return m_origin_of_hosted_tabs.has_value();
@@ -198,10 +204,22 @@ Optional<CanonicalEnvironmentSettingsObject const&> WebContentClient::hosted_env
     return environment;
 }
 
+bool WebContentClient::may_have_blob_url_entries_of(URL::Origin const& origin)
+{
+    return hosts_an_environment_with_storage_key(Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(origin));
+}
+
+void WebContentClient::rebind_named_blob_url_entry(URL::URL& url)
+{
+    (void)rebind_blob_url_entry_named_by_process(m_session->blob_url_store.ptr(), url, [&](URL::Origin const& origin) {
+        return may_have_blob_url_entries_of(origin);
+    });
+}
+
 void WebContentClient::did_retain_blob_url_token(Web::HTML::CrossProcessId navigable_id, URL::BlobURLEntry::Token token)
 {
     auto entry_origin = m_session->blob_url_store->origin_of_entry(token);
-    if (!entry_origin.has_value() || !hosts_an_environment_with_storage_key(Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(*entry_origin)))
+    if (!entry_origin.has_value() || !may_have_blob_url_entries_of(*entry_origin))
         return;
 
     if (auto navigable = hosted_navigable(navigable_id); navigable.has_value())
@@ -219,7 +237,7 @@ Messages::WebContentClient::DidRequestBlobUrlEntryResponse WebContentClient::did
     //    usage with blobUrlEntry and environment.
     // NB: A process can name any environment it hosts, so the check is for all of them. A top-level document may also
     //     fetch its own URL, whatever its origin.
-    if (!hosts_an_environment_with_storage_key(Web::StorageAPI::obtain_a_storage_key_for_non_storage_purposes(entry->origin))
+    if (!may_have_blob_url_entries_of(entry->origin)
         && !hosts_the_top_level_document_created_at(url))
         return Optional<Web::FileAPI::SerializedBlobURLEntry> {};
     return entry;
@@ -322,7 +340,6 @@ void WebContentClient::set_hosted_extension_uuid(String uuid)
         return;
     }
     m_hosted_extension_uuid = move(uuid);
-    update_scheduling_priority();
     // NB: The process builds the API of the extension's pages from this, which it gets before any of them is created,
     //     so the process acts for the extension as it is now. An extension that loads again, as with a changed manifest,
     //     gets processes of its own.
@@ -377,6 +394,8 @@ void WebContentClient::gamepad_stop_effects(Web::Gamepad::GamepadHandle handle)
 
 void WebContentClient::die()
 {
+    // The connection can end without the process, and one that's stuck in a script doesn't exit on its own.
+    Application::process_manager().force_exit_after_timeout(child_id(), close_server_exit_timeout_ms);
     did_lose_process();
 }
 
@@ -399,31 +418,9 @@ bool WebContentClient::all_tabs_are_hidden() const
     return has_open_page;
 }
 
-void WebContentClient::update_scheduling_priority()
-{
-#if defined(AK_OS_ANDROID)
-    auto runs_in_background = [&] {
-        // NB: The tab on screen waits for extensions, such as for a content blocker's answer to each of its requests.
-        if (m_hosted_extension_uuid.has_value() || !all_tabs_are_hidden())
-            return false;
-        // Sound that the user hears from a hidden tab must not stutter.
-        for (auto const& [page_id, page] : m_pages) {
-            if (page->audibility() != Audio::Audibility::Inaudible)
-                return false;
-            if (!page->is_open() || !page->has_traversable())
-                continue;
-            if (auto view = page->traversable().view(); view.has_value() && view->is_capturing(CaptureDevice::Microphone))
-                return false;
-        }
-        return true;
-    }();
-    IsolatedProcesses::set_runs_in_background(pid(), runs_in_background);
-#endif
-}
-
 void WebContentClient::did_change_visibility_of_a_tab()
 {
-    update_scheduling_priority();
+    did_change_activity();
     if (!all_tabs_are_hidden()) {
         if (m_release_memory_of_hidden_tabs_timer)
             m_release_memory_of_hidden_tabs_timer->stop();
@@ -465,6 +462,115 @@ void WebContentClient::release_memory_of_hidden_tabs()
         }
     }
     async_release_memory();
+}
+
+// A hidden tab can be as busy as the one the user looks at, and would take cores from it. Once every tab of a process
+// was hidden for this long, with nothing going on in them that the user would notice, the process runs in the
+// background. The wait lets a tab that was just left finish what it was doing, and is short as the new tab needs the
+// cores most while it is being shown. A process that has to stay out of the background is looked at again less often.
+static constexpr auto time_hidden_before_running_in_background = AK::Duration::from_seconds(1);
+static constexpr auto time_before_trying_to_run_in_background_again = AK::Duration::from_seconds(10);
+
+static ErrorOr<void> set_process_in_background(pid_t process_id, Core::Platform::RunInBackground in_background)
+{
+#if defined(AK_OS_ANDROID)
+    // NB: Only the app can have Android schedule another of its processes differently.
+    return IsolatedProcesses::set_runs_in_background(process_id, in_background == Core::Platform::RunInBackground::Yes);
+#else
+    return Core::Platform::set_process_in_background(process_id, in_background);
+#endif
+}
+
+bool WebContentClient::may_run_in_background() const
+{
+    if (!all_tabs_are_hidden())
+        return false;
+
+    // NB: The browser waits for what the process answers, such as when a tab closes. Pages that are shown wait for those
+    //     of extensions, which answer their messages and rule on their requests.
+    if (ResponsivenessWatch::is_watching(*this) || hosted_extension())
+        return false;
+
+    // NB: A call can be silent for long, and has to be heard from its first sound on.
+    bool has_webrtc_client = false;
+    Application::process_manager().for_each_process([&](Process& process) {
+        has_webrtc_client |= process.type() == ProcessType::WebRTCClient && process.owner_child_id() == child_id();
+    });
+    if (has_webrtc_client)
+        return false;
+
+    // NB: Tabs that are shown can use these workers too.
+    auto const& worker_agent_manager = WorkerAgentManager::the();
+    if (worker_agent_manager.hosts_shared_worker(*this) || worker_agent_manager.hosts_service_worker(*this))
+        return false;
+
+    auto now = MonotonicTime::now();
+    auto is_busy_for_the_user = [&](ViewImplementation const& view) {
+        return view.is_loading() || view.has_devtools_client() || view.was_asked_to_close()
+            || view.discard_blockers_of_activity(now) != DiscardBlockers::None;
+    };
+    for (auto const& [page_id, page] : m_pages) {
+        // NB: The process still runs what the page does as it closes, after the browser closed it on its side.
+        if (page->detached_close_pending())
+            return false;
+        if (!page->is_open() || !page->has_traversable())
+            continue;
+        auto view = page->traversable().view();
+        if (!view.has_value())
+            continue;
+        if (is_busy_for_the_user(*view))
+            return false;
+        // NB: A view that another view owns has no tab of its own, and what it does shows on its owner.
+        if (auto owner_view_id = view->owner_view_id(); owner_view_id.has_value()) {
+            if (auto owner = ViewImplementation::find_view_by_id(*owner_view_id); owner.has_value() && is_busy_for_the_user(*owner))
+                return false;
+        }
+    }
+    return true;
+}
+
+void WebContentClient::did_change_activity()
+{
+    // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
+    if (m_runs_in_background && is_open()) {
+        // NB: If this fails, the next change tries again.
+        if (auto result = set_process_in_background(pid(), Core::Platform::RunInBackground::No); result.is_error())
+            warnln("Could not take WebContent process {} out of the background: {}", pid(), result.error());
+        else
+            m_runs_in_background = false;
+    }
+
+    if (!all_tabs_are_hidden()) {
+        if (m_run_in_background_timer)
+            m_run_in_background_timer->stop();
+        return;
+    }
+    if (!m_run_in_background_timer) {
+        m_run_in_background_timer = Core::Timer::create_single_shot(time_hidden_before_running_in_background, [this] {
+            run_in_background_if_possible();
+        });
+    }
+    m_run_in_background_timer->restart(time_hidden_before_running_in_background);
+}
+
+void WebContentClient::run_in_background_if_possible()
+{
+    if (!is_open() || !all_tabs_are_hidden())
+        return;
+    // NB: Tests would wait for hidden pages longer than they allow for. This is not asked before the timer fires, as
+    //     pages also close after the application is gone.
+    auto const& browser_options = Application::browser_options();
+    if (browser_options.headless_mode.has_value() || browser_options.webdriver_browser_endpoint.has_value())
+        return;
+    // NB: Not everything that keeps the process out of the background tells when it is over.
+    if (!may_run_in_background()) {
+        m_run_in_background_timer->restart(time_before_trying_to_run_in_background_again);
+        return;
+    }
+    // NB: Where this fails, it may still have done a part of its work, which has to be undone later.
+    m_runs_in_background = true;
+    if (auto result = set_process_in_background(pid(), Core::Platform::RunInBackground::Yes); result.is_error())
+        warnln("Could not put WebContent process {} in the background: {}", pid(), result.error());
 }
 
 void WebContentClient::did_misbehave(StringView message_name, StringView reason)
@@ -1057,6 +1163,21 @@ Messages::WebContentClient::DidRequestNotificationsStateForTestingResponse WebCo
     return "{}"_string;
 }
 
+Messages::WebContentClient::DidRequestExtensionFrameInfoResponse WebContentClient::did_request_extension_frame_info(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id)
+{
+    // A window can represent a frame hosted by another renderer, but the ID must belong to this page's tree.
+    auto* page = this->page(page_id);
+    if (!page || !page->view_if_exists())
+        return { {}, {} };
+    auto frame = page->traversable().find(navigable_id);
+    if (!frame.has_value())
+        return { {}, {} };
+    auto const& entry = frame->active_session_history_entry();
+    if (!entry || !entry->document_state->document)
+        return { {}, {} };
+    return { frame->extension_frame_id(), frame->active_document().id() };
+}
+
 void WebContentClient::did_request_open_extension_popup_for_testing(Web::PageId page_id, String extension_id, IPC::Reply<String> answer)
 {
     // NB: Only the user opens the popup of an extension, with a click on its toolbar button.
@@ -1130,6 +1251,17 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
     auto view_id = view ? Optional<u64> { view->view_id() } : Optional<u64> {};
     // NB: An extension that unloads may close pages of this process, so the change happens after this message.
     Core::deferred_invoke([action = move(action), argument = move(argument), answer = move(answer), view_id] mutable {
+        if (action.is_one_of("vertical-tabs"sv, "horizontal-tabs"sv)) {
+            auto tabs = Application::settings().tab_settings();
+            tabs.vertical_tabs_enabled = action == "vertical-tabs"sv;
+            Application::settings().set_tab_settings(tabs);
+            answer(String {});
+            return;
+        }
+        if (action == "idle-time"sv) {
+            answer(ExtensionIdle::set_idle_time_for_testing(argument));
+            return;
+        }
         if (action.is_one_of("click-action"sv, "action-state"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
@@ -1148,7 +1280,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(action == "menu-items"sv ? ExtensionMenus::items_for_testing(*view, argument) : ExtensionMenus::click_for_testing(*view, argument));
             return;
         }
-        if (action.is_one_of("window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
+        if (action.is_one_of("window-starting"sv, "window-started"sv, "window-report"sv, "window-request"sv, "window-request-done"sv, "tab-placement-hold"sv, "tab-placement-release"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
@@ -1210,8 +1342,8 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(extension ? extension->uninstall_url().value_or({}) : "No loaded extension has the ID"_string);
             return;
         }
-        if (action == "unload"sv) {
-            auto result = Application::the().unload_extension(argument);
+        if (action.is_one_of("unload"sv, "enable"sv)) {
+            auto result = action == "unload"sv ? Application::the().disable_extension(argument) : Application::the().enable_extension_for_testing(argument);
             answer(result.is_error() ? result.release_error() : String {});
             return;
         }
@@ -1463,6 +1595,11 @@ void WebContentClient::register_dedicated_worker(Web::PageId page_id, Web::HTML:
 {
     if (auto* page = this->page(page_id))
         page->register_dedicated_worker(move(request), move(end));
+}
+
+void WebContentClient::did_cancel_screenshot(Compositing::ScreenshotRequestId request_id)
+{
+    Application::the().web_content_did_cancel_screenshot(*this, request_id);
 }
 
 void WebContentClient::did_close_browsing_context(Web::PageId page_id)
@@ -2290,6 +2427,7 @@ void WebContentClient::request_webrtc_client_connection(IPC::ChannelEnd<WebRTCCl
 
     if (auto result = launch_webrtc_client_process(*this, client); result.is_error())
         warnln("Unable to launch a WebRTCClient: {}", result.error());
+    did_change_activity();
 }
 
 void WebContentClient::did_host_document_of_site(Utf16String site)

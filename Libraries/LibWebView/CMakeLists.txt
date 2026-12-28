@@ -31,6 +31,7 @@ set(SOURCES
     CrashReportStore.cpp
     CrashReportSubmission.cpp
     DisplayCaptureManager.cpp
+    DownloadRequestContext.cpp
     DownloadStore.cpp
     Extension.cpp
     ExtensionActions.cpp
@@ -39,6 +40,7 @@ set(SOURCES
     ExtensionCookies.cpp
     ExtensionDownloads.cpp
     ExtensionIdentity.cpp
+    ExtensionIdle.cpp
     ExtensionPlaces.cpp
     ExtensionPopup.cpp
     ExtensionPorts.cpp
@@ -60,7 +62,6 @@ set(SOURCES
     HelperProcess.cpp
     HistoryDebug.cpp
     HistoryStore.cpp
-    HostDisplay.cpp
     HSTSStore.cpp
     ImageDecoderControlClient.cpp
     ImageDecoderManager.cpp
@@ -114,6 +115,7 @@ set(SOURCES
     SessionHistory.cpp
     SessionHistoryTraversalQueue.cpp
     Settings.cpp
+    SharedWorkerScriptFetch.cpp
     SiteCompatibility.cpp
     IndexedDBRegistry.cpp
     IndexedDBStore.cpp

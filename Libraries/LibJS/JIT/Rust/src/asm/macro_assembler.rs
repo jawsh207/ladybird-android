@@ -204,6 +204,8 @@ pub trait PortableMacroAssembler: Sized {
     fn store32(&mut self, address: &StoreAddress, src: Gpr);
     fn store64(&mut self, address: &StoreAddress, src: Gpr);
     fn store_imm8(&mut self, address: &StoreAddress, imm: u8);
+    /// Stores `imm` to byte `index` of the table at the absolute address `table`, which is not in a cell.
+    fn store_imm8_in_table(&mut self, table: u64, index: Gpr, imm: u8);
     fn store_imm16(&mut self, address: &StoreAddress, imm: u16);
     fn store_imm32(&mut self, address: &StoreAddress, imm: u32);
     fn store_imm64(&mut self, address: &StoreAddress, imm: u64);
@@ -229,6 +231,10 @@ pub trait PortableMacroAssembler: Sized {
     /// `[base + index * scale + displacement]` for `index`, whose high 32 bits are zero (like those of every value of
     /// `Repr::Int32`). Targets whose machines can ignore these bits do.
     fn address_with_extended_index32(base: Gpr, index: Gpr, scale: Scale, displacement: i32) -> Address;
+    /// The address `address`, for several accesses at displacements around it. Without its index, which the code adds to
+    /// the base in `temp` (which may be either of them), if the machine has no operands with an index and a
+    /// displacement. The address is good until `temp` or a register of `address` changes.
+    fn address_for_displacements(&mut self, address: &Address, temp: Gpr) -> Address;
     fn load_effective_address(&mut self, dst: Gpr, address: &Address);
     fn load_double(&mut self, dst: Fpr, address: &Address);
     fn store_double(&mut self, address: &StoreAddress, src: Fpr);
@@ -253,6 +259,12 @@ pub trait PortableMacroAssembler: Sized {
     fn or32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
     fn or64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn or64_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u64);
+    /// `dst` = `high`, with the bits of `value` that are set in `low_mask`, none of which `high` has.
+    fn replace_high_bits64(&mut self, dst: Gpr, value: Gpr, low_mask: u64, high: u64) {
+        assert_eq!(high & low_mask, 0);
+        self.and64_imm(dst, value, low_mask);
+        self.or64_imm(dst, dst, high);
+    }
     fn xor32(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
     fn xor32_imm(&mut self, dst: Gpr, lhs: Gpr, imm: u32);
     fn xor64(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr);
@@ -279,6 +291,7 @@ pub trait PortableMacroAssembler: Sized {
     /// Arithmetic (signed) right shift.
     fn sar32(&mut self, dst: Gpr, src: Gpr, amount: Gpr);
     fn sar32_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
+    fn sar64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8);
     /// `dst` = the low 32 bits of `src`, with `high` in the high 16 bits and zeros between them.
     fn zero_extend32_with_high16(&mut self, dst: Gpr, src: Gpr, high: u16) {
         self.move32(dst, src);
@@ -301,15 +314,19 @@ pub trait PortableMacroAssembler: Sized {
 
     // Compares, tests and branches.
     fn branch32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label);
+    /// Branches to `target` unless `value` is below both `first` and `second` as unsigned numbers.
+    fn branch32_unless_below_both(&mut self, value: Gpr, first: Gpr, second: Gpr, target: Label);
     fn branch32_imm(&mut self, condition: Condition, lhs: Gpr, imm: i32, target: Label);
     fn branch64(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, target: Label);
     /// Branches to `target` if the stack pointer is below the 64-bit limit
     /// at `limit` (unsigned).
     fn branch_if_stack_pointer_below(&mut self, limit: &Address, target: Label);
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label);
-    /// Compares the high 16 bits of the value with an immediate for equality or
-    /// inequality. May clobber `temp`, which can be the value register.
+    /// Compares the high 16 bits of the value with an immediate, which must fit in a byte as a signed number, for
+    /// equality or inequality. May clobber `temp`, which can be the value register.
     fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label);
+    /// Like `branch_high16()`, for the high 32 bits.
+    fn branch_high32(&mut self, condition: Condition, value: Gpr, imm: u32, temp: Gpr, target: Label);
     /// Compares `lhs` with `cell`, which the code holds where `finish()` lists it.
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label);
     /// Compares the 32-bit value at `address` with `imm`.
@@ -350,16 +367,30 @@ pub trait PortableMacroAssembler: Sized {
     fn select32(&mut self, condition: Condition, lhs: Gpr, rhs: Gpr, dst: Gpr, if_true: Gpr, if_false: Gpr);
 
     // Control flow.
+    /// Takes no code if `target` is bound right after it.
     fn jump(&mut self, target: Label);
     /// Jumps to `target`, whose code starts with `store_passed_index()` and gets `index` there, in a reserved scratch
     /// register.
     fn jump_passing_index(&mut self, index: u32, target: Label);
+    /// Binds each of `labels` to code that does what `jump_passing_index()` does, with `first_index` for the first label
+    /// and the indices after it for the others. Calls `bound` with the position of each label once it is bound. Takes
+    /// less code than a `jump_passing_index()` for each. Only for code that has a frame.
+    fn jumps_passing_indices(
+        &mut self,
+        labels: &[Label],
+        first_index: u32,
+        target: Label,
+        bound: &mut dyn FnMut(&mut Self, usize),
+    );
     /// Stores the 32-bit index of the `jump_passing_index()` that came here.
     fn store_passed_index(&mut self, address: &StoreAddress);
     fn call(&mut self, target: Label);
     fn call_register(&mut self, target: Gpr);
     /// Calls an absolute address (through a scratch register).
     fn call_absolute(&mut self, address: u64);
+    /// Jumps to an absolute address (through a scratch register), with the return address of the caller where a call left
+    /// it, so that the code there returns to the caller.
+    fn jump_absolute(&mut self, address: u64);
     /// Calls the function at the address in `target` by the C calling convention of the host, with a pointer to two
     /// words of stack, which the function fills in, and then `argument`, and leaves the two words in `RETURN_GPRS`.
     /// `target` and `argument` are callee-saved registers.

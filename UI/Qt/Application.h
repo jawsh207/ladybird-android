@@ -60,6 +60,7 @@ struct WindowConfiguration {
     Optional<Web::DevicePixels> width {};
     Optional<Web::DevicePixels> height {};
     Optional<bool> maximized {};
+    bool allow_scripts_to_close_initial_tabs { false };
 };
 
 enum class ShowWindow {
@@ -131,6 +132,7 @@ public:
     virtual ~Application() override;
 
     Function<void(URL::URL)> on_open_file;
+    Function<void(URL::URL const&, WebView::ExternalURLHandlerCallback)> external_url_handler_resolver_for_testing;
 
     // A page's initial navigation, when there is one, starts in place of the first initial URL.
     BrowserWindow& new_window(Vector<URL::URL> const& initial_urls, WindowConfiguration const& = {}, BrowserWindow::IsPopupWindow is_popup_window = BrowserWindow::IsPopupWindow::No, WebView::IsPrivate = WebView::IsPrivate::No, Optional<u64> hub_view_id = {}, ShowWindow = ShowWindow::Yes, Optional<Web::HTML::PreparedNavigationDescriptor> initial_navigation = {}, Function<void(BrowserWindow&)> const& arrange = {});
@@ -186,7 +188,7 @@ public:
     void restart();
     Optional<RestartCommand> take_restart_command();
     bool is_finishing_quit() const { return m_quit_is_finishing; }
-    bool confirm_stop_active_downloads(QWidget* parent = nullptr);
+    Function<void()> prepare_to_stop_active_downloads(QWidget* parent);
 
     void update_feedback_buttons();
     void report_active_view() const;

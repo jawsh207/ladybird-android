@@ -315,7 +315,7 @@ impl<'tree> Commit<'_, 'tree> {
     }
 
     fn discard_absolute_rects_memoized_during_commit(&mut self) {
-        self.arena_mut().clear_absolute_rect_memo();
+        self.arena_mut().clear_page_rect_memo();
     }
 
     fn was_met(&self, node: Node) -> bool {
@@ -814,6 +814,7 @@ impl<'tree> Commit<'_, 'tree> {
         }
     }
 
+    #[track_caller]
     fn prepare_node(
         &mut self,
         node: formatting_context::Node,
@@ -906,13 +907,12 @@ impl<'tree> Commit<'_, 'tree> {
             let new_parent = new_holder.filter(|&holder| {
                 holder == parent && !node_painting::is_fragmented_inline(&self.arena().paintable_rows(), holder)
             });
-            // A new box starts with no containing block. Where its parent is its
-            // containing block and already committed, record it now. Otherwise
-            // the end of the commit will stamp it.
+            // A new box starts with no containing block. Where its containing block
+            // is already committed, record it now. Otherwise the end of the commit
+            // will stamp it.
             let block = link.placement.containing_block;
             if !block.is_invalid()
-                && block == parent
-                && (new_parent.is_some()
+                && (new_parent == Some(block)
                     || (self.was_met(block)
                         && !self.broken_boxes.contains_key(&block.slot_index())
                         && self.arena().paintable_row_is_populated(block)))
@@ -1536,7 +1536,7 @@ pub(crate) fn commit_replacing(
     arena.note_layout_commit();
     let number = arena.layout_commit_count() as u32;
     let is_full_commit = arena.data(root).kind.get() == NodeKind::Viewport;
-    arena.clear_absolute_rect_memo();
+    arena.clear_page_rect_memo();
     arena.note_hit_test_items_changed();
     Commit {
         arena,

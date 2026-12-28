@@ -35,7 +35,8 @@ public:
     static HubConnection* the_if_connected();
 
     // The Hub has answered initialize(), so from now on the UI cannot go on without it.
-    void did_initialize();
+    void did_initialize(Optional<URL::URL> new_tab_page_override);
+    Optional<URL::URL> const& new_tab_page_override() const { return m_new_tab_page_override; }
     void release_download_path_quit_lock() { m_download_path_quit_lock.clear(); }
 
     // The UI has no network of its own. The Hub makes the few requests it needs, each of a kind the Hub knows and checks.
@@ -76,6 +77,8 @@ private:
     virtual void pip_hide(u64 view_id) override;
     virtual void pip_set_video_size(u64 view_id, Gfx::IntSize video_size) override;
     virtual void pip_close(u64 view_id) override;
+    Optional<URL::URL> m_new_tab_page_override;
+    virtual void new_tab_page_override_changed(Optional<URL::URL>) override;
     Vector<String> m_extension_shortcuts;
     Vector<String> m_private_extension_shortcuts;
     virtual void extension_shortcuts_changed(Vector<String>, Vector<String>) override;
@@ -142,6 +145,7 @@ private:
     virtual void app_open_urls_in_new_tabs(Vector<URL::URL> urls) override;
     virtual void app_open_view_in_new_tab(u64 view_id, Optional<u64> source_view_id, WebView::IsPrivate is_private, Web::HTML::ActivateTab activate_tab) override;
     virtual void window_request(WebView::WindowRequest request, IPC::Reply<Optional<String>, Optional<u64>> reply) override;
+    virtual void extension_idle_time(IPC::Reply<u64> reply) override;
     virtual void extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply) override;
     virtual void extension_bookmarks_read(IPC::Reply<String> reply) override;
     virtual void extension_read_closed_tabs(IPC::Reply<String> reply) override;
@@ -159,6 +163,7 @@ private:
     virtual void web_ui_opened(u64 web_ui_id, String host, WebView::IsPrivate is_private) override;
     virtual void web_ui_message(u64 web_ui_id, String name, JsonValue data) override;
     virtual void web_ui_closed(u64 web_ui_id) override;
+    virtual void view_refresh_extension_menu(u64 view_id, u64 request_id, WebView::ExtensionMenu menu) override;
     virtual void view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request) override;
     virtual void view_did_make_link_to_highlight(u64 view_id, Optional<URL::URL> url) override;
     virtual void view_session_history_changed(u64 view_id, WebView::SessionHistorySnapshot history, URL::URL url) override;
@@ -200,7 +205,8 @@ private:
     virtual void view_activate_tab(u64 view_id) override;
     virtual void view_activate_tab_and_window(u64 view_id) override;
     virtual void view_close(u64 view_id) override;
-    virtual void view_discard(u64 view_id) override;
+    virtual void view_set_tab_successor(u64 view_id, Optional<u64> successor_id) override;
+    virtual void view_discard(u64 view_id, u64 generation) override;
     virtual void view_link_hover(u64 view_id, URL::URL url) override;
     virtual void view_link_unhover(u64 view_id) override;
     virtual void view_title_change(u64 view_id, Utf16String title) override;
@@ -220,6 +226,7 @@ private:
     virtual void view_page_cover_change(u64 view_id, bool is_covered) override;
     virtual void view_request_set_prompt_text(u64 view_id, Utf16String message) override;
     virtual void view_before_browser_initiated_navigation(u64 view_id) override;
+    virtual void view_history_traversal_from_input(u64 view_id, u64 input_id) override;
     virtual void view_request_accept_dialog(u64 view_id) override;
     virtual void view_request_dismiss_dialog(u64 view_id) override;
     virtual void view_request_website_issue_report(u64 view_id) override;
@@ -235,7 +242,8 @@ private:
     virtual void view_fullscreen_window(u64 view_id) override;
     virtual void view_exit_fullscreen_window(u64 view_id) override;
     virtual void view_pointer_lock_change(u64 view_id, bool locked, String host) override;
-    virtual void view_request_color_picker(u64 view_id, Color current_color) override;
+    virtual void view_request_color_picker(u64 view_id, u64 picker_id, Color current_color) override;
+    virtual void view_withdraw_color_picker(u64 view_id) override;
     virtual void view_request_paste_confirmation(u64 view_id, IPC::Reply<bool> reply) override;
     virtual void view_request_display_capture_choice(u64 view_id, ScreenCapture::SelectionOptions options, URL::Origin origin_of_asking_document, IPC::Reply<Optional<WebView::DisplayCaptureChoice>> reply) override;
     virtual void view_tab_indicator_change(u64 view_id, WebView::TabIndicator indicator, bool visible) override;

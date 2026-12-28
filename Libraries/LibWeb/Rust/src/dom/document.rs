@@ -14,6 +14,7 @@
 //! https://dom.spec.whatwg.org/#interface-document
 
 use crate::dom::entry_node::EntryNode;
+use crate::html::offset_parent::flat_tree_parent_element;
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -71,16 +72,18 @@ use super::tree::shadow_including_inclusive_descendants;
 use crate::css::css_enums::scroll_snap_strictness;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states::link_href;
-use crate::css::element_states::note_local_link_state_withheld;
 use crate::css::scroll_state::snapshot_post_layout_state;
 use crate::css::style::arrival_walk::has_pending_list_box_updates;
 use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::engine_calls::has_size_containers_needing_evaluation_after_layout;
 use crate::css::style::engine_calls::may_have_styles_decided_by_size_containers;
+use crate::css::style::engine_calls::pending_layout_may_change_styles;
 use crate::css::style::engine_calls::style_engine_has_pending_transaction;
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::css::style::sheet_input::host_of;
+use crate::css::style::style_computer::style_engine_begin_style_record_view_epoch;
+use crate::css::style::style_computer::style_engine_end_style_record_view_epoch;
 use crate::domurl;
 use crate::encoding_detection::get_an_encoding;
 use crate::html::body::body_element;
@@ -153,6 +156,12 @@ unsafe extern "C" {
     fn web_dom_document_start_parser_start_hold_cap(document: RawNodeRef) -> Option<NonNull<c_void>>;
     fn web_dom_document_current_high_resolution_time(document: RawNodeRef) -> f64;
     fn web_dom_document_request_rendering_update(document: RawNodeRef);
+}
+
+/// https://www.w3.org/TR/hr-time-3/#dfn-current-high-resolution-time
+pub(crate) fn current_high_resolution_time(document: NodeRef) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_current_high_resolution_time(document) }
 }
 
 /// The initial attribute lists a document keeps for its elements to share.
@@ -697,12 +706,12 @@ pub(crate) fn respond_to_base_url_changes(
     }
 
     // OPTIMIZATION: Where no selector tests :local-link, the links publish whether they are local links once one does.
-    let local_link_is_known_untested = document
+    let host_without_local_link_selectors = document
         .document_core()
         .style_engine_host()
-        .is_some_and(|host| host.known_selectors_test_local_link() == Some(false));
-    if local_link_is_known_untested {
-        note_local_link_state_withheld(main_thread, document);
+        .filter(|host| host.known_selectors_test_local_link() == Some(false));
+    if let Some(host) = host_without_local_link_selectors {
+        host.engine_memo().local_link_state_is_withheld.set(true);
     } else {
         record_changed_local_links(
             main_thread,
@@ -1134,6 +1143,11 @@ pub(super) fn remove_render_blocking_element(main_thread: &mut MainThread<'_>, d
 
     repaint_container(main_thread, document);
 
+    request_rendering_update(document);
+}
+
+/// Has the event loop update the rendering of `document` again.
+pub(crate) fn request_rendering_update(document: NodeRef) {
     // SAFETY: The document is live.
     unsafe { web_dom_document_request_rendering_update(document) };
 }
@@ -1475,6 +1489,39 @@ pub enum UpdateLayoutReason {
 }
 
 impl UpdateLayoutReason {
+    /// Whether a read for the reason of a node in the contents an element skips needs their layout.
+    fn reads_layout_of_skipped_contents(self) -> bool {
+        self.reads_layout_geometry()
+            || matches!(
+                self,
+                Self::ElementIsFocusableScrollContainer
+                    | Self::HTMLTextAreaElementHardWrap
+                    | Self::ResolvedCSSStyleDeclarationProperty
+                    | Self::SVGGraphicsElementGetCTM
+                    | Self::SVGGraphicsElementGetScreenCTM
+                    | Self::SVGLengthValue
+                    | Self::SVGPathLength
+            )
+    }
+
+    /// Whether the layout is painted or hit, unlike one that a script reads.
+    fn shows_layout(self) -> bool {
+        matches!(
+            self,
+            Self::DocumentCaretPositionFromPoint
+                | Self::DocumentElementFromPoint
+                | Self::DocumentElementsFromPoint
+                | Self::EventHandlerHandleMouseDown
+                | Self::EventHandlerHandleMouseMove
+                | Self::EventHandlerHandleMouseWheel
+                | Self::EventHandlerShowContextMenu
+                | Self::HTMLEventLoopRenderingUpdate
+                | Self::InternalsHitTest
+                | Self::ProcessScreenshot
+                | Self::RasterizeElement
+        )
+    }
+
     /// Whether up-to-date layout geometry is all that a read for the reason needs, so that the read can be answered from
     /// what committed layout already holds. A read that also consults computed style, paint state or the visual context
     /// tree is not one of these, and neither is anything that mutates.
@@ -1554,8 +1601,6 @@ pub enum DocumentLayoutStep {
     CanKeepStyleForGeometryRead,
     BeginStyleStabilizationEpoch,
     EndStyleStabilizationEpoch,
-    BeginStyleRecordViewEpoch,
-    EndStyleRecordViewEpoch,
     RequestWantedFontFaces,
     /// Answers whether an image or a font face that the last layout update went without may be there by now.
     TakeOwedImageOrFontFace,
@@ -1695,7 +1740,7 @@ enum GeometryReadConcern {
     RootIsStyleQueryContainer,
     /// Scroll state queries make style depend on the scroll state that layout leaves.
     ScrollStateQueryContainers,
-    /// A size container may decide a style, so style moves with the layout of the container.
+    /// The pending layout may resize a size container that decides a style, so style moves with it.
     StylesDecidedBySizeContainers,
     /// A document up the container chain has a concern of its own that stops a read in a document it embeds.
     EmbeddingDocument,
@@ -1889,6 +1934,10 @@ fn geometry_read_concerns(main_thread: &MainThread<'_>, document: NodeRef) -> Ge
         return concerns;
     }
 
+    // NB: Style that is pending may change the size containers too, so layout proves nothing about them before a style
+    //     update has taken it in.
+    let only_layout_is_pending = concerns.are_only(GeometryReadConcern::LayoutWork);
+
     // The features of the document that make it unsafe to leave work pending.
     let (host, read) = begin_layout_read(document);
     let document_element = document_element(document);
@@ -1909,7 +1958,11 @@ fn geometry_read_concerns(main_thread: &MainThread<'_>, document: NodeRef) -> Ge
         GeometryReadConcern::ScrollStateQueryContainers,
     );
     concerns.note(
-        may_have_styles_decided_by_size_containers(host, read),
+        if only_layout_is_pending {
+            pending_layout_may_change_styles(host, read)
+        } else {
+            may_have_styles_decided_by_size_containers(host, read)
+        },
         GeometryReadConcern::StylesDecidedBySizeContainers,
     );
     // NB: The viewport takes its snap type from the style of the document element.
@@ -2081,10 +2134,14 @@ fn committed_box_of_element(
 ) -> Option<(NodeSlotId, ElementsBoxIsLaidOutIn)> {
     let document = element.document();
     match layout_for_geometry_read(main_thread, element) {
-        LayoutForGeometryRead::UpToDate => return None,
+        LayoutForGeometryRead::UpToDate => {
+            lay_out_skipped_contents_for_read(main_thread, document, [element], reason);
+            return None;
+        }
         LayoutForGeometryRead::NeedsUpdateAfterStyleUpdate => {
             // NB: The style is up to date now, so update_layout_if_needed_for_node() may find nothing pending.
             update_layout_sampling(main_thread, document, reason, ThrottledAnimationSamplingScope::Element);
+            lay_out_skipped_contents_for_read(main_thread, document, [element], reason);
             return None;
         }
         LayoutForGeometryRead::Pending => {
@@ -2203,10 +2260,17 @@ pub(crate) fn update_layout_if_needed_for_node(
     node: NodeRef,
     reason: UpdateLayoutReason,
 ) {
-    use DocumentLayoutStep as Step;
     if !node.is_connected() {
         return;
     }
+    bring_layout_up_to_date_for_node(main_thread, node, reason);
+    if reason.reads_layout_of_skipped_contents() {
+        lay_out_skipped_contents_for_read(main_thread, node.document(), [node], reason);
+    }
+}
+
+fn bring_layout_up_to_date_for_node(main_thread: &mut MainThread<'_>, node: NodeRef, reason: UpdateLayoutReason) {
+    use DocumentLayoutStep as Step;
     let document = node.document();
     layout_step(main_thread, document, Step::ObserveIntersectionsInLayoutInFlight);
 
@@ -2236,6 +2300,66 @@ pub(crate) fn update_layout_if_needed_for_node(
     update_layout_sampling(main_thread, document, reason, ThrottledAnimationSamplingScope::Element);
 }
 
+/// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+/// Lays out the contents around the boxes of `nodes`, nodes of `document`, that an element skips, where those boxes
+/// have no layout that is up to date because of that, so that the read for `reason` finds their layout. Layout is up to
+/// date otherwise.
+pub(crate) fn lay_out_skipped_contents_for_read(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    nodes: impl IntoIterator<Item = NodeRef>,
+    reason: UpdateLayoutReason,
+) {
+    let Some(host) = layout_node_arena_host(document, false) else {
+        return;
+    };
+    if host.known_arena_facts().is_some_and(|facts| !facts.may_skip_contents) {
+        return;
+    }
+    let slots: Vec<NodeSlotId> = {
+        let (host, read) = begin_layout_read(document);
+        nodes
+            .into_iter()
+            .filter_map(|node| {
+                // NB: The contents of a display: contents element are laid out with those of the box it is in.
+                core::iter::successors(Some(node), |&node| {
+                    (!node.is_element()
+                        || as_element(main_thread, node)
+                            .installed_style()
+                            .is_some_and(|style| style.computed_values().display().is_contents()))
+                    .then(|| flat_tree_parent_element(node))
+                    .flatten()
+                })
+                .find_map(|node| layout_node(main_thread, host, node))
+            })
+            .filter(|&slot| crate::layout::awaits_layout_in_skipped_contents(host, read, slot))
+            .collect()
+    };
+    if slots.is_empty() {
+        return;
+    }
+    for slot in slots {
+        crate::layout::layout_changes::lay_out_skipped_contents_around(host, slot);
+    }
+    update_layout_sampling(main_thread, document, reason, ThrottledAnimationSamplingScope::Element);
+    crate::layout::layout_changes::stop_laying_out_skipped_contents(host);
+}
+
+/// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+/// Has the next layout of `document` discard what scripts had laid out in skipped contents, which must not show.
+fn discard_layout_of_skipped_contents(document: NodeRef) {
+    if let Some(host) = layout_node_arena_host(document, false) {
+        crate::layout::layout_changes::discard_layout_of_skipped_contents(host);
+    }
+}
+
+/// See [`discard_layout_of_skipped_contents`], for a rendering update that does not begin with [`update_layout`].
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_discard_layout_of_skipped_contents(document: EntryNode<'_>) {
+    let (_, document) = document.enter();
+    discard_layout_of_skipped_contents(document);
+}
+
 /// Whether a layout update samples the throttled animations of the whole document, or its caller has sampled those that
 /// the element it reads shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2263,6 +2387,10 @@ fn update_layout_sampling(
     //     the elements over what those writes replace. What was written since is the next layout update's.
     if layout_state(document).reads_layout_as_it_flew {
         return;
+    }
+
+    if reason.shows_layout() {
+        discard_layout_of_skipped_contents(document);
     }
 
     layout_step(
@@ -2326,7 +2454,7 @@ fn update_style_and_layout_once(
 
     // Keep shared style records alive across both style and layout, so temporary views
     // during layout tree construction and layout do not need individual record pins.
-    layout_step(main_thread, document, Step::BeginStyleRecordViewEpoch);
+    style_engine_begin_style_record_view_epoch(host);
 
     run_layout_update(
         &main_thread.with_host(host),
@@ -2345,7 +2473,7 @@ fn update_style_and_layout_once(
 
     layout_step(main_thread, document, Step::HandSvgRootNaturalSizeToContainer);
 
-    layout_step(main_thread, document, Step::EndStyleRecordViewEpoch);
+    style_engine_end_style_record_view_epoch(host);
     if pending_work(document).needs_scroll_container_resnap && is_active(document) {
         layout_step(main_thread, document, Step::ReSnapScrollContainers);
     }

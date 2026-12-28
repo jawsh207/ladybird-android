@@ -5,6 +5,7 @@
  */
 
 use liballocator::Vector;
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -56,6 +57,7 @@ use crate::runtime::string_prototype::{SubstringList, code_point_at};
 use crate::runtime::symbol::Symbol;
 use crate::runtime::value::same_value;
 use crate::u32_from_usize;
+use crate::utf16::MAX_STRING_LENGTH;
 use crate::utf16::{Utf16StringBuilder, Utf16View, concatenate};
 
 fn contains_code_unit(string: &Utf16String, code_unit: u8) -> bool {
@@ -286,11 +288,7 @@ fn get_or_compile_regex(vm: &Vm, regexp_object: &RegExpObject) -> Option<Rc<Ecma
     }
 
     let flag_bits = regexp_object.flag_bits();
-    let key = RegexCacheKey {
-        pattern: regexp_object.pattern(),
-        flags: flag_bits,
-    };
-
+    let key = regexp_object.regex_cache_key();
     if let Some(cached) = vm.regex_cache().get(&key) {
         regexp_object.set_cached_regex(Some(Rc::clone(&cached)));
         return Some(cached);
@@ -344,20 +342,8 @@ fn exec_with_unicode_last_index(
 }
 
 fn legacy_capture_slots(compiled_regex: &EcmaScriptRegex, n_capture_groups: u32) -> LegacyCaptureSlots {
-    LegacyCaptureSlots::new(n_capture_groups as usize, |slot| capture_slot(compiled_regex, slot))
-}
-
-/// Capture slot `slot` of the last exec, or -1 for a group that did not participate.
-fn capture_slot(compiled_regex: &EcmaScriptRegex, slot: usize) -> i32 {
-    let Some(capture) = compiled_regex.capture(u32_from_usize(slot / 2)) else {
-        return -1;
-    };
-    let index = if slot.is_multiple_of(2) {
-        capture.start
-    } else {
-        capture.end
-    };
-    index as i32
+    let slots = compiled_regex.capture_slots();
+    LegacyCaptureSlots::new(n_capture_groups as usize, |slot| slots[slot])
 }
 
 /// The length of a string of `length` code units and `more` after them, or None where it is longer than the longest
@@ -857,10 +843,13 @@ fn regexp_builtin_match_or_failure(
     })))
 }
 
+/// NB: Most calls find a few matches at most, whose slots need no allocation.
+type MatchSlots = SmallVec<[i32; 16]>;
+
 /// The capture slots of the matches RegExpPrototype::find_replace_matches_natively() found, slots_per_match of them for
 /// every match, -1 for captures that did not participate.
 struct NativeReplaceMatches {
-    slots: Vec<i32>,
+    slots: MatchSlots,
     slots_per_match: usize,
 }
 
@@ -2053,52 +2042,64 @@ impl RegExpPrototype {
 
         let string_view = string.utf16_string_view();
         let length = string_view.length_in_code_units();
-        let mut slots = Vec::new();
-        let mut last_index = 0;
-        while last_index <= length {
-            let exec_result = exec_with_unicode_last_index(&compiled_regex, string_view, last_index, full_unicode);
-            if exec_result.result == MatchResult::LimitExceeded {
-                // NB: Only a global RegExp object matches again after a match. The steps have set its lastIndex to 0
-                //     before the first match, and to where they were to match next after each one.
-                let state = StateAtLimit {
-                    legacy_match: Self::legacy_match_of_slots(vm, realm, typed_regexp, string, &slots, slots_per_match),
-                    last_index: global.then(|| u32_from_usize(last_index)),
+        let mut slots = MatchSlots::new();
+        // OPTIMIZATION: Where there are no captures, the slots are what find_all() finds in one go. It advances one code
+        //               unit after an empty match, so Unicode patterns take the loop, and so does a search that exceeds
+        //               the limit.
+        if global
+            && !full_unicode
+            && slots_per_match == 2
+            && let Some(matches) = compiled_regex.find_all(string_view, 0)
+        {
+            slots.reserve_exact(matches.len() * slots_per_match);
+            slots.extend(
+                matches
+                    .iter()
+                    .flat_map(|found| [found.start() as i32, found.end() as i32]),
+            );
+        } else {
+            let mut last_index = 0;
+            while last_index <= length {
+                let exec_result = exec_with_unicode_last_index(&compiled_regex, string_view, last_index, full_unicode);
+                if exec_result.result == MatchResult::LimitExceeded {
+                    // NB: Only a global RegExp object matches again after a match. The steps have set its lastIndex to 0
+                    //     before the first match, and to where they were to match next after each one.
+                    let state = StateAtLimit {
+                        legacy_match: Self::legacy_match_of_slots(
+                            vm,
+                            realm,
+                            typed_regexp,
+                            string,
+                            &slots,
+                            slots_per_match,
+                        ),
+                        last_index: global.then(|| u32_from_usize(last_index)),
+                    };
+                    return Err(Stop::BacktrackLimitExceeded(state).throw(vm, regexp_object));
+                }
+                if exec_result.result != MatchResult::Match {
+                    break;
+                }
+                slots.extend_from_slice(&compiled_regex.capture_slots());
+                if !global {
+                    break;
+                }
+                let MatchPair {
+                    start: match_start,
+                    end: match_end,
+                } = compiled_regex.whole_match();
+                last_index = if match_end == match_start {
+                    advance_string_index(string_view, match_end as u64, full_unicode) as usize
+                } else {
+                    match_end
                 };
-                return Err(Stop::BacktrackLimitExceeded(state).throw(vm, regexp_object));
             }
-            if exec_result.result != MatchResult::Match {
-                break;
-            }
-            // NB: Most searches find nothing, and so need no room. One that is global usually finds more than one match.
-            if slots.is_empty() {
-                slots = Vec::with_capacity(slots_per_match * if global { 8 } else { 1 });
-            }
-            for slot in 0..slots_per_match {
-                slots.push(capture_slot(&compiled_regex, slot));
-            }
-            if !global {
-                break;
-            }
-            let MatchPair {
-                start: match_start,
-                end: match_end,
-            } = compiled_regex.whole_match();
-            last_index = if match_end == match_start {
-                advance_string_index(string_view, match_end as u64, full_unicode) as usize
-            } else {
-                match_end
-            };
         }
 
         // NB: A global search ends with a RegExpBuiltinExec that finds nothing, which sets lastIndex to 0, and one that
         //     is not global leaves it alone.
         if global {
-            regexp_object.set_with_cache(
-                vm,
-                &NAMES.lastIndex,
-                Value::from_i32(0),
-                cache(vm, CacheSite::RegExpPrototypeSymbolReplaceLastIndex),
-            )?;
+            regexp_object.replace_direct(vm, NEW_REGEXP_OBJECT_LAST_INDEX_OFFSET, Value::from_i32(0));
         }
 
         if let Some(legacy_match) =
@@ -2263,9 +2264,6 @@ impl RegExpPrototype {
             return Ok(Value::from_string(string));
         }
 
-        let string_data = string.utf16_string();
-        let string_view = Utf16View::of_string(&string_data);
-
         // OPTIMIZATION: Steps 13 to 17 can read the matches and captures directly from the input when
         //               matching ran natively and the replacement is a string.
         if let Some(matches) = &native_matches
@@ -2279,9 +2277,13 @@ impl RegExpPrototype {
                     end: slots[1] as usize,
                     capture_slots: &slots[2..],
                 });
-            let result = replace_with_template(vm, string_view, Utf16View::of_string(template), matches)?;
+            let template = Utf16View::of_string(template);
+            let result = replace_with_template(vm, string.utf16_string_view(), template, matches)?;
             return Ok(Value::from_string(PrimitiveString::create(vm, result)));
         }
+
+        let string_data = string.utf16_string();
+        let string_view = Utf16View::of_string(&string_data);
 
         // 13. Let accumulatedResult be the empty String.
         // NB: Most results are about as long as S.
@@ -2313,7 +2315,7 @@ impl RegExpPrototype {
                         Value::UNDEFINED
                     });
                 }
-                (matched, end - start, start as f64, Value::UNDEFINED)
+                (matched, end - start, start, Value::UNDEFINED)
             } else {
                 let result = results.get(result_index).expect("the index is in bounds");
 
@@ -2337,10 +2339,10 @@ impl RegExpPrototype {
                     &NAMES.index,
                     cache(vm, CacheSite::RegExpPrototypeSymbolReplaceIndex),
                 )?;
-                let mut position = position_value.to_integer_or_infinity(vm)?;
+                let position = position_value.to_integer_or_infinity(vm)?;
 
                 // f. Set position to the result of clamping position between 0 and lengthS.
-                position = position.clamp(0.0, string.length_in_utf16_code_units() as f64);
+                let position = position.clamp(0.0, string.length_in_utf16_code_units() as f64) as usize;
 
                 // g. Let captures be a new empty List.
 
@@ -2375,14 +2377,15 @@ impl RegExpPrototype {
 
             // NB: Append the text for step m as part of steps k and l to account for the entire result
             //     without building a separate replacement string. An overlapping match still runs user code.
-            let prefix = (position as usize >= next_source_position)
-                .then(|| string_view.substring_view(next_source_position, position as usize - next_source_position));
+            let prefix = (position >= next_source_position)
+                .then(|| string_view.substring_view(next_source_position, position - next_source_position));
 
             // k. If functionalReplace is true, then
             if replace_value.is_function() {
                 // i. Let replacerArgs be the list-concatenation of « matched », captures, and « 𝔽(position), S ».
-                replacer_args.push(Value::from_f64(position));
-                replacer_args.push(Value::from_string(string));
+                // NB: Every index in a string fits in an i32.
+                const { assert!(MAX_STRING_LENGTH <= i32::MAX as usize) };
+                replacer_args.extend_from_slice(&[Value::from_i32(position as i32), Value::from_string(string)]);
 
                 // ii. If namedCaptures is not undefined, then
                 if !named_captures.is_undefined() {
@@ -2422,7 +2425,7 @@ impl RegExpPrototype {
                     vm,
                     Utf16View::of_string(&matched_data),
                     string_view,
-                    position as usize,
+                    position,
                     &replacer_args.values()[1..],
                     named_captures,
                     Utf16View::of_string(replace_string),
@@ -2439,7 +2442,7 @@ impl RegExpPrototype {
                 // OPTIMIZATION: Done above as each part becomes available.
 
                 // iii. Set nextSourcePosition to position + matchLength.
-                next_source_position = position as usize + matched_length;
+                next_source_position = position + matched_length;
             }
         }
 

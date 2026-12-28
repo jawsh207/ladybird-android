@@ -19,11 +19,11 @@ use crate::runtime::array::Array;
 use crate::runtime::array_buffer::Order;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::ThrowCompletionOr;
+use crate::runtime::completion::{Throw, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::iterator::{BuiltinIteratorNext, BuiltinIteratorStep};
+use crate::runtime::iterator::{BuiltinIteratorNext, BuiltinIteratorStep, IteratorRecordImpl, iterator_close};
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
@@ -67,6 +67,30 @@ pub fn packed_array_iteration_is_unobservable(
     iterator_method: Gc<FunctionObject>,
 ) -> bool {
     array.is_simple_packed_array() && uses_builtin_array_iterator(vm, realm, iterator_method)
+}
+
+/// The iterator that a call of the iterator method of `items` made, where makes_builtin_array_iterator() was true of
+/// it, as it is after `steps` steps.
+///
+/// NB: GetIteratorFromMethod reads the next method before anything reads from `items`, so this is the builtin method
+///     that array iterators had then, also if the page has replaced it since.
+pub(crate) fn builtin_array_iterator_after_steps(
+    vm: &Vm,
+    realm: Gc<Realm>,
+    items: Value,
+    steps: u64,
+) -> IteratorRecordImpl {
+    let iterator = ArrayIterator::create(vm, realm, items, PropertyKind::Value);
+    iterator.index.set(steps);
+    let next_method = Value::from_object(realm_watchpoints::array_iterator_builtin_next(realm));
+    IteratorRecordImpl::new(Some(iterator.upcast()), next_method, false)
+}
+
+/// CloseArrayIteratorAndThrow ( arrayLike, steps, error ), for builtin files.
+pub(crate) fn close_array_iterator_and_throw_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
+    let realm = vm.current_realm().expect("a builtin runs in a realm");
+    let iterator = builtin_array_iterator_after_steps(vm, realm, vm.argument(0), vm.argument(1).as_f64() as u64);
+    iterator_close(vm, &iterator, Throw::new(vm.argument(2)).into()).into_throw_completion_or()
 }
 
 #[repr(C)]
@@ -260,9 +284,10 @@ pub fn iterated_array_like_element(vm: &Vm, array: &Object, index: u64) -> Throw
     // a. Let elementKey be ! ToString(indexNumber).
     // b. Let elementValue be ? Get(array, elementKey).
     // OPTIMIZATION: For objects that don't interfere with indexed property access, we try looking directly at storage.
-    // NB: The index is passed to the storage as the u32 it takes, which truncates indices past 2^32 - 1.
-    let storage_index = index as u32;
-    if !array.may_interfere_with_indexed_property_access() {
+    // NB: The storage only has elements at indices of 32 bits. Properties past them have string keys.
+    if !array.may_interfere_with_indexed_property_access()
+        && let Ok(storage_index) = u32::try_from(index)
+    {
         if let Some(element) = array.indexed_get(storage_index) {
             if !element.value.is_accessor() {
                 return Ok(element.value);

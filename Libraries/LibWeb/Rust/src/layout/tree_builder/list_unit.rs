@@ -12,6 +12,7 @@
 
 use super::planned_build::{UnitCommit, commit_plan, run_post_commit_events};
 use super::*;
+use crate::layout::counters::CounterOwner;
 use crate::layout::layout_node_arena::PlannedLinks;
 use crate::layout::tree_plan::box_fact;
 use crate::layout::tree_plan::planner::{ListWindow, PlanContext, Planner, SubtreePlan, UnitPlanning};
@@ -54,12 +55,23 @@ pub(super) fn update_child_list(
     let restyled = reasons
         & (layout_tree_update_reuse_reason::PSEUDO_ELEMENT_CHANGE | layout_tree_update_reuse_reason::RESTYLE)
         != 0;
+    let mut lays_out_children_another_way = false;
     if is_element {
         let host_calls = host.host_calls();
         let arena = host.arena_mut();
+        let layout_before = arena.layout_children_were_built_for(root);
         // NB: The host may have installed the style in the list's box alone, and left the anonymous boxes to the build.
         if !arena.install_published_style_in_kept_box(host_calls, element, root) && restyled {
             arena.reinherit_anonymous_descendants(host_calls, root);
+        }
+        lays_out_children_another_way = arena.layout_children_were_built_for(root) != layout_before;
+        if lays_out_children_another_way {
+            take_fresh_box_kind(arena, root, element);
+        }
+        // NB: What the box derives from where it is follows its style too: an absolutely positioned box is no flex item.
+        let parent = arena.data(root).parent.get();
+        if reasons & layout_tree_update_reuse_reason::RESTYLE != 0 && !parent.is_invalid() {
+            arena.note_kept_child_moved(parent, root);
         }
     }
     let mut unit = UnitPlanning {
@@ -143,12 +155,41 @@ pub(super) fn update_child_list(
         .iter()
         .map(|&owner| host.arena().bound_pseudo_element_row(owner, GENERATED_FOR_FIRST_LETTER))
         .collect();
-    let changed_at_or_before = reconcile(host, state, root, plan, unit.window, &first_letters);
+    let changed_at_or_before = reconcile(
+        host,
+        state,
+        root,
+        plan,
+        unit.window,
+        lays_out_children_another_way,
+        &first_letters,
+    );
     // NB: A style change of the list's box, or of its pseudo-elements, may change the style the first letter derives.
     for (owner, changed) in first_letter_owners.into_iter().zip(changed_at_or_before) {
         if restyled || changed {
             state.first_letter_owners_to_split_again.push(owner);
         }
+    }
+}
+
+/// Gives `root`, the box of `element` that the list it is an entry of kept, the kind a fresh build gives it: a box that
+/// came to lay out its children another way may be of another kind.
+fn take_fresh_box_kind(arena: &mut LayoutNodeArena, root: LayoutNode, element: StyleNodeID) {
+    let kind = arena.data(root).kind.get();
+    if !matches!(kind, NodeKind::BlockContainer | NodeKind::Box) {
+        return;
+    }
+    let Some(fresh_kind) =
+        arena.with_style_store(|engine| crate::layout::tree_plan::planner::fresh_box_kind(engine, arena, element))
+    else {
+        return;
+    };
+    if fresh_kind != kind {
+        assert!(
+            matches!(fresh_kind, NodeKind::BlockContainer | NodeKind::Box),
+            "a kept box becomes one of another kind only where just the layout of its children differs"
+        );
+        arena.write_shape(root).set_kind(fresh_kind);
     }
 }
 
@@ -158,8 +199,12 @@ pub(super) fn first_letter_owners_at_or_above(
     engine: &RetainedState,
     element: StyleNodeID,
 ) -> impl Iterator<Item = StyleNodeID> + '_ {
-    std::iter::successors(Some(element), |&current| engine.parent_element_or_host(current))
-        .filter(|&current| engine.has_published_first_letter_style(current))
+    std::iter::successors(Some(element), |&current| {
+        engine
+            .assigned_slot_of(current)
+            .or_else(|| engine.parent_element_or_host(current))
+    })
+    .filter(|&current| engine.has_published_first_letter_style(current))
 }
 
 /// Whether `LIBWEB_VERIFY_KEPT_LAYOUT_BOXES=1` asks the walk to check every box it keeps against a fresh build, read once.
@@ -797,7 +842,6 @@ fn last_kept_entry_showing_counter_value(
     element: StyleNodeID,
     plan: &SubtreePlan,
 ) -> Option<u32> {
-    use crate::layout::counters::CounterOwner;
     let generated_content = arena.generated_content();
     if !generated_content.any_content_shows_counter_value() {
         return None;
@@ -964,6 +1008,46 @@ fn old_rows_between(arena: &LayoutNodeArena, start: NodeSlotId, last: NodeSlotId
     })
 }
 
+/// The owners of counters of the first boxes the list keeps after each place where `planned` holds other boxes than
+/// `old_rows`, what the list held before.
+fn counter_owners_kept_after_changes(
+    arena: &LayoutNodeArena,
+    planned: &[PlannedRow],
+    old_rows: &[OldRow],
+) -> Vec<CounterOwner> {
+    let mut previous = None;
+    let previous_in_old_list: HashMap<NodeSlotId, Option<NodeSlotId>> = old_rows
+        .iter()
+        .filter(|row| !row.is_wrapper)
+        .map(|row| (row.slot, previous.replace(row.slot)))
+        .collect();
+    let mut owners = Vec::new();
+    let mut previous = None;
+    let mut list_changed = false;
+    for row in planned.iter().filter(|row| row.role != PlannedRole::Wrapper) {
+        let previous = previous.replace(row.slot);
+        list_changed |= previous_in_old_list.get(&row.slot) != Some(&previous);
+        if row.role != PlannedRole::Kept || !list_changed {
+            continue;
+        }
+        // NB: The top box of a table is its anonymous wrapper. The box of a text owns no counters.
+        let mut slot = row.slot;
+        if arena.data(slot).kind.get() == NodeKind::TableWrapper {
+            slot = arena.data(slot).first_child.get();
+        }
+        let data = arena.data(slot);
+        let generated_for = data.generated_for.get();
+        if let Some(element) = arena.node_style_node(slot)
+            && element.element_index().is_some()
+            && (generated_for != 0 || !node_facts::has_flag(data, NodeFlag::Anonymous))
+        {
+            owners.push(CounterOwner { element, generated_for });
+            list_changed = false;
+        }
+    }
+    owners
+}
+
 /// The facts of a box's display that tell an anonymous box of a list from another.
 const WRAPPER_KEY_FACTS: u32 = box_fact::INLINE_OUTSIDE
     | box_fact::FLOW_INSIDE
@@ -991,13 +1075,15 @@ enum ListChange {
 }
 
 /// Reconciles the child list of `root` with `plan`, answering for each of the `watched` boxes whether the list changed at
-/// or before it in pre-order, or it is not in the tree.
+/// or before it in pre-order, or it is not in the tree. Where `lays_out_children_another_way`, the children the list keeps
+/// count as moved to another box.
 fn reconcile(
     host: &mut TreeBuilderHost<'_>,
     state: &mut TreeBuilderState,
     root: LayoutNode,
     mut plan: SubtreePlan,
     window: Option<ListWindow>,
+    lays_out_children_another_way: bool,
     watched: &[NodeSlotId],
 ) -> Vec<bool> {
     let (planned, (planned_first_child, planned_last_child)) = read_planned_list(host.arena(), &plan, root);
@@ -1030,6 +1116,9 @@ fn reconcile(
         "a window ends at a box the list keeps"
     );
     let old_rows: Vec<_> = old_rows_between(host.arena(), start, end).collect();
+    if !host.arena().has_no_counters() {
+        state.counter_owners_kept_after_changes = counter_owners_kept_after_changes(host.arena(), &planned, &old_rows);
+    }
 
     // The anonymous boxes the list makes again take over those it had: the one that held the first box below them the
     // list keeps, under the same parent, or else the next one under that parent, in the order of the list, that is
@@ -1226,14 +1315,18 @@ fn reconcile(
         let reused_parent = taken_over.get(&row.parent).copied();
         let parent = reused_parent.unwrap_or(row.parent);
         if row.role == PlannedRole::Kept {
-            if row.old_parent == parent {
+            if row.old_parent == parent && !(lays_out_children_another_way && parent == root) {
                 continue;
             }
             kept_moved = true;
             host.arena_mut().note_kept_child_moved(parent, row.slot);
         } else {
             // A reused anonymous wrapper stays under the same parent.
-            if taken_over.contains_key(&row.slot) {
+            if let Some(&wrapper) = taken_over.get(&row.slot) {
+                if lays_out_children_another_way && parent == root {
+                    kept_moved = true;
+                    host.arena_mut().note_kept_child_moved(parent, wrapper);
+                }
                 continue;
             }
             if row.parent == root || reused_parent.is_some() {

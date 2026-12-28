@@ -611,7 +611,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_attribute_change_steps(dialog::attribute_change_steps)
             .ignoring_id_and_class(),
     ),
-    (NodeClassId::HTMLDivElement, html::DIV),
+    (NodeClassId::HTMLDivElement, html::DIV_OR_PARAGRAPH),
     (
         NodeClassId::HTMLFieldSetElement,
         ElementSteps::box_kind(ElementBoxKind::FieldSet)
@@ -761,7 +761,7 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
             .with_reset_algorithm(output::reset_algorithm)
             .with_clear_algorithm(output::clear_algorithm),
     ),
-    (NodeClassId::HTMLParagraphElement, html::PARAGRAPH),
+    (NodeClassId::HTMLParagraphElement, html::DIV_OR_PARAGRAPH),
     (NodeClassId::HTMLPreElement, html::PRE),
     (
         NodeClassId::HTMLProgressElement,
@@ -1350,7 +1350,7 @@ pub(super) fn run_attribute_change_steps(
         attribute_change_steps(main_thread, element, name, old_value, value_changed);
     }
     if value_changed && name.namespace().is_none() && element.class_id().is_a(NodeClassId::SVGElement) {
-        svg::animation::transform_attribute_changed(main_thread, element, name.local_name().units());
+        svg::animation::animation_base_value_changed(main_thread, element, name.local_name().units());
         if element.class_id().is_a(NodeClassId::SVGGraphicsElement) {
             svg::conditional_processing::graphics_element_attribute_changed(main_thread, element, name);
         }

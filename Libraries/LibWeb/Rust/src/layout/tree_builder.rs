@@ -11,8 +11,8 @@ use crate::css::css_enums::{content_visibility, white_space_collapse};
 use crate::css::style::RecordDemand;
 use crate::css::style::RetainedState;
 use crate::css::style::bridge::{
-    ElementBoxKind, FfiDemandedPseudoElement, FfiPseudoElementRecordDemand, answer_record_demand,
-    element_adjustment_fact, element_construction_fact,
+    ElementBoxKind, FfiDemandedPseudoElement, PseudoElementRecordDemand, answer_record_demand, element_adjustment_fact,
+    element_construction_fact,
 };
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::layout_style::{AnonymousStyleKind, AnonymousStyleOverrides, DerivedStyleRecord, LayoutStyle};
@@ -59,7 +59,10 @@ pub(crate) struct TreeBuilderState {
     /// The boxes whose `::first-letter` is split out again once the build is over, see
     /// [`list_unit::split_first_letters_again`].
     first_letter_owners_to_split_again: Vec<StyleNodeID>,
-    /// Whether the build changed the quote depth of boxes it kept, which only a build of every box finds again.
+    /// The first owners of counters that the last child list planned again kept after each place where it changed.
+    counter_owners_kept_after_changes: Vec<crate::layout::counters::CounterOwner>,
+    /// Whether the build changed the quote depth of boxes it kept, or a counter value one of them shows, which only a
+    /// build of every box finds again.
     asks_for_every_box_again: bool,
     /// Whether the build reached an element no style update settled, which it built no box for.
     reached_unstyled_element: bool,
@@ -616,6 +619,7 @@ impl TreeBuilderHost<'_> {
     /// whether its subtree survives with it, which only an SVG resource box's does.
     /// `cleared_subtree_root` is the root of the subtree being cleared, or none when the clear is
     /// not bounded to one.
+    #[track_caller]
     fn clear_stale_layout_node(&mut self, node: StyleNodeID, cleared_subtree_root: Option<StyleNodeID>) -> bool {
         let host_calls = self.host_calls();
         let arena = &mut *self.arena;
@@ -725,6 +729,7 @@ pub(crate) fn detach_remaining_rows_for_removal(
     }
 }
 
+#[track_caller]
 pub(crate) fn clear_synthetic_pseudo_element_boxes(
     host_calls: HostCalls<'_>,
     arena: &mut LayoutNodeArena,
@@ -740,6 +745,7 @@ pub(crate) fn clear_synthetic_pseudo_element_boxes(
 
 /// The pseudo-element of kind `generated_for` on the element `node` gives up its box, subtree and
 /// all.
+#[track_caller]
 fn free_pseudo_element_box(
     host_calls: HostCalls<'_>,
     arena: &mut LayoutNodeArena,
@@ -772,6 +778,7 @@ fn clear_stale_subtree(host: &mut TreeBuilderHost, root: StyleNodeID, scope: Sta
     }
 }
 
+#[track_caller]
 fn clear_stale_node(
     host: &mut TreeBuilderHost,
     node: StyleNodeID,
@@ -792,6 +799,7 @@ fn clear_stale_node(
 
 /// Walks below a node whose own facts the caller already read. Clearing a node's box never moves a
 /// node, so each child's own step carries where the walk goes after it.
+#[track_caller]
 fn clear_stale_subtree_descendants(
     host: &mut TreeBuilderHost,
     facts: StaleWalkFacts,
@@ -1038,7 +1046,7 @@ fn stamp_nested_list_marker_row(
             .pseudo_published_style_record(generator, pseudo_kind_of(GENERATED_FOR_MARKER))
             .or_else(|| {
                 let demand = RecordDemand::PseudoElement(
-                    FfiPseudoElementRecordDemand::ReadOnly,
+                    PseudoElementRecordDemand::ReadOnly,
                     FfiDemandedPseudoElement::Marker,
                     StyleAtomID::NONE,
                 );
@@ -1482,10 +1490,12 @@ impl<'a> TreeBuilderHost<'a> {
         self.arena_mut().move_child(child, new_parent, before);
     }
 
+    #[track_caller]
     fn free_unplaced(&mut self, node: UnplacedLayoutNode) {
         self.free_subtree(node.into_slot());
     }
 
+    #[track_caller]
     fn free_subtree(&mut self, node: LayoutNode) {
         self.host_calls().free_subtree(self.arena, node);
     }
@@ -1552,6 +1562,7 @@ impl<'a> TreeBuilderHost<'a> {
         }
     }
 
+    #[track_caller]
     fn remove_nodes(&mut self, nodes: &[LayoutNode]) {
         for &node in nodes {
             let parent = self.parent(node);
@@ -1835,7 +1846,9 @@ fn create_writing_suggestion_boxes(host: &mut TreeBuilderHost<'_>, element: Styl
             if engine.has_published_first_letter_style(current) {
                 return false;
             }
-            ancestor = engine.parent_element_or_host(current);
+            ancestor = engine
+                .assigned_slot_of(current)
+                .or_else(|| engine.parent_element_or_host(current));
         }
         true
     });

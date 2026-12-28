@@ -25,6 +25,7 @@ use crate::layout_forward::heap_region_base;
 use crate::runtime::abstract_operations::{call, call_function_object};
 use crate::runtime::accessor::Accessor;
 use crate::runtime::array::Array;
+use crate::runtime::array_prototype;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
 use crate::runtime::big_int_algorithms::{self, CompareResult};
 use crate::runtime::big_int_object::BigIntObject;
@@ -427,6 +428,10 @@ impl Value {
             // OPTIMIZATION: A String object with the builtin conversion methods converts to its [[StringData]].
             if let Some(string) = StringObject::string_data_if_it_converts_to_it(vm, &object) {
                 return Ok(Value::from_string(string));
+            }
+            // OPTIMIZATION: An array with the builtin conversion methods converts to the join of its elements.
+            if let Some(string) = array_prototype::join_if_array_converts_to_it(vm, object, preferred_type) {
+                return Ok(string);
             }
             // OPTIMIZATION: A Date with the builtin conversion methods converts to its [[DateValue]] as a number.
             if preferred_type == PreferredType::Number
@@ -2574,12 +2579,13 @@ impl AsciiBuffer {
 
 /// The decimal representation of an integer, written on the stack.
 pub(crate) struct DecimalDigits {
-    // The 20 digits of u64::MAX, or a minus sign and the 19 digits of i64::MIN.
+    // The 20 digits of u64::MAX, or a minus sign and the 19 digits of i64::MIN, plus one optional prefix byte.
     digits: [u8; 21],
     start: usize,
 }
 
 impl DecimalDigits {
+    #[inline(always)]
     pub(crate) fn new(mut value: u64) -> Self {
         /// The two digits of each number below 100.
         const DIGIT_PAIRS: [[u8; 2]; 100] = {
@@ -2610,13 +2616,19 @@ impl DecimalDigits {
         Self { digits, start }
     }
 
+    #[inline(always)]
     pub(crate) fn new_signed(value: i64) -> Self {
         let mut result = Self::new(value.unsigned_abs());
         if value < 0 {
-            result.start -= 1;
-            result.digits[result.start] = b'-';
+            result.prepend(b'-');
         }
         result
+    }
+
+    #[inline]
+    pub(crate) fn prepend(&mut self, byte: u8) {
+        self.start -= 1;
+        self.digits[self.start] = byte;
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {

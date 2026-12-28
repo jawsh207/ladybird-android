@@ -350,43 +350,6 @@ pub(crate) fn simplify_parsed_calculation(
     Some((simplified, numeric_type))
 }
 
-pub(crate) fn serialize_context_free_calculation(
-    name: &[u16],
-    values: &[crate::css::parser::component_value::ComponentValue],
-    expected_base_type: usize,
-) -> Option<Vec<u16>> {
-    let root = crate::css::parser::calc_parser::parse_a_calc_function_node(
-        name,
-        values,
-        crate::css::parser::calc_parser::CalcParserContext {
-            percentages_resolve_as: None,
-            allow_percentages: false,
-            property: 0,
-            random_function_index: None,
-            allowed_color_channels: 0,
-            allow_size_keyword: false,
-            allow_random_functions: false,
-            parse_context: None,
-        },
-    )
-    .ok()?;
-    let (_, numeric_type) = simplify_parsed_calculation(root.clone(), None)?;
-    if !numeric_type.matches_dimension(expected_base_type, None) {
-        return None;
-    }
-    let calculated = crate::css::style_value::StyleValueData::Calculated(StyleValueBox::new(CalculatedPayload {
-        rust_calculation: CalcNodeHandle::from_arc(root),
-        resolve_as_is_number: false,
-        resolve_as_base: 0,
-        resolved_type: FfiNumericType::from_calc(Some(numeric_type)),
-        has_percentages_resolve_as: false,
-        percentages_resolve_as: 0,
-        resolve_numbers_as_integers: false,
-        accepted_ranges: crate::css::style_value::RetainedNumericRangeList::empty(),
-    }));
-    Some(crate::css::serialize::serialize_style_value_to_utf16(&calculated))
-}
-
 /// The result of evaluating a calculation: the numeric value in canonical
 /// units and the numeric type it carries.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -754,9 +717,13 @@ impl CalcNode {
                 Some(step) => add_children(&[min, max, step]),
                 None => add_children(&[min, max]),
             },
+            // https://drafts.csswg.org/css-values-4/#sign-funcs
+            // The return type is a <number>, made consistent with the input calculation’s type.
+            CalcNode::Sign(child) => {
+                CalcNumericType::default().made_consistent_with(&child.numeric_type(percentage_leaf_type)?)
+            }
             // «[ ]» (empty map).
-            CalcNode::Sign(..)
-            | CalcNode::Sin(..)
+            CalcNode::Sin(..)
             | CalcNode::Cos(..)
             | CalcNode::Tan(..)
             | CalcNode::Pow { .. }
@@ -1726,13 +1693,17 @@ impl CalcNode {
             } => {
                 let maybe_a = value.try_canonical_result(context)?;
                 let maybe_b = interval.try_canonical_result(context)?;
-                let consistent_type = maybe_a.numeric_type?.made_consistent_with(&maybe_b.numeric_type?)?;
+                // https://drafts.csswg.org/css-values-4/#calc-type-checking
+                // The result of adding the types of its comma-separated calculations.
+                let numeric_type = maybe_a.numeric_type?.added_to(&maybe_b.numeric_type?)?;
                 let a = maybe_a.value;
-                let b = maybe_b.value;
+                // NB: The sign of B does not change its multiples. Use a positive step so
+                //     floor and ceil give the lower and upper multiples in that order.
+                let b = maybe_b.value.abs();
                 let result_with = |value: f64| {
                     Some(CalcResult {
                         value,
-                        numeric_type: Some(consistent_type),
+                        numeric_type: Some(numeric_type),
                     })
                 };
 
@@ -1775,7 +1746,7 @@ impl CalcNode {
                 // If A is exactly equal to an integer multiple of B, round() resolves to A exactly
                 // (preserving whether A is 0- or 0+, if relevant).
                 if a % b == 0.0 {
-                    return Some(maybe_a);
+                    return result_with(a);
                 }
 
                 // Otherwise, there are two integer multiples of B that are potentially "closest"
@@ -1880,7 +1851,11 @@ impl CalcNode {
                 sharing,
                 ..
             } => {
-                let random_base_value = context.random_base_value.as_ref()?(sharing)?;
+                // https://drafts.csswg.org/css-values-5/#random-caching
+                // While 1 is technically allowed as a valid value (because CSS grammars can only express closed
+                // ranges), the random base value is clamped to the highest representable value less than 1,
+                // so random base values remain in the half-open range [0, 1).
+                let random_base_value = context.random_base_value.as_ref()?(sharing)?.clamp(0.0, 1.0_f64.next_down());
                 let minimum = min.try_canonical_result(context)?;
                 let maximum = max.try_canonical_result(context)?;
                 let minimum_value = minimum.value;
@@ -2544,6 +2519,35 @@ impl CalcNode {
                 {
                     return shared(node);
                 }
+                // INTEROP: Chromium and Firefox still scale a single dimension or percentage when another
+                //          factor needs a context, as in calc(sibling-index() * 2em * 3).
+                if let Some(number_index) = number_index
+                    && let CalcNode::Numeric(number) = *flattened[number_index]
+                {
+                    let mut dimensions = flattened.iter().enumerate().filter(|(index, factor)| {
+                        *index != number_index
+                            && !factor
+                                .numeric_type(context.percentage_leaf_type)
+                                .is_some_and(|numeric_type| numeric_type.matches_number(context.resolve_as))
+                    });
+                    if let Some((index, factor)) = dimensions.next()
+                        && let CalcNode::Numeric(value) = **factor
+                        && dimensions.next().is_none()
+                    {
+                        let scaled = shared(CalcNode::Numeric(value.with_raw(value.raw() * number.raw())));
+                        if flattened.len() == 2 {
+                            return scaled;
+                        }
+                        flattened[index] = scaled;
+                        flattened.remove(number_index);
+                    } else if number.raw() == 1.0 && flattened.len() > 1 {
+                        // INTEROP: Chromium and Firefox omit a factor of one from an unresolved product.
+                        flattened.remove(number_index);
+                        if flattened.len() == 1 {
+                            return flattened.remove(0);
+                        }
+                    }
+                }
                 let product = shared(CalcNode::Product(flattened));
                 // NB: The steps above never look into an Invert node holding a product, so 64px / (300px / 1s) stays a
                 //     product here although its value is the time 0.213333s. Where the value is computed or resolved,
@@ -2803,18 +2807,10 @@ pub fn collect_external_resolutions(node: &CalcNode, resolutions: &mut Vec<CalcE
 }
 
 pub(crate) fn collect_unfixed_random_sharings(node: &CalcNode, sharings: &mut Vec<*const StyleValueData>) {
-    if let CalcNode::Random { sharing, .. } = node
-        && let StyleValueData::RandomValueSharing(random_value_sharing_payload) = sharing.data()
-    {
-        let RandomValueSharingPayload { fixed_value, .. } = &**random_value_sharing_payload;
-        if let Some(fixed_value) = fixed_value.optional_data() {
-            crate::css::style_compute::collect_unfixed_random_sharings_in_value(fixed_value, sharings);
-        } else {
-            let pointer = sharing.pointer();
-            if !sharings.contains(&pointer) {
-                sharings.push(pointer);
-            }
-        }
+    // NB: Non-math functions are leaves of the calculation tree, but their style values
+    //     can contain calculations of their own, such as an anchor side or fallback.
+    if let CalcNode::Random { sharing: value, .. } | CalcNode::NonMathFunction { value, .. } = node {
+        crate::css::style_compute::collect_unfixed_random_sharings_in_value(value.data(), sharings);
     }
     node.for_each_child(&mut |child| collect_unfixed_random_sharings(child, sharings));
 }
@@ -3751,17 +3747,11 @@ impl CalcSerializer<'_> {
                 //    append " * " to s. Create a numeric value in the canonical unit for fn's type
                 //    (such as px for <length>), with a value of 1. Serialize this numeric value
                 //    and append it to s.
-                let suffix = match value {
-                    CalcNumericValue::Number { .. } => "",
-                    CalcNumericValue::Angle { .. } => " * 1deg",
-                    CalcNumericValue::Flex { .. } => " * 1fr",
-                    CalcNumericValue::Frequency { .. } => " * 1hz",
-                    CalcNumericValue::Length { .. } => " * 1px",
-                    CalcNumericValue::Percentage(..) => " * 1%",
-                    CalcNumericValue::Resolution { .. } => " * 1dppx",
-                    CalcNumericValue::Time { .. } => " * 1s",
-                };
-                self.literal(suffix);
+                // INTEROP: Keep the unit of a relative length until it can be resolved.
+                if !matches!(value, CalcNumericValue::Number { .. }) {
+                    self.literal(" * ");
+                    self.leaf(value.with_raw(1.0));
+                }
                 // 4. Append ")" to s, then return it.
                 self.literal(")");
                 return;
@@ -4194,9 +4184,9 @@ pub enum AbsolutizedCalculation {
     Value(crate::css::style_value::StyleValueData),
 }
 
-/// Absolutizes the fallback value of an anchor() or anchor-size() function, which keeps its
-/// anchor query until style and layout interleaving resolves it. Returns the rebuilt function,
-/// none when nothing changed, or None when the fallback value cannot absolutize.
+/// Absolutizes the side and fallback of an anchor function, keeping its anchor query until style
+/// and layout interleaving resolves it. Returns the rebuilt function, Some(None) when nothing
+/// changed, or None when an argument cannot be absolutized.
 pub fn absolutize_anchor_function(
     value: &crate::css::style_value::StyleValueData,
     length_context: &crate::css::style_compute::FfiLengthResolutionContext,
@@ -4205,37 +4195,49 @@ pub fn absolutize_anchor_function(
 ) -> Option<Option<crate::css::style_value::StyleValueData>> {
     use crate::css::style_value::StyleValueData;
     let (_, _, fallback_value) = value.anchor_name_and_fallback()?;
+    let absolutize_calculation = |calculation: &StyleValueData| {
+        Some(
+            match absolutize_calculation_value(calculation, length_context, tree_counting, random_base_values)? {
+                AbsolutizedCalculation::Unchanged => None,
+                AbsolutizedCalculation::Percentage(value) => Some(StyleValueData::Percentage { value }),
+                AbsolutizedCalculation::Value(value) => Some(value),
+            },
+        )
+    };
+    let absolutized_side = if let StyleValueData::Anchor(anchor) = value
+        && let side @ StyleValueData::Calculated(..) = anchor.anchor_side.data()
+    {
+        let absolute = absolutize_calculation(side)?;
+        let value = match absolute.as_ref().unwrap_or(side) {
+            StyleValueData::Percentage { value } => *value,
+            calculation => resolve_calculated_percentage_without_context(calculation)?,
+        };
+        Some(StyleValueData::Percentage { value })
+    } else {
+        None
+    };
     let absolutized_fallback = match fallback_value.optional_data() {
-        None => return Some(None),
         Some(StyleValueData::Length { value, unit }) => {
             let result = crate::css::style_compute::absolutize_length_for_calc(*value, *unit as usize, length_context);
             if !result.handled {
                 return None;
             }
-            if !result.changed {
-                return Some(None);
-            }
-            StyleValueData::Length {
+            result.changed.then(|| StyleValueData::Length {
                 value: result.px,
                 unit: crate::css::style_compute::px_length_unit(),
-            }
+            })
         }
-        Some(fallback @ StyleValueData::Calculated { .. }) => {
-            match absolutize_calculation_value(fallback, length_context, tree_counting, random_base_values)? {
-                AbsolutizedCalculation::Unchanged => return Some(None),
-                AbsolutizedCalculation::Percentage(value) => StyleValueData::Percentage { value },
-                AbsolutizedCalculation::Value(value) => value,
-            }
+        Some(fallback @ StyleValueData::Calculated(..)) => absolutize_calculation(fallback)?,
+        Some(fallback @ (StyleValueData::Anchor(..) | StyleValueData::AnchorSize(..))) => {
+            absolutize_anchor_function(fallback, length_context, tree_counting, random_base_values)?
         }
-        Some(fallback @ (StyleValueData::Anchor { .. } | StyleValueData::AnchorSize { .. })) => {
-            match absolutize_anchor_function(fallback, length_context, tree_counting, random_base_values)? {
-                Some(value) => value,
-                None => return Some(None),
-            }
-        }
-        Some(_) => return Some(None),
+        _ => None,
     };
-    let fallback_value = RetainedStyleValueData::from_arc(StyleValueArc::new(absolutized_fallback));
+    if absolutized_side.is_none() && absolutized_fallback.is_none() {
+        return Some(None);
+    }
+    let retain = |value| RetainedStyleValueData::from_arc(StyleValueArc::new(value));
+    let fallback_value = absolutized_fallback.map_or_else(|| fallback_value.clone_retained(), retain);
     Some(Some(match value {
         StyleValueData::Anchor(anchor_payload) => {
             let AnchorPayload {
@@ -4247,7 +4249,7 @@ pub fn absolutize_anchor_function(
             StyleValueData::Anchor(StyleValueBox::new(AnchorPayload {
                 has_anchor_name: *has_anchor_name,
                 anchor_name: anchor_name.clone(),
-                anchor_side: anchor_side.clone_retained(),
+                anchor_side: absolutized_side.map_or_else(|| anchor_side.clone_retained(), retain),
                 fallback_value,
             }))
         }
@@ -4853,16 +4855,23 @@ impl CalcNode {
     }
 }
 
-/// Structural equality of two calculated style values' trees.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_calc_equals(
+    first: &crate::css::style_value::StyleValueData,
+    second: &crate::css::style_value::StyleValueData,
+) -> bool {
+    calculated_values_equal(first, second)
+}
+
+/// Structural equality of two calculated style values' trees.
+pub fn calculated_values_equal(
     first: &crate::css::style_value::StyleValueData,
     second: &crate::css::style_value::StyleValueData,
 ) -> bool {
     use crate::css::style_value::StyleValueData;
     let tree_of = |data: &StyleValueData| {
         let StyleValueData::Calculated(calculated_payload) = data else {
-            unreachable!("rust_calc_equals requires calculated value data");
+            unreachable!("calculated_values_equal requires calculated value data");
         };
         let CalculatedPayload { rust_calculation, .. } = &**calculated_payload;
         rust_calculation.node_arc()

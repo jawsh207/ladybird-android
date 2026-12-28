@@ -19,6 +19,7 @@ use crate::bytecode::encoding::Operand;
 use crate::bytecode::executable::{
     Executable, KeyedPropertyLookup, KeyedPropertyLookupCache, ObjectPropertyIteratorCacheData,
     ObjectPropertyIteratorFastPath, PropertyLookupCache, PropertyLookupCacheEntry, PropertyLookupCacheEntryType,
+    PropertyLookupCacheTier,
 };
 use crate::bytecode::feedback::keyed_feedback_bits;
 use crate::bytecode::op;
@@ -52,6 +53,7 @@ use crate::runtime::object::{
 use crate::runtime::private_environment::PrivateEnvironment;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
+use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::shape::ShapeKey;
 use crate::runtime::typed_array::{Kind, is_valid_integer_index, typed_array_of_object};
 
@@ -95,7 +97,35 @@ fn throw_type_error(vm: &Vm, pc: u32, error_type: ErrorType) -> SlowPathControl 
     throw_error(vm, pc, ErrorKind::TypeError, error_type, &[])
 }
 
+/// Remembers the handler of the first proxy with a `get` trap that a GetById saw in its cache, if that is empty, for the
+/// JIT compiler.
+#[cold]
+fn remember_proxy(vm: &Vm, instruction: &op::GetById, proxy: &ProxyObject) {
+    let executable = vm.current_executable();
+    let cache = executable.property_lookup_cache(instruction.cache as usize);
+    let is_empty = match cache.tier() {
+        PropertyLookupCacheTier::Empty => true,
+        // NB: The cache that sites past the last one share is never written, and has no entry.
+        PropertyLookupCacheTier::Monomorphic => cache
+            .first_entry()
+            .is_some_and(|entry| entry.entry_type == PropertyLookupCacheEntryType::Empty),
+        PropertyLookupCacheTier::Polymorphic | PropertyLookupCacheTier::Megamorphic => false,
+    };
+    if is_empty && ProxyObject::find_get_trap(proxy.handler()).is_some() {
+        cache.update(PropertyLookupCacheEntryType::GetThroughProxy, |entry| {
+            entry.shape = Some(ShapeKey::of(proxy.shape()));
+            entry.prototype = Some(proxy.handler());
+            entry.property_offset = instruction.property.index_in(executable.bytecode()) as u32;
+        });
+    }
+}
+
 pub fn get_by_id(vm: &Vm, pc: u32, instruction: &op::GetById, values: &mut op::GetByIdValues) -> SlowPathControl {
+    if values.base.is_object()
+        && let Some(proxy) = values.base.as_object().downcast::<ProxyObject>()
+    {
+        remember_proxy(vm, instruction, &proxy);
+    }
     values.dst = asm_try!(vm, pc, get_by_id_impl(vm, instruction, values.base));
     feedback::record_cache_value(vm, instruction.cache, values.dst);
     SlowPathControl::continue_at(pc + op::GetById::LENGTH)
@@ -140,6 +170,10 @@ fn accessor_entry(cache: &PropertyLookupCache, object: Gc<Object>) -> Option<&Pr
     let shape = object.shape();
     entries.iter().find(|entry| entry.shape.get() == Some(shape))
 }
+
+// NB: The interpreter pushes the frames of getters like those of calls without arguments, and has their length in
+//     call_length().
+const _: () = assert!(op::GetById::LENGTH as usize == core::mem::offset_of!(op::Call, arguments));
 
 #[inline(always)]
 pub fn get_by_id_cached_accessor(
@@ -713,7 +747,7 @@ fn put_by_value_with_keyed_store_cache(
                 site_entry.key = site_cache_key;
                 site_entry.shape = Some(shape_key);
                 site_entry.property_offset = entry.property_offset;
-                site_entry.writes_data_property = entry.entry_type == PropertyLookupCacheEntryType::ChangeOwnProperty;
+                site_entry.writes_data_property = entry.writes_data_property;
                 site_entry.new_shape = entry.new_shape;
                 site_entry.prototype_chain_validity = entry.prototype_chain_validity;
             });
@@ -762,6 +796,7 @@ fn put_by_value_with_keyed_store_cache(
             PropertyLookupCacheEntryType::ChangeOwnProperty if entry.writes_data_property => {
                 lookup.entry_type = entry.entry_type;
                 lookup.property_offset = entry.property_offset;
+                lookup.writes_data_property = true;
             }
             PropertyLookupCacheEntryType::AddOwnProperty => {
                 lookup.entry_type = entry.entry_type;
@@ -1407,6 +1442,11 @@ fn try_get_fast_property_name_iterator_data(
         object_to_check = current.internal_get_prototype_of(vm)?;
     }
     seen_objects.clear();
+
+    // JIT code counts the keys of a snapshot with an int32.
+    if indexed_property_count as usize + estimated_properties_count > i32::MAX as usize {
+        return Ok(None);
+    }
 
     let mut prototype_chain_validity = None;
     if let Some(prototype) = object.shape().prototype() {

@@ -19,7 +19,7 @@ use liburl_rust::RustUrl;
 
 use super::record::Record;
 use super::{
-    Action, Download, DownloadCredentials, DownloadId, DownloadOptions, DownloadSameSiteContext, DownloadStatus,
+    Action, Download, DownloadCredentials, DownloadId, DownloadOptions, DownloadResponsePolicy, DownloadStatus,
     Downloads, Host, NewDownload, RequestId, Session, WakeId,
 };
 use crate::ffi_bytes::{FfiBytes, OnBytes};
@@ -98,13 +98,17 @@ pub struct FfiDownload<'a> {
     pub is_private: bool,
     pub private_session: Option<&'a u64>,
     pub url: RustUrl,
+    pub redirected_url: FfiBytes,
     pub destination: FfiBytes,
     pub status: DownloadStatus,
+    pub mime_type: FfiBytes,
     pub downloaded_size: u64,
     pub total_size: Option<&'a u64>,
     /// Null if there is none.
     pub error: FfiBytes,
     pub is_detached: bool,
+    pub http_error_status: Option<&'a u32>,
+    pub failed_to_save: bool,
     pub can_resume: bool,
     pub can_retry: bool,
     pub bytes_per_second: Option<&'a u64>,
@@ -120,12 +124,16 @@ impl<'a> From<&'a Download> for FfiDownload<'a> {
             is_private: download.is_private,
             private_session: download.private_session.as_ref(),
             url: RustUrl::from_url(&download.url),
+            redirected_url: optional_text(download.redirected_url.as_ref().map(|url| url.as_str())),
             destination: path_bytes(&download.destination),
             status: download.status,
+            mime_type: FfiBytes::from_slice(download.mime_type.as_bytes()),
             downloaded_size: download.downloaded_size,
             total_size: download.total_size.as_ref(),
             error: optional_text(download.error.as_deref()),
             is_detached: download.is_detached,
+            http_error_status: download.http_error_status.as_ref(),
+            failed_to_save: download.failed_to_save,
             can_resume: download.can_resume,
             can_retry: download.can_retry,
             bytes_per_second: download.bytes_per_second.as_ref(),
@@ -154,7 +162,9 @@ pub struct DownloadRecord {
     pub created_time: i64,
     pub can_restart_from_zero: bool,
     pub may_replace_destination: bool,
-    pub same_site_context: DownloadSameSiteContext,
+    pub credentials: DownloadCredentials,
+    pub retry_credentials: DownloadCredentials,
+    pub can_retry: bool,
 }
 
 impl From<&Record> for DownloadRecord {
@@ -173,7 +183,9 @@ impl From<&Record> for DownloadRecord {
             created_time: record.created_time.milliseconds_since_epoch(),
             can_restart_from_zero: record.can_restart_from_zero,
             may_replace_destination: record.may_replace_destination,
-            same_site_context: record.same_site_context,
+            credentials: record.credentials,
+            retry_credentials: record.retry_credentials.unwrap_or(record.credentials),
+            can_retry: record.retry_credentials.is_some(),
         }
     }
 }
@@ -186,7 +198,6 @@ pub enum DownloadAction<'a> {
         request: u64,
         segment_index: u32,
         url: RustUrl,
-        same_site_context: DownloadSameSiteContext,
         includes_credentials: bool,
         /// Null for a request for the whole file.
         range: FfiBytes,
@@ -226,7 +237,6 @@ impl<'a> From<&'a Action> for DownloadAction<'a> {
                 request: request.request.0,
                 segment_index: request.segment_index,
                 url: RustUrl::from_url(&request.url),
-                same_site_context: request.same_site_context,
                 includes_credentials: request.includes_credentials,
                 range: optional_text(request.range.as_deref()),
                 if_range: optional_text(request.if_range.as_deref()),
@@ -318,14 +328,15 @@ pub unsafe extern "C" fn webview_downloads_destroy(downloads: *mut FfiDownloads)
 pub struct FfiNewDownload<'a> {
     pub url: RustUrl,
     pub destination: FfiBytes,
+    pub temporary_directory: FfiBytes,
     pub is_private: bool,
     pub private_session: Option<&'a u64>,
     pub session_has_ended: bool,
     pub total_size: Option<&'a u64>,
     pub may_replace_destination: bool,
     pub can_issue_own_requests: bool,
+    pub response_policy: DownloadResponsePolicy,
     pub can_restart_from_zero: bool,
-    pub same_site_context: DownloadSameSiteContext,
     pub retry_credentials: Option<&'a DownloadCredentials>,
     /// Null if the download has not failed.
     pub failure: FfiBytes,
@@ -342,6 +353,8 @@ pub unsafe extern "C" fn webview_downloads_add(downloads: &FfiDownloads, downloa
         NewDownload {
             url: download.url.to_url(),
             destination: download.destination.to_path(),
+            temporary_directory: (!download.temporary_directory.as_slice().is_empty())
+                .then(|| download.temporary_directory.to_path()),
             is_private: download.is_private,
             private_session: download.private_session.map(|&id| Session {
                 id,
@@ -350,8 +363,8 @@ pub unsafe extern "C" fn webview_downloads_add(downloads: &FfiDownloads, downloa
             total_size: download.total_size.copied(),
             may_replace_destination: download.may_replace_destination,
             can_issue_own_requests: download.can_issue_own_requests,
+            response_policy: download.response_policy,
             can_restart_from_zero: download.can_restart_from_zero,
-            same_site_context: download.same_site_context,
             retry_credentials: download.retry_credentials.copied(),
             failure: read_optional_text(download.failure),
         }
@@ -605,7 +618,8 @@ pub unsafe extern "C" fn webview_downloads_read_record(downloads: &FfiDownloads,
             created_time: UnixDateTime::from_milliseconds_since_epoch(record.created_time),
             can_restart_from_zero: record.can_restart_from_zero,
             may_replace_destination: record.may_replace_destination,
-            same_site_context: record.same_site_context,
+            credentials: record.credentials,
+            retry_credentials: record.can_retry.then_some(record.retry_credentials),
         });
     });
 }

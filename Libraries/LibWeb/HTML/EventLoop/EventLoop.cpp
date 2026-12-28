@@ -1037,7 +1037,7 @@ Vector<GC::Root<DOM::Document>> EventLoop::take_clock_lanes_and_input_events_in(
         // their reactions run once every document took in what its lanes did.
         HTML::TemporaryExecutionContext execution_context { documents_with_lanes.first()->relevant_settings_object() };
         for (auto& document : documents_with_lanes)
-            document->style_computer().adopt_lane_transitions();
+            CSS::StyleEngineFFI::rust_css_adopt_lane_transitions(document.ptr());
     }
 
     process_input_events();
@@ -1157,6 +1157,19 @@ void EventLoop::update_the_rendering()
     if (m_rendering_update_in_flight && !m_rendering_update_in_flight->held_for_testing && m_rendering_update_in_flight->ended()
         && m_rendering_update_in_flight->layout_flew && m_rendering_update_in_flight->document().layout_may_move_scroll_offsets())
         finish_ended_rendering_update_in_flight();
+
+    // AD-HOC: Apply the latest window size before input and the resize steps. If the previous
+    //         update is still laying out the old viewport, let it paint at that size first.
+    //         A page without a rendering opportunity keeps waiting for its own update, which
+    //         runs its resize steps too.
+    for (auto const& page : pages_of_local_roots()) {
+        if (!page->has_local_traversable() || !page->local_traversable()->has_held_viewport_size()
+            || !page->local_traversable()->has_a_rendering_opportunity())
+            continue;
+        finish_ended_rendering_update_in_flight();
+        if (page->has_local_traversable())
+            page->local_traversable()->take_held_viewport_size();
+    }
 
     m_input_events_wait_for_rendering_update_in_flight = false;
     auto documents_with_lanes = take_clock_lanes_and_input_events_in(m_rendering_update_serial);
@@ -1317,6 +1330,7 @@ void EventLoop::update_the_rendering()
         //         first round of its layout fly the same way. Every doc before it, its container's included, is laid
         //         out in step first, so that no doc's step waits for another doc's frame to land.
         auto& document = *docs[document_index];
+        DOM::RustFFI::rust_dom_document_discard_layout_of_skipped_contents(&document);
         if (document_index == docs.size() - 1) {
             if (auto blocker = style_flight_blocker(document); blocker == Layout::RustFFI::FfiFlightBlocker::None) {
                 ensure_frame_completion_registered();
@@ -1393,6 +1407,9 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
     // AD-HOC: Let didRunSnapshotPostLayoutStateSteps be false.
     bool did_run_snapshot_post_layout_state_steps = false;
 
+    // AD-HOC: Whether the update lays out again for contents that start to show, which it does once.
+    bool lays_out_shown_contents = true;
+
     // 2. While true:
     while (true) {
         // 1. Recalculate styles and update layout for doc.
@@ -1439,7 +1456,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
 
         // NB: Rust takes steps 2 and 3.
         // 4. If hadInitialVisibleContentVisibilityDetermination is true, then continue.
-        if (DOM::RustFFI::rust_dom_determine_content_visibility(&document, read))
+        if (DOM::RustFFI::rust_dom_determine_content_visibility(&document, read, &lays_out_shown_contents, MonotonicTime::now().nanoseconds()))
             continue;
 
         // 5. Gather active resize observations at depth resizeObserverDepth for doc.
@@ -1501,8 +1518,8 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         Animations::RustFFI::FfiNamedTimelinesHost host {
             .context = &animations,
             .timeline_declarations_generation = document.timeline_declarations_generation(),
-            .keep_alive = Animations::keep_animation_alive_in,
-            .in_execution_context = Animations::in_execution_context_of_animation,
+            .keep_alive = Animations::web_animation_keep_alive_in,
+            .in_execution_context = Animations::web_animation_in_execution_context,
             .perform = Animations::web_animation_perform_host_effect,
         };
         animations_changed_timeline = Animations::RustFFI::animations_document_update_named_timelines(&document, &host);
@@ -1515,7 +1532,7 @@ static void update_style_and_layout_for_rendering(DOM::Document& document, u64 u
         GC::RootVector<Animations::AnimationRef> updated_animations;
         Animations::RustFFI::FfiTimelineAnimationsHost host {
             .context = &updated_animations,
-            .keep_alive = Animations::keep_animation_alive_in,
+            .keep_alive = Animations::web_animation_keep_alive_in,
             .perform = Animations::web_animation_perform_host_effect,
         };
         // https://drafts.csswg.org/scroll-animations-1/#stale-timelines
@@ -1534,7 +1551,7 @@ static void run_pending_css_play_tasks_of(DOM::Document& document, Animations::R
     TemporaryExecutionContext execution_context { document.relevant_settings_object() };
     // NB: Running a play task can run script, which the animations stay alive through.
     GC::RootVector<Animations::AnimationRef> pending_css_animations;
-    Animations::RustFFI::animations_document_run_pending_css_play_tasks(&document.document_animations(), ends_rendering_update, &pending_css_animations, Animations::keep_animation_alive_in, Animations::web_animation_perform_host_effect);
+    Animations::RustFFI::animations_document_run_pending_css_play_tasks(&document.document_animations(), ends_rendering_update, &pending_css_animations, Animations::web_animation_keep_alive_in, Animations::web_animation_perform_host_effect);
 }
 
 // Steps 17 to 23 of updating the rendering, once step 16 has laid out every doc of docs.
@@ -1749,15 +1766,6 @@ Layout::RustFFI::FfiFlightBlocker EventLoop::style_flight_blocker(DOM::Document&
     return Blocker::None;
 }
 
-// The sizes the windows took as the update flew become the sizes of their traversables now that it ended.
-static void take_viewport_sizes_held_for_rendering_update_in_flight()
-{
-    for (auto const& page : pages_of_local_roots()) {
-        if (page->has_local_traversable())
-            page->local_traversable()->take_viewport_size_held_for_rendering_update_in_flight();
-    }
-}
-
 void EventLoop::observe_intersections_in_layout_in_flight_of(DOM::Document& document)
 {
     if (!has_rendering_update_in_flight_of(document))
@@ -1804,7 +1812,6 @@ void EventLoop::resume_rendering_update_in_flight()
         for (auto const& page : pages_of_local_roots())
             page->client().did_finish_rendering_update();
     }
-    take_viewport_sizes_held_for_rendering_update_in_flight();
     process_input_events_that_waited_for_rendering_update();
 }
 
@@ -1868,13 +1875,18 @@ bool EventLoop::finish_ended_rendering_update_as_its_layout_flew(DOM::StyleLeftN
             m_rendering_update_in_flight->observe_intersections_in(flown_layout);
             return false;
         }
+        // NB: The layout that flew made the first boxes with content-visibility: auto, which skip their contents until
+        //     step 16 determines whether they are relevant to the user.
+        if (document.has_boxes_with_auto_content_visibility()) {
+            m_rendering_update_in_flight->flown_layout_left_document_unlaid = true;
+            return false;
+        }
         update = m_rendering_update_in_flight.release_nonnull();
         // NB: Step 16 records these from the layout it ends with, which is the one that flew.
         Layout::RustFFI::render_state_record_last_successful_position_options(document.layout_node_arena().host());
         update_the_rendering_after_style_and_layout(update->docs, update->frame_timestamp, update->serial, TakenLayout::AsItFlew, update.ptr());
     }
     update_whether_font_face_sets_are_pending_on_the_environment(update->docs, TakenLayout::AsItFlew);
-    take_viewport_sizes_held_for_rendering_update_in_flight();
     process_input_events_that_waited_for_rendering_update();
     return true;
 }
@@ -2077,7 +2089,6 @@ bool EventLoop::end_rendering_update_after_first_style_update()
         for (auto const& page : pages_of_local_roots())
             page->client().did_finish_rendering_update();
     }
-    take_viewport_sizes_held_for_rendering_update_in_flight();
     process_input_events_that_waited_for_rendering_update();
     return true;
 }
@@ -2351,6 +2362,15 @@ Optional<TaskID> EventLoop::currently_running_task_id()
     if (m_currently_running_task && m_microtask_checkpoint_state.microtasks_run_when_task_started == m_microtask_checkpoint_state.microtasks_run)
         return m_currently_running_task->id();
     return {};
+}
+
+void EventLoop::release_rendering_of_hidden_documents()
+{
+    // NB: A rendering update that runs a nested event loop still reads the layout of its documents after that.
+    if (m_running_rendering_task)
+        return;
+    for (auto& document : documents_in_this_event_loop_matching([](auto const& document) { return document.hidden(); }))
+        document->release_rendering_while_hidden();
 }
 
 Vector<GC::Root<DOM::Document>> EventLoop::documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const

@@ -17,6 +17,7 @@
 #include <LibWebCommon/CSS/PreferredContrast.h>
 #include <LibWebCommon/CSS/PreferredMotion.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
+#include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/Loader/NavigatorCompatibilityMode.h>
 #include <LibWebCommon/MediaSession/MediaSessionState.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
@@ -44,6 +45,7 @@ struct WebView::WindowReport {
     bool is_focused;
     bool is_closing;
     Gfx::IntRect bounds;
+    String title_preface;
     Vector<Optional<u64>> view_ids;
     Optional<u32> current_index;
     Optional<u64> moved_view_id;
@@ -158,12 +160,14 @@ endpoint HubServer
     terminate_process(u64 child_id) => (bool terminated)
 
     view_needs_beforeunload_check(u64 view_id) => (bool needs_check)
+    view_close_preflight_state(u64 view_id) => (bool needs_check, Vector<Web::HTML::CrossProcessId> document_ids)
+    view_confirm_extension_close(u64 view_id) => (bool confirmed)
     view_session_history_traversal_items(u64 view_id, i32 direction) => (Vector<WebView::ViewImplementation::SessionHistoryTraversalItem> items)
     view_session_history_snapshot(u64 view_id) => (Optional<WebView::SessionHistorySnapshot> snapshot)
     view_restore_session_history_from_snapshot(u64 view_id, WebView::SessionHistorySnapshot snapshot) => (bool restored)
-    view_keep_state_for_discarding(u64 view_id) => (Optional<u64> discarded_tab_state_id)
+    view_keep_state_for_discarding(u64 view_id, u64 generation) => (Optional<u64> discarded_tab_state_id)
     view_restore_state_of_discarded_tab(u64 view_id, u64 discarded_tab_state_id) =|
-    view_decline_discard(u64 view_id) =|
+    view_decline_discard(u64 view_id, u64 generation) =|
     view_unload_by_user_check(u64 view_id) => (Optional<Vector<u64>> other_view_ids)
     view_unload_by_user(u64 view_id) =|
     forget_state_of_discarded_tab(u64 discarded_tab_state_id) =|
@@ -189,7 +193,10 @@ endpoint HubServer
     view_do_context_menu_navigation_action(u64 view_id, u64 context_menu_id, WebView::ContextMenuNavigationTarget target, WebView::ContextMenuNavigationAction action) =|
     view_do_context_menu_media_action(u64 view_id, WebView::ContextMenuMediaAction action) =|
     view_copy_context_menu_image(u64 view_id) =|
+    view_bookmark_menu_items(u64 view_id, u64 request_id, String bookmark_id) => (Vector<WebView::ExtensionMenu> menus)
+    view_tab_menu_items(u64 view_id, u64 request_id) => (Vector<WebView::ExtensionMenu> menus)
     view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers) =|
+    view_hide_extension_menu(u64 view_id, u64 request_id) =|
     view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate) =|
     view_set_reports_session_history(u64 view_id, bool reports_session_history) =|
     view_set_compositor_layer_hidden(u64 view_id, u64 layer_id, bool hidden) =|
@@ -212,7 +219,7 @@ endpoint HubServer
     extension_command_activated(u64 view_id, String shortcut) =|
     extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar) =|
     // The items of the extension for the menu of its toolbar button, which a click names as those of a context menu.
-    extension_button_menu_items(u64 owner_view_id, String extension_id) => (Vector<WebView::ExtensionMenu> menus)
+    extension_button_menu_items(u64 owner_view_id, u64 request_id, String extension_id) => (Vector<WebView::ExtensionMenu> menus)
     open_extension_options_page(u64 owner_view_id, String extension_id) =|
     set_extension_pinned(String extension_id, bool pinned) =|
     extension_popup_did_show(u64 view_id) =|
@@ -260,13 +267,13 @@ endpoint HubServer
     view_enqueue_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event) =|
     view_enqueue_drag_event(u64 view_id, u64 input_id, Web::DragEvent event) =|
     view_enqueue_pinch_event(u64 view_id, Web::PinchEvent event) =|
-    view_load(u64 view_id, Optional<URL::URL> url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
+    view_load(u64 view_id, URL::URL url, Web::Bindings::NavigationHistoryBehavior history_behavior) =|
     view_check_single_word_search(u64 view_id, String input) => async (URL::URL url)
-    view_load_html(u64 view_id, ByteString html) =|
     view_find_in_page(u64 view_id, Utf16String query, AK::CaseSensitivity case_sensitivity) =|
     view_set_window_position(u64 view_id, Gfx::IntPoint position) =|
     view_set_window_size(u64 view_id, Gfx::IntSize size) =|
     view_set_system_visibility_state(u64 view_id, Web::HTML::VisibilityState visibility_state) =|
+    view_allow_scripts_to_close(u64 view_id) =|
     view_set_pinned(u64 view_id, bool pinned) =|
     view_set_current_tab_of_window(u64 view_id, bool current_tab_of_window) =|
     view_set_presents_from_cpu_memory(u64 view_id, bool presents_from_cpu_memory) =|
@@ -318,7 +325,7 @@ endpoint HubServer
     view_node_picker_preview(u64 view_id, Web::DevicePixelPoint position) =|
     view_node_picker_cancel(u64 view_id) =|
     // username: nothing if the user gave no credentials.
-    view_color_picker_update(u64 view_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
+    view_color_picker_update(u64 view_id, u64 picker_id, Optional<Color> picked_color, Web::HTML::ColorPickerUpdateState state) =|
     view_set_marked_text_from_input_method(u64 view_id, Utf16String text) =|
     view_commit_text_from_input_method(u64 view_id, Utf16String text, i32 replacement_start, i32 replacement_length) =|
     view_toggle_page_mute_state(u64 view_id) =|

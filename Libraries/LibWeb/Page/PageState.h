@@ -71,11 +71,12 @@ void web_page_schedule_translation_rescan(DOM::Node* document);
 
 // Defined in Bindings/Rust/src/page/pickers.rs.
 bool web_page_show_picker(DOM::Node* input, DOM::RustFFI::InputPicker);
+void web_page_close_input_picker(DOM::Node* input, bool even_a_file_picker);
 bool web_page_request_select_dropdown(DOM::Node* element, ReadonlySpan<DOM::RustFFI::SelectPickerItem>);
 void web_page_close_select_dropdown(DOM::Node* element);
-void web_page_close_select_dropdown_of_destroyed_document(DOM::Node&);
+void web_page_close_picker_of_destroyed_document(DOM::Node&);
 void web_page_select_dropdown_closed(GC::ForeignCell&, u64 request_id, u32 const* chosen_id);
-void web_page_color_picker_update(GC::ForeignCell&, FlatPtr const* color, bool closed);
+void web_page_color_picker_update(GC::ForeignCell&, u64 request_id, FlatPtr const* color, bool closed);
 void web_page_date_picker_closed(GC::ForeignCell&, FlatPtr const* value);
 DOM::Node* web_page_take_file_picker_target(GC::ForeignCell&);
 
