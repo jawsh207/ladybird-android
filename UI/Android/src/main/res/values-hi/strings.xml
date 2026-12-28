@@ -212,6 +212,10 @@
     <string name="memory_tagging">मेमोरी टैगिंग (प्रयोगात्मक)</string>
     <string name="memory_tagging_summary">मेमोरी का गलत इस्तेमाल करने वाले पेज बंद करता है</string>
     <string name="advanced_restart_note">ये बदलाव ऐप बंद करके फिर खोलने पर लागू होते हैं।</string>
+    <string name="trust_self_signed">खुद हस्ताक्षरित सर्टिफ़िकेट पर भरोसा करने के लिए पूछें</string>
+    <string name="trust_self_signed_summary">ऐसी साइट खोलने से पहले पूछता है, जैसे अक्सर राउटर की होती है</string>
+    <string name="trust_invalid">सत्यापन में विफल किसी भी सर्टिफ़िकेट पर भरोसा करने के लिए पूछें</string>
+    <string name="trust_invalid_summary">समय-सीमा खत्म हो चुके और दूसरी साइट के सर्टिफ़िकेट के लिए भी पूछता है</string>
     <string name="unload_tabs">जिन टैब को आपने नहीं देखा उन्हें अनलोड करें</string>
     <string name="unload_tabs_summary">%1$s। वापस आने पर टैब फिर से लोड होता है।</string>
     <string name="never">कभी नहीं</string>

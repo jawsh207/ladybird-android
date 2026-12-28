@@ -212,6 +212,10 @@
     <string name="memory_tagging">Tagging della memoria (sperimentale)</string>
     <string name="memory_tagging_summary">Chiude le pagine che usano male la memoria</string>
     <string name="advanced_restart_note">Queste modifiche hanno effetto quando l\'app viene chiusa e riaperta.</string>
+    <string name="trust_self_signed">Proponi di fidarsi dei certificati autofirmati</string>
+    <string name="trust_self_signed_summary">Chiede prima di aprire un sito simile, come spesso quello di un router</string>
+    <string name="trust_invalid">Proponi di fidarsi di ogni certificato non verificato</string>
+    <string name="trust_invalid_summary">Chiede anche per quelli scaduti e quelli di un altro sito</string>
     <string name="unload_tabs">Scarica le schede che non hai guardato</string>
     <string name="unload_tabs_summary">%1$s. Una scheda si ricarica quando ci torni.</string>
     <string name="never">Mai</string>

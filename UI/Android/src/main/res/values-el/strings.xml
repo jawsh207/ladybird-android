@@ -212,6 +212,10 @@
     <string name="memory_tagging">Επισήμανση μνήμης (πειραματικό)</string>
     <string name="memory_tagging_summary">Κλείνει σελίδες που χρησιμοποιούν λάθος τη μνήμη</string>
     <string name="advanced_restart_note">Οι αλλαγές σε αυτές τις ρυθμίσεις ισχύουν όταν η εφαρμογή κλείσει και ανοίξει ξανά.</string>
+    <string name="trust_self_signed">Ερώτηση για εμπιστοσύνη σε αυτοϋπογεγραμμένα πιστοποιητικά</string>
+    <string name="trust_self_signed_summary">Ρωτά πριν ανοίξει τέτοιον ιστότοπο, όπως συχνά ενός δρομολογητή</string>
+    <string name="trust_invalid">Ερώτηση για εμπιστοσύνη σε κάθε πιστοποιητικό που δεν επαληθεύεται</string>
+    <string name="trust_invalid_summary">Ρωτά και για όσα έχουν λήξει ή ανήκουν σε άλλον ιστότοπο</string>
     <string name="unload_tabs">Αποφόρτωση καρτελών που δεν έχετε δει</string>
     <string name="unload_tabs_summary">%1$s. Μια καρτέλα επαναφορτώνεται όταν επιστρέψετε σε αυτήν.</string>
     <string name="never">Ποτέ</string>

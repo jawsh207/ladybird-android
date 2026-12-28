@@ -212,6 +212,10 @@
     <string name="memory_tagging">Etiquetado de memoria (experimental)</string>
     <string name="memory_tagging_summary">Cierra las páginas que usan mal la memoria</string>
     <string name="advanced_restart_note">Estos cambios se aplican cuando la aplicación se cierra y se vuelve a abrir.</string>
+    <string name="trust_self_signed">Ofrecer confiar en certificados autofirmados</string>
+    <string name="trust_self_signed_summary">Pregunta antes de abrir un sitio así, como suelen ser los routers</string>
+    <string name="trust_invalid">Ofrecer confiar en cualquier certificado que no se pueda verificar</string>
+    <string name="trust_invalid_summary">Pregunta también por los caducados y los de otro sitio</string>
     <string name="unload_tabs">Descargar de la memoria las pestañas que no has mirado</string>
     <string name="unload_tabs_summary">%1$s. Una pestaña se recarga cuando vuelves a ella.</string>
     <string name="never">Nunca</string>

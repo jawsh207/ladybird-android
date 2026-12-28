@@ -214,6 +214,10 @@
     <string name="memory_tagging">Geheugentagging (experimenteel)</string>
     <string name="memory_tagging_summary">Sluit pagina\'s die geheugen misbruiken</string>
     <string name="advanced_restart_note">Wijzigingen hierin werken pas als de app is gesloten en opnieuw geopend.</string>
+    <string name="trust_self_signed">Aanbieden om zelfondertekende certificaten te vertrouwen</string>
+    <string name="trust_self_signed_summary">Vraagt het voordat zo\'n site opent, zoals vaak die van een router</string>
+    <string name="trust_invalid">Aanbieden om elk ongeldig certificaat te vertrouwen</string>
+    <string name="trust_invalid_summary">Vraagt het ook bij verlopen certificaten en die van een andere site</string>
     <string name="unload_tabs">Tabbladen ontladen die je niet hebt bekeken</string>
     <string name="unload_tabs_summary">%1$s. Een tabblad laadt opnieuw als je ernaar teruggaat.</string>
     <string name="never">Nooit</string>

@@ -212,6 +212,10 @@
     <string name="memory_tagging">Marcação de memória (experimental)</string>
     <string name="memory_tagging_summary">Fecha páginas que usam a memória de forma errada</string>
     <string name="advanced_restart_note">Essas mudanças entram em vigor quando o app é fechado e aberto de novo.</string>
+    <string name="trust_self_signed">Oferecer confiar em certificados autoassinados</string>
+    <string name="trust_self_signed_summary">Pergunta antes de abrir um site assim, como costumam ser os de roteadores</string>
+    <string name="trust_invalid">Oferecer confiar em qualquer certificado que falhe na verificação</string>
+    <string name="trust_invalid_summary">Pergunta também sobre os vencidos e os de outro site</string>
     <string name="unload_tabs">Descarregar guias que você não viu</string>
     <string name="unload_tabs_summary">%1$s. Uma guia é recarregada quando você volta a ela.</string>
     <string name="never">Nunca</string>
