@@ -134,6 +134,15 @@ Releases are made on GitHub, and every step that signs or publishes something wa
 The next version's run waits until the one before it is published or rejected. An approval can wait for 30 days, and
 counts as rejected after that.
 
+A security fix that shouldn't wait for Sunday goes the same way, only faster. Once its prerelease is published, run
+weekly-release.yml by hand with "Security release" on: it then takes the newest prerelease, even if that isn't 24 hours
+old. The tests still have to have passed, and `publish-release` still waits for an approval, so try the prerelease on a
+phone first. If an earlier run of weekly-release.yml is still waiting for its approval, reject that one, as only one runs
+at a time.
+
+[UI/Android/check-advisories.py](../UI/Android/check-advisories.py) tells which of upstream's published security
+advisories the latest release, the newest prerelease and `android` may lack the fix of.
+
 `release.sh` can also build a release on a computer, without publishing it:
 
 ```sh
