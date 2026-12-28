@@ -10,6 +10,7 @@
 use core::cell::{Cell, Ref as CellRef, RefCell, RefMut};
 use core::marker::PhantomData;
 use core::ops::Deref;
+use std::rc::Rc;
 
 use ak::Utf16String;
 use libcompositing_rust::display_list::canvas_2d::{Compositing, Paint, Stroke};
@@ -28,6 +29,7 @@ use super::canvas::{Canvas, FontSelection, ResolvedFont, font_metrics_of};
 use super::compositor_memory::CompositorMemory;
 use super::drawing_state::{CanvasColor, DrawingState, FillOrStrokeStyle};
 use super::host::CompositorTransport;
+use super::written_pixels::TranslucentColors;
 use crate::bindings::interface::Wrappable;
 use crate::html::canvas_rendering_context2d::CanvasDirection;
 use crate::html::canvas_rendering_context2d_settings::CanvasRenderingContext2DSettings;
@@ -134,6 +136,18 @@ struct CachedReadback {
     color_space: ColorSpace,
 }
 
+/// What putImageData() wrote to a rectangle of the canvas, as unpremultiplied RGBA8888 pixels without gaps between the
+/// rows. Reading them back would give the same pixels.
+pub(crate) struct WrittenPixels {
+    pixels: Vec<u8>,
+    rect: IntRect,
+    color_space: ColorSpace,
+    /// The colors that came back from the canvas before, which the pixels have their translucent colors from.
+    translucent_colors: Rc<TranslucentColors>,
+    /// Whether something read the pixels since they were written.
+    were_read: Cell<bool>,
+}
+
 /// A color that a context was given as a string. Context-independent simple colors store a resolved color. Other
 /// colors store their parsed style value so they can be resolved against the current canvas context on every use. An
 /// entry with neither is a parse failure.
@@ -199,6 +213,10 @@ pub(crate) struct ContextState {
     /// drawing command has changed them.
     #[gc(untraced)]
     cached_readback: RefCell<Option<CachedReadback>>,
+    /// OPTIMIZATION: Scripts that change the pixels of a canvas over and over read what they wrote before, which needs no
+    /// readback.
+    #[gc(untraced)]
+    written_pixels: RefCell<Option<WrittenPixels>>,
     #[gc(untraced)]
     color_cache: RefCell<Vec<ColorCacheEntry>>,
     #[gc(untraced)]
@@ -248,6 +266,7 @@ impl ContextState {
             backing_storage: RefCell::new(None),
             backing_storage_memory: CompositorMemory::default(),
             cached_readback: RefCell::new(None),
+            written_pixels: RefCell::new(None),
             color_cache: RefCell::new(Vec::new()),
             font_cache: RefCell::new(Vec::new()),
         }
@@ -346,7 +365,15 @@ impl ContextState {
             .ok()
             .and_then(|readback| readback.as_ref().map(|readback| readback.pixels.size_in_bytes()))
             .unwrap_or(0);
-        readback_size.saturating_add(self.backing_storage_memory.size())
+        let written_size = self
+            .written_pixels
+            .try_borrow()
+            .ok()
+            .and_then(|written| written.as_ref().map(|written| written.pixels.capacity()))
+            .unwrap_or(0);
+        readback_size
+            .saturating_add(written_size)
+            .saturating_add(self.backing_storage_memory.size())
     }
 
     /// The bytes of the pixels of the backing storage.
@@ -406,7 +433,7 @@ impl ContextState {
     }
 
     pub(crate) fn discard_backing_storage(&self) {
-        self.cached_readback.replace(None);
+        self.drop_known_pixels();
         let backing_storage = self.backing_storage.take();
         drop(backing_storage);
         self.canvas.set_size_in_compositor(&self.backing_storage_memory, 0);
@@ -452,7 +479,7 @@ impl ContextState {
     }
 
     pub(crate) fn did_draw(&self) {
-        self.cached_readback.replace(None);
+        self.drop_known_pixels();
         // FIXME: Make use of the rectangle that changed to reduce the invalidated area when possible.
         self.canvas.did_draw();
     }
@@ -495,8 +522,87 @@ impl ContextState {
         pixels
     }
 
-    pub(crate) fn drop_cached_readback(&self) {
+    pub(crate) fn drop_known_pixels(&self) {
         self.cached_readback.replace(None);
+        self.written_pixels.replace(None);
+    }
+
+    /// What is about to be written to the rectangle, if it is worth keeping for a readback: if something read the
+    /// rectangle since the last drawing command, and the canvas gives back the pixels as they are. The pixels are
+    /// unpremultiplied RGBA8888 in the color space.
+    pub(crate) fn pixels_worth_keeping(
+        &self,
+        rect: IntRect,
+        color_space: ColorSpace,
+        copy_pixels: impl FnOnce() -> Vec<u8>,
+    ) -> Option<WrittenPixels> {
+        if color_space != ColorSpace::from(self.context_attributes.color_space) {
+            return None;
+        }
+        let translucent_colors = self.translucent_colors_read_from(rect, color_space)?;
+        let pixels = copy_pixels();
+        translucent_colors
+            .come_back_unchanged(&pixels, self.context_attributes.alpha)
+            .then_some(WrittenPixels {
+                pixels,
+                rect,
+                color_space,
+                translucent_colors,
+                were_read: Cell::new(false),
+            })
+    }
+
+    fn translucent_colors_read_from(&self, rect: IntRect, color_space: ColorSpace) -> Option<Rc<TranslucentColors>> {
+        if let Some(written) = self.written_pixels.borrow().as_ref()
+            && written.were_read.get()
+            && written.rect == rect
+            && written.color_space == color_space
+        {
+            return Some(written.translucent_colors.clone());
+        }
+        let readback = self.cached_readback.borrow();
+        let readback = readback.as_ref().filter(|readback| {
+            readback.rect == rect
+                && readback.color_space == color_space
+                && readback.pixels.has_unpremultiplied_rgba8888_pixels()
+                && readback.pixels.width() == rect.width
+                && readback.pixels.height() == rect.height
+        })?;
+        let row_size = usize::try_from(rect.width).ok()?.checked_mul(4)?;
+        let rows = usize::try_from(rect.height).ok()?;
+        let pitch = readback.pixels.pitch();
+        assert!(row_size <= pitch);
+        let first_row = readback.pixels.pixels();
+        let colors = TranslucentColors::of_rows((0..rows).map(|row| {
+            // SAFETY: The row is inside the pixels of the frame, which the readback keeps and nothing writes to.
+            unsafe { ak::slice_from_raw_parts(first_row.as_ptr().add(row * pitch).cast_const(), row_size) }
+        }))?;
+        Some(Rc::new(colors))
+    }
+
+    /// Keeps what was written with the last drawing command.
+    pub(crate) fn keep_written_pixels(&self, written: Option<WrittenPixels>) {
+        self.written_pixels.replace(written);
+    }
+
+    /// Uses the unpremultiplied RGBA8888 pixels of the rectangle in the color space, without gaps between the rows, if
+    /// they are what was written last.
+    pub(crate) fn use_written_pixels(
+        &self,
+        rect: IntRect,
+        color_space: ColorSpace,
+        use_pixels: impl FnOnce(&[u8]),
+    ) -> bool {
+        let written = self.written_pixels.borrow();
+        let Some(written) = written
+            .as_ref()
+            .filter(|written| written.rect == rect && written.color_space == color_space)
+        else {
+            return false;
+        };
+        written.were_read.set(true);
+        use_pixels(&written.pixels);
+        true
     }
 
     pub(crate) fn set_size(&self, size: IntSize) {
@@ -561,7 +667,7 @@ impl ContextState {
 
     /// Clears the bitmap of an OffscreenCanvas when transferToImageBitmap() takes it.
     pub(crate) fn replace_bitmap_with_cleared_bitmap(&self) {
-        self.cached_readback.replace(None);
+        self.drop_known_pixels();
         // NB: The new bitmap is origin-clean, but the fill and stroke styles only taint the context when they are set.
         //     A pattern that is not origin-clean and is still a style of the context, or of a state on the stack,
         //     could then draw onto a clean bitmap, so the flag stays unset while one is.

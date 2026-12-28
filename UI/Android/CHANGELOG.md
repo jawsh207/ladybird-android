@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Pages that change the pixels of a picture over and over, such as photo filters, run faster.
+
 ## 0.4.5 (2026-12-28)
 
 This release brings the changes of the prereleases 0.4.3.1 to 0.4.4.3 too. New since 0.4.4.3 are the engine of
