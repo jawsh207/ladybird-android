@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.5.1 (2026-12-28)
+
 ### Added
 - Settings › Advanced has the switches to trust a site whose certificate is self-signed, as a router's often is, or fails
   for another reason, until the app is closed. The error page of such a site named them, but the app didn't have them.
