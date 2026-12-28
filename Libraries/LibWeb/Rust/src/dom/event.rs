@@ -147,6 +147,8 @@ pub struct EventPath {
     /// The kind of the event whose core holds the path, which is here and not in EventCore because it fits in the
     /// padding after the touch target count, which keeps every event 8 bytes smaller.
     event_kind: EventKind,
+    /// Also in the padding. A synthetic click may carry an input time from before its own document existed.
+    use_current_document_timing: Cell<bool>,
 }
 
 // SAFETY: Visits the targets of every item of the path, and every touch target of it, in place.
@@ -212,6 +214,7 @@ impl EventPath {
     }
 
     /// Appends an item, and its touch target list, whose length is the path's touch target count.
+    #[inline(always)]
     pub(super) fn append(
         &self,
         item: EventPathItem,
@@ -386,8 +389,6 @@ pub struct EventCore {
     /// https://dom.spec.whatwg.org/#dom-event-type
     #[gc(untraced)]
     r#type: FlyStringField,
-    /// https://dom.spec.whatwg.org/#dom-event-timestamp
-    time_stamp: Cell<f64>,
     /// https://dom.spec.whatwg.org/#event-touch-target-list
     touch_target_list: TouchTargetList,
 }
@@ -412,14 +413,7 @@ impl EventCore {
     pub const COMPOSED_GETTER: Field = Field::flag(offset_of!(EventCore, composed), 1);
     pub const IS_TRUSTED_GETTER: Field = Field::flag(offset_of!(EventCore, is_trusted), 1);
 
-    pub fn new(
-        kind: EventKind,
-        r#type: ak::Utf16FlyString,
-        bubbles: bool,
-        cancelable: bool,
-        composed: bool,
-        time_stamp: f64,
-    ) -> Self {
+    pub fn new(kind: EventKind, r#type: ak::Utf16FlyString, bubbles: bool, cancelable: bool, composed: bool) -> Self {
         Self {
             target: EventTargetMember::null(),
             related_target: EventTargetMember::null(),
@@ -443,9 +437,9 @@ impl EventCore {
                 touch_targets: Cell::new(core::ptr::null_mut()),
                 touch_target_count: Cell::new(0),
                 event_kind: kind,
+                use_current_document_timing: Cell::new(false),
             },
             r#type: FlyStringField::from_owned(r#type),
-            time_stamp: Cell::new(time_stamp),
             touch_target_list: TouchTargetList(RawBuffer::new()),
         }
     }
@@ -466,15 +460,6 @@ impl EventCore {
     }
 
     #[inline(always)]
-    pub fn time_stamp(&self) -> f64 {
-        self.time_stamp.get()
-    }
-
-    pub fn set_time_stamp(&self, time_stamp: f64) {
-        self.time_stamp.set(time_stamp);
-    }
-
-    #[inline(always)]
     pub(super) fn touch_target_list(&self) -> &TouchTargetList {
         &self.touch_target_list
     }
@@ -482,6 +467,14 @@ impl EventCore {
     #[inline(always)]
     pub fn kind(&self) -> EventKind {
         self.path.event_kind
+    }
+
+    pub fn use_current_document_timing(&self) {
+        self.path.use_current_document_timing.set(true);
+    }
+
+    pub fn uses_current_document_timing(&self) -> bool {
+        self.path.use_current_document_timing.get()
     }
 
     #[inline(always)]
@@ -770,7 +763,8 @@ const _: () = assert!(offset_of!(EventPath, capacity) == 12);
 const _: () = assert!(offset_of!(EventPath, touch_targets) == 16);
 const _: () = assert!(offset_of!(EventPath, touch_target_count) == 24);
 const _: () = assert!(offset_of!(EventPath, event_kind) == 28);
-const _: () = assert!(size_of::<EventCore>() == 88 && align_of::<EventCore>() == 8);
+const _: () = assert!(offset_of!(EventPath, use_current_document_timing) == 29);
+const _: () = assert!(size_of::<EventCore>() == 80 && align_of::<EventCore>() == 8);
 const _: () = assert!(offset_of!(EventCore, target) == 0);
 const _: () = assert!(offset_of!(EventCore, related_target) == 4);
 const _: () = assert!(offset_of!(EventCore, current_target) == 8);
@@ -788,5 +782,4 @@ const _: () = assert!(offset_of!(EventCore, is_trusted) == 22);
 const _: () = assert!(offset_of!(EventCore, is_for_one_world) == 23);
 const _: () = assert!(offset_of!(EventCore, path) == 24);
 const _: () = assert!(offset_of!(EventCore, r#type) == 56);
-const _: () = assert!(offset_of!(EventCore, time_stamp) == 64);
-const _: () = assert!(offset_of!(EventCore, touch_target_list) == 72);
+const _: () = assert!(offset_of!(EventCore, touch_target_list) == 64);

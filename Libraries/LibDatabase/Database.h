@@ -96,6 +96,8 @@ public:
         JournalMode journal_mode { JournalMode::WriteAheadLog };
         Synchronous synchronous { Synchronous::Normal };
         ForeignKeys foreign_keys { ForeignKeys::No };
+        // How long to wait for a lock that another connection holds, which opening the database can need already.
+        i32 busy_timeout_in_milliseconds { 0 };
     };
 
     static ErrorOr<NonnullRefPtr<Database>> create_memory_backed(Options);

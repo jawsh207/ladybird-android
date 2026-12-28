@@ -2515,6 +2515,25 @@ impl Internals {
         Ok(ask(cx, "unload", id))
     }
 
+    pub(crate) fn enable_extension<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        id: Utf16String,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(cx, "enable", id))
+    }
+
+    pub(crate) fn set_extension_idle_time_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        id: Utf16String,
+        seconds: u32,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        let prefix = text(format_args!("{seconds} "));
+        let argument = Utf16String::from_units_concatenation([prefix.as_units(), id.as_units()]);
+        Ok(ask(cx, "idle-time", argument))
+    }
+
     pub(crate) fn set_extension_private_browsing_allowed<'w>(
         &self,
         cx: &mut BrandedCallContext<'w>,
@@ -2593,6 +2612,30 @@ impl Internals {
         id: Utf16String,
     ) -> WebIdlResult<world::Promise<'w>> {
         Ok(ask(cx, "wait", id))
+    }
+
+    pub(crate) fn set_vertical_tabs_enabled_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        enabled: bool,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(
+            cx,
+            if enabled { "vertical-tabs" } else { "horizontal-tabs" },
+            Utf16String::default(),
+        ))
+    }
+
+    pub(crate) fn set_window_startup_for_testing<'w>(
+        &self,
+        cx: &mut BrandedCallContext<'w>,
+        starting: bool,
+    ) -> WebIdlResult<world::Promise<'w>> {
+        Ok(ask(
+            cx,
+            if starting { "window-starting" } else { "window-started" },
+            Utf16String::default(),
+        ))
     }
 
     pub(crate) fn report_window_for_testing<'w>(

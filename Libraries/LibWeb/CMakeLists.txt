@@ -11,7 +11,6 @@ set(SOURCES
     Bindings/Wrappable.cpp
     Bindings/WrapperWorld.cpp
     Clipboard/Clipboard.cpp
-    Compositor/Canvas2DStreamFFI.cpp
     Compositor/CompositorConnection.cpp
     Compositor/CompositorHost.cpp
     Compositor/NavigablePresenter.cpp
@@ -24,7 +23,6 @@ set(SOURCES
     CSS/ComputedValues.cpp
     CSS/RustDeclarationBlock.cpp
     CSS/CountersSet.cpp
-    CSS/CustomPropertyRegistration.cpp
     CSS/CSS.cpp
     CSS/CSSStyleProperties.cpp
     CSS/CustomPropertyData.cpp

@@ -210,6 +210,9 @@ public:
     void decoded_svg_document_with_animations_did_request_frame(DOM::Document&);
 
     [[nodiscard]] Vector<GC::Root<DOM::Document>> documents_in_this_event_loop_matching(Function<bool(DOM::Document&)> callback) const;
+    // Lets go of what the hidden documents were laid out and painted with, see Document::release_rendering_while_hidden().
+    void release_rendering_of_hidden_documents();
+
     void add_stats(JsonObject&) const;
 
     Vector<GC::Root<HTML::Window>> same_loop_windows() const;
@@ -415,6 +418,8 @@ private:
     // The serial number of the last rendering update that began: the lanes an update takes in wait for its own plan,
     // not for that of an update before it.
     u64 m_rendering_update_serial { 0 };
+    // How many rendering updates in a row ran animation frame callbacks that asked for another frame.
+    u64 m_consecutive_frames_script_asked_for_next_in { 0 };
     // How deep the event loop is spun inside a task.
     size_t m_spin_depth { 0 };
 

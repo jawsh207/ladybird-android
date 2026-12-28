@@ -445,6 +445,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+
+[[package]]
 name = "byteorder"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1998,6 +2004,7 @@ dependencies = [
  "libipc_rust",
  "rustc-demangle",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -2013,7 +2020,9 @@ name = "libcore_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "ladybird_allocator",
  "libc",
+ "rustc-demangle",
  "windows-sys 0.61.2",
 ]
 
@@ -2230,6 +2239,7 @@ name = "libjs_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "bytemuck",
  "cc",
  "fARM64",
  "flapc",
@@ -2258,6 +2268,8 @@ dependencies = [
  "num-traits",
  "rustc-demangle",
  "smallvec",
+ "wide",
+ "zmij",
 ]
 
 [[package]]
@@ -2640,7 +2652,9 @@ dependencies = [
  "libunicode_rust",
  "liburl_rust",
  "libwebcommon_rust",
+ "regex",
  "rustc-demangle",
+ "rustix",
  "serde_json",
  "windows 0.62.2",
 ]
@@ -4688,6 +4702,15 @@ dependencies = [
  "log",
  "rustc-demangle",
  "tokio",
+]
+
+[[package]]
+name = "wide"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbd369bff78f02972ae98b7c4f78e737b626266f55d779fb1e40e91babb72a09"
+dependencies = [
+ "bytemuck",
 ]
 
 [[package]]

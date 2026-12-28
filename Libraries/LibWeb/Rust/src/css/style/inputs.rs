@@ -154,6 +154,8 @@ pub(crate) struct PublishedLayoutRecord<'a> {
     /// The record's identity.
     pub(crate) raw: u64,
     pub(crate) payloads: &'a crate::css::computed_values::StyleGroups,
+    /// Whether the element matches rules for `::first-line`.
+    pub(crate) matches_first_line_rules: bool,
 }
 
 impl PublishedLayoutRecord<'_> {
@@ -161,6 +163,7 @@ impl PublishedLayoutRecord<'_> {
     pub(crate) fn summary(&self) -> crate::layout::tree_plan::style_summary::StyleBoxSummary {
         crate::layout::tree_plan::style_summary::StyleBoxSummary::of(
             crate::css::computed_value_views::ComputedValuesView::of(self.payloads),
+            self.matches_first_line_rules,
         )
     }
 }
@@ -526,6 +529,7 @@ impl RetainedState {
         if self.element_replaced_content_input(node) == input {
             return;
         }
+        self.changed_replaced_content_inputs.insert(node);
         if input == ReplacedContentInput::None {
             self.replaced_content_inputs.remove(&node);
         } else {
@@ -537,6 +541,16 @@ impl RetainedState {
     #[must_use]
     pub fn element_replaced_content_input(&self, node: StyleNodeID) -> ReplacedContentInput {
         self.replaced_content_inputs.get(&node).copied().unwrap_or_default()
+    }
+
+    /// The elements that give the natural size of their replaced content something else than when this was last called.
+    pub(crate) fn take_changed_replaced_content_inputs(&mut self) -> Vec<StyleNodeID> {
+        if self.changed_replaced_content_inputs.is_empty() {
+            return Vec::new();
+        }
+        let changed = self.changed_replaced_content_inputs.iter().copied().collect();
+        self.changed_replaced_content_inputs.clear();
+        changed
     }
 
     /// The identity of the record the host holds for the element `node`.
@@ -679,6 +693,7 @@ impl RetainedState {
             PublishedLayoutRecord {
                 raw,
                 payloads: &record.payloads,
+                matches_first_line_rules: record.matches_first_line_rules(),
             }
         }
         if !self.tick_shown.is_empty()
@@ -853,6 +868,13 @@ impl RetainedState {
             parent_combines_text_upright: view.combines_text_upright(),
             style_record: style_record.map_or(0, computed::FinalStyleRecordID::raw),
         }
+    }
+
+    /// Whether `element` publishes a style with `display: contents`.
+    #[must_use]
+    pub(crate) fn displays_contents(&self, element: StyleNodeID) -> bool {
+        self.published_style_record_view(self.published_element_record(element))
+            .is_some_and(|view| view.display().is_contents())
     }
 
     /// Whether the text node collapses its white space, as the element it inherits from publishes: its slot, its
@@ -1412,7 +1434,9 @@ impl RetainedState {
         target: pipeline::PseudoElementTarget,
         style_record: u64,
     ) {
-        let held = self.held_pseudo_style_records.entry(node).or_default();
+        let held = self
+            .held_pseudo_style_records
+            .get_or_insert_with(node, Default::default);
         let slot = held.iter().position(|&(held_target, _)| held_target == target);
         match slot {
             Some(slot) if style_record == 0 => {
@@ -1743,6 +1767,7 @@ impl StyleEngine {
                 held_root_font: None,
                 random_base_values: Default::default(),
                 replaced_content_inputs: Default::default(),
+                changed_replaced_content_inputs: Default::default(),
                 transition_baselines: Default::default(),
                 custom_property_registrations_changed: false,
                 demand_records: Default::default(),
@@ -2235,20 +2260,20 @@ impl StyleEngine {
             .write_projection_for_test(|writes| writes.stage_first_child(parent, child));
     }
 
-    /// Raises `deepest_element` to the depth of the deepest element the tree holds, and keeps `link_rows_written` at
-    /// how many elements' links were written and not settled yet, both of which the document's host reads, rather than
-    /// counts of the engine's own. Nothing is written yet.
+    /// Raises `deepest_element` to the depth of the deepest element the tree holds, and keeps `levels_added` at how
+    /// many levels deeper the links written and not released yet may make it, both of which the document's host reads,
+    /// rather than counts of the engine's own. Nothing is written yet.
     pub(crate) fn share_tree_depth(
         &mut self,
         deepest_element: std::sync::Arc<std::sync::atomic::AtomicU32>,
-        link_rows_written: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        levels_added: std::sync::Arc<std::sync::atomic::AtomicU32>,
     ) {
         deepest_element.fetch_max(
             self.retained.deepest_element.load(std::sync::atomic::Ordering::Relaxed),
             std::sync::atomic::Ordering::Relaxed,
         );
         self.retained.deepest_element = deepest_element;
-        self.retained.projection.share_link_rows_written(link_rows_written);
+        self.retained.projection.share_levels_added(levels_added);
     }
 
     /// Gives a fork counts of the tree's depth of its own in place of those it shares with the host, holding what they
@@ -2257,7 +2282,7 @@ impl StyleEngine {
         // NB: The depth lives beside the tree, so that a fork that never writes the tree shares it whole.
         let deepest = self.retained.deepest_element.load(std::sync::atomic::Ordering::Relaxed);
         self.retained.deepest_element = Arc::new(std::sync::atomic::AtomicU32::new(deepest));
-        self.retained.projection.detach_link_rows_written_for_fork();
+        self.retained.projection.detach_levels_added_for_fork();
     }
 
     /// Settle the relation tree at the transaction barrier: recompute the depth of what the links written into the
@@ -2608,6 +2633,7 @@ impl RetainedState {
             held_root_font,
             random_base_values,
             replaced_content_inputs,
+            changed_replaced_content_inputs,
             transition_baselines,
             custom_property_registrations_changed: _,
             // Settled or reverted when the transaction's outputs are discarded, before identities are
@@ -2689,6 +2715,7 @@ impl RetainedState {
         if replaced_content_inputs.contains_key(&node) {
             replaced_content_inputs.remove(&node);
         }
+        changed_replaced_content_inputs.remove(&node);
         if let Some((_, root_font)) = held_root_font.take_if(|(document_element, _)| *document_element == node) {
             document_fonts.root = root_font;
         }

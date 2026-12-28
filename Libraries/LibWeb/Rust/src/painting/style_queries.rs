@@ -287,7 +287,8 @@ pub(crate) fn has_style_containment(style: ComputedValuesView<'_>) -> bool {
     box_values.style_containment
         || box_values.is_size_container
         || box_values.is_inline_size_container
-        || style.content_visibility() == content_visibility::AUTO
+        // NB: content-visibility has no effect on an element without a principal box.
+        || (style.content_visibility() == content_visibility::AUTO && !box_values.display.is_contents())
 }
 
 pub(crate) fn has_paint_containment(arena: &impl PaintRead, node: NodeSlotId, style: ComputedValuesView<'_>) -> bool {
@@ -846,6 +847,10 @@ pub(crate) fn display(arena: &impl PaintRead, node: NodeSlotId) -> crate::css::d
 
 pub(crate) fn is_anonymous(arena: &impl PaintRead, node: NodeSlotId) -> bool {
     has_flag(arena, node, NodeFlag::Anonymous)
+}
+
+pub(crate) fn is_break(arena: &impl PaintRead, node: NodeSlotId) -> bool {
+    arena.node_kind_if_live(node) == Some(NodeKind::BreakNode)
 }
 
 pub(crate) fn is_replaced_box(arena: &impl PaintRead, node: NodeSlotId) -> bool {

@@ -14,13 +14,13 @@
 
 use super::ReplacedContentInput;
 use super::StyleEngine;
+use super::TransitionBaselines;
 use super::bridge::{ElementBoxKind, borrow};
 use super::bridge::{FfiFrameSetBorder, FfiFrameSetDimension};
 use super::engine_calls::with_engine;
 use super::index::StyleAtomID;
 use super::pipeline::rule_store::{CascadeLayerID, SheetID};
 use super::tree::{FrameSetLayout, StyleNodeID, TableSpans, TreeScopeID};
-use super::{FfiTransitionBaseline, TransitionBaselines};
 use crate::abort_on_panic;
 use crate::css::css_string::CssString;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
@@ -88,8 +88,6 @@ carried! {
     Box<[CssString]>: FfiSpan<usize> as "ReadonlySpan<FlatPtr>" =
         |span| unsafe { borrow(span.data, span.size) }.iter().map(|&raw| unsafe { CssString::from_borrowed_raw(raw) }).collect();
     Box<[u32]>: FfiSpan<u32> as "ReadonlySpan<u32>" = |span| unsafe { borrow(span.data, span.size) }.into();
-    TransitionBaselines: FfiSpan<FfiTransitionBaseline> as "ReadonlySpan<TransitionBaseline>" =
-        |span| unsafe { TransitionBaselines::of_first_pass(borrow(span.data, span.size)) };
     Box<[u64]>: FfiSpan<u64> as "ReadonlySpan<u64>" = |span| unsafe { borrow(span.data, span.size) }.into();
     Box<[StyleAtomID]>: FfiSpan<u32> as "ReadonlySpan<StyleAtomID>" =
         |span| unsafe { borrow(span.data, span.size) }.iter().copied().map(StyleAtomID).collect();
@@ -219,14 +217,14 @@ macro_rules! style_boundary {
             $($write:ident => $(@$published:ident)? $Change:ident $({ $($field:ident: $type:ty),+ })? $(=> $apply:expr)?;)+
         }
         rust_writes {
-            $($RustChange:ident { $($rust_field:ident: $rust_type:ty),+ } => $rust_apply:expr;)*
+            $($RustChange:ident $({ $($rust_field:ident: $rust_type:ty),+ })? => $rust_apply:expr;)*
         }
         reads { $($read:ident($($argument:ident: $argument_type:ty),*) -> $answer:ty $(=> $ask:expr)?;)+ }
     ) => {
         /// A write of the host or of Rust to the document's style engine, which the render state applies to it.
         pub(crate) enum StyleChange {
             $($Change $({ $($field: <$type as Carried>::Held),+ })?,)+
-            $($RustChange { $($rust_field: $rust_type),+ },)*
+            $($RustChange $({ $($rust_field: $rust_type),+ })?,)*
         }
 
         impl StyleChange {
@@ -236,7 +234,7 @@ macro_rules! style_boundary {
                         $($(let Some($field) = <$type>::applied($field) else { return };)+)?
                         style_boundary!(@apply $engine $write($($($field),+)?) $($apply)?);
                     })+
-                    $(Self::$RustChange { $($rust_field),+ } => $rust_apply,)*
+                    $(Self::$RustChange $({ $($rust_field),+ })? => $rust_apply,)*
                 }
             }
         }
@@ -299,25 +297,14 @@ style_boundary! {
         set_node_dom_paint_facts => SetNodeDomPaintFacts { node: StyleNodeID, facts: u8 };
         set_element_unique_node_id => SetElementUniqueNodeId { node: StyleNodeID, unique_node_id: i64 };
         record_environment_change => RecordEnvironmentChange { changes: u8 };
-        record_custom_property_registration_change => RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
         flush => Flush => engine.flush_without_document_root();
         end_deferred_geometry_transaction_flush => EndDeferredGeometryTransactionFlush;
-        record_container_query_input => RecordContainerQueryInput { node: StyleNodeID };
         record_derived_element_style_input => RecordDerivedElementStyleInput {
             node: StyleNodeID, reaction: u8, inherited_style_groups: u8
         };
         set_element_replaced_content_input => SetElementReplacedContentInput {
             node: StyleNodeID, kind: u8, present: u8, values: [u32; 4]
         } => engine.set_element_replaced_content_input(node, ReplacedContentInput::from_raw(kind, present, values));
-        record_transition_baseline => RecordTransitionBaseline {
-            node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord
-        } => engine.record_transition_baseline(node, pseudo_kind, style_record.0);
-        record_first_pass_transition_baselines => RecordFirstPassTransitionBaselines { baselines: TransitionBaselines } =>
-            engine.record_first_pass_transition_baselines(&baselines);
-        release_transition_baselines => ReleaseTransitionBaselines;
-        release_starting_style => ReleaseStartingStyle { node: StyleNodeID };
-        begin_style_record_view_epoch => BeginStyleRecordViewEpoch;
-        end_style_record_view_epoch => EndStyleRecordViewEpoch;
         note_size_container_needs_evaluation_after_layout => NoteSizeContainerNeedsEvaluationAfterLayout {
             node: StyleNodeID
         };
@@ -328,6 +315,16 @@ style_boundary! {
 
     // NB: The writes that only Rust makes, which the host has no entry for.
     rust_writes {
+        RecordCustomPropertyRegistrationChange => engine.record_custom_property_registration_change();
+        BeginStyleRecordViewEpoch => engine.begin_style_record_view_epoch();
+        EndStyleRecordViewEpoch => engine.end_style_record_view_epoch();
+        RecordContainerQueryInput { node: StyleNodeID } => engine.record_container_query_input(node);
+        RecordTransitionBaseline { node: StyleNodeID, pseudo_kind: u8, style_record: HeldHostRecord } =>
+            engine.record_transition_baseline(node, pseudo_kind, style_record.0);
+        RecordFirstPassTransitionBaselines { baselines: TransitionBaselines } =>
+            engine.record_first_pass_transition_baselines(&baselines);
+        ReleaseTransitionBaselines => engine.release_transition_baselines();
+        ReleaseStartingStyle { node: StyleNodeID } => engine.release_starting_style(node);
         SetElementSizeContainerQueryFacts {
             node: StyleNodeID, is_queried_container: bool, depends_on_size_container_query: bool
         } => engine.set_element_size_container_query_facts(node, is_queried_container, depends_on_size_container_query);
@@ -388,7 +385,6 @@ style_boundary! {
     }
 
     reads {
-        connected_element_count() -> u32;
         pending_transaction_may_affect_layout_geometry() -> bool;
         defer_pending_transaction_for_geometry_read() -> ();
         begin_deferred_geometry_transaction_flush() -> bool;

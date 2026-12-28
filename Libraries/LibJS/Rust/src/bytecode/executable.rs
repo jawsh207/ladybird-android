@@ -9,7 +9,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::ptr::NonNull;
 use std::collections::HashMap;
 use std::io::Write;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use ak::Utf16FlyString;
@@ -56,6 +56,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::FlyStringSlot;
 use crate::runtime::array::Array;
 use crate::runtime::big_int::{BigInt, SignedBigInteger};
+use crate::runtime::ecmascript_regex::EcmaScriptRegex;
 use crate::runtime::environment_shape::EnvironmentShape;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_key::PropertyKey;
@@ -122,7 +123,8 @@ impl PropertyLookupCacheEntryData {
             PropertyLookupCacheEntryType::ChangeOwnProperty
             | PropertyLookupCacheEntryType::GetOwnProperty
             | PropertyLookupCacheEntryType::GetMissingProperty
-            | PropertyLookupCacheEntryType::MissingOwnProperty => same_shape,
+            | PropertyLookupCacheEntryType::MissingOwnProperty
+            | PropertyLookupCacheEntryType::GetThroughProxy => same_shape,
             PropertyLookupCacheEntryType::ChangePropertyInPrototypeChain
             | PropertyLookupCacheEntryType::GetPropertyInPrototypeChain => {
                 same_shape && self.prototype == other.prototype
@@ -572,7 +574,11 @@ impl PropertyLookupCache {
 
         if let Some(data) = self.monomorphic_data() {
             let old_entry = data.entry.get();
-            if old_entry.entry_type == PropertyLookupCacheEntryType::Empty {
+            // NB: An entry for proxies makes way for any other, so only monomorphic caches have one.
+            if matches!(
+                old_entry.entry_type,
+                PropertyLookupCacheEntryType::Empty | PropertyLookupCacheEntryType::GetThroughProxy
+            ) {
                 data.entry.set(new_entry);
                 return;
             }
@@ -824,6 +830,7 @@ define_static_property_lookup_cache_sites! {
     ArraySpeciesCreateSpecies,
     JSONSerializeToJSON,
     PromiseResolveConstructor,
+    ArrayPrototypeToStringJoin,
     PromiseResolveFunctionThen,
     StringPrototypeMatchMatcher,
     StringPrototypeMatchAllMatcher,
@@ -929,14 +936,17 @@ pub const KEYED_PROPERTY_LOOKUP_CACHE_INDEX_BITS: u32 = 11;
 #[repr(C)]
 pub struct KeyedPropertyLookup {
     pub entry_type: PropertyLookupCacheEntryType,
-    pub property_offset: u32,
     pub shape_dictionary_generation: u32,
-    pub shape: Option<Gc<Shape>>,
-    pub prototype: Option<Gc<Object>>,
-    pub prototype_chain_validity: Option<Gc<WatchpointSet>>,
+    pub property_offset: u32,
+    /// Whether this is a `ChangeOwnProperty` entry of the keyed property store cache, which are all for data
+    /// properties (see PropertyLookupCacheEntry::writes_data_property).
+    pub writes_data_property: bool,
     /// The shape that adding the property to an object of `shape` gives it, for `AddOwnProperty` entries of the
     /// keyed property store cache.
     pub new_shape: Option<Gc<Shape>>,
+    pub shape: Option<Gc<Shape>>,
+    pub prototype: Option<Gc<Object>>,
+    pub prototype_chain_validity: Option<Gc<WatchpointSet>>,
 }
 
 impl KeyedPropertyLookup {
@@ -962,10 +972,11 @@ impl Default for KeyedPropertyLookup {
             entry_type: PropertyLookupCacheEntryType::Empty,
             property_offset: 0,
             shape_dictionary_generation: 0,
+            writes_data_property: false,
+            new_shape: None,
             shape: None,
             prototype: None,
             prototype_chain_validity: None,
-            new_shape: None,
         }
     }
 }
@@ -1012,19 +1023,28 @@ const _: () = {
 // NB: The interpreter compares the name of an entry with the identity of a string, a word.
 const _: () = assert!(size_of::<Option<Utf16FlyString>>() == size_of::<u64>());
 
-/// Where JIT code finds the parts of the VM's keyed property lookup cache it reads.
+// NB: JIT code reads an entry of the VM's keyed caches like one of an instruction's own cache.
+const _: () = {
+    use core::mem::offset_of;
+    type Site = PropertyLookupCacheEntry;
+    type Entry = KeyedPropertyLookupCacheEntry;
+    assert!(size_of::<Entry>() == size_of::<Site>());
+    assert!(offset_of!(Entry, lookup.entry_type) == offset_of!(Site, entry_type));
+    assert!(offset_of!(Entry, lookup.property_offset) == offset_of!(Site, property_offset));
+    assert!(offset_of!(Entry, lookup.shape_dictionary_generation) == offset_of!(Site, shape_dictionary_generation));
+    assert!(offset_of!(Entry, lookup.writes_data_property) == offset_of!(Site, writes_data_property));
+    assert!(offset_of!(Entry, lookup.new_shape) == offset_of!(Site, new_shape));
+    assert!(offset_of!(Entry, lookup.shape) == offset_of!(Site, shape));
+    assert!(offset_of!(Entry, lookup.prototype) == offset_of!(Site, prototype));
+    assert!(offset_of!(Entry, lookup.prototype_chain_validity) == offset_of!(Site, prototype_chain_validity));
+};
+
+/// Where JIT code finds the entries of the VM's keyed property lookup cache, and the name in one. The other parts of
+/// an entry are where a PropertyLookupCacheEntry has them.
 pub struct KeyedPropertyLookupCacheLayout {
     pub entries: u64,
     pub index_bits: u32,
-    pub entry_size: u32,
-    pub entry_type: u32,
-    pub property_offset: u32,
-    pub shape_dictionary_generation: u32,
-    pub shape: u32,
     pub property_name: u32,
-    pub prototype: u32,
-    pub prototype_chain_validity: u32,
-    pub new_shape: u32,
 }
 
 /// Keep the displaced entry beside its replacement. With each pair aligned, compiled code
@@ -1075,22 +1095,12 @@ impl KeyedPropertyLookupCache {
         (hash.wrapping_mul(MEGAMORPHIC_HASH_MULTIPLIER) >> (32 - KEYED_PROPERTY_LOOKUP_CACHE_INDEX_BITS)) as usize
     }
 
-    /// Where JIT code finds the entries and their parts. The entries stay where they are for as long as the VM lives.
+    /// Where JIT code finds the entries and their names. The entries stay where they are for as long as the VM lives.
     pub fn jit_layout(&self) -> KeyedPropertyLookupCacheLayout {
-        use core::mem::offset_of;
-        let lookup = offset_of!(KeyedPropertyLookupCacheEntry, lookup);
         KeyedPropertyLookupCacheLayout {
             entries: self.entries.borrow().as_ptr() as u64,
             index_bits: KEYED_PROPERTY_LOOKUP_CACHE_INDEX_BITS,
-            entry_size: size_of::<KeyedPropertyLookupCacheEntry>() as u32,
-            entry_type: (lookup + offset_of!(KeyedPropertyLookup, entry_type)) as u32,
-            property_offset: (lookup + offset_of!(KeyedPropertyLookup, property_offset)) as u32,
-            shape_dictionary_generation: (lookup + offset_of!(KeyedPropertyLookup, shape_dictionary_generation)) as u32,
-            shape: (lookup + offset_of!(KeyedPropertyLookup, shape)) as u32,
-            property_name: offset_of!(KeyedPropertyLookupCacheEntry, property_name) as u32,
-            prototype: (lookup + offset_of!(KeyedPropertyLookup, prototype)) as u32,
-            prototype_chain_validity: (lookup + offset_of!(KeyedPropertyLookup, prototype_chain_validity)) as u32,
-            new_shape: (lookup + offset_of!(KeyedPropertyLookup, new_shape)) as u32,
+            property_name: core::mem::offset_of!(KeyedPropertyLookupCacheEntry, property_name) as u32,
         }
     }
 
@@ -1397,6 +1407,10 @@ struct ExecutableRareData {
     /// The breakpoints of the debugger at the offsets of the instructions it pauses before.
     #[gc(untraced)]
     debugger_breakpoint_sites: RefCell<HashMap<u32, DebuggerBreakpointSite, foldhash::fast::RandomState>>,
+    /// The compiled regexes of the regular expression literals evaluated more than once, at the offsets of their
+    /// instructions. Only the RegExp objects and the VM's cache of regexes keep them.
+    #[gc(untraced)]
+    regexes_of_literals: RefCell<HashMap<u32, Weak<EcmaScriptRegex>, foldhash::fast::RandomState>>,
     template_object_caches: ThinSlice<Gc<TemplateObjectCache>>,
     object_property_iterator_caches: ThinSlice<ObjectPropertyIteratorCache>,
     class_blueprints: ThinSlice<ClassBlueprint>,
@@ -2062,6 +2076,25 @@ impl Executable {
         self.rare_data.get_or_init(ExecutableRareData::default)
     }
 
+    /// The compiled regex of the regular expression literal at `bytecode_offset`: the one it had the last time, as long
+    /// as something keeps it, or else what `find` returns.
+    pub(crate) fn regex_of_literal(
+        &self,
+        bytecode_offset: u32,
+        find: impl FnOnce() -> Option<Rc<EcmaScriptRegex>>,
+    ) -> Option<Rc<EcmaScriptRegex>> {
+        let known = self.rare_data.get().and_then(|rare_data| {
+            let regexes = rare_data.regexes_of_literals.borrow();
+            regexes.get(&bytecode_offset).and_then(Weak::upgrade)
+        });
+        known.or_else(|| {
+            let regex = find()?;
+            let mut regexes = self.rare_data().regexes_of_literals.borrow_mut();
+            regexes.insert(bytecode_offset, Rc::downgrade(&regex));
+            Some(regex)
+        })
+    }
+
     pub fn add_debugger_breakpoint(&self, bytecode_offset: u32, breakpoint_id: BreakpointID) {
         let mut sites = self.rare_data().debugger_breakpoint_sites.borrow_mut();
         let site = sites.entry(bytecode_offset).or_default();
@@ -2564,6 +2597,20 @@ fn constant_value(vm: &Vm, constant: &ConstantValue) -> Value {
             let function = match operation {
                 AbstractOperationKind::ArraySpeciesCreate => {
                     return Value::from_object(intrinsics.array_species_create_abstract_operation_function(vm));
+                }
+                AbstractOperationKind::CloseArrayIteratorAndThrow => {
+                    return Value::from_object(
+                        intrinsics.close_array_iterator_and_throw_abstract_operation_function(vm),
+                    );
+                }
+                AbstractOperationKind::CopyPackedArray => {
+                    return Value::from_object(intrinsics.copy_packed_array_abstract_operation_function(vm));
+                }
+                AbstractOperationKind::TypedArraySpeciesCreate => {
+                    return Value::from_object(intrinsics.typed_array_species_create_abstract_operation_function(vm));
+                }
+                AbstractOperationKind::ValidateTypedArray => {
+                    return Value::from_object(intrinsics.validate_typed_array_abstract_operation_function(vm));
                 }
                 AbstractOperationKind::AsyncIteratorClose => {
                     intrinsics.async_iterator_close_abstract_operation_function(vm)

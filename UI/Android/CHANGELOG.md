@@ -7,6 +7,55 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.5 (2026-12-28)
+
+This release brings the changes of the prereleases 0.4.3.1 to 0.4.4.3 too. New since 0.4.4.3 are the engine of
+28 December, faster layout on phones with one fast core, YouTube in the small window and the fix of the color picker.
+
+### Added
+- After a crash, or when the app can't start, you can read a crash report, share it with the app of your choice or open a
+  GitHub issue with it filled in. It leaves out the addresses of pages, and nothing is sent by itself.
+- When the app doesn't start two times in a row, it offers to start without the GPU, whose driver may be the cause.
+
+### Changed
+- The Ladybird engine as of 28 December 2026, with many crashes fixed, faster scripts, styles for the first line of a text,
+  and hidden tabs that use less memory. A site that answers with an error and no page shows an error page now.
+- Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
+  background give way to the one on screen, unless they play sound.
+- Pages that read their layout right after they change, such as many news sites, respond faster.
+- Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
+- Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
+- Pages are laid out faster on phones with one core much faster than the others, such as the Pixel 10 Pro XL.
+- When a page goes away or asks something else, its open dialog, menu or date picker closes with it.
+- GitHub builds and signs the app, after an approval, instead of the maintainer's computer.
+
+### Fixed
+- YouTube videos in full screen go on in the small window when you leave the app. They stopped, and the window showed the
+  address bar.
+- The color picker closes when its page goes away.
+- A page that has just drawn a lot into a large canvas, such as an animation, can be scrolled at once. It could take
+  seconds before.
+- The process that draws the pages no longer crashes now and then as the app starts it.
+- A page that opens with a playing video could stay blank until something else on it changed.
+- Pages leave more room on phones that give apps little address space, where they might have crashed.
+- The app no longer stops when you clear a date or a time in its picker.
+
+## 0.4.4.3 (2026-12-27)
+
+### Changed
+- Pages run at the priority of the app on screen, which lets Android give them the phone's fast cores. Tabs in the
+  background give way to the one on screen, unless they play sound.
+
+### Fixed
+- A page that has just drawn a lot into a large canvas, such as an animation, can be scrolled at once. It could take
+  seconds before.
+
+## 0.4.4.2 (2026-12-27)
+
+### Changed
+- Pages that read their layout right after they change, such as many news sites, respond faster.
+- Pages that add hundreds of elements at once, such as long lists, show them up to three times as fast.
+
 ### Fixed
 - The process that draws the pages no longer crashes now and then as the app starts it.
 

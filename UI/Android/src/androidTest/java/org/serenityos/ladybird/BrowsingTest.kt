@@ -1,9 +1,13 @@
 package org.serenityos.ladybird
 
+import android.accessibilityservice.AccessibilityService
 import android.content.ClipboardManager
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.util.Log
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
@@ -29,6 +33,7 @@ import org.hamcrest.Matchers.allOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -180,6 +185,51 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    @Test
+    fun picksAColor() = PageServer().use { server ->
+        server.servePage("/color", "Color", body = """
+            <button style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)" onclick="color.showPicker()"></button>
+            <input id="color" type="color" value="#102030" oninput="report('input', value)" onchange="report('color', value)">
+        """)
+        browse(server.url("/color")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("The color picker didn't open", pressButton(SWATCH, timeoutSeconds = 20))
+            server.waitForReport("input", SWATCH)
+            assertTrue("There's no button to press", pressButton(string(android.R.string.ok), timeoutSeconds = 10))
+            server.waitForReport("color", SWATCH)
+        }
+    }
+
+    @Test
+    fun closesTheColorPickerOfAPageThatWentAway() = PageServer().use { server ->
+        server.servePage("/color", "Color", body = """
+            <button style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)" onclick="color.showPicker()"
+                onpointerdown="setTimeout(() => location = '/next', 4000)"></button>
+            <input id="color" type="color">
+        """)
+        server.servePage("/next", "Next", color = "rgb(30, 30, 200)")
+        browse(server.url("/color")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("The color picker didn't open", waitUntil { isOnScreen(SWATCH) })
+            server.waitForReport("shown", "/next")
+            assertTrue("The color picker stayed open", waitUntil { !isOnScreen(SWATCH) })
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+        }
+    }
+
+    /** As the reader view does. */
+    @Test
+    fun showsHtmlOfItsOwn() = PageServer().use { server ->
+        server.servePage("/article", "Article", color = "rgb(200, 30, 30)")
+        browse(server.url("/article")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onPageView(scenario) { it.impl.loadHtml("<!DOCTYPE html><title>Reader</title><body style=\"background: rgb(30, 30, 200)\">") }
+            waitForPageColor(scenario, Color.rgb(30, 30, 200))
+        }
+    }
+
     /** The page goes away while its menu is open, which the next page must not get the answer of. */
     @Test
     fun closesTheMenuOfAPageThatWentAway() = PageServer().use { server ->
@@ -323,6 +373,85 @@ internal class BrowsingTest : BrowserTest() {
     }
 
     /**
+     * A video in full screen goes on in a small window when the user leaves the app. Players such as YouTube's stop when
+     * their page gets small, or much smaller than the screen, so the page must see neither. The toolbar stays away, also
+     * when the page leaves full screen there.
+     */
+    @Test
+    fun playsAVideoInASmallWindow() = PageServer().use { server ->
+        assumeTrue(instrumentation.targetContext.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
+        // Six seconds of a blue picture and a tone. The engine only tells the app of media with sound that lasts five or more.
+        server.serve("/tone.webm", "video/webm", instrumentation.context.assets.open("tone-160x90.webm").use { it.readBytes() })
+        server.servePage("/video", "Small window", color = "black", body = """
+            <video loop src="/tone.webm" style="display: block; width: 100%; height: 100%"></video>
+            <script>
+                const video = document.querySelector("video");
+                let last = "";
+                function reportOnce(value) {
+                    if (value !== last)
+                        report("video", last = value);
+                }
+                video.addEventListener("canplay", () => reportOnce("ready"), { once: true });
+                function onItsSide(state) {
+                    if (!last.endsWith("on its side"))
+                        setTimeout(() => document.exitFullscreen(), 2000);
+                    reportOnce(state + ", on its side");
+                }
+                onclick = async () => {
+                    try {
+                        await video.play();
+                        await video.requestFullscreen();
+                    } catch (error) {
+                        reportOnce("didn't start: " + error);
+                        return;
+                    }
+                    let smallest = innerWidth;
+                    addEventListener("resize", () => smallest = Math.min(smallest, innerWidth, outerWidth));
+                    const upright = innerWidth;
+                    const longSide = Math.max(screen.width, screen.height);
+                    setInterval(() => {
+                        const state = video.paused ? "paused" : document.fullscreenElement ? "full screen" : "in the page";
+                        const near = (a, b) => Math.abs(a - b) <= 2;
+                        if (near(innerWidth, upright))
+                            reportOnce(state + ", upright");
+                        else if (near(innerWidth, longSide) && near(outerWidth, screen.width) && near(outerHeight, screen.height) && smallest >= upright - 2)
+                            onItsSide(state);
+                        else
+                            reportOnce(`${"$"}{state}, ${"$"}{innerWidth}x${"$"}{innerHeight} in ${"$"}{outerWidth}x${"$"}{outerHeight} of ${"$"}{screen.width}x${"$"}{screen.height}, once ${"$"}{smallest} wide`);
+                    }, 250);
+                };
+            </script>
+        """)
+        browse(server.url("/video")) { scenario ->
+            server.waitForReport("video", "ready")
+            touchPage(scenario)
+            server.waitForReport("video", "full screen, upright")
+            assertTrue("The app doesn't know that the video plays", waitUntil { MediaPlayback.shared?.state?.playing == true })
+
+            assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+            server.waitForReport("video", "full screen, on its side")
+            assertToolbarIsShown(scenario, false)
+
+            // The page leaves full screen by itself.
+            server.waitForReport("video", "in the page, on its side")
+            assertToolbarIsShown(scenario, false)
+
+            instrumentation.targetContext.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClass(instrumentation.targetContext, LadybirdActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            assertTrue("The toolbar didn't come back", waitUntil { toolbarIsShown(scenario) })
+        }
+    }
+
+    private fun assertToolbarIsShown(scenario: ActivityScenario<LadybirdActivity>, shown: Boolean) =
+        assertEquals("Whether the toolbar is shown", shown, toolbarIsShown(scenario))
+
+    private fun toolbarIsShown(scenario: ActivityScenario<LadybirdActivity>): Boolean {
+        var shown = false
+        scenario.onActivity { shown = it.findViewById<View>(R.id.toolbar_container).visibility == View.VISIBLE }
+        return shown
+    }
+
+    /**
      * The emulator's OpenGL ES isn't enough for the engine (OpenGLContext.cpp), so there the page learns that it gets no
      * WebGL, and has to go on without it. Where there is WebGL, such as on a phone, it has to draw.
      */
@@ -377,5 +506,10 @@ internal class BrowsingTest : BrowserTest() {
                 waitForPageColor(scenario, Color.rgb(0, 153, 51))
             }
         }
+    }
+
+    private companion object {
+        /** One of the colors that the color picker offers, by the name that a screen reader gets. */
+        const val SWATCH = "#4caf50"
     }
 }

@@ -405,27 +405,6 @@ extern "C" fn create_arguments(vm: *mut u64, _frame: *mut u64, mapped: u32) -> u
     fake_arguments_object(mapped != 0)
 }
 
-/// A fake `libjs_jit_call_forwarding_arguments` that "calls" its function, an
-/// int32, by adding the frame's passed arguments to it.
-#[jit_abi]
-extern "C" fn call_forwarding_arguments(vm: *mut u64, frame: *mut u64, pc: u32) -> i64 {
-    let Instruction::Call { dst, this_value, .. } = decoded(vm, pc) else {
-        panic!("not a Call");
-    };
-    let layout = test_state(vm).borrow().layouts[0];
-    let slot = |index: u32| FRAME_HEADER_WORDS + index as usize;
-    // SAFETY: The frame is the fake frame of the running test.
-    unsafe {
-        let passed = *frame.cast::<u8>().add(136).cast::<u32>();
-        let mut result = int(*frame.add(slot(this_value.raw())));
-        for index in 0..passed {
-            result = result.wrapping_add(int(*frame.add(slot(layout.arguments_base() + index))));
-        }
-        *frame.add(slot(dst.raw())) = value::int32(result);
-    }
-    continuation_after(vm, pc)
-}
-
 /// A fake `asm_helper_to_boolean`, for values that are no strings, symbols
 /// or bigints: doubles by their value, and other values truthy unless they
 /// are undefined, null or empty.
@@ -660,7 +639,6 @@ fn runtime() -> RuntimeInfo {
         to_boolean: to_boolean as *const () as u64,
         strictly_equals: strictly_equals as *const () as u64,
         create_arguments: create_arguments as *const () as u64,
-        call_forwarding_arguments: call_forwarding_arguments as *const () as u64,
         finish_direct_call: direct_calls::finish_direct_call as *const () as u64,
         heap_region_offset_mask: (1 << 48) - 1,
         primitive_storage_cage_base: PRIMITIVE_STORAGE_CAGE_BASE,
@@ -674,6 +652,10 @@ fn runtime() -> RuntimeInfo {
         },
         // NB: The functions of the tests run in the realm of the compiled code.
         realm: CellId::from_address(crate::builder::tests::inlining::REALM),
+        // NB: Nothing reads or fires the set, so any cell will do.
+        default_array_prototype_chain_watchpoint_set: Some(CellId::from_address(
+            crate::builder::tests::inlining::REALM,
+        )),
         ..RuntimeInfo::default()
     }
 }
@@ -3000,6 +2982,7 @@ mod property_access {
                     runtime.array_push = grow as *const () as u64;
                     runtime.array_prototype = CellId::from_address(self.array_prototype.address());
                     runtime.object_prototype = CellId::from_address(self.object_prototype.address());
+                    runtime.default_array_prototype_chain_watchpoint_set = Some(self.validity.id());
                     runtime.layout = RuntimeLayout {
                         object_indexed_elements: 24,
                         object_indexed_storage_kind: 32,
@@ -3079,12 +3062,6 @@ mod property_access {
             ] {
                 assert_eq!(exits(&world, change), [ExitKind::SlowPath]);
             }
-            // Indexed properties on the prototype chain.
-            world.array_prototype.0[4] = PACKED | 1 << 32;
-            assert_eq!(exits(&world, &|_| {}), [ExitKind::SlowPath]);
-            world.array_prototype.0[4] = PACKED;
-            world.object_prototype.0[1] |= u64::from(MAY_INTERFERE);
-            assert_eq!(exits(&world, &|_| {}), [ExitKind::SlowPath]);
         }
     }
 
@@ -3814,11 +3791,12 @@ mod direct_calls {
 
     fn compile_direct_call(program: &Program, target: DirectCallTarget) -> (Snapshot, CompiledCode) {
         compile_program_with(program, caller_layout(), &[], |snapshot| {
-            snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+            let feedback = CallFeedbackSnapshot {
                 target: Some(target.function.function),
-                direct_call: Some(target),
+                direct_call: snapshot.add(&[target]),
                 ..CallFeedbackSnapshot::default()
-            }]);
+            };
+            snapshot.executables[0].feedback.call = snapshot.add(&[feedback]);
         })
     }
 
@@ -4068,11 +4046,12 @@ mod direct_calls {
                     ..callee.target(true, true)
                 };
                 let (snapshot, compiled) = compile_program_with(&caller(), caller_layout(), &[], |snapshot| {
-                    snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+                    let feedback = CallFeedbackSnapshot {
                         target: Some(target.function.function),
-                        direct_call: Some(target),
+                        direct_call: snapshot.add(&[target]),
                         ..CallFeedbackSnapshot::default()
-                    }]);
+                    };
+                    snapshot.executables[0].feedback.call = snapshot.add(&[feedback]);
                     let template = template(snapshot);
                     snapshot.executables[0].environment_templates = snapshot.add(&[template]);
                     let allocation = &mut snapshot.runtime.object_allocation;
@@ -4903,11 +4882,12 @@ fn aarch64_direct_calls_disassemble() {
         environment: None,
         closures: false,
     };
-    snapshot.executables[0].feedback.call = snapshot.add(&[CallFeedbackSnapshot {
+    let feedback = CallFeedbackSnapshot {
         target: Some(target.function.function),
-        direct_call: Some(target),
+        direct_call: snapshot.add(&[target]),
         ..CallFeedbackSnapshot::default()
-    }]);
+    };
+    snapshot.executables[0].feedback.call = snapshot.add(&[feedback]);
     let compiled =
         compile_for::<crate::asm::aarch64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
             .unwrap();
@@ -4947,9 +4927,10 @@ fn aarch64_inlined_calls_disassemble() {
         compile_for::<crate::asm::aarch64::MacroAssembler>(&snapshot, &|_| true, &mut crate::scratch::Scratch::new())
             .unwrap();
     let text = crate::asm::disassembler::aarch64(&compiled.code[..compiled.data_offset as usize]).join("\n");
-    // The slow path, the exit stub and the leave stub are the only calls:
-    // the callee's frame is published and popped inline.
-    assert_eq!(text.matches("blr").count(), 3, "{text}");
+    // The exit stub and the leave stub have the only calls, and the slow path thunk jumps to the slow path: the callee's
+    // frame is published and popped inline.
+    assert_eq!(text.matches("blr").count(), 2, "{text}");
+    assert_eq!(text.matches("br x16").count(), 1, "{text}");
 }
 
 #[cfg(target_arch = "x86_64")]

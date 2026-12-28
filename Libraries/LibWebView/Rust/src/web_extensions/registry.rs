@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use liburl_rust::url::{ExtensionFlavor, is_double_dot_path_segment, is_single_dot_path_segment};
+use liburl_rust::{BasicParseOptions, basic_parse};
 use serde_json::{Map, Value};
 
 use super::browser_settings;
@@ -282,7 +283,7 @@ pub struct Extension {
     files: ExtensionFiles,
     pub(super) signed: bool,
     pub manifest: Manifest,
-    /// The manifest as a JSON object, with its messages filled in, for runtime.getManifest().
+    /// The manifest for runtime.getManifest(), with its messages filled in and its URLs resolved.
     pub manifest_json: Map<String, Value>,
     pub messages: Arc<LocalizedMessages>,
     pub content_scripts: Vec<ContentScript>,
@@ -751,7 +752,8 @@ impl Extension {
         // The files of the background are loaded when the background page is, but a missing one is reported now.
         match &manifest.background {
             Some(Background::Page { page, .. }) => {
-                read_text(&resolve_file(&files, page, "background.page")?, page, "background.page")?;
+                let (path, _) = resource_path::split_page_path(page);
+                read_text(&resolve_file(&files, path, "background.page")?, path, "background.page")?;
             }
             Some(Background::Scripts { scripts, .. }) => {
                 for (index, script) in scripts.iter().enumerate() {
@@ -804,7 +806,7 @@ impl Extension {
         if display_name.is_empty() {
             display_name = id.clone();
         }
-        Ok(Self {
+        let mut extension = Self {
             id,
             uuid,
             // NB: The browser loads only extensions in the format of Firefox.
@@ -823,7 +825,99 @@ impl Extension {
             previous_version,
             granted_optional_permissions: Permissions::default(),
             private_browsing_allowed: false,
-        })
+        };
+        extension.resolve_manifest_urls();
+        Ok(extension)
+    }
+
+    // Firefox gives runtime.getManifest() the URLs of the files the browser loads. Keep the original paths in
+    // the parsed Manifest, which the browser uses to find those files in the package.
+    fn resolve_manifest_urls(&mut self) {
+        let Some(base) = super::parse_url(&self.base_url()) else {
+            return;
+        };
+        let resolve = |path: &str| {
+            basic_parse(path, BasicParseOptions::new().base_url(base.as_url_ref()))
+                .filter(|url| url.as_str().starts_with(base.as_str()))
+                .map(|url| Value::String(url.as_str().to_owned()))
+        };
+        // The script loader treats a question mark or hash as part of the filename. Pages opened by the
+        // browser, such as popups, can instead have a query and a fragment.
+        let resolve_file = |file: &mut Value| {
+            if let Some(url) = file.as_str().and_then(url_path_of).and_then(|path| resolve(&path)) {
+                *file = url;
+            }
+        };
+        let resolve_files = |entry: &mut Value, key: &str| {
+            if let Some(files) = entry.get_mut(key).and_then(Value::as_array_mut) {
+                files.iter_mut().for_each(resolve_file);
+            }
+        };
+        let background_path = self.background_page_url_path();
+        if let Some(background) = self.manifest_json.get_mut("background") {
+            if let Some(page) = background.get_mut("page")
+                && let Some(url) = background_path.as_deref().and_then(resolve)
+            {
+                *page = url;
+            }
+            resolve_files(background, "scripts");
+        }
+        if let Some(entries) = self
+            .manifest_json
+            .get_mut("content_scripts")
+            .and_then(Value::as_array_mut)
+        {
+            for entry in entries {
+                resolve_files(entry, "js");
+                resolve_files(entry, "css");
+            }
+        }
+        if let Some(script) = self
+            .manifest_json
+            .get_mut("user_scripts")
+            .and_then(|entry| entry.get_mut("api_script"))
+        {
+            resolve_file(script);
+        }
+        let resolve_url = |value: &mut Value| {
+            if let Some(url) = value.as_str().and_then(resolve) {
+                *value = url;
+            }
+        };
+        let resolve_icon = |icon: &mut Value| {
+            if let Some(sizes) = icon.as_object_mut() {
+                sizes.values_mut().for_each(resolve_url);
+            } else {
+                resolve_url(icon);
+            }
+        };
+        if let Some(icons) = self.manifest_json.get_mut("icons") {
+            resolve_icon(icons);
+        }
+        for key in ["action", "browser_action", "page_action", "sidebar_action"] {
+            if let Some(icon) = self
+                .manifest_json
+                .get_mut(key)
+                .and_then(|action| action.get_mut("default_icon"))
+            {
+                resolve_icon(icon);
+            }
+        }
+        if let Some(page) = self.manifest_json.get_mut("options_page") {
+            resolve_url(page);
+        }
+        for (key, member) in [
+            ("action", "default_popup"),
+            ("browser_action", "default_popup"),
+            ("page_action", "default_popup"),
+            ("sidebar_action", "default_panel"),
+            ("options_ui", "page"),
+            ("chrome_url_overrides", "newtab"),
+        ] {
+            if let Some(page) = self.manifest_json.get_mut(key).and_then(|entry| entry.get_mut(member)) {
+                resolve_url(page);
+            }
+        }
     }
 
     pub fn name(&self) -> &str {
@@ -844,7 +938,12 @@ impl Extension {
     /// The path of the extension URL that the background page has, if the extension has one.
     pub fn background_page_url_path(&self) -> Option<String> {
         match self.manifest.background.as_ref()? {
-            Background::Page { page, .. } => url_path_of(page),
+            Background::Page { page, .. } => {
+                let (path, suffix) = resource_path::split_page_path(page);
+                let mut url = url_path_of(path)?;
+                url.push_str(suffix);
+                Some(url)
+            }
             Background::Scripts { .. } => Some(GENERATED_BACKGROUND_PAGE_PATH.to_owned()),
         }
     }
@@ -900,10 +999,24 @@ impl Extension {
     /// Finds the file that the path of an extension URL names, if the access allows it for the requester.
     pub fn locate_resource_for(
         &self,
-        url_path: &str,
+        mut url_path: &str,
         access: ResourceAccess,
         requester: &Requester,
     ) -> Result<LocatedResource, ResourcePathError> {
+        // Some extensions append "/file" to runtime.getURL(""), which already ends in "/".
+        // For the extension's own requests, Firefox looks up the file from the package root
+        // regardless of the number of leading slashes. Keep the rest of the path as given.
+        if access == ResourceAccess::All && url_path.starts_with("//") {
+            while url_path.starts_with("//") {
+                url_path = &url_path[1..];
+            }
+            // Only the canonical URL of the generated page holds back inserted scripts and
+            // extension events until parsing finishes. It isn't a file in the package.
+            if url_path == GENERATED_BACKGROUND_PAGE_PATH {
+                return Err(ResourcePathError::NotFound);
+            }
+        }
+
         // NB: The path is reserved for the generated page, which renderers treat in a way of its own, so a file of the
         //     package never takes its place.
         if url_path == GENERATED_BACKGROUND_PAGE_PATH {
@@ -2922,7 +3035,7 @@ mod tests {
         );
 
         let directory = extension_directory(
-            r#"{ "manifest_version": 2, "name": "T", "version": "1", "background": { "page": "page#1.html" },
+            r#"{ "manifest_version": 2, "name": "T", "version": "1", "background": { "page": "page%231.html" },
                  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["a#b.js", "c%23d.js"] }] }"#,
         );
         directory.write("page#1.html", "page");

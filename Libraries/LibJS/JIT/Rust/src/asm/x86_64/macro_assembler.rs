@@ -10,7 +10,6 @@ use super::super::Address;
 use super::super::Architecture;
 use super::super::AsmError;
 use super::super::AtomicOperation;
-use super::super::CodePosition;
 use super::super::Condition;
 use super::super::DoubleCondition;
 use super::super::Fpr;
@@ -27,15 +26,13 @@ use super::super::StoreAddress;
 use super::super::Width;
 use super::super::Width::W32;
 use super::super::Width::W64;
+use super::super::constant_pool::ConstantPool;
 use super::super::relocation::CellConstant;
-use super::super::relocation::CellEncoding;
 use super::super::relocation::CompressedCell;
 use super::super::relocation::EmbeddedCells;
 use super::super::relocation::RelocationKind;
 use super::super::stack_probes::needs_stack_probes;
 use super::*;
-use ak::ZoneMap;
-use ak::ZoneVec;
 
 /// General scratch register: immediates, call targets, working values.
 const SCRATCH: Gpr = R11;
@@ -55,22 +52,7 @@ enum Extreme {
 #[derive(Debug)]
 pub struct MacroAssembler<'a> {
     pub assembler: Assembler<'a>,
-    /// 64-bit constants that do not fit an immediate, loaded RIP-relative
-    /// from a pool after the code, in the order of the pool.
-    constants: ZoneMap<'a, u64, Label>,
-    /// 128-bit constants, in the same pool.
-    constants128: ZoneMap<'a, u128, Label>,
-    /// The cells of `PortableMacroAssembler::move_cell()` and its kind, in the same pool.
-    cell_constants: ZoneMap<'a, CellConstant, Label>,
-    /// See `PortableMacroAssembler::forbid_untyped_cells()`: how cells are encoded, the addresses of the cells,
-    /// sorted, and whether an immediate of plain bits was one of them.
-    cell_encoding: Option<CellEncoding>,
-    forbidden_cells: ZoneVec<'a, u64>,
-    has_untyped_cell: bool,
-    /// Tells if a `NewCell` is still new.
-    position: CodePosition,
-    /// If a store went into a cell that was no longer new.
-    has_stale_new_cell: bool,
+    pool: ConstantPool<'a>,
 }
 
 fn condition_code(condition: Condition) -> Cond {
@@ -163,12 +145,8 @@ impl<'a> BranchGroups<'a> for MacroAssembler<'a> {
 }
 
 impl<'a> MacroAssembler<'a> {
-    /// Where a store to `address` goes. Has `finish()` fail if that is in a cell that is no longer new.
     fn store_target(&mut self, address: &StoreAddress) -> Address {
-        if !address.is_valid_at(self.position) {
-            self.has_stale_new_cell = true;
-        }
-        **address
+        self.pool.store_target(address)
     }
 
     /// Completes code that tests assemble, like `PortableMacroAssembler::finish()`, without the cells it holds.
@@ -235,7 +213,7 @@ impl<'a> MacroAssembler<'a> {
 
     /// `dst = lhs op imm` for a 64-bit operation with an arbitrary immediate.
     fn with_imm64(&mut self, op: AluOp, dst: Gpr, lhs: Gpr, imm: i64) {
-        self.check_plain_bits(imm as u64);
+        self.pool.check_plain_bits(imm as u64);
         if let Ok(imm) = i32::try_from(imm) {
             self.with_imm32(op, W64, dst, lhs, imm);
         } else {
@@ -316,22 +294,9 @@ impl<'a> MacroAssembler<'a> {
         self.assembler.mov_rr(width, dst, SCRATCH);
     }
 
-    /// Notes if the 64-bit immediate of plain bits `imm` is one of the cells of `forbid_untyped_cells()`.
-    fn check_plain_bits(&mut self, imm: u64) {
-        if self
-            .cell_encoding
-            .is_some_and(|encoding| encoding.is_one_of(&self.forbidden_cells, imm))
-        {
-            self.has_untyped_cell = true;
-        }
-    }
-
     /// The label of `cell` in the constant pool.
     fn cell_constant(&mut self, cell: CellConstant) -> Label {
-        *self
-            .cell_constants
-            .entry(cell)
-            .or_insert_with(|| self.assembler.new_label())
+        self.pool.cell_constant(self.assembler.buffer_mut(), cell)
     }
 
     /// Notes that the instruction just emitted ends in the 32-bit compressed pointer of a cell. Inside a branch group,
@@ -345,18 +310,12 @@ impl<'a> MacroAssembler<'a> {
 
     /// The label of `value` in the constant pool.
     fn constant(&mut self, value: u64) -> Label {
-        *self
-            .constants
-            .entry(value)
-            .or_insert_with(|| self.assembler.new_label())
+        self.pool.constant(self.assembler.buffer_mut(), value)
     }
 
     /// The label of the 128-bit `value` in the constant pool.
     fn constant128(&mut self, value: u128) -> Label {
-        *self
-            .constants128
-            .entry(value)
-            .or_insert_with(|| self.assembler.new_label())
+        self.pool.constant128(self.assembler.buffer_mut(), value)
     }
 
     fn compare_imm(&mut self, width: Width, lhs: Gpr, imm: i64) {
@@ -364,11 +323,11 @@ impl<'a> MacroAssembler<'a> {
             self.assembler.test_rr(width, lhs, lhs);
         } else if let Ok(imm) = i32::try_from(imm) {
             if width == W64 {
-                self.check_plain_bits(imm as u64);
+                self.pool.check_plain_bits(imm as u64);
             }
             self.assembler.cmp_ri(width, lhs, imm);
         } else {
-            self.check_plain_bits(imm as u64);
+            self.pool.check_plain_bits(imm as u64);
             let label = self.constant(imm as u64);
             self.assembler.cmp_r_label(lhs, label);
         }
@@ -483,14 +442,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     fn new<'a>(code: &'a mut Column<u8>, work: &'a Zone) -> MacroAssembler<'a> {
         MacroAssembler {
             assembler: Assembler::for_host(code, work),
-            constants: ZoneMap::new_in(work),
-            constants128: ZoneMap::new_in(work),
-            cell_constants: ZoneMap::new_in(work),
-            cell_encoding: None,
-            forbidden_cells: ZoneVec::new_in(work),
-            has_untyped_cell: false,
-            position: CodePosition::default(),
-            has_stale_new_cell: false,
+            pool: ConstantPool::new_in(work),
         }
     }
 
@@ -503,7 +455,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn bind(&mut self, label: Label) {
-        self.position.labels += 1;
+        self.pool.note_label();
         self.assembler.bind(label);
     }
 
@@ -525,58 +477,23 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn bind_with_new_cell(&mut self, label: Label, cell: &mut NewCell) {
-        let before = self.position;
+        let before = self.pool.position();
         self.bind(label);
-        *cell = cell.moved_past_label(before, self.position);
+        *cell = cell.moved_past_label(before, self.pool.position());
     }
 
     fn new_cell(&mut self, base: Gpr) -> NewCell {
-        NewCell::new(base, self.position)
+        self.pool.new_cell(base)
     }
 
     fn finish(mut self, cells: &mut impl Extend<(u32, RelocationKind)>) -> Result<usize, AsmError> {
-        if self.has_untyped_cell {
-            return Err(AsmError::UntypedCell);
-        }
-        if self.has_stale_new_cell {
-            return Err(AsmError::StaleNewCell);
-        }
-        let data_offset = self.assembler.offset();
-        if !self.constants128.is_empty() {
-            self.assembler.align_data(16);
-            for (value, label) in self.constants128.iter() {
-                self.assembler.bind(*label);
-                self.assembler.data_u64(*value as u64);
-                self.assembler.data_u64((*value >> 64) as u64);
-            }
-        }
-        if !self.constants.is_empty() {
-            self.assembler.align_data(8);
-            for (value, label) in self.constants.iter() {
-                self.assembler.bind(*label);
-                self.assembler.data_u64(*value);
-            }
-        }
-        cells.extend(self.assembler.buffer().cell_places().iter().copied());
-        if !self.cell_constants.is_empty() {
-            self.assembler.align_data(8);
-            for (cell, label) in self.cell_constants.iter() {
-                self.assembler.bind(*label);
-                cells.extend([(
-                    u32::try_from(self.assembler.offset()).expect("code fits in 4 GiB"),
-                    cell.kind(),
-                )]);
-                self.assembler.data_u64(cell.bits());
-            }
-        }
+        let data_offset = self.pool.finish(&mut self.assembler, cells)?;
         self.assembler.finish()?;
         Ok(data_offset)
     }
 
     fn forbid_untyped_cells(&mut self, cells: &EmbeddedCells<'_>) {
-        self.cell_encoding = Some(cells.encoding());
-        self.forbidden_cells.clear();
-        self.forbidden_cells.extend(cells.addresses());
+        self.pool.forbid_untyped_cells(cells);
     }
 
     fn unreachable(&mut self) {
@@ -592,7 +509,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn move_imm64(&mut self, dst: Gpr, imm: u64) {
-        self.check_plain_bits(imm);
+        self.pool.check_plain_bits(imm);
         self.assembler.mov_ri(dst, imm);
     }
 
@@ -666,6 +583,12 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     // OPTIMIZATION: A 16-bit immediate after an operand-size prefix stalls the legacy decoders for a few cycles, which
     //               a store of the low half of a register avoids.
+    fn store_imm8_in_table(&mut self, table: u64, index: Gpr, imm: u8) {
+        self.move_imm64(SCRATCH, table);
+        self.assembler
+            .mov8_mi(&Address::indexed(SCRATCH, index, Scale::One, 0), imm);
+    }
+
     fn store_imm16(&mut self, address: &StoreAddress, imm: u16) {
         let address = &self.store_target(address);
         self.assembler.mov_ri32(SCRATCH, u32::from(imm));
@@ -687,7 +610,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     fn store_imm64(&mut self, address: &StoreAddress, imm: u64) {
         let address = &self.store_target(address);
         if let Ok(imm) = i32::try_from(imm as i64) {
-            self.check_plain_bits(imm as u64);
+            self.pool.check_plain_bits(imm as u64);
             self.assembler.mov_mi(W64, address, imm);
         } else {
             self.move_imm64(SCRATCH, imm);
@@ -721,6 +644,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         Address::indexed(base, index, scale, displacement)
     }
 
+    fn address_for_displacements(&mut self, address: &Address, _temp: Gpr) -> Address {
+        *address
+    }
+
     fn load_effective_address(&mut self, dst: Gpr, address: &Address) {
         self.assembler.lea(W64, dst, address);
     }
@@ -735,8 +662,8 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn load_imm128(&mut self, dst: Fpr, imm: u128) {
-        self.check_plain_bits(imm as u64);
-        self.check_plain_bits((imm >> 64) as u64);
+        self.pool.check_plain_bits(imm as u64);
+        self.pool.check_plain_bits((imm >> 64) as u64);
         let label = self.constant128(imm);
         self.assembler.movups_r_label(dst, label);
     }
@@ -808,18 +735,24 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         if imm == u64::from(u32::MAX) {
             // Zero-extending move.
             self.assembler.mov_rr(W32, dst, lhs);
-        } else if dst != lhs
-            && imm > u64::from(u32::MAX)
-            && imm.wrapping_add(1).is_power_of_two()
-            && self.assembler.cpu_features().bmi2
-        {
-            // A wide low-bit mask (e.g. the heap offset mask) would take a copy and a load
-            // from the constant pool. Use the destination for the bit count instead.
-            self.check_plain_bits(imm);
-            self.assembler.mov_ri32(dst, imm.trailing_ones());
-            self.assembler.bzhi(W64, dst, lhs, dst);
         } else {
             self.with_imm64(AluOp::And, dst, lhs, imm as i64);
+        }
+    }
+
+    fn replace_high_bits64(&mut self, dst: Gpr, value: Gpr, low_mask: u64, high: u64) {
+        assert_eq!(high & low_mask, 0);
+        if self.assembler.cpu_features().bmi1 {
+            // NB: The inverted low bits of the value, which the exclusive or inverts back while it adds the others.
+            let flipped = high | low_mask;
+            self.pool.check_plain_bits(low_mask);
+            self.pool.check_plain_bits(flipped);
+            let (low_mask, flipped) = (self.constant(low_mask), self.constant(flipped));
+            self.assembler.andn_r_label(dst, value, low_mask);
+            self.assembler.alu_r_label(AluOp::Xor, dst, flipped);
+        } else {
+            self.and64_imm(dst, value, low_mask);
+            self.or64_imm(dst, dst, high);
         }
     }
 
@@ -953,6 +886,10 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.shift_imm(ShiftOp::Sar, W32, dst, src, amount);
     }
 
+    fn sar64_imm(&mut self, dst: Gpr, src: Gpr, amount: u8) {
+        self.shift_imm(ShiftOp::Sar, W64, dst, src, amount);
+    }
+
     // NB: Overflow branches do not macro-fuse with the arithmetic before them, so they keep only themselves within
     //     a branch window (see `BranchGroups::branch_group()`).
     fn branch_add32_overflow(&mut self, dst: Gpr, lhs: Gpr, rhs: Gpr, overflow: Label) {
@@ -992,6 +929,11 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         });
     }
 
+    fn branch32_unless_below_both(&mut self, value: Gpr, first: Gpr, second: Gpr, target: Label) {
+        self.branch32(Condition::AboveOrEqual, value, first, target);
+        self.branch32(Condition::AboveOrEqual, value, second, target);
+    }
+
     fn branch32_imm(&mut self, condition: Condition, lhs: Gpr, imm: i32, target: Label) {
         self.branch_group(|m| {
             m.compare_imm(W32, lhs, i64::from(imm));
@@ -1019,17 +961,19 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
         assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
-        // The tags of all cells are immediates of a byte, so it is enough to move the tag to the low word to compare it.
-        if let Ok(imm) = i8::try_from(imm.cast_signed()) {
-            self.assembler.rorx(W64, temp, value, 48);
-            self.branch_group(|m| {
-                m.assembler.cmp16_ri8(temp, imm);
-                m.assembler.jcc(condition_code(condition), target);
-            });
-        } else {
-            self.shr64_imm(temp, value, 48);
-            self.branch32_imm(condition, temp, i32::from(imm), target);
-        }
+        // NB: Comparing the low word takes no care of what is above it. An immediate of a word would be slow to decode.
+        let imm = i8::try_from(imm.cast_signed()).expect("the immediate fits in a byte");
+        self.assembler.rorx(W64, temp, value, 48);
+        self.branch_group(|m| {
+            m.assembler.cmp16_ri8(temp, imm);
+            m.assembler.jcc(condition_code(condition), target);
+        });
+    }
+
+    fn branch_high32(&mut self, condition: Condition, value: Gpr, imm: u32, temp: Gpr, target: Label) {
+        assert!(matches!(condition, Condition::Equal | Condition::NotEqual));
+        self.assembler.rorx(W64, temp, value, 32);
+        self.branch32_imm(condition, temp, imm.cast_signed(), target);
     }
 
     fn branch64_cell(&mut self, condition: Condition, lhs: Gpr, cell: CellConstant, target: Label) {
@@ -1175,7 +1119,7 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     }
 
     fn jump(&mut self, target: Label) {
-        self.assembler.jmp(target);
+        self.assembler.jmp_unless_next(target);
     }
 
     fn jump_passing_index(&mut self, index: u32, target: Label) {
@@ -1183,28 +1127,73 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.jump(target);
     }
 
+    fn jumps_passing_indices(
+        &mut self,
+        labels: &[Label],
+        first_index: u32,
+        target: Label,
+        bound: &mut dyn FnMut(&mut Self, usize),
+    ) {
+        /// The longest table whose jumps all reach the code before it with 8-bit displacements.
+        const MAX_TABLE_LENGTH: usize = 21;
+        /// The code before a table takes more bytes than shorter tables save.
+        const MIN_TABLE_LENGTH: usize = 4;
+
+        let mut position = 0;
+        for table in labels.chunks(MAX_TABLE_LENGTH) {
+            let first = first_index + position as u32;
+            if table.len() < MIN_TABLE_LENGTH {
+                for (index, label) in (first..).zip(table) {
+                    self.bind(*label);
+                    bound(self, position);
+                    self.jump_passing_index(index, target);
+                    position += 1;
+                }
+                continue;
+            }
+            // OPTIMIZATION: Each label gets a move of its position in the table and a short jump back.
+            let find_index = self.new_label();
+            self.bind(find_index);
+            self.assembler.movzx8_rr(SCRATCH, SCRATCH);
+            self.add32_imm(SCRATCH, SCRATCH, first as i32);
+            self.assembler.jmp(target);
+            for (index, label) in (0..).zip(table) {
+                self.bind(*label);
+                bound(self, position);
+                self.assembler.mov8_ri(SCRATCH, index);
+                self.assembler.jmp(find_index);
+                position += 1;
+            }
+        }
+    }
+
     fn store_passed_index(&mut self, address: &StoreAddress) {
         self.store32(address, SCRATCH);
     }
 
     fn call(&mut self, target: Label) {
-        self.position.calls += 1;
+        self.pool.note_call();
         self.assembler.call(target);
     }
 
     fn call_register(&mut self, target: Gpr) {
-        self.position.calls += 1;
+        self.pool.note_call();
         self.assembler.call_r(target);
     }
 
     fn call_absolute(&mut self, address: u64) {
-        self.position.calls += 1;
+        self.pool.note_call();
         let label = self.constant(address);
         self.assembler.call_label_indirect(label);
     }
 
+    fn jump_absolute(&mut self, address: u64) {
+        let label = self.constant(address);
+        self.assembler.jmp_label_indirect(label);
+    }
+
     fn call_with_result_pointer(&mut self, target: Gpr, argument: Gpr) {
-        self.position.calls += 1;
+        self.pool.note_call();
         // NB: The Windows calling convention has its own argument registers, and has the caller leave 32 bytes of
         //     stack above the return address for the callee to use.
         let (registers, home) = if cfg!(windows) {

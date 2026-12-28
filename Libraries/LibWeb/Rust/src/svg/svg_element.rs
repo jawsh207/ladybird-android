@@ -13,6 +13,7 @@
 use crate::css::parser::positions_shapes_parser::path_value;
 use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
+use crate::css::style::document_style::presentation_attribute_style_changed;
 use crate::css::style::pipeline::Record;
 use crate::css::style_value_arc::StyleValueArc;
 use crate::dom::attributes::changed_attribute_value;
@@ -24,6 +25,7 @@ use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::language::parent_or_shadow_host_element;
 use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_core::DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::editing::document_editing::WeakNode;
@@ -45,7 +47,6 @@ use std::collections::HashMap;
 
 unsafe extern "C" {
     /// Has the changed presentation attribute style of the connected `element` published.
-    fn web_svg_presentation_attribute_style_changed(element: RawNodeRef);
     /// Notes that what the paint servers and the filters of `document` describe may have changed.
     fn web_svg_note_paint_resources_changed(document: RawNodeRef);
     /// Has `document` painted again without a resource element that left it.
@@ -79,21 +80,21 @@ pub(super) fn presentation_attribute_property(class: NodeClassId, name: usize) -
     let is_ellipse_or_rect = matches!(class, NodeClassId::SVGEllipseElement | NodeClassId::SVGRectElement);
     let is_gradient = class.is_a(NodeClassId::SVGGradientElement);
     let is_pattern = class == NodeClassId::SVGPatternElement;
-    let is_positioned = matches!(
+    let has_size_presentation_attributes = matches!(
         class,
         NodeClassId::SVGForeignObjectElement
             | NodeClassId::SVGImageElement
             | NodeClassId::SVGRectElement
             | NodeClassId::SVGSVGElement
             | NodeClassId::SVGSymbolElement
-            | NodeClassId::SVGUseElement
     );
+    // INTEROP: On use, width and height size the instance root without setting CSS properties on the host.
+    let is_positioned = has_size_presentation_attributes || class == NodeClassId::SVGUseElement;
     let (property, applies) = match name {
-        // FIXME: The `fill` attribute and CSS `fill` property are not the same! But our support is limited enough that
-        //        they are equivalent for now.
-        ak::fly_string_raw!("fill") => (property_id::FILL, true),
+        ak::fly_string_raw!("fill") => (property_id::FILL, !class.is_a(NodeClassId::SVGAnimationElement)),
         ak::fly_string_raw!("alignment-baseline") => (property_id::ALIGNMENT_BASELINE, true),
         ak::fly_string_raw!("baseline-shift") => (property_id::BASELINE_SHIFT, true),
+        ak::fly_string_raw!("clip") => (property_id::CLIP, true),
         ak::fly_string_raw!("clip-path") => (property_id::CLIP_PATH, true),
         ak::fly_string_raw!("clip-rule") => (property_id::CLIP_RULE, true),
         ak::fly_string_raw!("color") => (property_id::COLOR, true),
@@ -118,7 +119,7 @@ pub(super) fn presentation_attribute_property(class: NodeClassId, name: usize) -
         ak::fly_string_raw!("font-variant") => (property_id::FONT_VARIANT, true),
         ak::fly_string_raw!("font-weight") => (property_id::FONT_WEIGHT, true),
         ak::fly_string_raw!("font-stretch") => (property_id::FONT_WIDTH, true),
-        ak::fly_string_raw!("height") => (property_id::HEIGHT, is_positioned),
+        ak::fly_string_raw!("height") => (property_id::HEIGHT, has_size_presentation_attributes),
         ak::fly_string_raw!("image-rendering") => (property_id::IMAGE_RENDERING, true),
         ak::fly_string_raw!("letter-spacing") => (property_id::LETTER_SPACING, true),
         ak::fly_string_raw!("marker-end") => (property_id::MARKER_END, true),
@@ -151,16 +152,20 @@ pub(super) fn presentation_attribute_property(class: NodeClassId, name: usize) -
         ak::fly_string_raw!("text-decoration") => (property_id::TEXT_DECORATION, true),
         ak::fly_string_raw!("text-rendering") => (property_id::TEXT_RENDERING, true),
         ak::fly_string_raw!("text-overflow") => (property_id::TEXT_OVERFLOW, true),
-        // NB: The pattern and gradient elements take patternTransform and gradientTransform instead of the plain
-        //     transform presentation attribute.
-        ak::fly_string_raw!("transform") => (property_id::TRANSFORM, !is_gradient && !is_pattern),
+        // INTEROP: mask and view derive from SVGGraphicsElement internally, but browsers ignore
+        //          their transform attribute.
+        ak::fly_string_raw!("transform") => (
+            property_id::TRANSFORM,
+            class.is_a(NodeClassId::SVGGraphicsElement)
+                && !matches!(class, NodeClassId::SVGMaskElement | NodeClassId::SVGViewElement),
+        ),
         ak::fly_string_raw!("gradientTransform") => (property_id::TRANSFORM, is_gradient),
         ak::fly_string_raw!("patternTransform") => (property_id::TRANSFORM, is_pattern),
         ak::fly_string_raw!("transform-origin") => (property_id::TRANSFORM_ORIGIN, true),
         ak::fly_string_raw!("unicode-bidi") => (property_id::UNICODE_BIDI, true),
         ak::fly_string_raw!("visibility") => (property_id::VISIBILITY, true),
         ak::fly_string_raw!("white-space") => (property_id::WHITE_SPACE, true),
-        ak::fly_string_raw!("width") => (property_id::WIDTH, is_positioned),
+        ak::fly_string_raw!("width") => (property_id::WIDTH, has_size_presentation_attributes),
         ak::fly_string_raw!("word-spacing") => (property_id::WORD_SPACING, true),
         ak::fly_string_raw!("writing-mode") => (property_id::WRITING_MODE, true),
         ak::fly_string_raw!("x") => (property_id::X, is_positioned),
@@ -323,8 +328,7 @@ pub(crate) fn attribute_change_steps_before_base(
         && update_presentation_attribute_style(main_thread, element, name)
         && element.is_connected()
     {
-        // SAFETY: The element is live.
-        unsafe { web_svg_presentation_attribute_style_changed(element) };
+        presentation_attribute_style_changed(main_thread, element);
     }
 }
 
@@ -451,6 +455,11 @@ fn layout_reads_attribute(class: NodeClassId, name: usize) -> bool {
 pub(crate) fn insertion_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
     html_or_svg_element::insertion_steps(main_thread, element);
     use_element::svg_element_inserted(main_thread, element);
+    if is_paint_resource_element(element) {
+        element
+            .document_core()
+            .set_open_flag(DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE, true);
+    }
     note_paint_resource_description_may_have_changed(element);
 }
 
@@ -529,13 +538,19 @@ fn inclusive_svg_ancestors(node: NodeRef) -> impl Iterator<Item = NodeRef> {
         .take_while(|node| node.class_id().is_a(NodeClassId::SVGElement))
 }
 
+/// Whether `element` describes a paint server or a filter.
+fn is_paint_resource_element(element: NodeRef) -> bool {
+    let class = element.class_id();
+    class.is_a(NodeClassId::SVGGradientElement)
+        || matches!(class, NodeClassId::SVGPatternElement | NodeClassId::SVGFilterElement)
+}
+
 /// Whether `node` is an SVG element in or under one that describes a paint server or a filter.
+// OPTIMIZATION: Most documents never have such an element, and need no walk over the ancestors.
 fn describes_paint_resource(node: NodeRef) -> bool {
-    inclusive_svg_ancestors(node).any(|element| {
-        let class = element.class_id();
-        class.is_a(NodeClassId::SVGGradientElement)
-            || matches!(class, NodeClassId::SVGPatternElement | NodeClassId::SVGFilterElement)
-    })
+    node.document_core()
+        .has_open_flag(DOCUMENT_OPEN_HAS_HAD_SVG_PAINT_RESOURCE)
+        && inclusive_svg_ancestors(node).any(is_paint_resource_element)
 }
 
 pub(crate) fn note_paint_resources_changed(document: NodeRef) {
@@ -557,13 +572,6 @@ fn resource_box_referencing_elements(element: NodeRef) -> Vec<NodeRef> {
     let mut elements = elements.borrow_mut();
     elements.retain(|element| element.get().is_some());
     elements.iter().filter_map(WeakNode::get).collect()
-}
-
-/// Notes that the style of `element` changed, which a paint server or a filter that it is part of may show.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_element_style_changed(element: EntryNode<'_>) {
-    let (_, element) = element.enter();
-    note_paint_resource_description_may_have_changed(element);
 }
 
 /// Whether boxes elsewhere in the document may show `element` while an ancestor of it is display:none.

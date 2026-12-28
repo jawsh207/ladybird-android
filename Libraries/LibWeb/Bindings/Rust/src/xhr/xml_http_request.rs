@@ -578,14 +578,7 @@ fn is_legacy_uppercased_byte_less_than(a: &[u8], b: &[u8]) -> bool {
 }
 
 // https://xhr.spec.whatwg.org/#concept-event-fire-progress
-fn fire_progress_event(
-    vm: &Vm,
-    realm: Gc<Realm>,
-    target: &CppEventTarget,
-    event_name: &str,
-    transmitted: u64,
-    length: u64,
-) {
+fn fire_progress_event(vm: &Vm, target: &CppEventTarget, event_name: &str, transmitted: u64, length: u64) {
     // To fire a progress event named e at target, given transmitted and length, means to fire an event named e at target, using ProgressEvent,
     // with the loaded attribute initialized to transmitted, and if length is not 0, with the lengthComputable attribute initialized to true
     // and the total attribute initialized to length.
@@ -599,7 +592,7 @@ fn fire_progress_event(
         loaded: transmitted as f64,
         total: length as f64,
     };
-    let event = ProgressEvent::create(vm, realm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
+    let event = ProgressEvent::create(vm, &Utf16String::from_ascii(event_name.as_bytes()), event_init);
     target.dispatch_event(event);
 }
 
@@ -676,23 +669,16 @@ impl XMLHttpRequest {
     }
 
     fn fire_event(&self, event_name: &str) {
-        let event = Event::create(self.realm, event_name, false, false, false);
+        let event = Event::create(event_name, false, false, false);
         self.event_target().dispatch_event(event);
     }
 
     fn fire_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
-        fire_progress_event(vm, self.realm, self.event_target(), event_name, transmitted, length);
+        fire_progress_event(vm, self.event_target(), event_name, transmitted, length);
     }
 
     fn fire_upload_progress_event(&self, vm: &Vm, event_name: &str, transmitted: u64, length: u64) {
-        fire_progress_event(
-            vm,
-            self.realm,
-            self.upload_object.event_target(),
-            event_name,
-            transmitted,
-            length,
-        );
+        fire_progress_event(vm, self.upload_object.event_target(), event_name, transmitted, length);
     }
 
     fn restart_timeout_timer(this: Ref<Self>, vm: &Vm) {
@@ -988,12 +974,8 @@ impl XMLHttpRequest {
             && self.final_mime_type().essence().is_xml()
         {
             // then use the rules set forth in the XML specifications to determine the encoding. Let charset be the determined encoding. [XML] [XML-NAMES]
-            // NB: The encoding declaration names the encoding, which this finds the way the HTML Standard does when
-            //     sniffing an encoding. Without one, charset stays null and is set to UTF-8 below, as the XML
-            //     specification requires.
-            if let Some(xml_encoding) = libweb_rust::encoding_detection::get_an_xml_encoding(&received_bytes) {
-                charset = Encoding::for_label(xml_encoding.as_bytes());
-            }
+            let xml_encoding = libweb_rust::dom::document_loading::determine_xml_encoding(&received_bytes, None);
+            charset = Encoding::for_label(xml_encoding.as_bytes());
         }
 
         // 4. If charset is null, then set charset to UTF-8.
@@ -1031,9 +1013,13 @@ impl XMLHttpRequest {
 
         // NB: LibWeb creates and parses the document in steps 5 to 11.
         let final_mime = Utf16String::from_utf8(&final_mime.serialize());
-        let final_encoding = self.final_encoding();
-        let final_encoding_name = final_encoding.map_or("", Encoding::name);
         let received_bytes = self.received_bytes.borrow().clone();
+        let mut final_encoding = self.final_encoding().map(Encoding::name);
+        if final_mime_is_html {
+            // INTEROP: The document's encoding follows the BOM even when the response specifies a charset.
+            final_encoding = libweb_rust::encoding_detection::run_bom_sniff(&received_bytes).or(final_encoding);
+        }
+        let final_encoding_name = final_encoding.unwrap_or_default();
         // SAFETY: The settings object and the response are live, and the bytes, the MIME type and the encoding are lent
         //         for the call. LibWeb returns null or a live Document.
         let document = unsafe {

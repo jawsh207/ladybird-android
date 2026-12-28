@@ -9,6 +9,7 @@ if (BUILD_TESTING AND NOT WIN32)
         ladybird_python_test(test-console-previews.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-console-output-escapes-control-characters.py ARGS $<TARGET_FILE:ladybird>)
         ladybird_python_test(test-terminal-control-characters.py ARGS $<TARGET_FILE:ladybird>)
+        ladybird_python_test(test-headless-page-info.py ARGS $<TARGET_FILE:ladybird> TIMEOUT 180)
         ladybird_python_test(test-hub-launcher-exit.py ARGS $<TARGET_FILE:Hub>)
         ladybird_python_test(test-message-port-collection.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-shared-stylesheet-memory.py ARGS $<TARGET_FILE:WebDriver> TIMEOUT 180)
@@ -39,6 +40,7 @@ if (BUILD_TESTING AND NOT WIN32)
     # AppKit view, which only the Cocoa platform makes.
     if (LINUX)
         ladybird_python_test(test-webdriver-bookmarks-page.py ARGS $<TARGET_FILE:WebDriver>)
+        ladybird_python_test(test-webdriver-discarded-tab.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-picture-in-picture.py ARGS $<TARGET_FILE:WebDriver>)
         ladybird_python_test(test-webdriver-graphical-pointer-actions.py ARGS $<TARGET_FILE:WebDriver>)
     endif()
@@ -56,6 +58,7 @@ if (BUILD_TESTING AND NOT WIN32)
     ladybird_python_test(test-webdriver-element-screenshot.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-element-send-keys-files.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-error-keep-alive.py ARGS $<TARGET_FILE:WebDriver>)
+    ladybird_python_test(test-webdriver-extension-new-tab-page.py ARGS $<TARGET_FILE:WebDriver> $<TARGET_FILE:ladybird>)
     ladybird_python_test(test-webdriver-force-dark.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-network-error-pages.py ARGS $<TARGET_FILE:WebDriver>)
     ladybird_python_test(test-webdriver-new-window-from-sandboxed-page.py ARGS $<TARGET_FILE:WebDriver>)
@@ -187,8 +190,11 @@ if (NOT WIN32)
         TestApplicationDestruction.cpp
         TestAutocomplete.cpp
         TestBeforeUnload.cpp
+        TestBlockedResources.cpp
         TestBrowserHistoryTraversal.cpp
+        TestBrowserPageNavigation.cpp
         TestChildFrameReports.cpp
+        TestColorPicker.cpp
         TestCompositorRelaunchFailure.cpp
         TestCompositorStartup.cpp
         TestCrashOverlay.cpp
@@ -206,6 +212,7 @@ if (NOT WIN32)
         TestGamepadExposure.cpp
         TestHTTPAuthentication.cpp
         TestHeadlessTestEnvironment.cpp
+        TestHistoryResourceAccess.cpp
         TestImageDecoderIsolation.cpp
         TestInputMethodState.cpp
         TestInspectDOMTree.cpp

@@ -135,7 +135,8 @@ private:
     virtual void view_request_select_dropdown(u64, Gfx::IntRect, float, Vector<Web::HTML::SelectItem>, IPC::Reply<Optional<u32>>) override;
     virtual void view_update_select_dropdown(u64, Gfx::IntRect, float, Vector<Web::HTML::SelectItem>) override;
     virtual void view_request_file_picker(u64, Web::HTML::FileFilter, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>) override;
-    virtual void view_request_color_picker(u64, Color) override;
+    virtual void view_request_color_picker(u64, u64, Color) override;
+    virtual void view_withdraw_color_picker(u64) override;
     virtual void view_request_date_picker(u64, Utf16String, Utf16String, Utf16String, Utf16String, IPC::Reply<Optional<Utf16String>>) override;
     virtual void view_request_permission(u64, WebView::PermissionPromptRequest, IPC::Reply<Web::Permissions::PromptOutcome>) override;
     virtual void view_find_in_page(u64, size_t, Optional<size_t>) override;
@@ -144,7 +145,7 @@ private:
     virtual void view_request_security_key_prompt(u64, WebView::SecurityKeyPromptKind, String, ByteBuffer, IPC::Reply<>) override;
     virtual void view_request_pin(u64, WebView::PinPromptReason, String, IPC::Reply<Optional<String>>) override;
     virtual void spell_checker_find_text_replacement(i64, Utf16String, IPC::Reply<Optional<Web::TextReplacement>>) override;
-    virtual void view_discard(u64) override;
+    virtual void view_discard(u64, u64) override;
     virtual void view_web_content_crashed(u64, WebView::ViewImplementation::WebContentCrashReason) override;
 
     virtual void extension_actions_changed(Vector<Hub::ExtensionAction>, bool) override;
@@ -158,6 +159,7 @@ private:
     virtual void choose_extension_to_install() override;
     virtual void extension_sidebar_open(u64, u64, String) override;
     virtual void window_request(WebView::WindowRequest, IPC::Reply<Optional<String>, Optional<u64>>) override;
+    virtual void extension_idle_time(IPC::Reply<u64>) override;
     virtual void extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>>) override;
     virtual void extension_bookmarks_read(IPC::Reply<String>) override;
     virtual void extension_read_closed_tabs(IPC::Reply<String>) override;

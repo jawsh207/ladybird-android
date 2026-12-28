@@ -13,6 +13,7 @@ use super::{CompositorCore, ContextOwnerCheckResult};
 use crate::host::{Timer, WebContentClientId};
 use crate::presenting::rect_of_size;
 use ak::time::{Duration, MonotonicTime};
+use libcompositing_rust::display_list::commands::CompositorContextId;
 use libcompositing_rust::ipc_types::compositor_control_server::messages::TakeScreenshotResponse;
 use libcompositing_rust::ipc_types::compositor_web_content_server::messages::{
     PrepareRemoteDescendantsForScreenshotResponse, ScreenshotFrameReady,
@@ -21,7 +22,7 @@ use libcompositing_rust::ipc_types::{
     Compositing_ScreenshotRequestId as ScreenshotRequestId, Gfx_AlphaType, SharedBitmap,
     Web_Bindings_PredefinedColorSpace,
 };
-use libcompositing_rust::scrolling::CompositorContextId;
+use libcompositing_rust::visual_context::world_transforms::translation_on_whole_device_pixels;
 use libcore_rust::anonymous_buffer::AnonymousBuffer;
 use libgfx_rust::{IntPoint, IntSize};
 use libimagedecoderclient_rust::image::BitmapFormat;
@@ -31,6 +32,8 @@ use std::rc::Rc;
 
 /// `Web::maximum_screenshot_dimension`.
 const MAXIMUM_SCREENSHOT_LENGTH: i32 = 16384;
+/// `Web::maximum_tab_capture_pixels`.
+const MAXIMUM_TAB_CAPTURE_PIXELS: i32 = 16 * 1024 * 1024;
 
 /// How long a screenshot waits for the video sinks it draws to catch up to their clocks, after which it shows the frames they
 /// have.
@@ -40,15 +43,65 @@ const STILL_IMAGE_LIMIT: Duration = Duration::from_seconds(10);
 
 pub(super) struct Screenshot {
     client: WebContentClientId,
+    required_context_id: Option<CompositorContextId>,
+    required_viewport_size: Option<IntSize>,
     reply: Reply<TakeScreenshotResponse>,
     /// None until the client names it.
     frame: Option<ScreenshotFrame>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FrameCheck {
+    Accept,
+    Ignore,
+    Fail,
+}
+
+impl Screenshot {
+    fn check_frame(
+        &self,
+        client: WebContentClientId,
+        context_id: CompositorContextId,
+        frame: Option<&ScreenshotFrameReady>,
+    ) -> FrameCheck {
+        if self.client != client || self.frame.is_some() {
+            return FrameCheck::Ignore;
+        }
+        // A single WebContent process can own pages in several tabs. Only the requested tab may supply its frame.
+        if self.required_context_id.is_some_and(|required| required != context_id) {
+            return FrameCheck::Fail;
+        }
+        if let Some(frame) = frame {
+            if !is_valid_size(frame.size) {
+                return FrameCheck::Fail;
+            }
+            // Only tab captures are bound to a specific context. Check their pixel budget
+            // here as well as in WebContent, before allocating the shared bitmap.
+            if self.required_context_id.is_some() && frame.size.width * frame.size.height > MAXIMUM_TAB_CAPTURE_PIXELS {
+                return FrameCheck::Fail;
+            }
+            // Only an explicit extension crop uses document coordinates. WebDriver and element
+            // screenshots use rectangles relative to the viewport, even for offscreen content.
+            let document_crop = self.required_context_id.is_some() && self.required_viewport_size.is_none();
+            if frame.relative_to_document != document_crop {
+                return FrameCheck::Fail;
+            }
+            // A viewport capture has to show exactly the viewport the Browser asked for, even after a resize.
+            if let Some(size) = self.required_viewport_size
+                && (frame.origin != IntPoint::default() || frame.size != size)
+            {
+                return FrameCheck::Fail;
+            }
+        }
+        FrameCheck::Accept
+    }
 }
 
 struct ScreenshotFrame {
     context_id: CompositorContextId,
     size: IntSize,
     origin: IntPoint,
+    relative_to_document: bool,
     waits_since: MonotonicTime,
     /// Each sink is caught up once, as one that isn't ticking falls behind its clock again as soon as it plays on.
     sinks_caught_up: HashSet<VideoSinkOfClient>,
@@ -88,6 +141,8 @@ impl CompositorCore {
         &self,
         client: WebContentClientId,
         request_id: ScreenshotRequestId,
+        required_context_id: Option<CompositorContextId>,
+        required_viewport_size: Option<IntSize>,
         reply: Reply<TakeScreenshotResponse>,
     ) {
         // NB: The Browser waits on for a request that is let go of, so every screenshot that fails is answered.
@@ -102,6 +157,8 @@ impl CompositorCore {
         });
         let screenshot = Screenshot {
             client,
+            required_context_id,
+            required_viewport_size,
             reply,
             frame: None,
         };
@@ -110,14 +167,22 @@ impl CompositorCore {
         assert!(replaced.is_none());
     }
 
-    fn client_is_to_name_frame_of_screenshot(
+    fn check_screenshot_request(
         &self,
         client: WebContentClientId,
         request_id: ScreenshotRequestId,
+        context_id: CompositorContextId,
+        frame: Option<&ScreenshotFrameReady>,
     ) -> bool {
-        let screenshots = self.screenshots.borrow();
-        let screenshot = screenshots.get(&request_id);
-        screenshot.is_some_and(|screenshot| screenshot.client == client && screenshot.frame.is_none())
+        let check = self
+            .screenshots
+            .borrow()
+            .get(&request_id)
+            .map(|screenshot| screenshot.check_frame(client, context_id, frame));
+        if check == Some(FrameCheck::Fail) {
+            self.fail_screenshot(request_id);
+        }
+        check == Some(FrameCheck::Accept)
     }
 
     /// Has each process that owns a descendant of the context in another process paint it, along with whatever lies below
@@ -130,7 +195,7 @@ impl CompositorCore {
         reply: Reply<PrepareRemoteDescendantsForScreenshotResponse>,
     ) {
         let reply = Rc::new(ReplyOncePainted(Some(reply)));
-        if !self.client_is_to_name_frame_of_screenshot(client, request_id)
+        if !self.check_screenshot_request(client, request_id, context_id, None)
             || self.check_context_owner(context_id, client) != ContextOwnerCheckResult::OwnedByClient
         {
             return;
@@ -170,13 +235,12 @@ impl CompositorCore {
             context_id,
             size,
             origin,
+            relative_to_document,
         } = message;
-        if !self.client_is_to_name_frame_of_screenshot(client, request_id) {
+        if !self.check_screenshot_request(client, request_id, context_id, Some(&message)) {
             return;
         }
-        if self.check_context_owner(context_id, client) != ContextOwnerCheckResult::OwnedByClient
-            || !is_valid_size(size)
-        {
+        if self.check_context_owner(context_id, client) != ContextOwnerCheckResult::OwnedByClient {
             self.fail_screenshot(request_id);
             return;
         }
@@ -185,6 +249,7 @@ impl CompositorCore {
                 context_id,
                 size,
                 origin,
+                relative_to_document,
                 waits_since: now,
                 sinks_caught_up: HashSet::new(),
             });
@@ -238,13 +303,38 @@ impl CompositorCore {
             self.host.schedule(Timer::ScreenshotWaitedLongEnough, time_left);
         }
         for (request_id, _) in ready {
-            let Some(screenshot) = self.screenshots.borrow_mut().remove(&request_id) else {
-                continue;
-            };
-            let frame = screenshot.frame.as_ref();
-            let picture = frame.and_then(|frame| self.paint_frame_of_screenshot(frame, now));
-            self.finish_screenshot(screenshot, picture);
+            self.paint_waiting_screenshot(request_id, now);
         }
+    }
+
+    /// A document crop can show content that the next regular frame skips. Wait for images and video
+    /// only while we still have the display list recorded for the crop.
+    pub(super) fn finish_document_captures_before_replacing_frame(
+        &self,
+        context_id: CompositorContextId,
+        now: MonotonicTime,
+    ) {
+        let requests: Vec<_> = self
+            .screenshots
+            .borrow()
+            .iter()
+            .filter_map(|(&id, screenshot)| {
+                let frame = screenshot.frame.as_ref()?;
+                (frame.relative_to_document && frame.context_id == context_id).then_some(id)
+            })
+            .collect();
+        for id in requests {
+            self.paint_waiting_screenshot(id, now);
+        }
+    }
+
+    fn paint_waiting_screenshot(&self, request_id: ScreenshotRequestId, now: MonotonicTime) {
+        let Some(screenshot) = self.screenshots.borrow_mut().remove(&request_id) else {
+            return;
+        };
+        let frame = screenshot.frame.as_ref();
+        let picture = frame.and_then(|frame| self.paint_frame_of_screenshot(frame, now));
+        self.finish_screenshot(screenshot, picture);
     }
 
     fn time_left_to_wait_for_screenshot(
@@ -268,7 +358,22 @@ impl CompositorCore {
         let surface = self
             .raster
             .create_surface_over_pixels(frame.size, pixels.map_read_write().ok()?);
-        if !self.paint_screenshot(frame.context_id, &surface, frame.origin, now) {
+        // The document can grow, shrink or scroll while waiting for remote frames, images or video.
+        // Locate and clip the crop using the scroll tree of the frame we're about to paint.
+        let mut origin = frame.origin;
+        let mut target = surface.target_state();
+        if frame.relative_to_document {
+            let context = self.context_if_present(frame.context_id)?.borrow();
+            target = target.clipped(context.document_clip_for_screenshot(origin, frame.size));
+            let offset = context.presented_viewport_scroll_offset();
+            let snapped = translation_on_whole_device_pixels(offset, None);
+            origin.x = origin.x.saturating_sub(snapped.x as i32);
+            origin.y = origin.y.saturating_sub(snapped.y as i32);
+        }
+        let painted = surface.with_target_state(target, || {
+            self.paint_screenshot(frame.context_id, &surface, origin, frame.relative_to_document, now)
+        });
+        if !painted {
             return None;
         }
         bitmap_of_pixels(pixels, frame.size)
@@ -322,5 +427,115 @@ impl CompositorCore {
             self.fail_screenshot(request_id);
         }
         self.check_waiting_screenshots_soon();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tab_capture_is_bound_to_the_requested_context() {
+        let client = WebContentClientId(1);
+        let tab = CompositorContextId(2);
+        let other = CompositorContextId(3);
+        let mut screenshot = Screenshot {
+            client,
+            required_context_id: Some(tab),
+            required_viewport_size: None,
+            reply: Reply::new(libipc_rust::ReplyTo::nobody()),
+            frame: None,
+        };
+        assert_eq!(screenshot.check_frame(client, tab, None), FrameCheck::Accept);
+        assert_eq!(screenshot.check_frame(client, other, None), FrameCheck::Fail);
+        assert_eq!(
+            screenshot.check_frame(WebContentClientId(4), tab, None),
+            FrameCheck::Ignore
+        );
+
+        // An element screenshot can name a different context, such as a child frame.
+        screenshot.required_context_id = None;
+        assert_eq!(screenshot.check_frame(client, other, None), FrameCheck::Accept);
+    }
+
+    #[test]
+    fn tab_captures_limit_the_area_before_allocating_pixels() {
+        let client = WebContentClientId(1);
+        let tab = CompositorContextId(2);
+        let mut screenshot = Screenshot {
+            client,
+            required_context_id: Some(tab),
+            required_viewport_size: None,
+            reply: Reply::new(libipc_rust::ReplyTo::nobody()),
+            frame: None,
+        };
+        let mut frame = ScreenshotFrameReady {
+            request_id: ScreenshotRequestId(3),
+            context_id: tab,
+            size: IntSize {
+                width: 4096,
+                height: 4096,
+            },
+            origin: IntPoint::default(),
+            relative_to_document: true,
+        };
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Accept);
+        frame.size.width += 1;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
+
+        frame.relative_to_document = false;
+        screenshot.required_viewport_size = Some(frame.size);
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
+
+        // A WebDriver screenshot only has the per-dimension limits.
+        screenshot.required_context_id = None;
+        screenshot.required_viewport_size = None;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Accept);
+    }
+
+    #[test]
+    fn a_viewport_capture_requires_the_area_authorized_by_the_browser() {
+        let client = WebContentClientId(1);
+        let tab = CompositorContextId(2);
+        let size = IntSize {
+            width: 800,
+            height: 600,
+        };
+        let mut screenshot = Screenshot {
+            client,
+            required_context_id: Some(tab),
+            required_viewport_size: Some(size),
+            reply: Reply::new(libipc_rust::ReplyTo::nobody()),
+            frame: None,
+        };
+        let mut frame = ScreenshotFrameReady {
+            request_id: ScreenshotRequestId(3),
+            context_id: tab,
+            size,
+            origin: IntPoint::default(),
+            relative_to_document: false,
+        };
+        assert_eq!(screenshot.check_frame(client, tab, None), FrameCheck::Accept);
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Accept);
+        frame.size.width += 1;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
+        frame.size = size;
+        frame.origin.y = -1;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
+        frame.origin = IntPoint::default();
+        frame.relative_to_document = true;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
+
+        screenshot.required_viewport_size = None;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Accept);
+        frame.relative_to_document = false;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
+
+        // WebDriver can paint a rectangle offset from the viewport, in viewport coordinates.
+        screenshot.required_context_id = None;
+        frame.origin.y = -10;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Accept);
+        frame.relative_to_document = true;
+        assert_eq!(screenshot.check_frame(client, tab, Some(&frame)), FrameCheck::Fail);
     }
 }

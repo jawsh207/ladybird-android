@@ -35,6 +35,7 @@ enum MessageType : uint32_t {
     Signal = 2,
     Spawned = 3,
     Exited = 4,
+    Background = 5,
 };
 
 struct [[gnu::packed]] MessageHeader {
@@ -269,11 +270,11 @@ bool receive_spawn_request(std::vector<char>& payload, std::vector<int>& descrip
 
 }
 
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jclass, jint fd, jobject on_taken);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv*, jclass, jint fd, jobject listener);
 
 // Serves the Hub on the connection until it goes, then ends the isolated process.
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env, jclass, jint fd, jobject on_taken)
+Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env, jclass, jint fd, jobject listener)
 {
     s_fd = fd;
     std::vector<char> payload;
@@ -285,8 +286,10 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
     }
     // The app makes another process ready. The Hub tells it too, but only the UI thread hears that, and it may be waiting
     // for the Hub.
-    auto* run = env->GetMethodID(env->GetObjectClass(on_taken), "run", "()V");
-    env->CallVoidMethod(on_taken, run);
+    auto* listener_class = env->GetObjectClass(listener);
+    auto* on_taken = env->GetMethodID(listener_class, "onTaken", "()V");
+    auto* on_background_changed = env->GetMethodID(listener_class, "onBackgroundChanged", "(Z)V");
+    env->CallVoidMethod(listener, on_taken);
     if (env->ExceptionCheck())
         env->ExceptionClear();
     auto pid = spawn(payload, descriptors);
@@ -301,18 +304,25 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
     if (!write_message(Spawned, pid) || pid <= 0)
         _exit(0);
 
-    // The Hub asks for signals for the helper, and the launcher ends with the connection.
+    // The Hub asks for signals for the helper and tells when it is in the background. The launcher ends with the
+    // connection.
     for (;;) {
         MessageHeader header {};
         if (!read_exactly(&header, sizeof(header)))
             break;
-        if (header.type != Signal || header.length != sizeof(int32_t))
+        if ((header.type != Signal && header.type != Background) || header.length != sizeof(int32_t))
             break;
-        int32_t signal_number = 0;
-        if (!read_exactly(&signal_number, sizeof(signal_number)))
+        int32_t value = 0;
+        if (!read_exactly(&value, sizeof(value)))
             break;
-        if (signal_number == SIGTERM || signal_number == SIGKILL)
-            kill(s_child, signal_number);
+        if (header.type == Background) {
+            // Only the app can have Android schedule this process, and with it the helper, in another way.
+            env->CallVoidMethod(listener, on_background_changed, static_cast<jboolean>(value != 0));
+            if (env->ExceptionCheck())
+                env->ExceptionClear();
+        } else if (value == SIGTERM || value == SIGKILL) {
+            kill(s_child, value);
+        }
     }
     kill(s_child, SIGKILL);
     _exit(0);

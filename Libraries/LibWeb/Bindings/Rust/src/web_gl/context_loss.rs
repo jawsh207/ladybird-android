@@ -73,7 +73,11 @@ pub(crate) fn forget_contexts_of_agent() {
     });
 }
 
-fn live_contexts_of_this_thread(vm: &Vm) -> MarkedVec<'_, ContextRef> {
+pub(super) fn has_contexts_on_this_thread() -> bool {
+    CONTEXTS_OF_THIS_THREAD.with_borrow(|contexts| !contexts.contexts.is_empty())
+}
+
+pub(super) fn live_contexts_of_this_thread(vm: &Vm) -> MarkedVec<'_, ContextRef> {
     let live_contexts = MarkedVec::new(vm);
     CONTEXTS_OF_THIS_THREAD.with_borrow(|contexts| {
         for context in contexts.contexts.iter().filter_map(WeakContext::get) {
@@ -85,9 +89,6 @@ fn live_contexts_of_this_thread(vm: &Vm) -> MarkedVec<'_, ContextRef> {
 
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/#fire-a-webgl-context-event
 pub(crate) fn fire_webgl_context_event(vm: &Vm, canvas: Canvas, event_type: &str) -> bool {
-    let Some(realm) = canvas.relevant_realm() else {
-        return true;
-    };
     // To fire a WebGL context event named e means that an event using the WebGLContextEvent interface, with its type attribute [DOM4] initialized to e, its cancelable attribute initialized to true, and its isTrusted attribute [DOM4] initialized to true, is to be dispatched at the given object.
     // FIXME: Consider setting a status message.
     let event_init = WebGLContextEventInit {
@@ -98,7 +99,7 @@ pub(crate) fn fire_webgl_context_event(vm: &Vm, canvas: Canvas, event_type: &str
         },
         status_message: Utf16String::from_utf8(""),
     };
-    let event = WebGLContextEvent::create(vm, realm, &Utf16String::from_utf8(event_type), &event_init);
+    let event = WebGLContextEvent::create(vm, &Utf16String::from_utf8(event_type), &event_init);
     canvas.event_target().dispatch_event(event)
 }
 

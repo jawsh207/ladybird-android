@@ -140,8 +140,6 @@ public:
 
     RefPtr<SessionHistoryEntry> active_session_history_entry() const;
     void set_active_session_history_entry(RefPtr<SessionHistoryEntry>);
-    RefPtr<SessionHistoryEntry> current_session_history_entry() const;
-    void set_current_session_history_entry(RefPtr<SessionHistoryEntry>);
 
     NonnullRefPtr<SessionHistoryEntry> resolve_local_session_history_entry(SessionHistoryEntryDescriptor);
     Vector<NonnullRefPtr<SessionHistoryEntry>> session_history_entries_for_navigation_api_from_ui_process(Vector<SessionHistoryEntryDescriptor>, NonnullRefPtr<SessionHistoryEntry> target_entry);
@@ -204,7 +202,7 @@ public:
     void adopt_navigation_started_in_ui_process(Utf16String navigation_id);
     void adopt_navigation_held_in_ui_process(Utf16String navigation_id);
     bool is_superseded_by_newer_navigation(Utf16String const& navigation_id) const;
-    void navigate_to_a_javascript_url_from_ui_process(URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
+    void navigate_to_a_javascript_url_from_ui_process(JavaScriptURLTarget const& target, URL::URL const&, HistoryHandlingBehavior, URL::Origin const& initiator_origin, NavigationSourceSnapshot const&, UserNavigationInvolvement, ContentSecurityPolicy::Directives::Directive::NavigationType csp_navigation_type, Utf16String navigation_id);
     void navigate_to_a_fragment(URL::URL const&, HistoryHandlingBehavior, UserNavigationInvolvement, GC::Ptr<DOM::Element> source_element, Optional<StorageSerializationRecord> navigation_api_state, Utf16String navigation_id, GC::Ptr<NavigationAPIMethodTracker> api_method_tracker, Optional<URL::Origin> initiator_origin);
     void deliver_posted_message_from_another_process(MessageDescriptor);
     bool take_text_directive_user_activation();
@@ -216,7 +214,7 @@ public:
     bool can_reuse_window_for_population(NavigationPopulation const&) const;
     ErrorOr<GC::Ptr<PendingDocument>> prepare_navigation_population(NavigationPopulation);
 
-    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, Utf16String navigation_id);
+    GC::Ptr<PendingDocument> evaluate_javascript_url(URL::URL const&, URL::Origin const& new_document_origin, TargetSnapshotParams const& target_snapshot_params, Utf16String navigation_id);
 
     virtual void set_has_been_destroyed() override;
     void remove_from_all_local_navigables();
@@ -240,10 +238,11 @@ public:
     Gfx::IntSize viewport_size_in_device_pixels() const;
     Gfx::IntRect present_viewport_rect() const;
 
-    // A size the window takes as a rendering update is in flight waits for that update to end: the update flies for
-    // the size it began with, and a new size would make the main thread wait for the flight and lay out again.
-    void set_viewport_size_after_rendering_update_in_flight(CSSPixelSize);
-    void take_viewport_size_held_for_rendering_update_in_flight();
+    // Coalesce window resizes at the next rendering opportunity. A document waiting for
+    // its first frame still takes its initial size immediately.
+    void set_viewport_size_for_next_frame(CSSPixelSize);
+    bool has_held_viewport_size() const { return m_held_viewport_size.has_value(); }
+    void take_held_viewport_size();
 
     // The part of the viewport of a local root another process embeds that the top-level viewport shows, in this
     // viewport's coordinates, as its embedder last reported. None of it until then.
@@ -330,10 +329,14 @@ public:
     bool take_recording_in_flight_in(TakeIn);
     bool has_recording_in_flight() const { return m_recording_in_flight; }
 
-    // Paints the frame of the screenshot the Browser asked for, which is of the area of the given size whose top left
-    // corner is at origin, in device pixels from the viewport's. Calls the callback once the frame has been named to the
-    // compositor, or once it won't be, which the Browser is told of.
-    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {});
+    enum class ScreenshotCoordinateSpace : u8 {
+        Viewport,
+        Document,
+    };
+    // Paints the frame of the screenshot the Browser asked for, with the origin and size in device pixels.
+    // Calls the callback once the frame has been named to the compositor, or once it won't be, which the Browser
+    // is told of.
+    void render_screenshot(Compositing::ScreenshotRequestId, Gfx::IntSize, PaintConfig, Function<void(Compositor::ScreenshotResult)>&& callback, Gfx::IntPoint origin = {}, ScreenshotCoordinateSpace = ScreenshotCoordinateSpace::Viewport);
 
     // Tells the clock lanes of the active document whether a task begins or the event loop goes idle: a task that begins
     // lets them sample the animations they held, at once. Answers whether the navigable still has lanes to tell.
@@ -434,11 +437,11 @@ private:
         Gfx::IntSize size;
         PaintConfig paint_config;
         Gfx::IntPoint origin;
+        ScreenshotCoordinateSpace coordinate_space;
     };
-    void render_screenshot_frame(ScreenshotFrame, Function<void(Compositor::ScreenshotResult)>);
-    void commit_screenshot_frame(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
-    void render_screenshot_frame_once_compositor_reconnects(ScreenshotFrame const&, Function<void(Compositor::ScreenshotResult)>);
-    static void fail_screenshot_frame(Page&, Compositing::ScreenshotRequestId, Function<void(Compositor::ScreenshotResult)>);
+    void render_screenshot_frame(ScreenshotFrame);
+    void commit_screenshot_frame(ScreenshotFrame const&);
+    void retry_screenshot_on_compositor_reconnect(ScreenshotFrame const&);
     void record_rendering_invalidation();
 
     // A rendering update's recording that flies beside the event loop, with what its frame is finished with.
@@ -469,7 +472,7 @@ private:
     CSS::SizeWithAspectRatio m_natural_size_of_active_document;
 
     CSSPixelSize m_viewport_size;
-    Optional<CSSPixelSize> m_viewport_size_held_for_rendering_update_in_flight;
+    Optional<CSSPixelSize> m_held_viewport_size;
     Optional<CSSPixelRect> m_viewport_intersection;
     CSSPixelPoint m_viewport_scroll_offset;
     // The Android port's.

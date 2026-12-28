@@ -258,8 +258,14 @@ pub(super) fn main_effects_of_damage(
 ) -> (super::bridge::MainEffects, super::bridge::LayoutTreeRebuildRoot, u32) {
     use super::bridge::{LayoutTreeRebuildRoot, MainEffects};
     let mut damage = element.map_or_else(StyleInvalidation::full, StyleInvalidation::unpack);
+    let box_appears_or_goes =
+        damage.level >= INVALIDATION_REBUILD_LAYOUT_TREE && damage.rebuild_root == REBUILD_ROOT_BOX_PRESENCE_CHANGE;
     for packed in pseudo_elements {
         damage.merge(StyleInvalidation::unpack(packed));
+    }
+    // NB: The boxes of the pseudo-elements come and go with the element's own.
+    if box_appears_or_goes {
+        damage.rebuild_root = REBUILD_ROOT_BOX_PRESENCE_CHANGE;
     }
     let rebuilds = damage.level >= INVALIDATION_REBUILD_LAYOUT_TREE;
     let effects = MainEffects::NONE
@@ -598,6 +604,10 @@ fn viewport_propagated_overflow_invalidation() -> StyleInvalidation {
 fn property_invalidation(property: u16, old: ComputedValuesView<'_>, new: ComputedValuesView<'_>) -> StyleInvalidation {
     let old_display = old.display();
     let new_display = new.display();
+    // NB: content-visibility has no effect on an element without a principal box, whose children keep their boxes.
+    if property == property_id::CONTENT_VISIBILITY && old_display.is_contents() && new_display.is_contents() {
+        return StyleInvalidation::default();
+    }
     if property == property_id::POSITION && old.is_absolutely_positioned() != new.is_absolutely_positioned() {
         return StyleInvalidation::full();
     }
@@ -1644,7 +1654,17 @@ fn pseudo_element_record_damage_of_views(
     originating: StyleRecordView<'_>,
     counter_styles_changed: bool,
 ) -> u32 {
-    use super::publication::pseudo_kind::{AFTER, BEFORE, MARKER};
+    use super::publication::pseudo_kind::{AFTER, BEFORE, FIRST_LINE, MARKER};
+    // NB: A ::first-line has no box. The layout tree compares the styles of the lines after each style update, and lays
+    //     out those whose style changed again.
+    if pseudo_kind == FIRST_LINE {
+        return StyleInvalidation {
+            level: INVALIDATION_REPAINT,
+            any_computed_value_changed: true,
+            ..StyleInvalidation::default()
+        }
+        .pack();
+    }
     let old_values = record_move.old.map(|record| record.computed_values());
     let new_values = record_move.new.map(|record| record.computed_values());
     let originating_values = originating.computed_values();

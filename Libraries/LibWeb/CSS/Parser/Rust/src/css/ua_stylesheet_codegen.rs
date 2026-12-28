@@ -419,13 +419,12 @@ impl Emitter {
                 "StyleValueData::ColorInterpolationMethod {{ is_polar: {is_polar}, color_space: {color_space}, hue_interpolation_method: {hue_interpolation_method} }}"
             ),
             StyleValueData::String {
-                is_valid_animation_name_custom_ident,
                 serialize_without_quotes,
                 string,
             } => {
                 let s = self.emit_css_string(string);
                 format!(
-                    "StyleValueData::String {{ is_valid_animation_name_custom_ident: {is_valid_animation_name_custom_ident}, serialize_without_quotes: {serialize_without_quotes}, string: {s} }}"
+                    "StyleValueData::String {{ serialize_without_quotes: {serialize_without_quotes}, string: {s} }}"
                 )
             }
             StyleValueData::CustomIdent { custom_ident } => {
@@ -988,8 +987,8 @@ impl Emitter {
                     &d.value,
                 );
                 format!(
-                    "DescriptorData {{ name: {name}, id: {}, value: StyleValueArc::from_static(&{alloc}) }}",
-                    d.id
+                    "DescriptorData {{ name: {name}, id: {}, important: {}, value: StyleValueArc::from_static(&{alloc}) }}",
+                    d.id, d.important
                 )
             })
             .collect();
@@ -1124,13 +1123,12 @@ impl Emitter {
                         format!("PseudoElementRareValue::Identifiers({})", Self::emit_pool_range(r))
                     }
                     PseudoElementRareValue::TransitionName { name, classes } => {
-                        let n = match name {
+                        let name = match name {
                             None => "None".to_string(),
-                            Some(None) => "Some(None)".to_string(),
-                            Some(Some(r)) => format!("Some(Some({}))", Self::emit_pool_range(r)),
+                            Some(range) => format!("Some({})", Self::emit_pool_range(range)),
                         };
                         format!(
-                            "PseudoElementRareValue::TransitionName {{ name: {n}, classes: {} }}",
+                            "PseudoElementRareValue::TransitionName {{ name: {name}, classes: {} }}",
                             Self::emit_pool_range(classes)
                         )
                     }

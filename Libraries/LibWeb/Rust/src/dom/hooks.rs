@@ -19,6 +19,7 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use liburl_rust::{RustUrl, Url};
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 use super::collection::CollectionCell;
 use super::collection::CollectionFilter;
@@ -477,8 +478,13 @@ pub struct ElementStepHooks {
     pub window_step: unsafe extern "C" fn(window: RawEventTargetRef, step: WindowStep) -> bool,
     /// See [`fire_a_synthetic_pointer_event`]. C++ registers the function of the bindings itself, so that the call goes from
     /// Rust to Rust.
-    pub fire_a_synthetic_pointer_event:
-        unsafe extern "C" fn(element: RawNodeRef, event_type: usize, not_trusted: bool, modifiers: u32) -> bool,
+    pub fire_a_synthetic_pointer_event: unsafe extern "C" fn(
+        element: RawNodeRef,
+        event_type: usize,
+        not_trusted: bool,
+        modifiers: u32,
+        unsafe_creation_time: f64,
+    ) -> bool,
     /// See [`focus_step`].
     pub focus_step: unsafe extern "C" fn(node: RawNodeRef, step: FocusStep, result: &mut RawNullableNodeRef) -> bool,
     /// See [`focus_action`].
@@ -515,6 +521,8 @@ pub struct ElementStepHooks {
     pub select_step: extern "C" fn(select: RawNodeRef, step: SelectStep) -> bool,
     /// See [`show_picker`].
     pub show_picker: extern "C" fn(input: RawNodeRef, picker: InputPicker) -> bool,
+    /// See [`close_input_picker`].
+    pub close_input_picker: extern "C" fn(input: RawNodeRef, even_a_file_picker: bool),
     /// See [`request_select_dropdown`].
     pub request_select_dropdown:
         unsafe extern "C" fn(select: RawNodeRef, items: ak::Span<'_, SelectPickerItem>) -> bool,
@@ -1426,9 +1434,34 @@ pub(crate) fn fire_a_synthetic_pointer_event(
     not_trusted: bool,
     modifiers: u32,
 ) -> bool {
+    fire_a_synthetic_pointer_event_at(
+        main_thread,
+        element,
+        event_type,
+        not_trusted,
+        modifiers,
+        unsafe_shared_current_time(),
+    )
+}
+
+/// Like [`fire_a_synthetic_pointer_event`], with the creation time of the triggering input.
+pub(crate) fn fire_a_synthetic_pointer_event_at(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event_type: usize,
+    not_trusted: bool,
+    modifiers: u32,
+    unsafe_creation_time: f64,
+) -> bool {
     // SAFETY: The callback is called on the main thread with a live element and the raw word of a static string.
     unsafe {
-        (hooks(main_thread).element_steps.fire_a_synthetic_pointer_event)(element, event_type, not_trusted, modifiers)
+        (hooks(main_thread).element_steps.fire_a_synthetic_pointer_event)(
+            element,
+            event_type,
+            not_trusted,
+            modifiers,
+            unsafe_creation_time,
+        )
     }
 }
 
@@ -1814,6 +1847,15 @@ pub enum InputPicker {
 #[inline]
 pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef, picker: InputPicker) -> bool {
     (hooks(main_thread).element_steps.show_picker)(input, picker)
+}
+
+/// Has the page close the color or date picker that it shows for `input`, if any, without an answer, and also a file
+/// picker if `even_a_file_picker` says so.
+///
+/// Runs no script, and leaves the tree as it is.
+#[inline]
+pub(crate) fn close_input_picker(main_thread: &mut MainThread<'_>, input: NodeRef, even_a_file_picker: bool) {
+    (hooks(main_thread).element_steps.close_input_picker)(input, even_a_file_picker);
 }
 
 /// Has the page close the drop-down box of `element`, a select or an input element, where it shows one, without a
@@ -2659,6 +2701,7 @@ pub(crate) fn preserve_main_world_wrapper(main_thread: &mut MainThread<'_>, node
 #[inline]
 pub(crate) fn selected_range_changed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     (hooks(main_thread).selected_range_changed)(document);
+    crate::dom::element_visibility::update_relevance_to_the_user_of_selection(main_thread, document);
 }
 
 /// Has the page of `document` update the primary selection to the text selected in its focused navigable.

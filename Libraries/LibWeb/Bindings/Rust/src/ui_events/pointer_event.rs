@@ -321,7 +321,7 @@ impl PointerEvent {
         let mouse = &event_init_dict.parent;
         let object = Self::create(
             cx.vm(),
-            mouse.create_event::<Self>(cx.realm(), &r#type, EventKind::PointerEvent),
+            mouse.create_event::<Self>(&r#type, EventKind::PointerEvent),
             data,
             Utf16FlyString::from_utf16_string(&event_init_dict.pointer_type),
             &event_init_dict.coalesced_events.values(),
@@ -376,8 +376,12 @@ impl PointerEvent {
         Ok(self.data.azimuth_angle)
     }
 
+    pub(super) fn pointer_type_value(&self) -> Utf16FlyString {
+        self.pointer_type.clone()
+    }
+
     pub(crate) fn pointer_type(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16FlyString> {
-        Ok(self.pointer_type.clone())
+        Ok(self.pointer_type_value())
     }
 
     pub(crate) fn is_primary(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<bool> {

@@ -224,9 +224,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Pops the frames `emit_publish_frames()` published, once the slow path
     /// or call continues in compiled code with its result in its output.
     pub(super) fn emit_pop_published_frames(&mut self, published: PublishedFrames) {
-        for _ in 0..published.count {
-            self.emit_pop_inline_frame();
-        }
+        self.emit_pop_inline_frames(published.count);
         if let Some(done) = published.big_int_operation_done {
             self.masm.bind(done);
         }
@@ -311,8 +309,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     pub(super) fn save_address(&self, index: usize) -> StoreAddress {
         self.note_saves_area_use();
         let offset = self.locals.saves + 8 * index as u32;
-        // The storage growth subroutine uses these slots too. Its return address changes
-        // the stack pointer on x86-64, but leaves the frame pointer in place.
+        // NB: The saves area is next to the frame pointer on x86-64, so that its displacements fit in a byte.
         match M::ARCHITECTURE {
             Architecture::X86_64 => {
                 StoreAddress::outside_heap(Address::new(M::FRAME_POINTER, self.local_frame_pointer_offset(offset)))
@@ -401,15 +398,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.call(stub);
             self.masm.bind(initialized);
         }
-        self.leave_frame = self.leave_frame_of(node).map(|node| super::LeaveFrame {
-            node,
-            restore: saved
-                .iter()
-                .enumerate()
-                .map(|(index, register)| (*register, self.locals.saves + 8 * index as u32))
-                .collect(),
-            restore_floats: Some(node),
-        });
         // NB: In an inlined callee, the slow path runs in the published
         //     frames of the inlined calls.
         let (published, registers) = self.emit_publish_frames(node, &saved)?;
@@ -444,6 +432,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// frame state values and live registers that would be clobbered.
     fn emit_published_frames(&mut self, node: NodeId, saved: &[Gpr]) -> Result<(), CompileFailure> {
         let mut registers = slow_path_saved_registers::<M>().iter();
+        // NB: Pushing a frame clobbers the first three (see `inline_frame_temps()`).
         let temps: [Gpr; 5] = core::array::from_fn(|_| registers.next().unwrap());
         let scratch = self.pinned.scratch;
 
@@ -479,6 +468,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         };
         // NB: The new target of the frame of the level above.
         let mut new_target = None;
+        let mut previous_frame_size = None;
         for level in (0..depth - 1).rev() {
             let (caller, _) = frame_at(level + 1);
             let (callee, values) = frame_at(level);
@@ -569,18 +559,18 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 Location::Constant(bits, _) => Some((slot, Some(value::boxed_constant(bits, repr)))),
                 _ => Some((slot, None)),
             }));
-            self.emit_push_inline_frame(
-                callee.executable,
-                caller.pc,
-                call.next_pc(),
+            previous_frame_size = Some(self.emit_push_inline_frame(super::call::InlineFrame {
+                executable: callee.executable,
+                call_pc: caller.pc,
+                return_pc: call.next_pc(),
                 dst,
-                caller.passed_argument_count.unwrap_or(argument_count),
-                construct.then_some(new_target).flatten(),
+                passed_argument_count: caller.passed_argument_count.unwrap_or(argument_count),
+                construct_new_target: construct.then_some(new_target).flatten(),
                 this,
                 closure,
-                &initial_arguments,
-                [temps[0], temps[1], temps[2]],
-            )?;
+                initial_arguments: self.work.alloc_slice_copy(&initial_arguments),
+                previous_frame_size,
+            })?);
             for (slot, location, repr) in
                 arguments.filter(|(_, location, _)| !matches!(location, Location::Constant(..)))
             {
@@ -588,6 +578,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 self.emit_frame_value(scratch, location, repr, saved);
                 self.masm.store64(&address, scratch);
             }
+        }
+        if let Some(frame_size) = previous_frame_size {
+            self.emit_run_pushed_inline_frames(frame_size, scratch);
         }
         Ok(())
     }

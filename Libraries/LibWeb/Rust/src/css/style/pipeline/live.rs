@@ -28,7 +28,7 @@ use super::projection::{ElementChange, FactListsIdentity, Projection, Projection
 use super::records::{
     BoxlessPseudoReads, ChildImpact, Record, RecordCells, Records, Replaced, RetainedRecords, are_displayed,
 };
-use super::rule_changes::Restyled;
+use super::rule_changes::{EntrySet, Restyled};
 use super::rule_store::RuleChanges;
 use super::rules::{IndexChanges, RuleIndex};
 use super::traversal::{
@@ -146,6 +146,8 @@ pub(in super::super) struct Live {
     /// composition the children inherit. The records computed on demand are those of one
     /// generation.
     pub(super) generation: u64,
+    /// What moves whenever the rules do, or what every computation may read of the document.
+    pub(super) rules_generation: u64,
     /// The records computed on demand in the current generation.
     pub(super) demanded: ForkReset<super::demand::DemandOverlay>,
     /// The elements whose installed record a read demanded below an element that is not displayed, which says so. A
@@ -175,6 +177,8 @@ struct LiveScratch {
     /// The inputs of the document the entries of the matched declarations cache read, as they
     /// were when the last pass started.
     matched_declarations_inputs: Option<MatchedDeclarationsInputs>,
+    /// Which base URLs a `url()` resolved against when the last pass started.
+    base_urls_version: u64,
     /// The DOM order version of the tree the memos measured where siblings stand in, where the
     /// transaction they measured it for moved no element, so the tree before it was the same.
     memos_dom_order_version: Option<u64>,
@@ -416,8 +420,8 @@ impl InitialStyleInputs {
 
 /// What every computation may read of the document, which the elements reading it are restyled for
 /// as it moves, and the entries of the matched declarations cache do not hold on to: what the
-/// initial style computes from, the viewport, the color schemes, the custom property registrations
-/// and what a `url()` resolves against.
+/// initial style computes from, the viewport, the color schemes and the custom property
+/// registrations.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MatchedDeclarationsInputs {
     initial_style: InitialStyleInputs,
@@ -426,7 +430,6 @@ struct MatchedDeclarationsInputs {
     preferred_color_scheme: u8,
     supported_color_schemes: Option<(u8, [u8; 4])>,
     custom_property_registration_generation: u64,
-    style_sheet_resource_contexts_version: u64,
 }
 
 impl MatchedDeclarationsInputs {
@@ -450,7 +453,6 @@ impl MatchedDeclarationsInputs {
                 inputs.document_supported_scheme_codes,
             )),
             custom_property_registration_generation: inputs.custom_property_registration_generation,
-            style_sheet_resource_contexts_version: inputs.style_sheet_resource_contexts_version,
         }
     }
 }
@@ -467,7 +469,7 @@ fn follow_in_tasks<T: Sync>(
     follow: impl Fn(&[T]) -> (u64, u64) + Sync,
 ) -> (u64, u64) {
     use rayon::prelude::*;
-    const VISITS_AND_TESTS_WORTH_THE_POOL: u64 = 128;
+    const VISITS_AND_TESTS_WORTH_THE_POOL: u64 = crate::style_layout_pool::least_work_for_threads(128) as u64;
 
     let add = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
     let mut followed = (0, 0);
@@ -627,10 +629,7 @@ impl Live {
         if transaction.restyles_everything {
             self.pending_everything = true;
         }
-        if transaction.restyles_everything
-            || !transaction.environment.is_empty()
-            || !transaction.rule_changes.is_empty()
-        {
+        if transaction.restyles_everything || !transaction.environment.is_empty() {
             self.scratch.matched_declarations.forget();
         }
         let changes = state.projection.changes();
@@ -839,8 +838,15 @@ impl Live {
             ChildImpact::ResetReaders => BoxlessPseudoReads::PARENT_RESET_VALUES,
             _ => BoxlessPseudoReads::PARENT_RESET_VALUES | BoxlessPseudoReads::CUSTOM_PROPERTIES,
         };
+        // NB: A list item whose marker shows nothing holds no record for it, and the composition may show one.
+        let may_show_marker = impact == ChildImpact::All
+            && self
+                .records
+                .get(node)
+                .is_some_and(|record| record.facts().display().is_list_item());
         if !self.records.pseudo_element_records(node).is_empty()
             || self.records.boxless_pseudo_reads(node, boxless_reads)
+            || may_show_marker
         {
             self.hints.mark(node, RESTYLE_PSEUDO_ELEMENTS);
         }
@@ -1218,13 +1224,14 @@ impl Live {
             changes,
         } = scratch;
         // NB: A fact only a `:has()` argument tests is kept until the anchors it reaches are found.
-        let add_trigger = |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger| match self
-            .invalidation
-            .reach_of(&trigger)
-        {
-            TriggerReach::None => {}
-            TriggerReach::Indirect => by_element.push((node, trigger, false)),
-            TriggerReach::Direct => by_element.push((node, trigger, true)),
+        let add_reaching =
+            |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger, reach: TriggerReach| match reach {
+                TriggerReach::None => {}
+                TriggerReach::Indirect => by_element.push((node, trigger, false)),
+                TriggerReach::Direct => by_element.push((node, trigger, true)),
+            };
+        let add_trigger = |by_element: &mut Vec<(StyleNodeID, Trigger, bool)>, node, trigger| {
+            add_reaching(by_element, node, trigger, self.invalidation.reach_of(&trigger));
         };
         // NB: A fact of an element that does not arrive or leave only moves where the host makes
         //     it anew, which restyles the element and what its old and new values reach.
@@ -1445,6 +1452,8 @@ impl Live {
         let type_before =
             |node| type_on(TransactionFactSide::Before, node).or_else(|| type_on(TransactionFactSide::After, node));
         let type_now = |node| type_on(TransactionFactSide::After, node);
+        // OPTIMIZATION: Siblings carry much the same names, so what each position reaches is looked up once.
+        let mut position_reaches: HashMap<Trigger, TriggerReach> = HashMap::default();
         for &parent in sibling_parents.iter().filter(|_| reads_positions.any()) {
             let flags = projection.structural_flags(parent);
             if !tree.is_live(parent) || !flags.contains(StructuralFlags::CHILDREN_READ_POSITIONS) {
@@ -1543,7 +1552,13 @@ impl Live {
                     if !moved {
                         continue;
                     }
-                    let mut add = |key| add_trigger(by_element, child, Trigger::Position { from_end, of_type, key });
+                    let mut add = |key| {
+                        let trigger = Trigger::Position { from_end, of_type, key };
+                        let reach = *position_reaches
+                            .entry(trigger)
+                            .or_insert_with(|| self.invalidation.reach_of(&trigger));
+                        add_reaching(by_element, child, trigger, reach);
+                    };
                     add(PositionKey::Any);
                     for &class in row.classes() {
                         add(PositionKey::Class(class));
@@ -1744,7 +1759,8 @@ impl Live {
 
         // What each element's own changes reach is followed apart from the others'.
         by_element.retain(|&(_, _, has_effects)| has_effects);
-        by_element.sort_unstable_by_key(|&(node, ..)| node);
+        // OPTIMIZATION: The changes were noted in runs of ascending elements, which a stable sort merges.
+        by_element.sort_by_key(|&(node, ..)| node);
         let mut start = 0;
         for run in by_element.chunk_by(|a, b| a.0 == b.0) {
             changes.push(start..start + run.len());
@@ -2241,6 +2257,7 @@ impl Live {
         let index = RuleIndex::build(&state.rules, state.process_rule_indexes());
         self.counts.note_index_build(&index);
         self.kept_hidden_records.forget();
+        self.scratch.matched_declarations.forget();
         let renumbering = index.renumbering_from(&self.index);
         self.records.renumber_matches(&renumbering);
         self.hints.renumber_reasons(&renumbering);
@@ -2287,7 +2304,13 @@ impl Live {
         let reordered_scopes = std::mem::take(&mut self.reordered_scopes);
         let layered_scopes = std::mem::take(&mut self.layered_scopes);
         let matched_declarations_inputs = MatchedDeclarationsInputs::of(&state.document_style_computation_inputs);
+        let base_urls_version = state
+            .document_style_computation_inputs
+            .style_sheet_resource_contexts_version;
+        let base_urls_moved =
+            std::mem::replace(&mut self.scratch.base_urls_version, base_urls_version) != base_urls_version;
         if keyframes_moved.is_some()
+            || base_urls_moved
             || self
                 .scratch
                 .matched_declarations_inputs
@@ -2297,10 +2320,19 @@ impl Live {
         }
         if rebuilds_index
             || updates_index
+            || base_urls_moved
             || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
         {
+            self.rules_generation += 1;
+        }
+        if self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs) {
             self.scratch.matched_declarations.forget();
             self.scratch.matched_declarations_inputs = Some(matched_declarations_inputs);
+        } else if base_urls_moved {
+            // NB: Every history.pushState() moves them in a document without a <base>.
+            self.scratch
+                .matched_declarations
+                .forget_reading(StyleEnvironment::BASE_URLS);
         }
         self.scratch.matched_declarations.prepare(slot_count);
         if rebuilds_index {
@@ -2323,6 +2355,7 @@ impl Live {
             self.counts.note_index_update(&self.index, changes.arrived_entries);
             self.kept_hidden_records
                 .note_rule_index_update(state, &self.index, &self.records, &changes);
+            self.scratch.matched_declarations.note_rule_index_update(&changes);
             if hinted && !changes.is_empty() {
                 let roots = rule_change_roots(state, root, &changes.scopes, &self.records, &self.hints);
                 let hints = &mut self.hints;
@@ -2354,15 +2387,9 @@ impl Live {
                     self.records.renumber_matches(&numbering);
                     self.hints.renumber_reasons(&numbering);
                 } else {
-                    let died = changes.died();
-                    if let Some(&max_dead) = died.iter().max() {
-                        let mut is_dead = vec![false; max_dead as usize + 1];
-                        for &entry in died {
-                            is_dead[entry as usize] = true;
-                        }
-                        self.records.drop_dead_matches(&is_dead);
-                        self.hints.drop_dead_reasons(&is_dead);
-                    }
+                    let dead = EntrySet::of(changes.died().iter().copied());
+                    self.records.drop_dead_matches(&dead);
+                    self.hints.drop_dead_reasons(&dead);
                 }
             }
             // The entries that died leave the invalidation map, and those that arrived are added
@@ -3045,10 +3072,10 @@ impl Hints {
         self.topmost.clear();
     }
 
-    /// Drop any hint reasons referencing an entry flagged in `is_dead`.
-    fn drop_dead_reasons(&mut self, is_dead: &[bool]) {
+    /// Drop any hint reasons referencing an entry of `dead`.
+    fn drop_dead_reasons(&mut self, dead: &EntrySet) {
         for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
-            reasons.retain(|&(_, entry)| !is_dead.get(entry as usize).copied().unwrap_or(false));
+            reasons.retain(|&(_, entry)| !dead.contains(entry));
         }
     }
 
@@ -3070,7 +3097,8 @@ impl Hints {
     /// Sort the entries elements are restyled for by element, for `reasons`.
     fn sort_reasons(&mut self) {
         for reasons in [&mut self.reasons, &mut self.descendant_reasons] {
-            reasons.sort_unstable();
+            // OPTIMIZATION: What each change reaches was noted in order, in runs that a stable sort merges.
+            reasons.sort();
             reasons.dedup();
         }
     }
@@ -4604,6 +4632,7 @@ impl StyleEngine {
             hidden_by_composition: Vec::new(),
             deferring_passes: 0,
             generation: 0,
+            rules_generation: 0,
             demanded: Default::default(),
             kept_hidden: self
                 .retained

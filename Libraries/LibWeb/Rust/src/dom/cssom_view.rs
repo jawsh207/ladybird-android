@@ -32,9 +32,10 @@ use crate::dom::box_description::FfiAsyncScrollNodeStableId;
 use crate::dom::dispatch::{self, EVENT_INIT_BUBBLES};
 use crate::dom::document::{
     UpdateLayoutReason, box_whose_committed_rect_answers_read, box_whose_committed_size_answers_read, is_active,
-    is_running_update_layout, layout_is_up_to_date, update_layout, update_layout_if_needed_for_node,
-    update_layout_that_sizes_viewport_of,
+    is_running_update_layout, lay_out_skipped_contents_for_read, layout_is_up_to_date, update_layout,
+    update_layout_if_needed_for_node, update_layout_that_sizes_viewport_of,
 };
+use crate::dom::element_visibility::nodes_touched_by_range;
 use crate::dom::event_target::{EventTargetCell, EventTargetMember, EventTargetRef};
 use crate::dom::hooks;
 use crate::dom::node::NodeCell;
@@ -59,6 +60,7 @@ use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow};
 use crate::painting::paintable_data::{
     SELECTION_STATE_END, SELECTION_STATE_FULL, SELECTION_STATE_START, SELECTION_STATE_START_AND_END,
 };
+use crate::painting::space::{PagePoint, PageRect, PlacedContext};
 use crate::painting::viewport_mapping::{
     ResolvedViewportMapping, ViewportMapping, ViewportSpace, resolved_viewport_mapping,
 };
@@ -429,6 +431,7 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
         UpdateLayoutReason::ElementScrollHeight
     };
     update_layout(main_thread, document, reason);
+    lay_out_skipped_contents_for_read(main_thread, document, [element], reason);
     let scrolling_element = element_for_scrolling(main_thread, element);
     let host = host_of(main_thread, element).expect("an active document has a render state");
     let viewport_slot = host
@@ -439,10 +442,10 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
     let scrolling_slot = (scrolling_element != element)
         .then(|| layout_node(main_thread, host, scrolling_element))
         .flatten();
-    let size_of = |rect: CssPixelRect| if is_width { rect.width } else { rect.height };
+    let size_of = |rect: PageRect| if is_width { rect.width() } else { rect.height() };
     let (viewport_scrollable_overflow_rect, element_scrolling_area) = host.read_rows(forced_read(), true, |rows| {
         assert!(rows.paintable_row_is_populated(viewport_slot));
-        let viewport_scrollable_overflow_rect = paintable_geometry::scrollable_overflow_rect(rows, viewport_slot)
+        let viewport_scrollable_overflow_rect = paintable_geometry::page_scrollable_overflow_rect(rows, viewport_slot)
             .expect("the viewport box has a scrollable overflow rect");
         let element_scrolling_area = element_slot
             .filter(|&slot| rows.paintable_row_is_populated(slot))
@@ -457,19 +460,19 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
                     } else {
                         padding.top + padding.bottom
                     };
-                    return paintable_geometry::scrollable_overflow_rect(rows, inner)
+                    return paintable_geometry::page_scrollable_overflow_rect(rows, inner)
                         .map(|rect| unscaled(size_of(rect) + extra, effective_zoom(rows, slot)));
                 }
                 // INTEROP: A text field's scrolling area is that of the box its text scrolls in, grown by the field's
                 //          padding and anything else beside that box.
                 if let Some(scrolling_slot) = scrolling_slot.filter(|&inner| rows.paintable_row_is_populated(inner)) {
                     let padding_box_size =
-                        |slot| size_of(paintable_geometry::first_fragment_padding_box_rect(rows, slot));
+                        |slot| size_of(paintable_geometry::page_first_fragment_padding_box_rect(rows, slot));
                     let beside = padding_box_size(slot) - padding_box_size(scrolling_slot);
-                    return paintable_geometry::scrollable_overflow_rect(rows, scrolling_slot)
+                    return paintable_geometry::page_scrollable_overflow_rect(rows, scrolling_slot)
                         .map(|rect| unscaled(size_of(rect) + beside, effective_zoom(rows, slot)));
                 }
-                paintable_geometry::scrollable_overflow_rect(rows, slot)
+                paintable_geometry::page_scrollable_overflow_rect(rows, slot)
                     .map(|rect| unscaled(size_of(rect), effective_zoom(rows, slot)))
             });
         (viewport_scrollable_overflow_rect, element_scrolling_area)
@@ -477,7 +480,7 @@ fn scroll_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
 
     // 3. Let viewport width be the width of the viewport excluding the width of the scroll bar, if any, or zero if
     //    there is no viewport.
-    let viewport_size = size_of(viewport_rect(document)).to_int();
+    let viewport_size = size_of(PageRect::new(viewport_rect(document))).to_int();
     // INTEROP: The scrolling area width is rounded to the nearest integer rather than truncated, as browsers do.
     let viewport_scrolling_area_size = size_of(viewport_scrollable_overflow_rect).round().to_int();
 
@@ -545,8 +548,8 @@ fn client_size(main_thread: &mut MainThread<'_>, element: NodeRef, metric: Layou
         // 3. Return the width of the padding edge excluding the width of any rendered scrollbar between the padding
         //    edge and the border edge, ignoring any transforms that apply to the element and its ancestors.
         // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-        let padding_box = paintable_geometry::first_fragment_padding_box_rect(rows, slot);
-        unscaled(size_of(padding_box), effective_zoom(rows, slot))
+        let padding_box = paintable_geometry::page_first_fragment_padding_box_rect(rows, slot);
+        unscaled(size_of(padding_box.on_page()), effective_zoom(rows, slot))
             .round()
             .to_int()
     })
@@ -589,7 +592,7 @@ pub(crate) fn offset_size(main_thread: &mut MainThread<'_>, element: NodeRef, me
         //    If the element’s principal box is an inline-level box which was "split" by a block-level descendant, also
         //    include fragments generated by the block-level descendants, unless they are zero width or height.
         let rect = client_rects::border_box_rect_of_fragments(rows, slot);
-        let size = if is_width { rect.width } else { rect.height };
+        let size = if is_width { rect.width() } else { rect.height() };
         unscaled(size, effective_zoom(rows, slot)).round().to_int()
     })
 }
@@ -680,9 +683,11 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
         let effective_zoom = effective_zoom(rows, principal);
 
         // INTEROP: The result is rounded to the nearest integer rather than truncated, as browsers do.
-        let border_edge_of_element =
-            coordinate_of(paintable_geometry::first_fragment_border_box_rect(rows, principal).location())
-                + scroll_dependent_offset_of(principal);
+        let border_edge_of_element = coordinate_of(
+            paintable_geometry::page_first_fragment_border_box_rect(rows, principal)
+                .location()
+                .on_page(),
+        ) + scroll_dependent_offset_of(principal);
 
         let Some(offset_parent_slot) = offset_parent_layout_node.filter(|&slot| rows.paintable_row_is_populated(slot))
         else {
@@ -700,8 +705,11 @@ fn offset_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: L
             if offset_parent_is_body && !style_queries::is_positioned(rows, offset_parent_slot) {
                 CssPixels::default()
             } else {
-                coordinate_of(paintable_geometry::first_fragment_padding_box_rect(rows, offset_parent_slot).location())
-                    + scroll_dependent_offset_of(offset_parent_slot)
+                coordinate_of(
+                    paintable_geometry::page_first_fragment_padding_box_rect(rows, offset_parent_slot)
+                        .location()
+                        .on_page(),
+                ) + scroll_dependent_offset_of(offset_parent_slot)
             };
         unscaled(border_edge_of_element - padding_edge_of_offset_parent, effective_zoom)
             .round()
@@ -845,6 +853,7 @@ pub(crate) fn set_scroll_position(
         UpdateLayoutReason::ElementSetScrollLeft
     };
     update_layout(main_thread, document, reason);
+    lay_out_skipped_contents_for_read(main_thread, document, [element], reason);
 
     // 9. If the element is the body element, document is in quirks mode, and the element is not potentially
     //    scrollable, invoke scroll() on window with scrollX as first argument and y as second argument, and terminate
@@ -963,6 +972,7 @@ fn scroll(
 
     // NB: Ensure that layout is up-to-date before looking at metrics.
     update_layout(main_thread, document, UpdateLayoutReason::ElementScroll);
+    lay_out_skipped_contents_for_read(main_thread, document, [element], UpdateLayoutReason::ElementScroll);
 
     // 8. If the element is the root element, return the Promise returned by scroll() on window after the method is
     //    invoked with scrollX on window as first argument and y as second argument, and abort the remaining steps.
@@ -1136,7 +1146,9 @@ fn image_position(main_thread: &mut MainThread<'_>, element: NodeRef, metric: La
         let offset = mapping.as_ref().map_or_else(CssPixelPoint::default, |mapping| {
             mapping.mapping().offset_to_viewport_ignoring_transforms(rows, slot)
         });
-        let origin = paintable_geometry::first_fragment_border_box_rect(rows, slot).location();
+        let origin = paintable_geometry::page_first_fragment_border_box_rect(rows, slot)
+            .location()
+            .on_page();
         let coordinate = if is_x { origin.x + offset.x } else { origin.y + offset.y };
         coordinate.to_int()
     })
@@ -1382,22 +1394,11 @@ fn child_at_index(node: NodeRef, index: u32) -> Option<NodeRef> {
     node.children().nth(index as usize)
 }
 
-/// https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
-fn range_client_rects(main_thread: &mut MainThread<'_>, range: &RangeCell) -> Vec<ClientRect> {
-    let start_container = NodeRef::from(range_boundary_points(main_thread, range).0.0);
-
-    // 1. return an empty DOMRectList object if the range is not in the document
-    let document = start_container.document();
-    if node_navigable(document).is_none() {
-        return Vec::new();
-    }
-    update_layout(main_thread, document, UpdateLayoutReason::RangeGetClientRects);
-    let ((start_container, start_offset), (end_container, end_offset)) = range_boundary_points(main_thread, range);
-    let (start_container, end_container) = (NodeRef::from(start_container), NodeRef::from(end_container));
-    let mut rects = Vec::new();
-    let mut viewport_mapping = None;
-
-    // 2. Iterate the node included in Range
+/// The first node in tree order that a range from `start` to `end` includes, and the first one that follows the range.
+pub(crate) fn first_and_stop_node_of_range(
+    (start_container, start_offset): (NodeRef, u32),
+    (end_container, end_offset): (NodeRef, u32),
+) -> (Option<NodeRef>, Option<NodeRef>) {
     let start_node = if start_container.class_id().is_a(NodeClassId::Text) {
         Some(start_container)
     } else if let Some(start_child) = child_at_index(start_container, start_offset) {
@@ -1423,6 +1424,33 @@ fn range_client_rects(main_thread: &mut MainThread<'_>, range: &RangeCell) -> Ve
     } else {
         next_after_subtree(end_container)
     };
+    (start_node, stop_node)
+}
+
+/// https://drafts.csswg.org/cssom-view/#dom-range-getclientrects
+fn range_client_rects(main_thread: &mut MainThread<'_>, range: &RangeCell) -> Vec<ClientRect> {
+    let start_container = NodeRef::from(range_boundary_points(main_thread, range).0.0);
+
+    // 1. return an empty DOMRectList object if the range is not in the document
+    let document = start_container.document();
+    if node_navigable(document).is_none() {
+        return Vec::new();
+    }
+    update_layout(main_thread, document, UpdateLayoutReason::RangeGetClientRects);
+    let ((start_container, start_offset), (end_container, end_offset)) = range_boundary_points(main_thread, range);
+    let (start_container, end_container) = (NodeRef::from(start_container), NodeRef::from(end_container));
+    lay_out_skipped_contents_for_read(
+        main_thread,
+        document,
+        nodes_touched_by_range((start_container, start_offset), (end_container, end_offset)),
+        UpdateLayoutReason::RangeGetClientRects,
+    );
+    let mut rects = Vec::new();
+    let mut viewport_mapping = None;
+
+    // 2. Iterate the node included in Range
+    let (start_node, stop_node) =
+        first_and_stop_node_of_range((start_container, start_offset), (end_container, end_offset));
 
     let mut node = start_node;
     while let Some(current) = node.filter(|&node| Some(node) != stop_node) {
@@ -1656,7 +1684,7 @@ pub fn resizer_pointer_event(
                     let box_slot = layout_node(&main_thread, host, element)?;
                     host.read_rows(forced_read(), false, |rows| {
                         rows.paintable_row_is_populated(box_slot)
-                            .then(|| paintable_geometry::first_fragment_border_box_rect(rows, box_slot).size())
+                            .then(|| paintable_geometry::page_first_fragment_border_box_rect(rows, box_slot).size())
                     })
                 })
                 .map_or_else(Default::default, Into::into);
@@ -1948,13 +1976,13 @@ fn run_the_scroll_steps(main_thread: &mut MainThread<'_>, document: NodeRef) {
         };
         // 1. If target is a Document, and type is "scroll" or "scrollend", fire an event named type that bubbles at target.
         if target.as_node().is_some_and(NodeRef::is_document) {
-            dispatch::fire_an_event_at(main_thread, document, target, event_type, EVENT_INIT_BUBBLES);
+            dispatch::fire_an_event_at(main_thread, target, event_type, EVENT_INIT_BUBBLES);
         }
         // FIXME: 2. Otherwise, if type is "scrollsnapchange", then:
         // FIXME: 3. Otherwise, if type is "scrollsnapchanging", then:
         // 4. Otherwise, fire an event named type at target.
         else {
-            dispatch::fire_an_event_at(main_thread, document, target, event_type, 0);
+            dispatch::fire_an_event_at(main_thread, target, event_type, 0);
         }
     }
 
@@ -2461,7 +2489,7 @@ impl<'a> ScrollBox<'a> {
             if !rows.paintable_row_is_populated(self.slot) {
                 return None;
             }
-            let scrollport = paintable_geometry::absolute_padding_box_rect(rows, self.slot);
+            let scrollport = paintable_geometry::page_padding_box_rect(rows, self.slot).on_page();
             Some(crate::painting::scroll_snap::page_scroll_step(rows, self.slot, scrollport).y)
         });
         if let Some(step) = step {
@@ -2475,8 +2503,8 @@ impl<'a> ScrollBox<'a> {
         crate::painting::scroll_snap::page_step_for_length(height)
     }
 
-    pub fn absolute_padding_box_rect(self) -> CssPixelRect {
-        crate::layout::script_entries::paintable_absolute_padding_box_rect(self.host(), self.slot)
+    pub(crate) fn page_padding_box_rect(self) -> PageRect {
+        crate::layout::script_entries::page_padding_box_rect(self.host(), self.slot)
     }
 }
 
@@ -2565,10 +2593,10 @@ impl<'a> MouseEventGeometry<'a> {
                     .find(|&slot| {
                         rows.paintable_row_is_populated(slot)
                             && (style_queries::is_positioned(rows, slot)
-                                || rows.paintable_data(slot).establishes_stacking_context)
+                                || rows.paintable_data(slot).establishes_stacking_context())
                     })?;
-                let corner = CssPixelRect::from_location_and_size(
-                    paintable_geometry::first_fragment_border_box_rect(rows, layer).location(),
+                let corner = PageRect::from_location_and_size(
+                    paintable_geometry::page_first_fragment_border_box_rect(rows, layer).location(),
                     CssPixelSize::default(),
                 );
                 let origin = self
@@ -2600,15 +2628,17 @@ impl<'a> MouseEventGeometry<'a> {
             return None;
         }
         let (context, rect) = host.read_rows(forced_read(), false, |rows| {
-            let context = rows.paintable_data(slot).accumulated_visual_context;
-            (context, paintable_geometry::absolute_rect_or_default(rows, slot))
+            (
+                PlacedContext::of_box(rows, slot),
+                paintable_geometry::page_rect_or_default(rows, slot),
+            )
         });
-        let local = self
+        let page_point = self
             .viewport_mapping
             .mapping()
-            .point_to_local(context, position, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
+            .point_to_page(context, position, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
             .map_or(position, to_css_point);
-        Some(CssPixelPoint::new(local.x - rect.x, local.y - rect.y))
+        Some(PagePoint::new(page_point).offset_from(rect.location()))
     }
 }
 
@@ -2637,12 +2667,10 @@ fn mouse_event_offset_in_box(
     }
     // The position where the event occurred, ignoring the transforms that apply to the element and its ancestors,
     // relative to the origin of the padding edge of the target node.
-    let context = host.read_rows(forced_read(), false, |rows| {
-        rows.paintable_data(slot).accumulated_visual_context
-    });
+    let context = host.read_rows(forced_read(), false, |rows| PlacedContext::of_box(rows, slot));
     let position = viewport_mapping
         .mapping()
-        .point_to_local(
+        .point_to_page(
             context,
             viewport_position,
             ViewportSpace::LayoutViewport,
@@ -2651,10 +2679,10 @@ fn mouse_event_offset_in_box(
         .map_or(viewport_position, to_css_point);
     let origin = crate::painting::ffi::inline_paintable_first_piece_position(host, slot).unwrap_or_else(|| {
         host.read_rows(forced_read(), false, |rows| {
-            paintable_geometry::first_fragment_padding_box_rect(rows, slot).location()
+            paintable_geometry::page_first_fragment_padding_box_rect(rows, slot).location()
         })
     });
-    Some(CssPixelPoint::new(position.x - origin.x, position.y - origin.y))
+    Some(PagePoint::new(position).offset_from(origin))
 }
 
 // https://drafts.csswg.org/css-scroll-snap-1/#re-snap
@@ -2770,6 +2798,12 @@ pub fn update_layout_for_scroll(cx: impl OnMainThread, node: &NodeCell, update: 
         }
     };
     update_layout(&mut main_thread, document, reason);
+    if matches!(
+        update,
+        ScrollLayoutUpdate::ElementScroll | ScrollLayoutUpdate::ScrollIntoView
+    ) {
+        lay_out_skipped_contents_for_read(&mut main_thread, document, [node], reason);
+    }
 }
 
 /// Whether `node` has a layout box, as DOM::Node::has_layout_box() reads it.

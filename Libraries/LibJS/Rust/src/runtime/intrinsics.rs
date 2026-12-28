@@ -24,9 +24,11 @@ use crate::runtime::abstract_operations::construct;
 use crate::runtime::accessor::Accessor;
 use crate::runtime::aggregate_error_constructor::AggregateErrorConstructor;
 use crate::runtime::aggregate_error_prototype::AggregateErrorPrototype;
+use crate::runtime::array::copy_packed_array_abstract_operation;
 use crate::runtime::array_buffer_constructor::ArrayBufferConstructor;
 use crate::runtime::array_buffer_prototype::ArrayBufferPrototype;
 use crate::runtime::array_constructor::ArrayConstructor;
+use crate::runtime::array_iterator::close_array_iterator_and_throw_abstract_operation;
 use crate::runtime::array_iterator_prototype::ArrayIteratorPrototype;
 use crate::runtime::array_prototype::{ArrayPrototype, array_species_create};
 use crate::runtime::async_disposable_stack_constructor::AsyncDisposableStackConstructor;
@@ -162,7 +164,9 @@ use crate::runtime::typed_array::{
     Uint32ArrayConstructor, Uint32ArrayPrototype,
 };
 use crate::runtime::typed_array_constructor::TypedArrayConstructor;
-use crate::runtime::typed_array_prototype::TypedArrayPrototype;
+use crate::runtime::typed_array_prototype::{
+    TypedArrayPrototype, typed_array_species_create_abstract_operation, validate_typed_array_abstract_operation,
+};
 use crate::runtime::weak_map_constructor::WeakMapConstructor;
 use crate::runtime::weak_map_prototype::WeakMapPrototype;
 use crate::runtime::weak_ref_constructor::WeakRefConstructor;
@@ -221,6 +225,7 @@ define_intrinsics! {
     new_regexp_object_shape: NullableMember<Shape>,
     new_array_shape: NullableMember<Shape>,
     new_promise_shape: NullableMember<Shape>,
+    raw_json_object_shape: NullableMember<Shape>,
     // NB: Two objects share a shape only if their own lookups answer for the same names. Property lookup caches apply
     //     what they found for one object to every object of its shape, so an object whose own lookup answers for a
     //     name itself, before its prototype chain does, must not share a shape with an object that left that name to
@@ -470,6 +475,9 @@ define_intrinsics! {
     get_iterator_direct_abstract_operation_function: NullableMember<NativeJavaScriptBackedFunction>,
     get_iterator_from_method_abstract_operation_function: NullableMember<NativeJavaScriptBackedFunction>,
     iterator_complete_abstract_operation_function: NullableMember<NativeJavaScriptBackedFunction>,
+    map_array_iterator_values_abstract_operation_function: NullableMember<NativeJavaScriptBackedFunction>,
+    map_to_typed_array_abstract_operation_function: NullableMember<NativeJavaScriptBackedFunction>,
+    sort_items_abstract_operation_function: NullableMember<NativeJavaScriptBackedFunction>,
 
     // JS_ENUMERATE_NATIVE_JAVASCRIPT_BACKED_ARRAY_CONSTRUCTOR_FUNCTIONS
     from_async_array_constructor_function: NullableMember<NativeJavaScriptBackedFunction>,
@@ -488,6 +496,10 @@ define_intrinsics! {
     some_array_prototype_function: NullableMember<NativeJavaScriptBackedFunction>,
 
     array_species_create_abstract_operation_function: NullableMember<FunctionObject>,
+    close_array_iterator_and_throw_abstract_operation_function: NullableMember<FunctionObject>,
+    copy_packed_array_abstract_operation_function: NullableMember<FunctionObject>,
+    typed_array_species_create_abstract_operation_function: NullableMember<FunctionObject>,
+    validate_typed_array_abstract_operation_function: NullableMember<FunctionObject>,
 
     default_collator: NullableMember<Collator>,
 }
@@ -948,6 +960,9 @@ native_javascript_backed_function_accessors!(abstract_operations_source, create_
     get_iterator_direct_abstract_operation_function: "GetIteratorDirect", 1;
     get_iterator_from_method_abstract_operation_function: "GetIteratorFromMethod", 2;
     iterator_complete_abstract_operation_function: "IteratorComplete", 1;
+    map_array_iterator_values_abstract_operation_function: "MapArrayIteratorValues", 5;
+    map_to_typed_array_abstract_operation_function: "MapToTypedArray", 5;
+    sort_items_abstract_operation_function: "SortItems", 2;
 });
 
 // JS_ENUMERATE_NATIVE_JAVASCRIPT_BACKED_ARRAY_CONSTRUCTOR_FUNCTIONS
@@ -970,26 +985,36 @@ native_javascript_backed_function_accessors!(array_prototype_source, create_arra
     some_array_prototype_function: "some", 1;
 });
 
-impl Intrinsics {
-    /// The function behind `ArraySpeciesCreate()` in builtin files.
-    pub fn array_species_create_abstract_operation_function(&self, vm: &Vm) -> Gc<FunctionObject> {
-        if let Some(function) = self.array_species_create_abstract_operation_function.get() {
-            return function;
+/// The accessors of the native functions behind abstract operations in builtin files, which are made when asked for.
+macro_rules! native_abstract_operation_accessors {
+    ($($accessor:ident: $name:literal, $function:expr, $length:literal;)*) => {
+        impl Intrinsics {
+            $(
+                pub fn $accessor(&self, vm: &Vm) -> Gc<FunctionObject> {
+                    if let Some(function) = self.$accessor.get() {
+                        return function;
+                    }
+                    let name = PropertyKey::from(Utf16FlyString::from_utf8($name));
+                    let function =
+                        RawNativeFunction::create(vm, $function, $length, &name, Some(self.realm), None, None).upcast();
+                    self.$accessor.set(Some(function));
+                    function
+                }
+            )*
         }
-        let function = RawNativeFunction::create(
-            vm,
-            ARRAY_SPECIES_CREATE_FUNCTION,
-            2,
-            &PropertyKey::from(Utf16FlyString::from_utf8("ArraySpeciesCreate")),
-            Some(self.realm),
-            None,
-            None,
-        )
-        .upcast();
-        self.array_species_create_abstract_operation_function
-            .set(Some(function));
-        function
-    }
+    };
+}
+
+native_abstract_operation_accessors! {
+    array_species_create_abstract_operation_function: "ArraySpeciesCreate", ARRAY_SPECIES_CREATE_FUNCTION, 2;
+    close_array_iterator_and_throw_abstract_operation_function:
+        "CloseArrayIteratorAndThrow", raw_native!(close_array_iterator_and_throw_abstract_operation), 3;
+    copy_packed_array_abstract_operation_function:
+        "CopyPackedArray", raw_native!(copy_packed_array_abstract_operation), 1;
+    typed_array_species_create_abstract_operation_function:
+        "TypedArraySpeciesCreate", raw_native!(typed_array_species_create_abstract_operation), 2;
+    validate_typed_array_abstract_operation_function:
+        "ValidateTypedArray", raw_native!(validate_typed_array_abstract_operation), 1;
 }
 
 /// The function behind `ArraySpeciesCreate()` in builtin files.
@@ -1599,6 +1624,18 @@ impl Intrinsics {
         self.new_regexp_object_shape.get()
     }
 
+    pub fn raw_json_object_shape(&self, vm: &Vm) -> Gc<Shape> {
+        if let Some(shape) = self.raw_json_object_shape.get() {
+            return shape;
+        }
+        let shape = self
+            .empty_object_shape()
+            .create_put_transition(vm, &NAMES.rawJSON, PropertyAttributes::new(Attribute::ENUMERABLE))
+            .create_non_extensible_transition(vm);
+        self.raw_json_object_shape.set(Some(shape));
+        shape
+    }
+
     pub fn new_promise_shape(&self, vm: &Vm) -> Gc<Shape> {
         if let Some(shape) = self.new_promise_shape.get() {
             return shape;
@@ -1665,6 +1702,16 @@ impl Intrinsics {
     /// %Boolean.prototype%, once something has asked for it (see `boolean_prototype()`).
     pub fn boolean_prototype_if_created(&self) -> Option<Gc<Object>> {
         self.boolean_prototype.get()
+    }
+
+    /// %BigInt.prototype%, once something has asked for it (see `bigint_prototype()`).
+    pub fn bigint_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.bigint_prototype.get()
+    }
+
+    /// %Symbol.prototype%, once something has asked for it (see `symbol_prototype()`).
+    pub fn symbol_prototype_if_created(&self) -> Option<Gc<Object>> {
+        self.symbol_prototype.get()
     }
 
     /// The shape of a bound function that Function.prototype.bind creates for a target with %Function.prototype% as

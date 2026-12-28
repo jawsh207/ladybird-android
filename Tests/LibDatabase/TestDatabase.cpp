@@ -5,7 +5,12 @@
  */
 
 #include <AK/NumericLimits.h>
+#include <AK/Random.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
+#include <LibCore/ElapsedTimer.h>
+#include <LibCore/StandardPaths.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibTest/TestCase.h>
 #include <Libraries/LibDatabase/Database.h>
 #include <Libraries/LibDatabase/ResultRow.h>
@@ -840,4 +845,25 @@ TEST_CASE(integral_binds_widen_to_64_bit)
 
     TRY_OR_FAIL(database->try_execute_statement(insert, {}, static_cast<i64>(3), NumericLimits<i64>::max()));
     EXPECT_EQ(stored_value(3), Optional<i64> { NumericLimits<i64>::max() });
+}
+
+TEST_CASE(opening_a_locked_database_waits_for_the_lock)
+{
+    auto directory = ByteString::formatted("{}/ladybird-database-test-{}", Core::StandardPaths::tempfile_directory(), generate_random_uuid());
+    auto cleanup = ScopeGuard([&] {
+        MUST(FileSystem::remove(directory, FileSystem::RecursionMode::Allowed));
+    });
+
+    // A transaction locks out everyone else only where the database has no write-ahead log.
+    auto holder_of_lock = TRY_OR_FAIL(DB::create(directory, "Locked"sv, { .journal_mode = DB::JournalMode::Delete }));
+    TRY_OR_FAIL(holder_of_lock->execute_raw("BEGIN EXCLUSIVE;"sv));
+
+    EXPECT(DB::create(directory, "Locked"sv).is_error());
+
+    auto timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
+    EXPECT(DB::create(directory, "Locked"sv, { .busy_timeout_in_milliseconds = 200 }).is_error());
+    EXPECT(timer.elapsed_time() >= AK::Duration::from_milliseconds(200));
+
+    TRY_OR_FAIL(holder_of_lock->execute_raw("COMMIT;"sv));
+    TRY_OR_FAIL(DB::create(directory, "Locked"sv, { .busy_timeout_in_milliseconds = 200 }));
 }

@@ -90,6 +90,7 @@ public:
     // Appends plain algorithm steps; a requested traversal defers its target resolution to its queued position, the
     // way the specification's queued steps do, and then starts its operation at that position.
     void append_history_queue_steps(SessionHistoryTraversalSteps);
+    bool has_pending_history_steps() const { return m_history_traversal_queue.is_running_steps() || !m_history_traversal_queue.is_empty(); }
     u64 next_sequence_number() { return m_next_sequence_number++; }
     void abandon_history_operations();
     bool has_unactivated_load() const;
@@ -109,6 +110,7 @@ public:
     void open_dialog(WebContentPage&, Web::PendingDialog, Utf16String const&, DialogReply, Optional<Web::HTML::CrossProcessId> check_id = {});
     void close_dialog(Web::PendingDialog, bool accepted = false, Optional<Utf16String> const& response = {}, Optional<Web::HTML::CrossProcessId> check_id = {});
     void definitely_close_top_level_traversable(bool prompt_to_unload);
+    Vector<Web::HTML::CrossProcessId> active_document_ids() const;
     void request_close_preflight(Function<void(bool)>);
     void run_webdriver_commands_waiting_for_a_document();
     // The history populations of the navigable whose navigation params the UI process fetches see each change of its
@@ -229,7 +231,7 @@ private:
     void send_changing_navigable_continuation_task(HistoryOperation&, ChangingNavigable&);
     void send_displayed_document_unload_task(HistoryOperation&, ChangingNavigable&);
     void deactivate_a_document_for_cross_document_navigation(HistoryOperation&, ChangingNavigable&);
-    void did_activate_history_entry(HistoryOperation&, ChangingNavigable&, NonnullRefPtr<WebContentPage> source_page, Web::HTML::HostedNavigableState activated_navigable_state);
+    void did_activate_history_entry(HistoryOperation&, ChangingNavigable&, NonnullRefPtr<WebContentPage> source_page, Web::HTML::HostedNavigableState activated_navigable_state, RefPtr<NavigationLoader> population_loader);
 
     enum class UnloadReason : u8 {
         Navigation,
@@ -245,6 +247,7 @@ private:
     void run_document_unload_task(RefPtr<WebContentPage>, Web::HTML::CrossProcessId navigable_id, UnloadReason, Web::HTML::StopHostingAfterUnload, Function<void()> after_unload);
 
     void stand_in_for_lost_document(CanonicalNavigable&);
+    RefPtr<WebContentPage> page_hosting_or_closed_display_page(CanonicalNavigable const&) const;
     RefPtr<WebContentPage> changing_job_endpoint(CanonicalNavigable const&, CanonicalDocumentState const& target_document_state) const;
     NonnullRefPtr<WebContentPage> changing_job_endpoint(ChangingNavigable const&) const;
     void enqueue_history_operation(NonnullOwnPtr<HistoryOperation>);

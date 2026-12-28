@@ -44,8 +44,8 @@ pub(crate) struct SharedWithHost {
     /// The flag the state's arena raises while any row has enrolled an SVG paint resource.
     pub(super) svg_paint_resources_enrolled: Arc<AtomicBool>,
     /// The flag the state's arena raises once any `::first-letter` box takes a style derived from the element
-    /// containing its letter, and never lowers.
-    pub(super) first_letter_styles_derived: Arc<AtomicBool>,
+    /// containing its letter, or any element matches rules for `::first-line`, and never lowers.
+    pub(super) line_and_letter_styles_derived: Arc<AtomicBool>,
     /// The flag the state's arena raises while any text row waits for paint timing to look at it.
     pub(super) text_rows_noted_for_first_paint: Arc<AtomicBool>,
     /// The flag the state's style engine raises while it keeps any row's container effects for the host.
@@ -54,9 +54,9 @@ pub(crate) struct SharedWithHost {
     pub(super) declaration_block_versions: Arc<AtomicU32>,
     /// The depth of the deepest element the state's style tree ever held.
     pub(super) deepest_element: Arc<AtomicU32>,
-    /// How many elements' links the state's style engine wrote since it last released a transaction, each of which may
-    /// deepen the tree by a level until the tree settles them.
-    pub(super) link_rows_written: Arc<AtomicU32>,
+    /// How many levels deeper the links the state's style engine wrote since it last released a transaction may make the
+    /// tree, until the tree settles them.
+    pub(super) levels_added: Arc<AtomicU32>,
     /// The style atoms of the process, which the host interns names in beside the state's style engine.
     pub(super) style_atoms: Arc<crate::css::style::ProcessAtoms>,
 }

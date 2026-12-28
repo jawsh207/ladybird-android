@@ -29,6 +29,27 @@ const TIME_REMEMBERED_AFTER_COMING_TO_REST: Duration = Duration::from_millisecon
 
 const SHORTEST_TIME_BETWEEN_CHOICES: Duration = Duration::from_milliseconds(250);
 
+/// How many transforms may show something for them to get layers again after more showed than fit, so that a page that
+/// moves about as many as fit doesn't have its layers planned anew all the time.
+const COUNT_THAT_FITS_AGAIN: usize = MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION * 3 / 4;
+
+/// What to do while more transforms in motion show something than can have layers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhenTooManyShow {
+    GiveLayersToLargest,
+    GiveNoLayers,
+}
+
+impl WhenTooManyShow {
+    /// What has no layer is rastered with the page around it at every step all the same, and shows between those that
+    /// have one, in layers of its own. A phone's GPU takes longer to composite all of these than layers save.
+    const ON_THIS_PLATFORM: Self = if cfg!(target_os = "android") {
+        Self::GiveNoLayers
+    } else {
+        Self::GiveLayersToLargest
+    };
+}
+
 struct ChangingTransform {
     times_of_latest_changes: VecDeque<MonotonicTime>,
     keeps_changing: bool,
@@ -90,6 +111,7 @@ pub struct TransformsInMotion {
     changing_transforms: BTreeMap<SpatialNodeIndex, ChangingTransform>,
     /// In the order of their indices.
     nodes_in_motion: Vec<SpatialNodeIndex>,
+    too_many_show: bool,
     latest_choice: Option<MonotonicTime>,
     latest_note: MonotonicTime,
 }
@@ -121,7 +143,9 @@ impl TransformsInMotion {
                 continue;
             };
             if before.parent != after.parent
-                || (transform_before.matrix == transform.matrix && transform_before.origin == transform.origin)
+                || (transform_before.position == transform.position
+                    && transform_before.matrix == transform.matrix
+                    && transform_before.origin == transform.origin)
             {
                 continue;
             }
@@ -161,6 +185,7 @@ impl TransformsInMotion {
                 return None;
             }
         } else if self.nodes_in_motion.is_empty() {
+            self.too_many_show = false;
             return None;
         }
         self.latest_choice = Some(now);
@@ -176,11 +201,29 @@ impl TransformsInMotion {
     /// Chooses among the transforms that can have layers, each with the area of the viewport it shows something in.
     /// Those in motion already stay so while they keep changing and what else shows fits beside them.
     pub fn choose(&mut self, transforms_with_visible_areas: &[(SpatialNodeIndex, i64)]) -> &[SpatialNodeIndex] {
+        self.choose_with(transforms_with_visible_areas, WhenTooManyShow::ON_THIS_PLATFORM)
+    }
+
+    fn choose_with(
+        &mut self,
+        transforms_with_visible_areas: &[(SpatialNodeIndex, i64)],
+        when_too_many_show: WhenTooManyShow,
+    ) -> &[SpatialNodeIndex] {
         let mut visible: Vec<(SpatialNodeIndex, i64)> = transforms_with_visible_areas
             .iter()
             .copied()
             .filter(|&(_, area)| area > 0)
             .collect();
+        let count_that_fits = if self.too_many_show {
+            COUNT_THAT_FITS_AGAIN
+        } else {
+            MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION
+        };
+        self.too_many_show = visible.len() > count_that_fits;
+        if self.too_many_show && when_too_many_show == WhenTooManyShow::GiveNoLayers {
+            self.nodes_in_motion.clear();
+            return &self.nodes_in_motion;
+        }
         visible.sort_by_key(|&(node, area)| (std::cmp::Reverse(area), node));
         visible.truncate(MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION);
         self.nodes_in_motion.retain(|node| {
@@ -274,9 +317,38 @@ mod tests {
         let more_than_fit: Vec<(SpatialNodeIndex, i64)> = (0..=MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION as u32)
             .map(|index| (SpatialNodeIndex(index), i64::from(index) + 1))
             .collect();
-        let chosen = transforms.choose(&more_than_fit);
+        let chosen = transforms.choose_with(&more_than_fit, WhenTooManyShow::GiveLayersToLargest);
         assert_eq!(chosen.len(), MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION);
         assert!(!chosen.contains(&SpatialNodeIndex(0)));
+    }
+
+    #[test]
+    fn none_gets_a_layer_while_too_many_show_where_a_phone_composites_them() {
+        let mut transforms = TransformsInMotion::default();
+        let mut count_of_layers_with = |count_that_shows: usize| {
+            let transforms_with_visible_areas: Vec<(SpatialNodeIndex, i64)> = (0..count_that_shows as u32)
+                .map(|index| (SpatialNodeIndex(index), 1))
+                .collect();
+            transforms
+                .choose_with(&transforms_with_visible_areas, WhenTooManyShow::GiveNoLayers)
+                .len()
+        };
+        let all_that_fit = MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION;
+        assert_eq!(count_of_layers_with(all_that_fit), all_that_fit);
+        assert_eq!(count_of_layers_with(all_that_fit + 1), 0);
+        // They get layers again once clearly fewer show.
+        assert_eq!(count_of_layers_with(all_that_fit), 0);
+        assert_eq!(count_of_layers_with(COUNT_THAT_FITS_AGAIN + 1), 0);
+        assert_eq!(count_of_layers_with(COUNT_THAT_FITS_AGAIN), COUNT_THAT_FITS_AGAIN);
+        assert_eq!(count_of_layers_with(all_that_fit), all_that_fit);
+        // So they do after all of them came to rest.
+        assert_eq!(count_of_layers_with(all_that_fit + 1), 0);
+        assert_eq!(transforms.transforms_to_choose_among(), None);
+        let all_that_fit_show: Vec<(SpatialNodeIndex, i64)> = (0..all_that_fit as u32)
+            .map(|index| (SpatialNodeIndex(index), 1))
+            .collect();
+        let chosen = transforms.choose_with(&all_that_fit_show, WhenTooManyShow::GiveNoLayers);
+        assert_eq!(chosen.len(), all_that_fit);
     }
 
     #[test]
