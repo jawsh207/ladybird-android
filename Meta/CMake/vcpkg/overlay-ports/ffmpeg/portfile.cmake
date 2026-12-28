@@ -308,10 +308,11 @@ if("ladybird-components" IN_LIST FEATURES)
     if("vaapi" IN_LIST FEATURES)
         set(OPTIONS "${OPTIONS} --enable-hwaccel=vp9_vaapi,av1_vaapi")
     endif()
-    # Android's own decoders: for H.264, H.265 and AAC, which the other platforms' systems decode, and for VP9, which
-    # the device decodes where it can, rather than FFmpeg.
+    # Android's own decoders: for H.264 and H.265, which the other platforms' systems decode, and for VP9, which the
+    # device decodes where it can, rather than FFmpeg. AAC, which the other systems decode too, is FFmpeg's own there: it
+    # is decoded in the MediaServer, which can't reach Android's decoders.
     if(VCPKG_CMAKE_SYSTEM_NAME STREQUAL "Android")
-        set(OPTIONS "${OPTIONS} --enable-decoder=h264_mediacodec,hevc_mediacodec,vp9_mediacodec,aac_mediacodec")
+        set(OPTIONS "${OPTIONS} --enable-decoder=h264_mediacodec,hevc_mediacodec,vp9_mediacodec,aac")
     endif()
 endif()
 
