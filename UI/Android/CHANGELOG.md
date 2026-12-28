@@ -13,6 +13,7 @@ explains how releases are made.
 - The Ladybird engine as of 28 December 2026, with styles for the first line of a text, and hidden tabs that use less
   memory.
 - Small changes of a page are laid out on one thread, which is faster on phones than waking others for it.
+- Pages are laid out faster on phones with one core much faster than the others, such as the Pixel 10 Pro XL.
 
 ### Fixed
 - The color picker closes when its page goes away.
