@@ -44,6 +44,9 @@ After it:
 - what else the port had to change, and why,
 - apart from the rest, what changed in sandboxing, TLS, permissions, signing or `.github/`,
 - what upstream's changes mean for users, in a few lines,
+- which of upstream's security advisories it brings the fix of, by their GHSA number: those that
+  `UI/Android/check-advisories.py origin/android HEAD` lists for `origin/android` and not for `HEAD`. Name any that it
+  still lists for `HEAD` too,
 - the state of the tests, the attempts so far, and what to try on a phone.
 
 Keep what the owner wrote in it.
