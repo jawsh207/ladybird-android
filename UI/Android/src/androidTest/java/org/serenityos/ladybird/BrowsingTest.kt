@@ -335,18 +335,18 @@ internal class BrowsingTest : BrowserTest() {
     @Test
     fun playsAVideoInASmallWindow() = PageServer().use { server ->
         assumeTrue(instrumentation.targetContext.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE))
-        // Three seconds of a blue picture and a tone. Only a video with sound is one that the app knows of.
+        // Six seconds of a blue picture and a tone. The engine only tells the app of media with sound that lasts five or more.
         server.serve("/tone.webm", "video/webm", instrumentation.context.assets.open("tone-160x90.webm").use { it.readBytes() })
         server.servePage("/video", "Small window", color = "black", body = """
             <video loop src="/tone.webm" style="display: block; width: 100%; height: 100%"></video>
             <script>
                 const video = document.querySelector("video");
-                const longSide = Math.max(screen.width, screen.height);
                 let last = "";
                 function reportOnce(value) {
                     if (value !== last)
                         report("video", last = value);
                 }
+                video.addEventListener("canplay", () => reportOnce("ready"), { once: true });
                 function onItsSide(state) {
                     if (!last.endsWith("on its side"))
                         setTimeout(() => document.exitFullscreen(), 2000);
@@ -363,6 +363,7 @@ internal class BrowsingTest : BrowserTest() {
                     let smallest = innerWidth;
                     addEventListener("resize", () => smallest = Math.min(smallest, innerWidth, outerWidth));
                     const upright = innerWidth;
+                    const longSide = Math.max(screen.width, screen.height);
                     setInterval(() => {
                         const state = video.paused ? "paused" : document.fullscreenElement ? "full screen" : "in the page";
                         const near = (a, b) => Math.abs(a - b) <= 2;
@@ -377,8 +378,7 @@ internal class BrowsingTest : BrowserTest() {
             </script>
         """)
         browse(server.url("/video")) { scenario ->
-            server.waitForReport("shown", "/video")
-            waitForPageColor(scenario, Color.BLACK)
+            server.waitForReport("video", "ready")
             touchPage(scenario)
             server.waitForReport("video", "full screen, upright")
             assertTrue("The app doesn't know that the video plays", waitUntil { MediaPlayback.shared?.state?.playing == true })
