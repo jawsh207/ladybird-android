@@ -1157,7 +1157,10 @@ void expect_context_menu_save_reports_its_violation(Core::AnonymousBuffer const&
         meta.httpEquiv = "Content-Security-Policy";
         meta.content = "img-src 'none'";
         document.head.append(meta);
+        document.title = "policy ready";
     })"_string);
+    // The mouse event can reach the renderer through the compositor before the script does.
+    wait_for_title(*view, "policy ready"sv);
     auto menu = open_context_menu(*view, { 50, 50 });
     view->do_context_menu_navigation_action(menu.id, WebView::ContextMenuNavigationTarget::Resource, WebView::ContextMenuNavigationAction::Download);
 
