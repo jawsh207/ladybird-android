@@ -45,18 +45,22 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         if_false: Label,
         fallback: Label,
     ) {
-        const { assert!(value::BASE_TAG.trailing_zeros() == 3) };
+        const {
+            assert!(value::BASE_TAG | 0b111 == i16::MAX as u16);
+            assert!(value::CELL_TAG_BITS | 0b111 == u16::MAX);
+        }
         let scratch = self.pinned.scratch;
         let not_string = self.masm.new_label();
-        // NB: The top 13 bits are the same for all values that are neither doubles nor cells, and for NaN.
-        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT + 3);
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG >> 3), low_bits);
-        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT);
-        let object = i32::from(value::OBJECT_TAG);
+        // NB: As signed numbers, NaN and the values that are neither doubles nor cells are greater than all others.
+        self.masm.branch64_imm(
+            Condition::GreaterThanOrEqual,
+            value,
+            value::CANONICAL_NAN as i64,
+            low_bits,
+        );
         if self.htmldda_objects_may_exist() {
             let not_object = self.masm.new_label();
-            self.masm.branch32_imm(Condition::NotEqual, scratch, object, not_object);
+            self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, not_object);
             self.emit_unbox_cell(scratch, value);
             self.masm.load16(
                 scratch,
@@ -71,10 +75,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.jump(if_false);
             self.masm.bind(not_object);
         } else {
-            self.masm.branch32_imm(Condition::Equal, scratch, object, if_true);
+            self.branch_on_tag(Condition::Equal, value, value::OBJECT_TAG, scratch, if_true);
         }
-        self.masm
-            .branch32_imm(Condition::NotEqual, scratch, i32::from(value::STRING_TAG), not_string);
+        self.branch_on_tag(Condition::NotEqual, value, value::STRING_TAG, scratch, not_string);
         self.emit_unbox_cell(scratch, value);
         self.masm.load32(
             scratch,
@@ -83,8 +86,14 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test32(Condition::NonZero, scratch, u32::MAX, if_true);
         self.masm.jump(if_false);
         self.masm.bind(not_string);
-        // NB: The doubles that get here are falsy only as +0 and -0.
-        self.branch_if_not_double(value, fallback);
+        // NB: As unsigned numbers, cells are greater than all other values. The doubles that get here are falsy only as
+        //     +0 and -0.
+        self.masm.branch64_imm(
+            Condition::AboveOrEqual,
+            value,
+            value::tagged(value::CELL_TAG_BITS) as i64,
+            fallback,
+        );
         self.masm.shl64_imm(scratch, value, 1);
         self.masm.branch_test64(Condition::NonZero, scratch, u64::MAX, if_true);
         self.masm.jump(if_false);
@@ -94,12 +103,41 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `extract_and_branch_on_tag`, since this may leave `temp` unchanged.
     pub(super) fn branch_on_tag(&mut self, condition: Condition, value: Gpr, tag: u16, temp: Gpr, target: Label) {
         const { assert!(value::TAG_SHIFT == 48) };
-        self.masm.branch_high16(condition, value, tag, temp, target);
+        if tag & value::CELL_TAG_BITS == value::CELL_TAG_BITS {
+            self.masm.branch_high16(condition, value, tag, temp, target);
+        } else {
+            // NB: The values that are neither doubles nor cells, and NaN, have only zeros between their tag and the low
+            //     32 bits. Those 32 bits make an immediate that x86-64 decodes fast, other than the tag alone.
+            self.masm
+                .branch_high32(condition, value, u32::from(tag) << 16, temp, target);
+        }
+    }
+
+    /// Puts the tag of `value` in `dst`, which may be `value`, for `branch_on_extracted_tag()` and
+    /// `branch_on_base_tag_bits()`.
+    pub(super) fn extract_tag(&mut self, dst: Gpr, value: Gpr) {
+        // OPTIMIZATION: With their sign, the tags of all cells are small negative immediates.
+        self.masm.sar64_imm(dst, value, value::TAG_SHIFT);
+    }
+
+    /// Branches to `target` where `extracted`, a tag from `extract_tag()`, compares to `tag` by `condition` (`Equal` or
+    /// `NotEqual`).
+    pub(super) fn branch_on_extracted_tag(&mut self, condition: Condition, extracted: Gpr, tag: u16, target: Label) {
+        self.masm
+            .branch32_imm(condition, extracted, i32::from(tag.cast_signed()), target);
+    }
+
+    /// Branches to `target` if `extracted`, a tag from `extract_tag()`, has all the bits of `BASE_TAG` (`Equal`), like
+    /// NaN and every value that is not a double, or lacks one of them (`NotEqual`). Clobbers `extracted`.
+    pub(super) fn branch_on_base_tag_bits(&mut self, condition: Condition, extracted: Gpr, target: Label) {
+        // OPTIMIZATION: Setting all the other bits makes this a comparison with -1, a small immediate.
+        self.masm.or32_imm(extracted, extracted, !u32::from(value::BASE_TAG));
+        self.masm.branch32_imm(condition, extracted, -1, target);
     }
 
     /// Branches to `target` where the tag of `value` compares to `tag` by
     /// `condition` (`Equal` or `NotEqual`). Leaves the tag in `temp`, which
-    /// may be `value`.
+    /// may be `value`, like `extract_tag()`.
     pub(super) fn extract_and_branch_on_tag(
         &mut self,
         condition: Condition,
@@ -108,17 +146,21 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         temp: Gpr,
         target: Label,
     ) {
-        self.masm.shr64_imm(temp, value, value::TAG_SHIFT);
-        self.masm.branch32_imm(condition, temp, i32::from(tag), target);
+        self.extract_tag(temp, value);
+        self.branch_on_extracted_tag(condition, temp, tag, target);
     }
 
-    /// Branches to `target` unless `value` is a double other than NaN.
-    fn branch_if_not_double(&mut self, value: Gpr, target: Label) {
-        let scratch = self.pinned.scratch;
-        self.masm.shr64_imm(scratch, value, value::TAG_SHIFT);
-        self.masm.and32_imm(scratch, scratch, u32::from(value::BASE_TAG));
+    /// Branches to `target` if `value` is undefined or null for the condition `Equal`, or unless it is for `NotEqual`.
+    pub(super) fn branch_on_nullish(&mut self, condition: Condition, value: Gpr, target: Label) {
+        const { assert!(value::UNDEFINED_TAG + 1 == value::NULL_TAG && value::NULL_TAG == i16::MAX as u16) };
+        // NB: As signed numbers, undefined and null are greater than all other values.
+        let condition = match condition {
+            Condition::Equal => Condition::GreaterThanOrEqual,
+            Condition::NotEqual => Condition::LessThan,
+            _ => unreachable!("a value is nullish or not"),
+        };
         self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(value::BASE_TAG), target);
+            .branch64_imm(condition, value, value::UNDEFINED as i64, target);
     }
 
     /// Boxes a double the way `JS::Value(double)` does: as an int32 if it is
@@ -150,6 +192,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// the object's address in `dst` otherwise.
     pub(super) fn unbox_object_input_or_branch(&mut self, dst: Gpr, node: NodeId, index: usize, fail: Label) {
         self.branch_unless_input_has_tag(node, index, value::OBJECT_TAG, fail);
+        // OPTIMIZATION: The code embeds the address of an object it embeds.
+        let constant = self.graph.constant_value(self.graph.node(node).inputs[index]);
+        if let Some(cell) = constant.and_then(|value| self.cell_encoding.cell_of_value(value)) {
+            self.move_cell(dst, cell);
+            return;
+        }
         self.emit_unbox_cell(dst, self.input(node, index));
     }
 

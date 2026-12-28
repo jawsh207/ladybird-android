@@ -90,17 +90,22 @@ static Optional<ErrorOr<void>> terminate(pid_t pid, Core::Process::TerminationMo
     return ErrorOr<void> {};
 }
 
-void set_runs_in_background(pid_t pid, bool runs_in_background)
+ErrorOr<void> set_runs_in_background(pid_t pid, bool runs_in_background)
 {
     auto helper = running_helpers().find(pid);
     if (helper == running_helpers().end() || helper->value.runs_in_background == runs_in_background)
-        return;
+        return {};
     struct [[gnu::packed]] {
         MessageHeader header;
         i32 runs_in_background;
     } message { { Background, sizeof(i32) }, runs_in_background ? 1 : 0 };
-    if (::send(helper->value.fd, &message, sizeof(message), MSG_NOSIGNAL) == static_cast<ssize_t>(sizeof(message)))
-        helper->value.runs_in_background = runs_in_background;
+    auto sent = ::send(helper->value.fd, &message, sizeof(message), MSG_NOSIGNAL);
+    if (sent < 0)
+        return Error::from_syscall("send"sv, errno);
+    if (sent != static_cast<ssize_t>(sizeof(message)))
+        return Error::from_string_literal("The launcher did not take the whole message");
+    helper->value.runs_in_background = runs_in_background;
+    return {};
 }
 
 // A helper that finds no process ready isn't started, so this allows for a phone that is slow to start them, such as

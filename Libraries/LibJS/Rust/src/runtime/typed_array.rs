@@ -18,7 +18,7 @@ use crate::layout::member::RecordedCell;
 use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, ViewWindow, typed_array_kind};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
-    CanonicalIndexMode, IntrinsicDefaultPrototype, call_function_object, canonical_numeric_index_string, construct,
+    CanonicalIndexMode, IntrinsicDefaultPrototype, canonical_numeric_index_string, construct,
     get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
@@ -210,7 +210,7 @@ impl TypedArrayBase {
         if array_length > 0 {
             assert!(array_buffer.is_some_and(|buffer| !buffer.is_detached() && buffer.byte_length() > 0));
         }
-        typed_array.window.length.set(ByteLength::Length(array_length));
+        typed_array.window.set_length(ByteLength::Length(array_length));
         // NB: The byte length starts out as the length of the whole buffer.
         typed_array.storage.byte_length.set(ByteLength::Length(
             array_buffer.map_or(0, |buffer| buffer.byte_length()),
@@ -219,7 +219,7 @@ impl TypedArrayBase {
     }
 
     pub fn array_length(&self) -> ByteLength {
-        self.window.length.get()
+        self.window.length()
     }
 
     pub fn byte_length(&self) -> ByteLength {
@@ -248,7 +248,7 @@ impl TypedArrayBase {
     }
 
     pub fn set_array_length(&self, length: ByteLength) {
-        self.window.length.set(length);
+        self.window.set_length(length);
     }
 
     pub fn set_byte_length(&self, length: ByteLength) {
@@ -1541,80 +1541,6 @@ pub fn validate_typed_array_bounds(typed_array: &TypedArrayBase, order: Order) -
 
     // 3. Return taRecord.
     Some(typed_array_record)
-}
-
-// 23.2.4.7 CompareTypedArrayElements ( x, y, comparefn ), https://tc39.es/ecma262/#sec-typedarray-create-same-type
-pub fn compare_typed_array_elements(
-    vm: &Vm,
-    x: Value,
-    y: Value,
-    comparefn: Option<Gc<FunctionObject>>,
-) -> ThrowCompletionOr<f64> {
-    // 1. Assert: x is a Number and y is a Number, or x is a BigInt and y is a BigInt.
-    assert!((x.is_number() && y.is_number()) || (x.is_bigint() && y.is_bigint()));
-
-    // 2. If comparefn is not undefined, then
-    if let Some(comparefn) = comparefn {
-        // a. Let v be ? ToNumber(? Call(comparefn, undefined, « x, y »)).
-        let value = call_function_object(vm, comparefn, Value::UNDEFINED, &[x, y])?;
-        let value_number = value.to_number(vm)?;
-
-        // b. If v is NaN, return +0𝔽.
-        if value_number.is_nan() {
-            return Ok(0.0);
-        }
-
-        // c. Return v.
-        return Ok(value_number.as_f64());
-    }
-
-    // 3. If x and y are both NaN, return +0𝔽.
-    if x.is_nan() && y.is_nan() {
-        return Ok(0.0);
-    }
-
-    // 4. If x is NaN, return 1𝔽.
-    if x.is_nan() {
-        return Ok(1.0);
-    }
-
-    // 5. If y is NaN, return -1𝔽.
-    if y.is_nan() {
-        return Ok(-1.0);
-    }
-
-    // 6. If x < y, return -1𝔽.
-    let is_less_than = if x.is_bigint() {
-        x.as_bigint().big_integer() < y.as_bigint().big_integer()
-    } else {
-        x.as_f64() < y.as_f64()
-    };
-    if is_less_than {
-        return Ok(-1.0);
-    }
-
-    // 7. If x > y, return 1𝔽.
-    let is_greater_than = if x.is_bigint() {
-        x.as_bigint().big_integer() > y.as_bigint().big_integer()
-    } else {
-        x.as_f64() > y.as_f64()
-    };
-    if is_greater_than {
-        return Ok(1.0);
-    }
-
-    // 8. If x is -0𝔽 and y is +0𝔽, return -1𝔽.
-    if x.is_negative_zero() && y.is_positive_zero() {
-        return Ok(-1.0);
-    }
-
-    // 9. If x is +0𝔽 and y is -0𝔽, return 1𝔽.
-    if x.is_positive_zero() && y.is_negative_zero() {
-        return Ok(1.0);
-    }
-
-    // 10. Return +0𝔽.
-    Ok(0.0)
 }
 
 /// CanonicalIndex::from_double(): the index of a double, or a RangeError if it does not fit in a u32.

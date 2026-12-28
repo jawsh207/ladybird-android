@@ -20,6 +20,7 @@ mod clock;
 pub(crate) mod devtools;
 mod document_host;
 mod owner;
+pub(crate) mod vector_image_fork;
 pub(crate) use owner::{process_style, release_unused_memory_of_style_layout_threads};
 mod wait;
 
@@ -84,7 +85,7 @@ impl RenderState {
             .share_svg_paint_resources_enrolled(shared.svg_paint_resources_enrolled);
         arena
             .arena_mut()
-            .share_first_letter_styles_derived(shared.first_letter_styles_derived);
+            .share_line_and_letter_styles_derived(shared.line_and_letter_styles_derived);
         arena
             .arena_mut()
             .share_text_rows_noted_for_first_paint(shared.text_rows_noted_for_first_paint);
@@ -146,6 +147,25 @@ impl RenderState {
         }))
     }
 
+    /// A fork of the state that shares no row with it, for a thread that does not hold the render owner's slot to lay out
+    /// and record: a [`RenderFork`] reads rows the host writes, which only holding the slot keeps apart. It copies every
+    /// row, so it costs more than a [`RenderFork`]. It is made on the owner, as any fork is.
+    pub(crate) fn detached_fork(&self) -> DetachedFork {
+        let fork = self.fork();
+        let mut engine = Box::new(fork.engine_ref().clone());
+        engine.detach_host_flags_for_fork();
+        engine.detach_tree_depth_for_fork();
+        let engine = StyleEngineHandle::create(engine);
+        let arena = Box::new(fork.arena.detached_fork(engine));
+        DetachedFork(RenderFork(std::mem::ManuallyDrop::new(Self {
+            arena,
+            engine,
+            owed: Vec::new(),
+            streamed_marks: None,
+            sample_clock: self.sample_clock.clone(),
+        })))
+    }
+
     /// Drops the state, which must hold no layout node any more.
     fn retire(self) {
         let Self {
@@ -199,6 +219,7 @@ impl RenderState {
                 layout_is_up_to_date_unless_built: arena.layout_is_up_to_date(false),
                 rendering_preparation_pending: crate::painting::paint_passes::is_rendering_preparation_pending(arena),
                 may_have_auto_content_visibility: arena.may_have_auto_content_visibility(),
+                may_skip_contents: arena.may_skip_contents(),
                 may_have_position_options: arena.may_have_position_options(),
             },
             selector_attribute_value_text_requirements_version: engine
@@ -285,8 +306,9 @@ impl RenderState {
     fn run_round(
         &mut self,
         round: crate::layout::SealedRound,
+        stop: &crate::stage_thread::StopWord,
     ) -> Option<(crate::layout::FlownRound, crate::layout::row_reads::RowSnapshot)> {
-        let mut round = round.run(&mut self.arena)?;
+        let mut round = round.run(&mut self.arena, stop)?;
         let shell_style_changes = round.take_shell_style_changes();
         if !shell_style_changes.is_empty() {
             self.owed.push(shell_style_changes);
@@ -366,6 +388,8 @@ pub(crate) struct ArenaFacts {
     pub(crate) rendering_preparation_pending: bool,
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     pub(crate) may_have_auto_content_visibility: bool,
+    /// Whether a row has ever been given a style with a `content-visibility` other than `visible`.
+    pub(crate) may_skip_contents: bool,
     /// Whether a box was laid out with position options, or has a last successful position option.
     pub(crate) may_have_position_options: bool,
 }
@@ -395,8 +419,9 @@ pub(crate) enum ArenaChange {
     ReinheritAnonymousDescendants(crate::layout::node_data::NodeSlotId),
     /// The anonymous boxes that give the text of a `display: contents` element its style take it again.
     ReinheritDisplayContentsText(crate::css::style::tree::StyleNodeID),
-    /// The `::first-letter` boxes whose element containing the letter took another style take their style again.
-    RefreshFirstLetterStyles,
+    /// The `::first-letter` boxes whose element containing the letter took another style, and the content of the lines
+    /// that rules for `::first-line` apply to, take their style again.
+    RefreshLineAndLetterStyles,
     /// A write to the document's style sheets, with whether the engine's selectors may ask more of the host once the
     /// engine has applied it than the host knew them to ask as it queued the write.
     Rule {
@@ -455,8 +480,8 @@ impl ArenaChange {
                     .apply(arena)
                     .host_work,
             ),
-            Self::RefreshFirstLetterStyles => owed.push(
-                crate::layout::layout_changes::LayoutWrite::RefreshFirstLetterStyles
+            Self::RefreshLineAndLetterStyles => owed.push(
+                crate::layout::layout_changes::LayoutWrite::RefreshLineAndLetterStyles
                     .apply(arena)
                     .host_work,
             ),
@@ -497,7 +522,7 @@ impl ArenaChange {
             | Self::DetachForRemoval(_)
             | Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
-            | Self::RefreshFirstLetterStyles => false,
+            | Self::RefreshLineAndLetterStyles => false,
         }
     }
 
@@ -514,7 +539,7 @@ impl ArenaChange {
             Self::DetachForRemoval(_) => (false, true),
             Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
-            | Self::RefreshFirstLetterStyles
+            | Self::RefreshLineAndLetterStyles
             | Self::Rule { .. } => (true, true),
         };
         Moves {
@@ -551,7 +576,7 @@ impl ArenaChange {
             Self::DetachForRemoval(_) => RowWrite::Identities,
             Self::ReinheritAnonymousDescendants(_)
             | Self::ReinheritDisplayContentsText(_)
-            | Self::RefreshFirstLetterStyles => RowWrite::NamedStyles,
+            | Self::RefreshLineAndLetterStyles => RowWrite::NamedStyles,
             Self::Style(_) | Self::Engine(_) | Self::Rule { .. } => RowWrite::None,
         }
     }
@@ -680,7 +705,7 @@ impl ChangeQueue {
             }
             ArenaChange::ReinheritAnonymousDescendants(_)
             | ArenaChange::ReinheritDisplayContentsText(_)
-            | ArenaChange::RefreshFirstLetterStyles => {
+            | ArenaChange::RefreshLineAndLetterStyles => {
                 self.restyles_anonymous_rows.set(true);
             }
             _ => {}
@@ -1040,7 +1065,7 @@ pub(crate) fn fly(host: &DocumentHost, job: FrameJob, _license: &crate::painting
                     state.apply(changes.drain(..));
                     match job {
                         FrameJob::Style(job) => (Some(job.run(state)), None),
-                        FrameJob::Round(round) if !stop.is_said() => (None, state.run_round(round)),
+                        FrameJob::Round(round) if !stop.is_said() => (None, state.run_round(round, stop)),
                         FrameJob::Round(_) => (None, None),
                     }
                 });
@@ -1519,6 +1544,23 @@ mod tests {
 /// A fork of a document's render state. See [`RenderState::fork`]. Nothing the host holds names it, so it drops whatever
 /// it holds.
 pub(crate) struct RenderFork(std::mem::ManuallyDrop<RenderState>);
+
+/// A fork that any one thread may use without holding the render owner's slot. See [`RenderState::detached_fork`].
+pub(crate) struct DetachedFork(RenderFork);
+
+impl std::ops::Deref for DetachedFork {
+    type Target = RenderState;
+
+    fn deref(&self) -> &RenderState {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DetachedFork {
+    fn deref_mut(&mut self) -> &mut RenderState {
+        &mut self.0
+    }
+}
 
 impl std::ops::Deref for RenderFork {
     type Target = RenderState;

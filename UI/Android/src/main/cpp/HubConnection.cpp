@@ -565,14 +565,19 @@ void HubConnection::view_request_file_picker(u64 view_id, Web::HTML::FileFilter 
     view->did_request_file_picker(accepted_file_types, allow_multiple_files, move(reply));
 }
 
-void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
+void HubConnection::view_request_color_picker(u64 view_id, u64 picker_id, Color current_color)
 {
     auto* view = RemoteViewAndroid::find(view_id);
     if (!view) {
-        async_view_color_picker_update(view_id, {}, Web::HTML::ColorPickerUpdateState::Closed);
+        async_view_color_picker_update(view_id, picker_id, {}, Web::HTML::ColorPickerUpdateState::Closed);
         return;
     }
-    view->did_request_color_picker(current_color);
+    view->did_request_color_picker(picker_id, current_color);
+}
+
+void HubConnection::view_withdraw_color_picker(u64 view_id)
+{
+    FOR_VIEW(view_id, did_withdraw_color_picker());
 }
 
 void HubConnection::view_request_date_picker(u64 view_id, Utf16String input_type, Utf16String value, Utf16String minimum, Utf16String maximum, IPC::Reply<Optional<Utf16String>> reply)
@@ -713,9 +718,9 @@ void HubConnection::view_find_in_page(u64 view_id, size_t current_match_index, O
     FOR_VIEW(view_id, did_find_in_page(current_match_index, total_match_count));
 }
 
-void HubConnection::view_discard(u64 view_id)
+void HubConnection::view_discard(u64 view_id, u64 generation)
 {
-    FOR_VIEW(view_id, did_request_discard());
+    FOR_VIEW(view_id, did_request_discard(generation));
 }
 
 void HubConnection::view_web_content_crashed(u64 view_id, WebView::ViewImplementation::WebContentCrashReason)
@@ -832,6 +837,13 @@ void HubConnection::extension_sidebar_open(u64 view_id, u64, String)
 void HubConnection::window_request(WebView::WindowRequest request, IPC::Reply<Optional<String>, Optional<u64>> reply)
 {
     AndroidApplication::window_request(m_window_requests.add(move(reply)), request);
+}
+
+// NB: Android doesn't tell an app for how long the user has touched nothing, as they may be using another one. As on the
+//     other systems that don't tell, the user counts as active.
+void HubConnection::extension_idle_time(IPC::Reply<u64> reply)
+{
+    reply(0);
 }
 
 // FIXME: Let extensions search the history, read the bookmarks and the recently closed tabs, which the app keeps in

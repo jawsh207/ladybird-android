@@ -14,6 +14,7 @@ use crate::cow_map::{CowMap, CowSet};
 use crate::css::computed_values::StyleGroupImageValues;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::bridge::{REBUILD_LEVEL, RELAYOUT_LEVEL};
+use crate::css::style::element_map::ElementMap;
 use crate::css::style::fast_hash::{FastMap as HashMap, FastSet as HashSet};
 use crate::css::style::tree::{StyleNodeID, TableSpans};
 use crate::css::style::{
@@ -1244,7 +1245,7 @@ struct StyleNodeTables {
     /// The maps are borrowed for writing only by the publication entry points, which can run while a
     /// tree build is under way: an element styled on the build's behalf replaces its style record,
     /// which republishes the resources its style names. No reader holds a borrow across a host call.
-    svg_attribute_facts: CowMap<StyleNodeID, super::svg_formatting_context::SvgAttributeFacts>,
+    svg_attribute_facts: ElementMap<super::svg_formatting_context::SvgAttributeFacts>,
     /// The parsed MathML attributes each MathML element published, keyed by its style node.
     math_attribute_facts: CowMap<StyleNodeID, super::math_formatting_context::MathAttributeFacts>,
     /// The `points` list each <polyline> and <polygon> published beside its facts.
@@ -1276,6 +1277,10 @@ struct StyleNodeTables {
     /// The last remembered size of each element that has one. It is state of the element, not of its box, so it
     /// outlives the element's rows, as across display: none.
     last_remembered_sizes: CowMap<StyleNodeID, LastRememberedSize>,
+    /// https://drafts.csswg.org/css-contain-2/#relevant-to-the-user
+    /// The elements with content-visibility: auto that the document last found relevant to the user. Any other such
+    /// element skips its contents, as one whose proximity to the viewport is not determined yet does.
+    elements_relevant_to_the_user: CowSet<StyleNodeID>,
     /// The writing suggestion showing after the caret, if any: at most one per document, held
     /// against the identity of the text node the caret is in.
     writing_suggestion: Option<PublishedWritingSuggestion>,
@@ -1333,6 +1338,22 @@ enum ArenaStylePin {
     /// The record the row shows, which the host asked to pin while its pin named an earlier one,
     /// held until the row takes another.
     PinnedAfterHost,
+}
+
+/// How a box lays out its children, as far as the boxes a build makes for them depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutOfChildren {
+    pub(crate) display: crate::css::display::FfiDisplay,
+    pub(crate) in_columns: bool,
+}
+
+impl LayoutOfChildren {
+    pub(crate) fn of_style(data: &NodeData, style: ComputedValuesView<'_>) -> Self {
+        Self {
+            display: style.display(),
+            in_columns: super::node_facts::node_lays_out_in_columns(data, style),
+        }
+    }
 }
 
 /// Which style record of a row the host pinned for its readers of the row.
@@ -1407,6 +1428,9 @@ impl MathLayoutFacts {
     }
 }
 
+/// The flags that tell that a node needs layout, which its commit clears.
+const LAYOUT_UPDATE_FLAGS: u32 = NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32;
+
 #[derive(Clone)]
 pub(crate) struct LayoutNodeArena {
     chunks: ForkVec<Box<Chunk>>,
@@ -1424,6 +1448,15 @@ pub(crate) struct LayoutNodeArena {
     /// only asks about pseudo-element rows. Almost every document has none, so an empty set lets that discovery skip
     /// the pseudo-elements of every box it places.
     rows_positioned_against_implicit_anchor: CowSet<NodeSlotId>,
+    /// The boxes whose elements skip their contents but whose contents the next layout lays out anyway, so that a
+    /// script can read their layout. See [`Self::lay_out_skipped_contents_around`].
+    rows_laying_out_skipped_contents: CowSet<NodeSlotId>,
+    /// The boxes that skip their contents and whose contents still have the layout a script read. See
+    /// [`Self::discard_layout_of_skipped_contents`].
+    rows_with_skipped_contents_laid_out: CowSet<NodeSlotId>,
+    /// The boxes that skip their contents and had something in them marked for layout since those were last laid out,
+    /// so that what a script had laid out there is out of date.
+    pub(super) rows_with_changed_skipped_contents: CowSet<NodeSlotId>,
     /// The pseudo-element rows whose style names anchors, which refresh_style_flags() keeps as it keeps
     /// `rows_positioned_against_implicit_anchor`. The anchor name registry holds elements alone, so anchor lookups
     /// find pseudo-elements here.
@@ -1449,6 +1482,9 @@ pub(crate) struct LayoutNodeArena {
     style_records_pinned_by_host: ForkVec<HostStylePin>,
     earlier_style_records_pinned_by_host: CowMap<u32, u64>,
     derived_styles_shown_before_host_installs: CowMap<NodeSlotId, DerivedStyleRecord>,
+    /// How the boxes that took a style laying out their children another way laid them out when a build last planned
+    /// them, until one plans them again.
+    layouts_children_were_built_for: CowMap<NodeSlotId, LayoutOfChildren>,
     /// The StyleNodeID of the element or text node each row is bound to, or of the element it is
     /// generated for. Rows carrying one identity are chained through `next_rows_with_same_style_node`
     /// from `first_rows_by_style_node`, so retiring an identity reaches every row that carries it,
@@ -1570,14 +1606,18 @@ pub(crate) struct LayoutNodeArena {
     // Reuse workspace allocations without making recording scratch part of the committed paint state.
     pub(crate) scrollable_overflow: crate::painting::scrollable_overflow::ScrollableOverflowState,
     pub(crate) partial_relayout_boundary_roots: super::partial_relayout::PartialRelayoutBoundaryRoots,
+    /// The nodes that got a layout update flag since a commit of the whole tree cleared them. It has all nodes with such
+    /// a flag, but may also have nodes that lost theirs or were freed, and nodes more than once.
     nodes_with_layout_update_flags: Vec<NodeSlotId>,
-    layout_update_flag_node_indices: CowMap<NodeSlotId, usize>,
     /// Layout inputs for new absolutely positioned boxes that the build confined to themselves.
     /// They stand in for the committed inputs such a box does not have yet.
     pub(crate) confined_abspos_layout_inputs: CowMap<NodeSlotId, AbsposLayoutInputs>,
     /// Whether a child entered or left the child list of a box since the last layout tree build, whose change of the
     /// list invalidates the layout it reaches.
     pub(crate) child_list_changes_await_build: bool,
+    /// Whether a box was marked for layout in the contents of a box that skips them since the last layout, whose marks
+    /// stopped there and leave nothing else to lay out for it.
+    pub(crate) skipped_contents_changes_await_layout: bool,
     /// A display: contents element has affected counters since the last full build.
     /// Its old style cannot be read from a box when dropping its containing subtree.
     pub(super) may_have_counters_without_boxes: bool,
@@ -1589,7 +1629,10 @@ pub(crate) struct LayoutNodeArena {
     /// The style record and custom property environment of the element containing the letter, as each
     /// `::first-letter` box's style was last derived from them.
     first_letter_parent_styles: CowMap<NodeSlotId, (u64, u64)>,
-    first_letter_styles_derived: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Raised once the arena derives styles for the first letters or the first lines of elements, which the host has it
+    /// refresh after each style update from then on.
+    pub(super) line_and_letter_styles_derived: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) first_line: super::first_line::FirstLineStyles,
     pub(crate) inline_boxes_lifted_out_of: CowMap<NodeSlotId, NodeSlotId>,
     /// Attribution of pending updates for partial relayout. Invariant: every update recorded
     /// since the last layout pass is either attributed to a boundary in the root set above, or
@@ -1617,6 +1660,7 @@ pub(crate) struct LayoutNodeArena {
     may_have_blending_or_backdrop_filters: bool,
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     may_have_auto_content_visibility: bool,
+    may_skip_contents: bool,
     /// Whether a row has ever been given a style with a scroll snap type.
     may_have_scroll_snap_areas: bool,
     /// Whether this arena has ever held an SVG mask, clip path, marker or pattern.
@@ -1625,8 +1669,8 @@ pub(crate) struct LayoutNodeArena {
     pending_text_box_trim: CowSet<NodeSlotId>,
     /// Only the boxes reached by text-box-trim have an entry.
     text_box_trim: CowMap<NodeSlotId, text_box_trim::TrimmedBox>,
-    /// The rows whose replaced content facts each layout derives again, each once, which a row leaves as it dies: see
-    /// [`Self::enroll_node_for_replaced_content_facts_sync`].
+    /// The rows whose replaced content facts the next layout derives, each once, since what the facts are derived from
+    /// changed: see [`Self::enroll_node_for_replaced_content_facts_sync`].
     nodes_enrolled_for_replaced_content_facts_sync: Vec<NodeSlotId>,
     /// The natural size of the image each image box that owns its image's provider shows
     /// (`content: url(...)`), as the provider publishes it: zero while the image is not available.
@@ -1724,6 +1768,9 @@ impl LayoutNodeArena {
             style_records: ForkVec::default(),
             rows_naming_uninstalled_records: 0,
             rows_positioned_against_implicit_anchor: Default::default(),
+            rows_laying_out_skipped_contents: Default::default(),
+            rows_with_skipped_contents_laid_out: Default::default(),
+            rows_with_changed_skipped_contents: Default::default(),
             pseudo_element_rows_with_anchor_names: Default::default(),
             rows_remembering_their_size: Default::default(),
             rows_enrolled_since_sizes_were_recorded: Default::default(),
@@ -1732,6 +1779,7 @@ impl LayoutNodeArena {
             style_records_pinned_by_host: ForkVec::default(),
             earlier_style_records_pinned_by_host: CowMap::default(),
             derived_styles_shown_before_host_installs: Default::default(),
+            layouts_children_were_built_for: Default::default(),
             style_nodes: ForkVec::default(),
             next_rows_with_same_style_node: ForkVec::default(),
             first_rows_by_style_node: RowsByStyleNode::default(),
@@ -1791,14 +1839,15 @@ impl LayoutNodeArena {
             scrollable_overflow: Default::default(),
             partial_relayout_boundary_roots: Default::default(),
             nodes_with_layout_update_flags: Vec::new(),
-            layout_update_flag_node_indices: Default::default(),
             confined_abspos_layout_inputs: Default::default(),
             child_list_changes_await_build: false,
+            skipped_contents_changes_await_layout: false,
             may_have_counters_without_boxes: false,
             position_options_in_use: (Default::default()),
             last_successful_position_options: (Default::default()),
             first_letter_parent_styles: Default::default(),
-            first_letter_styles_derived: std::sync::Arc::default(),
+            line_and_letter_styles_derived: std::sync::Arc::default(),
+            first_line: Default::default(),
             inline_boxes_lifted_out_of: Default::default(),
             pending_updates_escape_partial_relayout: false,
             text_nodes_enrolled_for_content_sync: Default::default(),
@@ -1810,6 +1859,7 @@ impl LayoutNodeArena {
             text_wrappers: Default::default(),
             may_have_blending_or_backdrop_filters: false,
             may_have_auto_content_visibility: false,
+            may_skip_contents: false,
             may_have_scroll_snap_areas: false,
             may_have_svg_resource_boxes: false,
             pending_text_box_trim: CowSet::default(),
@@ -1952,53 +2002,103 @@ impl LayoutNodeArena {
         self.set_node_style_node(slot, style_node);
     }
 
-    /// Derives the replaced content facts of every enrolled node from what its element, or the
-    /// image provider the node owns, published, and lets go of the nodes that died.
+    /// Derives the replaced content facts of every row whose element, style or own image changed what they are derived
+    /// from.
     fn sync_enrolled_replaced_content_facts(&mut self) {
-        let mut enrolled_nodes = std::mem::take(&mut self.nodes_enrolled_for_replaced_content_facts_sync);
-        enrolled_nodes.retain(|&node| self.slot_is_live(node));
-        for &node in &enrolled_nodes {
-            // A box waiting for the provider it owns shows no image yet, as the provider says while
-            // its image is not available.
-            let input = if self.owned_image_providers.get(&node) == Some(&OwnedImageProvider::Awaited) {
-                crate::css::style::ReplacedContentInput::NaturalSize(crate::css::style::NaturalSize {
-                    width: Some(0),
-                    height: Some(0),
-                    aspect_ratio: None,
-                })
-            } else if let Some(&natural_size) = self.owned_image_natural_sizes.get(&node) {
-                crate::css::style::ReplacedContentInput::NaturalSize(natural_size)
-            } else if let Some(input) = self.replaced_content_input(node) {
-                input
-            } else {
-                // A row outlives the element it was built for until the host frees it: the rows of a removed
-                // subtree, and those of the tree a build replaced, which the layout that follows the build still
-                // syncs. Such a row keeps the facts it has.
+        let changed_elements = if self.has_style_engine() {
+            self.with_style_engine(|engine| engine.take_changed_replaced_content_inputs())
+        } else {
+            Vec::new()
+        };
+        for element in changed_elements {
+            let mut row = self.first_rows_by_style_node.head(element);
+            while !row.is_invalid() {
+                self.enroll_node_for_replaced_content_facts_sync_if_eligible(row);
+                row = self.next_rows_with_same_style_node[row.slot_index() as usize];
+            }
+        }
+        for node in std::mem::take(&mut self.nodes_enrolled_for_replaced_content_facts_sync) {
+            if !self.slot_is_live(node) {
+                continue;
+            }
+            self.metadata_mut(node.slot_index()).state &= !slot_state::ENROLLED_FOR_REPLACED_CONTENT_FACTS_SYNC;
+            let Some(facts) = self.derived_replaced_content_facts(node) else {
                 continue;
             };
-            let facts = super::node_facts::derived_replaced_content_facts(self.data(node), input);
             // Changed facts invalidate cached formatting-context runs and intrinsic sizes regardless of
             // which channel produced the change, including sources with no invalidation of their own.
             if self.set_replaced_content_facts(node, facts) {
                 self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(node);
             }
         }
-        self.nodes_enrolled_for_replaced_content_facts_sync = enrolled_nodes;
+        #[cfg(debug_assertions)]
+        self.assert_replaced_content_facts_are_up_to_date();
     }
 
+    /// The replaced content facts of `node`, from what its element, or the image provider the node owns, published.
+    fn derived_replaced_content_facts(&self, node: NodeSlotId) -> Option<ReplacedContentFacts> {
+        // A box waiting for the provider it owns shows no image yet, as the provider says while
+        // its image is not available.
+        let input = if self.owned_image_providers.get(&node) == Some(&OwnedImageProvider::Awaited) {
+            crate::css::style::ReplacedContentInput::NaturalSize(crate::css::style::NaturalSize {
+                width: Some(0),
+                height: Some(0),
+                aspect_ratio: None,
+            })
+        } else if let Some(&natural_size) = self.owned_image_natural_sizes.get(&node) {
+            crate::css::style::ReplacedContentInput::NaturalSize(natural_size)
+        } else {
+            // A row outlives the element it was built for until the host frees it: the rows of a removed
+            // subtree, and those of the tree a build replaced, which the layout that follows the build still
+            // syncs. Such a row keeps the facts it has.
+            self.replaced_content_input(node)?
+        };
+        Some(super::node_facts::derived_replaced_content_facts(
+            self.data(node),
+            input,
+        ))
+    }
+
+    /// Whatever changes what replaced content facts are derived from has to enroll the row for the sync.
+    #[cfg(debug_assertions)]
+    fn assert_replaced_content_facts_are_up_to_date(&self) {
+        for index in 0..self.replaced_content_facts.len() {
+            let Some(facts) = self.replaced_content_facts[index].facts else {
+                continue;
+            };
+            let node = self
+                .live_slot_at(index as u32)
+                .expect("a freed row has no replaced content facts");
+            if self.data(node).kind.get() != NodeKind::SVGSVGBox
+                && let Some(derived) = self.derived_replaced_content_facts(node)
+            {
+                assert_eq!(
+                    facts,
+                    derived,
+                    "stale replaced content facts of a {:?}",
+                    self.data(node).kind.get()
+                );
+            }
+        }
+    }
+
+    /// Enrolls `node`, a live row, if it has replaced content facts or is to get some.
     pub(crate) fn enroll_node_for_replaced_content_facts_sync_if_eligible(&mut self, node: NodeSlotId) {
         let data = self.data(node);
         // The pass negotiates an <svg> root's natural size itself.
-        if !super::node_facts::node_may_have_replaced_content_facts_including_size_containment(data)
-            || data.kind.get() == NodeKind::SVGSVGBox
-        {
+        if data.kind.get() == NodeKind::SVGSVGBox {
             return;
         }
-        self.enroll_node_for_replaced_content_facts_sync(node);
+        // NB: A box that lost its size containment still has the facts it had with it.
+        if super::node_facts::node_may_have_replaced_content_facts_including_size_containment(data)
+            || self.has_replaced_content_facts(node)
+        {
+            self.enroll_node_for_replaced_content_facts_sync(node);
+        }
     }
 
-    /// Enrolls `node`, a live row, once: the enrolled bit of its slot stands for its entry in the list, which the row
-    /// keeps while it lives.
+    /// Enrolls `node`, a live row, once: the enrolled bit of its slot stands for its entry in the list, until the next
+    /// layout takes it.
     pub(super) fn enroll_node_for_replaced_content_facts_sync(&mut self, node: NodeSlotId) {
         let metadata = self.metadata_mut(node.slot_index());
         if metadata.state & slot_state::ENROLLED_FOR_REPLACED_CONTENT_FACTS_SYNC != 0 {
@@ -2138,12 +2238,14 @@ impl LayoutNodeArena {
             .collect()
     }
 
+    #[track_caller]
     pub(crate) fn free_subtree(&mut self, root: NodeSlotId) -> FreedSubtree {
         self.remove_subtree(root, SubtreeRemoval::AlreadyDetached)
     }
 
     /// Collect the subtree once, while all rows still have their original links.
     /// Detachment, freeing and the host callbacks consume the same rows in tree order.
+    #[track_caller]
     pub(super) fn remove_subtree(&mut self, root: NodeSlotId, removal: SubtreeRemoval) -> FreedSubtree {
         assert!(!root.is_invalid(), "invalid layout node arena slot ID");
         let mut rows = Vec::new();
@@ -2195,6 +2297,7 @@ impl LayoutNodeArena {
             if let Some(shown) = self.derived_styles_shown_before_host_installs.remove(&slot) {
                 arena_pinned_style_records.push(shown.record);
             }
+            arena_pinned_style_records.extend(self.forget_first_line_style(slot));
             self.free_unlinked_slot(slot);
         }
         self.stop_storing_rows_of_free_chunks(&rows);
@@ -2269,6 +2372,7 @@ impl LayoutNodeArena {
         self.data(row).kind.get()
     }
 
+    #[track_caller]
     fn free_unlinked_slot(&mut self, id: NodeSlotId) {
         *self.searchable_text = None;
         let index = id.slot_index();
@@ -2285,8 +2389,18 @@ impl LayoutNodeArena {
 
         self.free_paintable_row(id);
         self.inline_boxes_lifted_out_of.remove(&id);
+        self.take_layout_children_were_built_for(id);
         if !self.rows_positioned_against_implicit_anchor.is_empty() {
             self.rows_positioned_against_implicit_anchor.remove(&id);
+        }
+        if !self.rows_laying_out_skipped_contents.is_empty() {
+            self.rows_laying_out_skipped_contents.remove(&id);
+        }
+        if !self.rows_with_skipped_contents_laid_out.is_empty() {
+            self.rows_with_skipped_contents_laid_out.remove(&id);
+        }
+        if !self.rows_with_changed_skipped_contents.is_empty() {
+            self.rows_with_changed_skipped_contents.remove(&id);
         }
         if !self.pseudo_element_rows_with_anchor_names.is_empty() {
             self.pseudo_element_rows_with_anchor_names.remove(&id);
@@ -2326,7 +2440,6 @@ impl LayoutNodeArena {
         self.owned_image_providers.remove(&id);
         self.text_wrappers.remove(&id);
         self.memo_invalidations.note_slot_freed(index);
-        self.remove_layout_update_flag_node(id);
         self.math_layout_facts.remove(&id);
         if self.replaced_paint_facts.contains_key(&id) {
             Arc::make_mut(&mut self.replaced_paint_facts).remove(&id);
@@ -3023,6 +3136,7 @@ impl LayoutNodeArena {
             element_scroll_offsets,
             pseudo_element_scroll_offsets,
             last_remembered_sizes,
+            elements_relevant_to_the_user,
             writing_suggestion,
         } = &mut self.style_node_tables;
         // A text node can belong to the focused control and carry a writing suggestion,
@@ -3041,6 +3155,7 @@ impl LayoutNodeArena {
             element_scroll_offsets.remove(&style_node);
             pseudo_element_scroll_offsets.remove(&style_node);
             last_remembered_sizes.remove(&style_node);
+            elements_relevant_to_the_user.remove(&style_node);
             // A retired shadow host takes its tree scope with it. The registry withdraws no names from a
             // scope it can no longer name.
             anchor_name_elements.retain(|name, _| name.scope_host != Some(style_node));
@@ -3091,6 +3206,28 @@ impl LayoutNodeArena {
         let mut shape = self.write_shape(id);
         let previous_payloads = shape.style.get();
         shape.install_style_record(payloads);
+        let mut ends_or_starts_propagating_text_decorations = false;
+        if groups == StyleGroupChange::Possible
+            && let (Some(previous), Some(new)) = (previous_payloads, payloads)
+        {
+            // SAFETY: The previous style record stays pinned until we replace it below, and the new one is live.
+            let (previous, new) = unsafe { (previous.view(), new.view()) };
+            let data = self.data(id);
+            let built_for = LayoutOfChildren::of_style(data, previous);
+            if built_for != LayoutOfChildren::of_style(data, new)
+                && !self.layouts_children_were_built_for.contains_key(&id)
+            {
+                self.layouts_children_were_built_for.insert(id, built_for);
+            }
+            // NB: Text decorations are not propagated to the contents of a box that is out of flow or an atomic inline.
+            let data = self.data(id);
+            let propagates_text_decorations = |style| {
+                !super::node_facts::node_is_out_of_flow(data, Some(style))
+                    && !super::node_facts::node_is_atomic_inline(data, Some(style))
+            };
+            ends_or_starts_propagating_text_decorations =
+                propagates_text_decorations(previous) != propagates_text_decorations(new);
+        }
         self.note_row_style(id);
         self.set_node_flag(id, NodeFlag::FollowsPrincipalStyle, false);
         if groups == StyleGroupChange::Possible {
@@ -3122,6 +3259,10 @@ impl LayoutNodeArena {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(previous));
         }
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(id);
+        if ends_or_starts_propagating_text_decorations {
+            self.push_propagated_text_decoration_damage(id);
+        }
+        self.note_first_line_rules(id);
         previous != style_record
     }
 
@@ -3247,14 +3388,15 @@ impl LayoutNodeArena {
         crate::css::computed_values::style_payloads_layout_inputs_equal(previous, new, is_svg_box)
     }
 
-    /// Whether the box `slot` is one the host has work for as its style moves. Replaced content, form controls, list
-    /// items, tables and SVG take facts from their element the host publishes as it styles them, and a box that holds a
-    /// style of the arena's or one the host pins is styled in a way of its own. So is a table box, whose wrapper may
-    /// take properties of it and so give it a style of the arena's, which its layout node hears of only as the host
-    /// installs its record.
+    /// Whether the box `slot` is one the host has work for as its style moves. The host styles the boxes the render side
+    /// does not (see [`Self::box_takes_style_moves`]), and publishes the paint facts that images and media take from
+    /// their element. A box that holds a style of the arena's or one the host pins is styled in a way of its own. So is
+    /// a table box, whose wrapper may take properties of it and so give it a style of the arena's, which its layout node
+    /// hears of only as the host installs its record.
     fn box_is_styled_by_host(&self, slot: NodeSlotId) -> bool {
         let parent = self.data(slot).parent.get();
-        !kind_is_plain_box(self.data(slot).kind.get())
+        !self.box_takes_style_moves(slot)
+            || super::node_facts::kind_takes_paint_facts_from_element(self.data(slot).kind.get())
             || self.node_style_record_is_derived(slot)
             || self.node_style_record_pinned_by_host(slot) != 0
             || (!parent.is_invalid() && self.data(parent).kind.get() == NodeKind::TableWrapper)
@@ -3347,6 +3489,10 @@ impl LayoutNodeArena {
         if self.node_style_record_is_derived(slot) {
             return Some("a box whose record the arena derived".into());
         }
+        // What a first line shows there derives from the style of the row, which only an update of the host's refreshes.
+        if self.first_line_styles().contains_key(&slot) {
+            return Some("a box on a first line with a style of its own".into());
+        }
         let parent = self.data(slot).parent.get();
         (!parent.is_invalid() && self.data(parent).kind.get() == NodeKind::TableWrapper).then(|| "a table box".into())
     }
@@ -3437,6 +3583,9 @@ impl LayoutNodeArena {
             && (kind == SampleKind::Transition || self.node_style_record_pinned_by_host(row) == 0)
             && self.node_style_node(row).is_some()
             && (parent.is_invalid() || self.data(parent).kind.get() != NodeKind::TableWrapper)
+            // NB: What the content of a first line shows there derives from the style of the row, which only an update
+            //     of the host's refreshes.
+            && !self.first_line_styles().contains_key(&row)
     }
 
     /// The anonymous boxes below the box `row` that inherit what they show from it, as the host reinherits them (see
@@ -3642,7 +3791,9 @@ impl LayoutNodeArena {
         self.refresh_style_flags(row);
         self.invalidate_overflow_after_style_change(row, previous_payloads);
         self.enroll_text_children_for_content_sync(row);
+        self.enroll_node_for_replaced_content_facts_sync_if_eligible(row);
         self.enroll_node_for_svg_paint_resources_sync(row);
+        self.note_first_line_rules(row);
         if self.style_move_keeps_layout_inputs(row, previous_payloads, Some(style.payloads)) {
             return;
         }
@@ -3746,8 +3897,8 @@ impl LayoutNodeArena {
         fork.style_engine = ArenaStyleEngine(engine);
         fork.svg_paint_resources.detach_enrolled_flag_for_fork();
         fork.first_paint_text_rows.detach_any_noted_flag_for_fork();
-        fork.first_letter_styles_derived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-            self.first_letter_styles_derived
+        fork.line_and_letter_styles_derived = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            self.line_and_letter_styles_derived
                 .load(std::sync::atomic::Ordering::Relaxed),
         ));
         fork
@@ -3758,8 +3909,8 @@ impl LayoutNodeArena {
         self.svg_paint_resources.share_enrolled_flag(flag);
     }
 
-    pub(crate) fn share_first_letter_styles_derived(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        self.first_letter_styles_derived = flag;
+    pub(crate) fn share_line_and_letter_styles_derived(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.line_and_letter_styles_derived = flag;
     }
 
     /// Shares with the host the flag raised while any text row waits for paint timing to look at it.
@@ -3820,6 +3971,29 @@ impl LayoutNodeArena {
     /// the host installed since replaced.
     pub(crate) fn node_style_record_is_stamped(&self, id: NodeSlotId) -> bool {
         self.style_record_pins[id.slot_index() as usize] == ArenaStylePin::Published
+    }
+
+    /// How the box `id` laid out its children when a build last planned them, which the style it shows does not say where
+    /// the box took another since.
+    pub(crate) fn layout_children_were_built_for(&self, id: NodeSlotId) -> Option<LayoutOfChildren> {
+        self.layouts_children_were_built_for.get(&id).copied().or_else(|| {
+            self.style_view(id)
+                .map(|style| LayoutOfChildren::of_style(self.data(id), style))
+        })
+    }
+
+    fn take_layout_children_were_built_for(&mut self, id: NodeSlotId) {
+        if !self.layouts_children_were_built_for.is_empty() {
+            self.layouts_children_were_built_for.remove(&id);
+        }
+    }
+
+    /// Whether the row shows a style the arena derived for it, or an animation sample, rather than one its node published.
+    pub(crate) fn node_shows_style_of_arena(&self, id: NodeSlotId) -> bool {
+        matches!(
+            self.style_record_pins[id.slot_index() as usize],
+            ArenaStylePin::Derived | ArenaStylePin::Sampled
+        )
     }
 
     /// Pins the style record of a row that is leaving the layout tree for the host's readers, which
@@ -4033,6 +4207,7 @@ impl LayoutNodeArena {
     ) {
         assert_eq!(self.data(id).kind.get(), NodeKind::ImageBox);
         self.owned_image_natural_sizes.insert(id, natural_size);
+        self.enroll_node_for_replaced_content_facts_sync(id);
     }
 
     /// Whether the tree the arena holds already reflects every pending update. A document without
@@ -4668,7 +4843,7 @@ impl LayoutNodeArena {
             return;
         };
         self.first_letter_parent_styles.insert(slot, parent_style);
-        self.first_letter_styles_derived
+        self.line_and_letter_styles_derived
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -5501,6 +5676,7 @@ impl LayoutNodeArena {
         self.enroll_text_children_for_content_sync(slot);
         self.enroll_node_for_replaced_content_facts_sync_if_eligible(slot);
         self.enroll_node_for_svg_paint_resources_sync(slot);
+        self.note_first_line_rules(slot);
         if previously_pinned {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(previous_style_record));
         }
@@ -5639,6 +5815,7 @@ impl LayoutNodeArena {
             layer_images: self.layer_image_paint_facts.clone(),
             svg_paint_resources: self.svg_paint_resources.publish(),
             image_maps: self.image_map_areas().snapshot(),
+            first_line_styles: self.first_line_styles().clone(),
         }
     }
 
@@ -5746,19 +5923,8 @@ impl LayoutNodeArena {
         } else {
             updated &= !(flag as u32);
         }
-        if value
-            && matches!(flag, NodeFlag::NeedsLayoutUpdate | NodeFlag::NeedsOwnGeometryUpdate)
-            && previous & (NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32) == 0
-        {
-            let nodes = &mut self.nodes_with_layout_update_flags;
-            let previous = self.layout_update_flag_node_indices.insert(id, nodes.len());
-            debug_assert!(previous.is_none());
-            nodes.push(id);
-        } else if !value
-            && matches!(flag, NodeFlag::NeedsLayoutUpdate | NodeFlag::NeedsOwnGeometryUpdate)
-            && updated & (NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32) == 0
-        {
-            self.remove_layout_update_flag_node(id);
+        if value && flag as u32 & LAYOUT_UPDATE_FLAGS != 0 && previous & LAYOUT_UPDATE_FLAGS == 0 {
+            self.note_node_with_layout_update_flag(id);
         }
         // A shape writer would save the whole chunk for readers of a fork before
         // noticing that the flag already has this value.
@@ -5847,30 +6013,34 @@ impl LayoutNodeArena {
         None
     }
 
-    fn remove_layout_update_flag_node(&mut self, node: NodeSlotId) {
-        let indices = &mut self.layout_update_flag_node_indices;
-        let Some(index) = indices.remove(&node) else {
-            return;
-        };
-        let nodes = &mut self.nodes_with_layout_update_flags;
-        nodes.swap_remove(index);
-        if let Some(&moved_node) = nodes.get(index) {
-            *indices.get_mut(&moved_node).unwrap() = index;
+    fn has_layout_update_flag(&self, node: NodeSlotId) -> bool {
+        self.node_data_if_live(node)
+            .is_some_and(|data| data.flags.get() & LAYOUT_UPDATE_FLAGS != 0)
+    }
+
+    fn note_node_with_layout_update_flag(&mut self, node: NodeSlotId) {
+        if self.nodes_with_layout_update_flags.len() == self.nodes_with_layout_update_flags.capacity() {
+            // NB: Partial relayouts leave the nodes whose flags they clear in the list, so drop those before it grows.
+            let mut nodes = std::mem::take(&mut self.nodes_with_layout_update_flags);
+            nodes.retain(|&node| self.has_layout_update_flag(node));
+            nodes.sort_unstable_by_key(|node| node.slot_index());
+            nodes.dedup();
+            nodes.reserve(nodes.len().max(16));
+            self.nodes_with_layout_update_flags = nodes;
         }
+        self.nodes_with_layout_update_flags.push(node);
     }
 
     pub(crate) fn reset_layout_update_flags_in_subtree(&mut self, root: NodeSlotId) {
-        let flags_to_clear = NodeFlag::NeedsLayoutUpdate as u32 | NodeFlag::NeedsOwnGeometryUpdate as u32;
         if self.data(root).kind.get() != NodeKind::Viewport {
             // NB: A partial-relayout batch commits each independent boundary separately.
             // Scanning the document's dirty list per boundary would make cleanup quadratic.
             let mut cursor = Some(root);
             while let Some(node) = cursor {
                 let flags = self.data(node).flags.get();
-                if flags & flags_to_clear != 0 {
-                    self.write_shape(node).set_flags(flags & !flags_to_clear);
+                if flags & LAYOUT_UPDATE_FLAGS != 0 {
+                    self.write_shape(node).set_flags(flags & !LAYOUT_UPDATE_FLAGS);
                 }
-                self.remove_layout_update_flag_node(node);
                 cursor = self.next_node_in_layout_subtree_in_pre_order(root, node);
             }
             return;
@@ -5882,25 +6052,30 @@ impl LayoutNodeArena {
         membership.insert(root, true);
         membership.insert(NodeSlotId::INVALID, false);
         let mut ancestors = Vec::new();
-        // NB: Backwards, so that a removed node is the last one, unless detached nodes follow it, which stay.
-        for index in (0..self.nodes_with_layout_update_flags.len()).rev() {
-            let node = self.nodes_with_layout_update_flags[index];
-            let mut ancestor = node;
-            while !membership.contains_key(&ancestor) {
+        let mut nodes = std::mem::take(&mut self.nodes_with_layout_update_flags);
+        nodes.retain(|&node| {
+            if !self.has_layout_update_flag(node) {
+                return false;
+            }
+            let data = self.data(node);
+            let flags = data.flags.get();
+            let mut ancestor = if node == root { root } else { data.parent.get() };
+            let is_in_subtree = loop {
+                if let Some(&is_in_subtree) = membership.get(&ancestor) {
+                    break is_in_subtree;
+                }
                 ancestors.push(ancestor);
                 ancestor = self.data(ancestor).parent.get();
-            }
-            let is_in_subtree = membership[&ancestor];
+            };
             for ancestor in ancestors.drain(..) {
                 membership.insert(ancestor, is_in_subtree);
             }
-            if !is_in_subtree {
-                continue;
+            if is_in_subtree {
+                self.write_shape(node).set_flags(flags & !LAYOUT_UPDATE_FLAGS);
             }
-            let mut data = self.write_shape(node);
-            data.set_flags(data.flags.get() & !flags_to_clear);
-            self.remove_layout_update_flag_node(node);
-        }
+            !is_in_subtree
+        });
+        self.nodes_with_layout_update_flags = nodes;
     }
 
     /// Returns whether the node's ancestor facts changed.
@@ -6903,6 +7078,14 @@ impl LayoutNodeArena {
         }
     }
 
+    /// The text node that `wrapper` was made for, if it is the wrapper of the text of a text node.
+    pub(super) fn text_node_in_wrapper(&self, wrapper: NodeSlotId) -> Option<StyleNodeID> {
+        self.text_wrappers
+            .get(&wrapper)
+            .map(|&(text, _)| text)
+            .filter(|text| text.element_index().is_none())
+    }
+
     /// The record of the `display: contents` element that the text in `wrapper` inherits from, and how the style of
     /// `wrapper` derives from it, if it is the wrapper of such a text.
     fn display_contents_text_style(&self, wrapper: NodeSlotId) -> Option<(u64, AnonymousStyleKind)> {
@@ -6979,6 +7162,8 @@ impl LayoutNodeArena {
         let may_isolate_ancestors = style.is_some_and(crate::painting::style_queries::may_isolate_ancestors);
         let has_auto_content_visibility =
             style.is_some_and(|style| style.content_visibility() == crate::css::css_enums::content_visibility::AUTO);
+        let may_skip_contents =
+            style.is_some_and(|style| style.content_visibility() != crate::css::css_enums::content_visibility::VISIBLE);
         let has_scroll_snap_area = style.is_some_and(|style| {
             style.misc_interaction().scroll_snap_strictness != crate::css::css_enums::scroll_snap_strictness::NONE
         });
@@ -6991,6 +7176,7 @@ impl LayoutNodeArena {
         }
         self.may_have_blending_or_backdrop_filters |= may_isolate_ancestors;
         self.may_have_auto_content_visibility |= has_auto_content_visibility;
+        self.may_skip_contents |= may_skip_contents;
         self.may_have_scroll_snap_areas |= has_scroll_snap_area;
         if remembers_its_size != self.rows_remembering_their_size.contains(&slot) {
             if remembers_its_size {
@@ -7003,6 +7189,225 @@ impl LayoutNodeArena {
         }
         if let Some(auto_axes) = auto_axes {
             self.forget_last_remembered_size_axes_without_auto(slot, auto_axes);
+        }
+        let skips_contents = self.box_skips_contents(slot);
+        self.write_shape(slot).set_skips_contents(skips_contents);
+    }
+
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    /// Whether the element of `slot` skips its contents, by its style and by whether it is relevant to the user.
+    fn box_skips_contents(&self, slot: NodeSlotId) -> bool {
+        let Some(style) = self.style_view(slot) else {
+            return false;
+        };
+        let data = self.data(slot);
+        let element = (data.generated_for.get() == 0)
+            .then(|| self.dom_node_style_node(slot))
+            .flatten();
+        self.element_box_skips_contents(data.kind.get(), data.flags.get(), style, element)
+    }
+
+    /// https://drafts.csswg.org/css-contain-2/#skips-its-contents
+    /// Whether a box of kind `kind` with flags `flags` and style `style` skips its contents, where `element` is the
+    /// element it is the principal box of, if any.
+    pub(crate) fn element_box_skips_contents(
+        &self,
+        kind: NodeKind,
+        flags: u32,
+        style: crate::css::computed_value_views::ComputedValuesView<'_>,
+        element: Option<StyleNodeID>,
+    ) -> bool {
+        use crate::css::css_enums::content_visibility;
+        let content_visibility = style.content_visibility();
+        if content_visibility == content_visibility::VISIBLE {
+            return false;
+        }
+        // https://drafts.csswg.org/css-contain-2/#content-visibility
+        // content-visibility applies to elements for which layout containment can apply, which an inline box is not.
+        // An inline fieldset is one, as it behaves as an inline-block, and so is any replaced box.
+        if !super::node_facts::kind_is_replaced_box(kind)
+            && !crate::css::computed_value_views::containment_applies_to_principal_box(
+                super::tree_builder::used_display_of_box(kind, flags, style.display()),
+            )
+        {
+            return false;
+        }
+        if content_visibility == content_visibility::HIDDEN {
+            return true;
+        }
+        // AD-HOC: A replaced box has no contents that take layout, so it keeps its natural size where content-
+        //         visibility: auto would have it skip them. Size containment has no effect on a table or an internal
+        //         table box, which would collapse without its contents, so it shows them too.
+        let display = style.display();
+        if super::node_facts::kind_is_replaced_box(kind) || display.is_table_inside() || display.is_internal_table() {
+            return false;
+        }
+        // NB: Only an element has a proximity to the viewport, so the box of a pseudo-element with
+        //     content-visibility: auto always shows its contents.
+        element.is_some_and(|element| !self.style_node_tables.elements_relevant_to_the_user.contains(&element))
+    }
+
+    /// Whether the element of `slot` skips its contents because it has content-visibility: hidden, which keeps them from
+    /// user agent features too.
+    /// https://drafts.csswg.org/css-contain-2/#valdef-content-visibility-hidden
+    pub(crate) fn skips_contents_for_content_visibility_hidden(&self, slot: NodeSlotId) -> bool {
+        self.data(slot).skips_contents()
+            && self
+                .style_view(slot)
+                .is_some_and(|style| style.content_visibility() == crate::css::css_enums::content_visibility::HIDDEN)
+    }
+
+    /// Whether layout lays out the contents of `slot`, a box whose element skips its contents, because a script asked
+    /// for the layout of something in them.
+    #[inline]
+    pub(crate) fn lays_out_skipped_contents_of(&self, slot: NodeSlotId) -> bool {
+        !self.rows_laying_out_skipped_contents.is_empty() && self.rows_laying_out_skipped_contents.contains(&slot)
+    }
+
+    /// Has the next layout lay out the contents of every box above `slot` whose element skips its contents, so that a
+    /// script can read the layout of `slot`. Answers whether there was any.
+    pub(crate) fn lay_out_skipped_contents_around(&mut self, slot: NodeSlotId) -> bool {
+        let mut found_any = false;
+        let mut ancestor = self.data(slot).parent.get();
+        while !ancestor.is_invalid() {
+            if self.data(ancestor).skips_contents() && self.rows_laying_out_skipped_contents.insert(ancestor) {
+                self.rows_with_changed_skipped_contents.remove(&ancestor);
+                self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(ancestor);
+                self.set_needs_layout_update(ancestor, true);
+                found_any = true;
+            }
+            ancestor = self.data(ancestor).parent.get();
+        }
+        found_any
+    }
+
+    /// Lets the boxes [`Self::lay_out_skipped_contents_around`] laid the contents of skip them again. Their contents
+    /// keep the layout they got for the next read, until [`Self::discard_layout_of_skipped_contents`].
+    pub(crate) fn stop_laying_out_skipped_contents(&mut self) {
+        let rows: Vec<NodeSlotId> = self.rows_laying_out_skipped_contents.iter().copied().collect();
+        self.rows_laying_out_skipped_contents.clear();
+        for row in rows {
+            self.rows_with_skipped_contents_laid_out.insert(row);
+            // NB: Size containment has no effect on tables and their internal boxes, so their contents changed their
+            //     size, which they take back.
+            if self
+                .style_view(row)
+                .is_some_and(|style| style.display().is_table_inside() || style.display().is_internal_table())
+            {
+                self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(row);
+                self.set_needs_layout_update(row, true);
+            }
+        }
+    }
+
+    /// Whether a box that skips its contents still has the layout of them that a script read.
+    pub(crate) fn keeps_layout_of_skipped_contents(&self) -> bool {
+        !self.rows_with_skipped_contents_laid_out.is_empty()
+    }
+
+    /// Has the next layout leave the contents that boxes skip without the layout a script read, so that nothing of them
+    /// is there to paint or hit.
+    pub(crate) fn discard_layout_of_skipped_contents(&mut self) {
+        for row in std::mem::take(&mut self.rows_with_skipped_contents_laid_out)
+            .iter()
+            .copied()
+        {
+            if self.slot_is_live(row) && self.data(row).skips_contents() {
+                self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(row);
+                self.set_needs_layout_update(row, true);
+            }
+        }
+    }
+
+    /// Whether `slot` is in the contents of a box that skips them, or that did as it was last laid out.
+    pub(crate) fn is_in_skipped_contents(&self, slot: NodeSlotId) -> bool {
+        self.boxes_skipping_contents_around(slot).next().is_some() || self.awaits_layout_in_shown_contents(slot)
+    }
+
+    /// Whether `slot` is a box in the contents of an element with content-visibility: auto that shows them from the next
+    /// layout on.
+    fn awaits_layout_in_shown_contents(&self, slot: NodeSlotId) -> bool {
+        if !self.may_skip_contents
+            || !self.slot_is_live(slot)
+            || !super::node_facts::kind_is_box(self.data(slot).kind.get())
+        {
+            return false;
+        }
+        let rows = self.paintable_rows();
+        let nearest_laid_out = core::iter::successors(Some(slot), |&slot| {
+            let parent = self.data(slot).parent.get();
+            (!parent.is_invalid()).then_some(parent)
+        })
+        .find(|&slot| rows.paintable_row_is_populated(slot));
+        nearest_laid_out.is_some_and(|row| {
+            row != slot
+                && self
+                    .style_view(row)
+                    .is_some_and(|style| style.content_visibility() == crate::css::css_enums::content_visibility::AUTO)
+        })
+    }
+
+    /// Whether `slot` is in the contents of a box that skips them, and has no layout there that is up to date.
+    pub(crate) fn awaits_layout_in_skipped_contents(&self, slot: NodeSlotId) -> bool {
+        let mut skipping_boxes = self.boxes_skipping_contents_around(slot).peekable();
+        let Some(&nearest) = skipping_boxes.peek() else {
+            return false;
+        };
+        skipping_boxes.any(|row| self.rows_with_changed_skipped_contents.contains(&row))
+            || !self.is_laid_out_in_skipped_contents(slot, nearest)
+    }
+
+    /// Whether `slot`, in the contents that the box `skipping_box` skips, is laid out nonetheless.
+    fn is_laid_out_in_skipped_contents(&self, slot: NodeSlotId, skipping_box: NodeSlotId) -> bool {
+        let rows = self.paintable_rows();
+        // NB: Text has no row of its own to commit, so the box around it says whether it is laid out. Where that is the
+        //     box that skips its contents, which is laid out either way, its lines do.
+        core::iter::successors(Some(slot), |&slot| Some(self.data(slot).parent.get()))
+            .take_while(|&slot| slot != skipping_box)
+            .any(|slot| rows.paintable_row_is_populated(slot))
+            || (self.data(slot).kind.get() == NodeKind::TextNode
+                && !crate::layout::query::inline_cursor::InlineCursor::new(&rows)
+                    .lines_of_text(slot)
+                    .is_empty())
+    }
+
+    fn boxes_skipping_contents_around(&self, slot: NodeSlotId) -> impl Iterator<Item = NodeSlotId> + '_ {
+        let parent_of = |slot: NodeSlotId| {
+            let parent = self.data(slot).parent.get();
+            (!parent.is_invalid()).then_some(parent)
+        };
+        let first = if self.may_skip_contents && self.slot_is_live(slot) {
+            parent_of(slot)
+        } else {
+            None
+        };
+        core::iter::successors(first, move |&ancestor| parent_of(ancestor))
+            .filter(|&ancestor| self.data(ancestor).skips_contents())
+    }
+
+    /// https://drafts.csswg.org/css-contain-2/#relevant-to-the-user
+    /// Notes whether `element`, which has content-visibility: auto, is relevant to the user, and lays its box out again
+    /// if it starts or stops skipping its contents.
+    pub(crate) fn set_element_relevant_to_the_user(&mut self, element: StyleNodeID, relevant: bool) {
+        let tables = &mut self.style_node_tables;
+        let changed = if relevant {
+            tables.elements_relevant_to_the_user.insert(element)
+        } else {
+            tables.elements_relevant_to_the_user.remove(&element)
+        };
+        if !changed {
+            return;
+        }
+        let row = self.bound_row(element);
+        if row.is_invalid() || !self.slot_is_live(row) {
+            return;
+        }
+        let skips_contents = self.box_skips_contents(row);
+        if skips_contents != self.data(row).skips_contents() {
+            self.write_shape(row).set_skips_contents(skips_contents);
+            self.enroll_node_for_replaced_content_facts_sync_if_eligible(row);
+            self.invalidate_fragments_and_intrinsic_sizes_of_self_and_ancestors(row);
+            self.set_needs_layout_update(row, true);
         }
     }
 
@@ -7077,7 +7482,7 @@ impl LayoutNodeArena {
     /// update whose style update flew began, where `skips_rows_enrolled_since_last_time` is set. Those record their
     /// sizes in the next update.
     pub(crate) fn record_last_remembered_sizes(&mut self, skips_rows_enrolled_since_last_time: bool) {
-        use crate::css::css_enums::{content_visibility, writing_mode};
+        use crate::css::css_enums::writing_mode;
         if !self.may_have_last_remembered_sizes() {
             return;
         }
@@ -7128,9 +7533,7 @@ impl LayoutNodeArena {
                 continue;
             }
             // NB: A box that skips its contents keeps the size it remembered, which is what it is sized by.
-            if style.content_visibility() == content_visibility::HIDDEN
-                && !(style.display().is_internal_table() && !style.display().is_table_cell())
-            {
+            if self.data(row).skips_contents() {
                 continue;
             }
             if !self.paintable_row_is_populated(row) {
@@ -7160,6 +7563,10 @@ impl LayoutNodeArena {
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     pub(crate) fn may_have_auto_content_visibility(&self) -> bool {
         self.may_have_auto_content_visibility
+    }
+
+    pub(crate) fn may_skip_contents(&self) -> bool {
+        self.may_skip_contents
     }
 
     pub(crate) fn may_have_svg_resource_boxes(&self) -> bool {
@@ -7660,6 +8067,7 @@ impl LayoutNodeArena {
     /// provider it is owed.
     pub(crate) fn await_owned_image_provider(&mut self, id: NodeSlotId) {
         self.owned_image_providers.insert(id, OwnedImageProvider::Awaited);
+        self.enroll_node_for_replaced_content_facts_sync(id);
     }
 
     /// The image resources the finished builds owe the host, in the order they came to owe them.
@@ -7677,6 +8085,7 @@ impl LayoutNodeArena {
     pub(crate) fn note_owned_provider_handed_over(&mut self, id: NodeSlotId) {
         if let Some(provider) = self.owned_image_providers.get_mut(&id) {
             *provider = OwnedImageProvider::HandedOver;
+            self.enroll_node_for_replaced_content_facts_sync(id);
         }
     }
 
@@ -7749,6 +8158,10 @@ impl LayoutNodeArena {
 impl<'a> crate::painting::paint_read::PaintRow<'a> for &'a NodeData {
     fn is_rendered_legend(self) -> bool {
         NodeData::is_rendered_legend(self)
+    }
+
+    fn skips_contents(self) -> bool {
+        NodeData::skips_contents(self)
     }
 
     fn generated_for(self) -> u8 {
@@ -8446,6 +8859,30 @@ mod tests {
                 .free_subtree(row)
                 .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "last reset at Libraries/LibWeb/Rust/src/layout/layout_node_arena.rs:")]
+    fn a_stale_read_names_where_the_pseudo_element_subtree_was_removed() {
+        use crate::css::style::tree::StyleNodeID;
+        use crate::layout::node_data::GENERATED_FOR_BEFORE;
+        use crate::layout::tree_mutation::{HostCalls, OwedHostWork};
+
+        let mut engine = crate::css::style::StyleEngine::new();
+        let mut arena = LayoutNodeArena::new();
+        arena.set_style_engine(crate::css::style::StyleEngineHandle::from_raw(&raw mut engine));
+        let generator = StyleNodeID::element(2);
+        let before = arena.allocate(test_anonymous_construction_facts());
+        let child = arena.allocate(test_anonymous_construction_facts());
+        arena.stamp_pseudo_element_box(before, generator, GENERATED_FOR_BEFORE);
+        arena.insert_child(before, child, NodeSlotId::INVALID);
+        arena.populate_paintable_row(child);
+
+        let work = OwedHostWork::default();
+        arena.queue_box_presence();
+        crate::layout::tree_builder::clear_synthetic_pseudo_element_boxes(HostCalls(&work), &mut arena, generator);
+        work.resolve(&mut arena).pay(&crate::stage::MainThread::for_test());
+        arena.publish_rows().paintable_data(child);
     }
 
     #[test]
@@ -9310,19 +9747,29 @@ mod tests {
             arena.reset_layout_update_flags_in_subtree(boundary.slot);
             assert_eq!(arena.data(boundary.slot).flags.get(), 0);
             assert_eq!(arena.data(child.slot).flags.get(), 0);
-            assert_eq!(arena.nodes_with_layout_update_flags.len(), (31 - index) * 2);
-            assert_eq!(arena.layout_update_flag_node_indices.len(), (31 - index) * 2);
-            // Re-enrollment after removal must not leave duplicates or stale indices.
-            arena.set_node_flag(child.slot, NodeFlag::NeedsLayoutUpdate, true);
-            arena.set_node_flag(child.slot, NodeFlag::NeedsLayoutUpdate, false);
+            for (boundary, child) in &boundaries[index + 1..] {
+                assert!(arena.has_layout_update_flag(boundary.slot));
+                assert!(arena.has_layout_update_flag(child.slot));
+            }
         }
-        assert!(arena.nodes_with_layout_update_flags.is_empty());
+        // Without a commit of the whole tree, the list does not grow with nodes that get and lose their flags.
+        for _ in 0..1000 {
+            arena.set_node_flag(boundaries[1].1.slot, NodeFlag::NeedsLayoutUpdate, true);
+            arena.reset_layout_update_flags_in_subtree(boundaries[1].0.slot);
+        }
+        assert!(arena.nodes_with_layout_update_flags.len() <= 128);
         arena.set_node_flag(boundaries[0].0.slot, NodeFlag::NeedsLayoutUpdate, true);
         arena
             .free_subtree(viewport.slot)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
+        // Freed nodes in the list are not looked at.
+        let viewport = arena.allocate_for_test();
+        arena.write_shape(viewport.slot).set_kind(NodeKind::Viewport);
+        arena.reset_layout_update_flags_in_subtree(viewport.slot);
         assert!(arena.nodes_with_layout_update_flags.is_empty());
-        assert!(arena.layout_update_flag_node_indices.is_empty());
+        arena
+            .free_subtree(viewport.slot)
+            .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
     }
 
     #[test]
@@ -9433,16 +9880,16 @@ mod tests {
         let mut arena = LayoutNodeArena::new();
         let row = arena.allocate_for_test().slot;
         arena.populate_paintable_row(row);
-        let epoch = arena.absolute_rect_memo_epoch();
+        let epoch = arena.page_rect_memo_epoch();
         arena.clear_committed_box(row);
-        assert_ne!(arena.absolute_rect_memo_epoch(), epoch);
+        assert_ne!(arena.page_rect_memo_epoch(), epoch);
 
         arena.populate_paintable_row(row);
-        let epoch = arena.absolute_rect_memo_epoch();
+        let epoch = arena.page_rect_memo_epoch();
         arena
             .free_subtree(row)
             .destroy_shells_and_invoke_callbacks(&crate::stage::MainThread::for_test());
-        assert_ne!(arena.absolute_rect_memo_epoch(), epoch);
+        assert_ne!(arena.page_rect_memo_epoch(), epoch);
     }
 
     #[test]

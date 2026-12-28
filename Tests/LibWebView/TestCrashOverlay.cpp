@@ -12,6 +12,7 @@
 #include <LibCore/ArgsParser.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
+#include <LibCore/Timer.h>
 #include <LibGfx/SystemTheme.h>
 #include <LibTest/TestCase.h>
 #include <LibURL/Parser.h>
@@ -163,6 +164,14 @@ static void test_crash_overlay(bool bidi_reload_only)
     crash_and_load([&] { view->load_html("<title>HTML</title>loaded-html"sv); });
     VERIFY(session_history.used_step_count() == 5);
     VERIFY(evaluate("document.body.textContent === 'loaded-html'"sv).as_bool());
+
+    // A javascript: URL has no document to run in, and leaves what a reload recovers as it was.
+    crash_and_load([&] {
+        view->load_from_browser_ui(URL::Parser::basic_parse("javascript:void 0"sv).release_value());
+        view->reload();
+    });
+    VERIFY(evaluate("document.body.textContent === 'loaded-html'"sv).as_bool());
+    VERIFY(session_history.used_step_count() == 5);
 
     check_bidi_reload();
     VERIFY(evaluate("document.body.textContent === 'loaded-html'"sv).as_bool());
@@ -322,6 +331,60 @@ TEST_CASE(pending_child_history_input_does_not_interrupt_crash_recovery)
     EXPECT_EQ(traversable.children().size(), 1u);
 }
 
+TEST_CASE(crash_during_a_history_step_that_changes_a_frame_too)
+{
+    Test::HeadlessTestEnvironment environment { "CrashDuringHistoryStep"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
+    String parent;
+    Test::PageServer server { [&](StringView path) {
+        return Test::PageResponse { .body = path == "/parent"sv ? parent.bytes_as_string_view() : R"(<script>
+            const block = milliseconds => { const end = performance.now() + milliseconds; while (performance.now() < end) {} };
+            onmessage = () => history.pushState(1, "");
+            onpopstate = () => block(2000);
+        </script>)"sv };
+    } };
+    parent = MUST(String::formatted(R"(<script>
+            const block = milliseconds => {{ const end = performance.now() + milliseconds; while (performance.now() < end) {{}} }};
+            navigation.onnavigate = event => {{ if (event.navigationType === "traverse") setTimeout(() => block(500), 0); }};
+        </script><iframe src="{}"></iframe>)",
+        server.url("localhost"sv, "/child"sv)));
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    unsigned loads = 0;
+    view->on_load_finish = [&](auto const&) { ++loads; };
+    Core::EventLoop::current().spin_until([&] { return loads == 1; });
+    auto url = server.url("127.0.0.1"sv, "/parent"sv);
+    view->load_from_browser_ui(url);
+    Core::EventLoop::current().spin_until([&] { return loads == 2; });
+
+    auto& traversable = view->traversable();
+    VERIFY(traversable.children().size() == 1);
+    auto frame_page = traversable.page_hosting(*traversable.children().first());
+    VERIFY(frame_page && &frame_page->client() != &view->page().client());
+    auto initial_steps = traversable.session_history().used_step_count();
+    view->run_javascript("history.pushState(1, '')"_string);
+    Core::EventLoop::current().spin_until([&] { return traversable.session_history().used_step_count() == initial_steps + 1; });
+    view->run_javascript("frames[0].postMessage('push', '*')"_string);
+    Core::EventLoop::current().spin_until([&] { return traversable.session_history().used_step_count() == initial_steps + 2; });
+
+    // The frame's process gets its part of the step first, and is still busy with it when the page's process ends.
+    view->run_javascript("history.go(-2)"_string);
+    bool step_is_under_way = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(1000), [&] { step_is_under_way = true; });
+    timer->start();
+    Core::EventLoop::current().spin_until([&] { return step_is_under_way; });
+    EXPECT(traversable.has_pending_history_steps());
+    view->page().client().shutdown();
+    Core::EventLoop::current().spin_until([&] { return view->crash_overlay_active(); });
+    Core::EventLoop::current().pump(Core::EventLoop::WaitMode::PollForEvents);
+
+    auto loads_before_reload = loads;
+    view->reload();
+    Core::EventLoop::current().spin_until([&] { return loads > loads_before_reload; });
+    EXPECT_EQ(view->url(), url);
+}
+
 TEST_CASE(crash_discards_pending_child_shortcut)
 {
     Test::HeadlessTestEnvironment environment { "PendingChildShortcut"sv };
@@ -452,4 +515,40 @@ TEST_CASE(use_of_a_tab_whose_process_is_gone)
     loop.spin_until([&] { return loads > loads_before_reload && !view->crash_overlay_active(); });
     EXPECT_EQ(view->url(), url);
     EXPECT(view->page().is_open());
+}
+
+TEST_CASE(a_load_cut_short_by_a_crash_is_displayed_only_while_no_page_can_draw)
+{
+    Test::HeadlessTestEnvironment environment { "LoadCutShortByCrash"sv };
+    auto app = TRY_OR_FAIL(environment.create_application<TestApplication>());
+    auto theme_path = LexicalPath::join(WebView::s_ladybird_resource_root, "themes"sv, "Default.ini"sv);
+    auto theme = TRY_OR_FAIL(Gfx::load_system_theme(theme_path.string()));
+    unsigned pending_requests = 0;
+    Test::PageServer server { [&](StringView path) {
+        if (path == "/pending"sv) {
+            ++pending_requests;
+            return Test::PageResponse { .hold = true };
+        }
+        return Test::PageResponse { .body = "<!DOCTYPE html>page"sv };
+    } };
+    auto page = server.url("127.0.0.1"sv, "/page"sv);
+    auto pending = server.url("127.0.0.1"sv, "/pending"sv);
+    auto view = WebView::HeadlessWebView::create(theme, { 800, 600 });
+    auto& loop = Core::EventLoop::current();
+    Optional<URL::URL> loaded;
+    view->on_load_finish = [&](auto const& url) { loaded = url; };
+    loop.spin_until([&] { return loaded.has_value(); });
+    view->load_from_browser_ui(page);
+    loop.spin_until([&] { return loaded == page; });
+
+    view->load_for_extension(pending);
+    loop.spin_until([&] { return pending_requests == 1; });
+    EXPECT_EQ(view->displayed_url(), page);
+
+    view->debug_request("crash-current-page"sv);
+    loop.spin_until([&] { return view->crash_overlay_active(); });
+    EXPECT_EQ(view->crash_overlay_failed_url(), pending.serialize());
+    view->reload();
+    loop.spin_until([&] { return pending_requests == 2; });
+    EXPECT_EQ(view->displayed_url(), pending);
 }

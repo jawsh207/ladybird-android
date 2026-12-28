@@ -221,6 +221,11 @@ LADYBIRD_JNI(void, nativeDeclineDiscard, JNIEnv*, jobject, jlong instance)
     view_from(instance).decline_discard();
 }
 
+LADYBIRD_JNI(jboolean, nativeConfirmExtensionClose, JNIEnv*, jobject, jlong instance)
+{
+    return view_from(instance).confirm_extension_close();
+}
+
 // What a page names a tab by when it opens a view in it, which here is the view's ID in the Hub.
 LADYBIRD_JNI(jlong, nativeViewId, JNIEnv*, jobject, jlong instance)
 {
@@ -239,19 +244,9 @@ LADYBIRD_JNI(void, nativeDrawIntoBitmap, JNIEnv* env, jobject, jlong instance, j
     AndroidBitmap_unlockPixels(env, bitmap);
 }
 
-LADYBIRD_JNI(void, nativeSetViewportGeometry, JNIEnv*, jobject, jlong instance, jint w, jint h)
+LADYBIRD_JNI(void, nativeSetGeometry, JNIEnv*, jobject, jlong instance, jint w, jint h, jfloat ratio, jint screen_w, jint screen_h)
 {
-    view_from(instance).set_viewport_size(w, h);
-}
-
-LADYBIRD_JNI(void, nativeSetDevicePixelRatio, JNIEnv*, jobject, jlong instance, jfloat ratio)
-{
-    view_from(instance).set_device_pixel_ratio(ratio);
-}
-
-LADYBIRD_JNI(void, nativeSetScreenSize, JNIEnv*, jobject, jlong instance, jint w, jint h)
-{
-    view_from(instance).set_screen_size(w, h);
+    view_from(instance).set_geometry({ w, h }, ratio, { screen_w, screen_h });
 }
 
 LADYBIRD_JNI(void, nativeSetHasFocus, JNIEnv*, jobject, jlong instance, jboolean has_focus)

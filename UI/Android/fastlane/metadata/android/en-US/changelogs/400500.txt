@@ -1,0 +1,6 @@
+- Pages respond much faster, and long lists show up to three times as fast.
+- The Ladybird engine as of 28 December 2026, with many crashes fixed.
+- YouTube videos in full screen go on in the small window when you leave the app.
+- After a crash, you can read and share a report. Nothing is sent by itself.
+- Pages that draw a lot scroll at once.
+- Clearing a date no longer stops the app.

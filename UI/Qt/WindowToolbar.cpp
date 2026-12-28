@@ -2410,14 +2410,11 @@ void WindowToolbar::show_extension_button_menu(String const& extension_id)
                 HubConnection::the().async_open_extension_options_page(m_tab->view().view_id(), extension_id);
         });
     }
-    // NB: The items that the extension made for the menu of its button come after those of the browser, in the menu
-    //     itself, as other browsers show them.
     if (m_tab && m_tab->is_loaded()) {
-        auto view_id = m_tab->view().view_id();
-        for (auto const& extension_menu : HubConnection::the().extension_button_menu_items(view_id, extension_id)) {
-            menu->addSeparator();
-            add_extension_menu_items(*menu, view_id, extension_menu.items);
-        }
+        auto& view = m_tab->view();
+        auto request_id = allocate_browser_menu_request_id();
+        auto response = HubConnection::the().send_sync_but_allow_failure<Messages::HubServer::ExtensionButtonMenuItems>(view.view_id(), request_id, extension_id);
+        add_extension_menus(*menu, view, ExtensionMenuLocation::Button, response ? response->take_menus() : Vector<WebView::ExtensionMenu> {}, request_id);
     }
     menu->popup(QCursor::pos());
 }

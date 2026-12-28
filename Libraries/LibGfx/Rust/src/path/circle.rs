@@ -120,7 +120,7 @@ pub fn circle_filled_by_serialized_path(bytes: &[u8]) -> Option<FloatRect> {
 #[cfg(test)]
 mod tests {
     use super::circle_filled_by_serialized_path;
-    use crate::geometry::{FloatPoint, FloatSize};
+    use crate::geometry::FloatPoint;
     use crate::path::Path;
     use std::f64::consts::TAU;
 
@@ -132,25 +132,32 @@ mod tests {
         }
     }
 
+    /// Turns by each of the sweeps, with conics that turn by up to a third of a turn each, as the arcs of paths do.
     fn arc(center: (f32, f32), radii: (f32, f32), start: f64, sweeps: &[f64]) -> Path {
         let mut path = Path::new();
         path.move_to(point_at_angle(center, radii, start));
         let mut angle = start;
         for sweep in sweeps {
-            angle += sweep;
-            path.elliptical_arc_around_center_to(
-                point_at_angle(center, radii, angle),
-                FloatPoint {
-                    x: center.0,
-                    y: center.1,
-                },
-                FloatSize {
-                    width: radii.0,
-                    height: radii.1,
-                },
-                0.0,
-                *sweep,
+            let conic_count = (sweep.abs() / (TAU / 3.0) - 1e-9).ceil();
+            let turn = sweep / conic_count;
+            let weight = (turn / 2.0).cos();
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "the points and weights of paths are floats"
+            )]
+            let (control_radii, weight) = (
+                (
+                    (f64::from(radii.0) / weight) as f32,
+                    (f64::from(radii.1) / weight) as f32,
+                ),
+                weight as f32,
             );
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a few conics")]
+            for _ in 0..conic_count as usize {
+                let control = point_at_angle(center, control_radii, angle + turn / 2.0);
+                angle += turn;
+                path.conic_to(control, point_at_angle(center, radii, angle), weight);
+            }
         }
         path
     }

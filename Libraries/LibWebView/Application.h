@@ -153,6 +153,8 @@ public:
     // extension that is not loaded. Its pages in frames of other pages stay, as do its content scripts in their
     // documents, but none of them can use its API any more. Its UUID and the storage it keeps stay.
     ErrorOr<void, String> unload_extension(StringView id);
+    ErrorOr<void, String> disable_extension(StringView id);
+    ErrorOr<void, String> enable_extension_for_testing(StringView id);
     ErrorOr<NonnullRefPtr<Extension>, String> forget_extension_and_load_again_for_testing(StringView id);
     // Unloads the extension with the ID and loads it again from where it loaded, as runtime.reload() asks.
     ErrorOr<void, String> reload_extension(StringView id);
@@ -465,9 +467,8 @@ public:
     void await_synchronized_resize_frame(u64 remote_layer_id, u64 token, Gfx::IntSize, IPC::ReplyCallback<void> on_reply);
     void commit_synchronized_resize(u64 remote_layer_id, u64 token, IPC::ReplyCallback<void> on_reply);
     void take_frame_snapshot(Web::CompositorContextId, Function<void(Optional<Gfx::ShareableBitmap>)>);
-    // Asks the Compositor for a screenshot that the page names the context and area of once it is sent the request. The
-    // callback is called once the Compositor answers, or the page's process says it won't name them, or goes away.
-    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>);
+    // A screenshot of an element can come from a subframe. A tab capture must use the context of the requested page.
+    Compositing::ScreenshotRequestId request_screenshot(WebContentPage&, Function<void(Optional<Gfx::ShareableBitmap>)>, Optional<Web::CompositorContextId> required_context_id = {}, Optional<Gfx::IntSize> required_viewport_size = {});
     void cancel_screenshot(Compositing::ScreenshotRequestId);
     void web_content_did_cancel_screenshot(WebContentClient&, Compositing::ScreenshotRequestId);
     bool handle_and_dispatch_key_event_in_compositor(WebContentClient&, Web::CompositorContextId, u64 dispatch_id, Web::KeyEvent const&, bool allow_keyboard_scroll);
@@ -506,7 +507,8 @@ public:
 
     virtual bool should_capture_web_content_output() const { return false; }
 
-    virtual ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
+    virtual ErrorOr<ByteString> default_download_directory() const;
+    ErrorOr<LexicalPath> default_path_for_downloaded_file(ByteString const& file) const;
     NonnullRefPtr<Core::Promise<LexicalPath>> path_for_downloaded_file(ByteString const& file) const;
 
     virtual void display_download_confirmation_dialog(StringView download_name, LexicalPath const& path) const;
@@ -714,8 +716,13 @@ private:
 
     void initialize_page_options();
     void initialize_extensions(ProfileOwnership);
-    void did_load_extension(NonnullRefPtr<Extension> const&);
-    void load_installed_extension(StringView id, String const& error_title);
+    enum class ExtensionLoadEvent {
+        None,
+        Installed,
+        Enabled,
+    };
+    void did_load_extension(NonnullRefPtr<Extension> const&, ExtensionLoadEvent = ExtensionLoadEvent::None);
+    void load_installed_extension(StringView id, String const& error_title, ExtensionLoadEvent);
     ErrorOr<void, String> did_change_private_browsing_allowed(StringView id, ErrorOr<InstalledExtensionChange, String>);
     void clear_site_data_of_forgotten_extensions();
 
@@ -944,6 +951,8 @@ private:
     struct PendingScreenshot {
         WeakPtr<WebContentClient> client;
         Web::PageId page_id;
+        Optional<Web::CompositorContextId> required_context_id;
+        Optional<Gfx::IntSize> required_viewport_size;
         Function<void(Optional<Gfx::ShareableBitmap>)> callback;
         // The request to the Compositor, if it was asked already.
         OwnPtr<IPC::ReplyScope> request {};

@@ -214,7 +214,7 @@ static String decoded_image_frame_size(DOM::Element& element)
     if (!image)
         return {};
     auto shown_image = HTML::shown_image_of(*image);
-    auto frame = shown_image->current_frame();
+    auto frame = shown_image->current_frame(HTML::vector_image_color_scheme_of(*image));
     auto size = frame.has_value() ? frame->size() : Gfx::IntSize {};
     if (auto* compositor = compositor_connection_of(image->document().page()); compositor && shown_image->data) {
         Gfx::IntSize size_in_compositor;
@@ -2321,6 +2321,7 @@ void web_internals_gc_young()
 
 void web_internals_release_memory()
 {
+    HTML::main_thread_event_loop().release_rendering_of_hidden_documents();
     GC::Heap::the().collect_garbage_and_return_memory_to_system();
 }
 

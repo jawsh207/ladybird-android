@@ -10,9 +10,6 @@
 #include <AK/NeverDestroyed.h>
 #include <AK/OwnPtr.h>
 #include <AK/Vector.h>
-#include <LibURL/URL.h>
-#include <LibWebView/CanonicalNavigable.h>
-#include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionContentScripts.h>
 #include <LibWebView/ExtensionNativeApplication.h>
@@ -129,22 +126,17 @@ void connect(Extension const& extension, PortEnd opener, String const& sender_js
     open(extension, move(opener), reply, move(receivers), MUST(String::formatted("{},{}", name_json, sender_json)));
 }
 
-void connect_to_tab(Extension const& extension, PortEnd opener, URL::URL const& sender_url, ExtensionAPIReply const& reply, CanonicalTraversable const& traversable, Optional<u64> frame_id, String const& name_json)
+void connect_to_tab(Extension const& extension, PortEnd opener, String const& sender_json, ExtensionAPIReply const& reply, CanonicalTraversable const& traversable, ExtensionTabsAction const& action)
 {
     if (auto result = check_port_limits(extension, opener); result.is_error()) {
         reply(result.release_error(), {});
         return;
     }
-    JsonObject sender;
-    sender.set("id"sv, extension.id());
-    sender.set("url"sv, sender_url.serialize());
     Vector<PortEnd> receivers;
-    ExtensionContentScripts::for_each_messaging_context(extension, [&](WebContentPage& page, CanonicalNavigable const& navigable, String const& context_id) {
-        if (&page.traversable() != &traversable || (frame_id.has_value() && navigable.extension_frame_id() != *frame_id))
-            return;
-        receivers.append({ page, navigable.active_document().id(), context_id });
+    ExtensionContentScripts::for_each_message_target(extension, traversable, action, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id, String const& context_id) {
+        receivers.append({ page, document_id, context_id });
     });
-    open(extension, move(opener), reply, move(receivers), MUST(String::formatted("{},{}", name_json, sender.serialized())));
+    open(extension, move(opener), reply, move(receivers), MUST(String::formatted("{},{}", action.string, sender_json)));
 }
 
 static void close_native_port(u64 port_id, Optional<StringView> error)

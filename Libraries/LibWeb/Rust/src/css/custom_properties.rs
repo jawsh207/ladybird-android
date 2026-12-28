@@ -26,12 +26,13 @@ use crate::css::calc::CanonicalNumericType;
 use crate::css::cascaded_properties::parse_substituted_value;
 use crate::css::css_enums::keyword_from_ascii_case_insensitive;
 use crate::css::css_tokenizer::{CssNumberType, ParserString, ParserTokenKind, TokenizerInput, tokenize_for_parser};
-use crate::css::ffi_support::{ArcRef, FfiUtf16View, OwnedArc};
+use crate::css::ffi_support::{ArcRef, OwnedArc, ascii_lowercase};
 use crate::css::function_signature::FunctionSignature;
 use crate::css::parser::arbitrary_substitution::{
-    AttrSyntax, AttrSyntaxParseFailure, ENVIRONMENT_VARIABLES, arbitrary_substitution_function, arguments_are_valid,
+    AttrSyntax, AttrSyntaxParseFailure, arbitrary_substitution_function, arguments_are_valid,
     collect_arbitrary_substitution_function_presence, contains_arbitrary_substitution_function,
-    declaration_value_is_valid, parse_attr_syntax, single_css_wide_keyword,
+    declaration_value_is_valid, environment_variable, parse_attr_syntax, parse_environment_variable_name,
+    single_css_wide_keyword,
 };
 use crate::css::parser::component_value::{
     ComponentKind, ComponentSerializationMode, ComponentValue, ComponentValueList, ComponentValueSlice,
@@ -40,6 +41,7 @@ use crate::css::parser::component_value::{
 use crate::css::parser::query_parser::{
     FeatureComparison, FfiMediaEnvironment, MatchResult, StyleFeature, StyleRangeValue as ParsedStyleRangeValue,
     parse_and_evaluate_media_if_condition, parse_and_evaluate_supports_if_condition, parse_style_range,
+    strip_important,
 };
 use crate::css::parser::syntax::{SyntaxNode, SyntaxType, parse_with_syntax_component_values};
 use crate::css::parser::value_parser::{
@@ -346,17 +348,16 @@ impl CustomPropertyValueToFinalize<'_> {
 const MAX_REGISTERED_VALUE_PARSES: usize = 4096;
 
 #[derive(PartialEq)]
-struct RegisteredCustomProperty {
+pub(crate) struct RegisteredCustomProperty {
     /// The syntax the registration's rule or call parsed, shared with it.
-    syntax: Arc<SyntaxNode>,
-    inherits: bool,
-    initial_source: Option<RetainedString>,
-    /// The initial value as it computes, against the document rather than any element: the host
-    /// computes it, memoizes it on the registration for every reader, and publishes it with the
-    /// registration. The guaranteed-invalid value for a registration without one.
-    computed_initial: RetainedStyleValueData,
+    pub(crate) syntax: Arc<SyntaxNode>,
+    pub(crate) inherits: bool,
+    pub(crate) initial_source: Option<RetainedString>,
+    /// The initial value as it computes, against the document rather than any element. The
+    /// guaranteed-invalid value for a registration without one.
+    pub(crate) computed_initial: RetainedStyleValueData,
     /// The initial value as the registration specified it.
-    specified_initial: Option<RetainedStyleValueData>,
+    pub(crate) specified_initial: Option<RetainedStyleValueData>,
 }
 
 type CustomFunctionIdentity = u64;
@@ -407,27 +408,6 @@ struct FunctionLocalScope<'a> {
     registrations: Rc<HashMap<Utf16FlyString, FunctionLocalRegistration<'a>>>,
 }
 
-#[repr(C)]
-pub struct FfiCustomPropertyRegistration<'a> {
-    pub name: FfiUtf16View<'a>,
-    pub syntax: *const c_void,
-    pub inherits: bool,
-    pub has_initial_value: bool,
-    pub initial_value: FfiUtf16View<'a>,
-    /// The initial value as the host computed it against the document, borrowed for the call.
-    pub computed_initial_value: *const c_void,
-    /// The initial value as the registration specified it, borrowed for the call, or null.
-    pub specified_initial_value: *const c_void,
-}
-
-#[repr(C)]
-pub struct FfiCustomPropertyRegistryContext {
-    pub document_url: *const u8,
-    pub document_url_length: usize,
-    pub document_base_url: *const u8,
-    pub document_base_url_length: usize,
-}
-
 /// One of an element's attributes an `attr()` reads: its local name, and its value's text.
 pub(crate) struct SubstitutionAttribute<'a> {
     pub(crate) name: &'a [u16],
@@ -465,11 +445,19 @@ pub struct SubstitutionFunctionVisibility {
 
 impl CustomPropertyRegistry {
     /// The registry of a document that registers no custom property.
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
+        Self::of_document(&[], &[], FastMap::default())
+    }
+
+    pub(crate) fn of_document(
+        document_url: &[u8],
+        document_base_url: &[u8],
+        registrations: FastMap<Utf16FlyString, RegisteredCustomProperty>,
+    ) -> Self {
         Self {
-            registrations: FastMap::default(),
-            document_url: Vec::new(),
-            document_base_url: Vec::new(),
+            registrations,
+            document_url: document_url.to_vec(),
+            document_base_url: document_base_url.to_vec(),
             parses: Default::default(),
         }
     }
@@ -643,7 +631,6 @@ impl CustomPropertyRegistry {
             value_contexts: ak::Span::default(),
             declared_namespaces: None,
             document_url: ak::Span::new(&self.document_url),
-            document_base_url: ak::Span::new(&self.document_base_url),
             viewport_size: None,
             random_function_index: Some(random_function_index),
         }
@@ -1149,6 +1136,13 @@ impl CustomPropertyStore {
             .values()
             .filter(|entry| entry.declared.is_some())
             .count()
+    }
+
+    pub(crate) fn declared_count_with_sampled_beneath_animated_font(&self) -> usize {
+        self.declared_count()
+            + self
+                .sampled_beneath_animated_font()
+                .map_or(0, |sampled| sampled.declared_count())
     }
 
     /// Whether the store declares `name_raw` itself.
@@ -2499,45 +2493,20 @@ fn replace_env_function(
         TokenResolution::Cyclic => return TokenResolution::Cyclic,
         TokenResolution::NotHandled => return TokenResolution::NotHandled,
     };
-    let first_argument = trim_whitespace(&substituted_first);
-    let Some(name) = first_argument.first().and_then(ComponentValue::ident) else {
-        return TokenResolution::Invalid;
-    };
-    let Some(indices) = (|| {
-        let mut indices = Vec::new();
-        for token in trim_whitespace(&first_argument[1..]) {
-            if token.is_whitespace() {
-                continue;
-            }
-            let ComponentKind::Token(ParserTokenKind::Number { value, number_type }) = token.kind else {
-                return None;
-            };
-            if number_type == CssNumberType::Number || !(0.0..=f64::from(i32::MAX)).contains(&value) {
-                return None;
-            }
-            indices.push(value as i32);
-        }
-        Some(indices)
-    })() else {
+    let Some((name, indices)) = parse_environment_variable_name(trim_whitespace(&substituted_first)) else {
         return TokenResolution::Invalid;
     };
 
-    let variable = ENVIRONMENT_VARIABLES
-        .iter()
-        .find(|(known_name, _, _)| name.eq_ignore_ascii_case(known_name));
-    if let Some((_, dimension_count, value_type)) = variable
-        && *dimension_count == indices.len()
+    // NB: We have no viewport segments, so no indices correspond to a known sub-value.
+    if indices.is_empty()
+        && let Some((0, value_type)) = environment_variable(name)
     {
-        if *value_type == "<number>" {
-            return TokenResolution::from_source(b"1");
-        }
-        if *dimension_count == 0 {
-            return TokenResolution::from_source(b"0px");
-        }
-        // The C++ document oracle currently exposes no viewport segments, so every
-        // recognized two-dimensional viewport-segment lookup is guaranteed-invalid.
-        return TokenResolution::Invalid;
+        let value: &[u8] = if value_type == "<number>" { b"1" } else { b"0px" };
+        return TokenResolution::from_source(value);
     }
+
+    // 2. Otherwise, if the env() function has a fallback value as its second argument,
+    //    replace the env() function by the fallback value.
     let Some(comma) = comma else {
         return TokenResolution::Invalid;
     };
@@ -2553,13 +2522,14 @@ fn replace_env_function(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConditionEvaluation {
     Match(bool),
-    Invalid,
+    Unknown,
     Cyclic,
     NotHandled,
 }
 
 #[derive(Debug)]
 enum ParsedBooleanExpression<'a> {
+    GeneralEnclosed,
     Test(&'a [ComponentValue]),
     Not(Box<ParsedBooleanExpression<'a>>),
     And(Vec<ParsedBooleanExpression<'a>>),
@@ -2628,40 +2598,47 @@ fn parse_boolean_group<'a>(
             values,
         } = &value.kind
     {
-        return parse_boolean_expression(values, validate_test);
+        return Some(
+            parse_boolean_expression(values, validate_test).unwrap_or(ParsedBooleanExpression::GeneralEnclosed),
+        );
     }
-    validate_test(tokens).then_some(ParsedBooleanExpression::Test(tokens))
+    // NB: A standalone style feature can be bare, but in a boolean expression
+    //     each operand has to be a function or parenthesized.
+    if matches!(tokens, [test] if test.function().is_some()) {
+        return Some(if validate_test(tokens) {
+            ParsedBooleanExpression::Test(tokens)
+        } else {
+            ParsedBooleanExpression::GeneralEnclosed
+        });
+    }
+    None
 }
 
+// https://drafts.csswg.org/css-values-5/#boolean-logic
+// NB: An unknown operand can still be overridden by a false operand in an
+//     `and` expression or by a true operand in an `or` expression.
 fn evaluate_parsed_boolean_expression(
     expression: &ParsedBooleanExpression<'_>,
     evaluate_test: &mut impl FnMut(&[ComponentValue]) -> ConditionEvaluation,
 ) -> ConditionEvaluation {
     match expression {
+        ParsedBooleanExpression::GeneralEnclosed => ConditionEvaluation::Unknown,
         ParsedBooleanExpression::Test(tokens) => evaluate_test(tokens),
         ParsedBooleanExpression::Not(child) => match evaluate_parsed_boolean_expression(child, evaluate_test) {
             ConditionEvaluation::Match(value) => ConditionEvaluation::Match(!value),
             other => other,
         },
-        ParsedBooleanExpression::And(children) => {
+        ParsedBooleanExpression::And(children) | ParsedBooleanExpression::Or(children) => {
+            let is_and = matches!(expression, ParsedBooleanExpression::And(_));
+            let mut result = ConditionEvaluation::Match(is_and);
             for child in children {
                 match evaluate_parsed_boolean_expression(child, evaluate_test) {
-                    ConditionEvaluation::Match(true) => {}
-                    ConditionEvaluation::Match(false) => return ConditionEvaluation::Match(false),
+                    ConditionEvaluation::Match(value) if value == is_and => {}
+                    ConditionEvaluation::Unknown => result = ConditionEvaluation::Unknown,
                     other => return other,
                 }
             }
-            ConditionEvaluation::Match(true)
-        }
-        ParsedBooleanExpression::Or(children) => {
-            for child in children {
-                match evaluate_parsed_boolean_expression(child, evaluate_test) {
-                    ConditionEvaluation::Match(false) => {}
-                    ConditionEvaluation::Match(true) => return ConditionEvaluation::Match(true),
-                    other => return other,
-                }
-            }
-            ConditionEvaluation::Match(false)
+            result
         }
     }
 }
@@ -2893,7 +2870,7 @@ fn evaluate_style_range(
         right,
     } = range
     else {
-        return ConditionEvaluation::Invalid;
+        return ConditionEvaluation::Unknown;
     };
     let mut value = |operand: &ParsedStyleRangeValue| match evaluate_style_range_value(
         store,
@@ -2926,24 +2903,30 @@ fn evaluate_style_range(
 }
 
 fn has_comparison(values: &[ComponentValue]) -> bool {
-    values.iter().any(|value| match &value.kind {
-        ComponentKind::Token(_) => value.is_delim(b'<') || value.is_delim(b'>') || value.is_delim(b'='),
-        ComponentKind::Function { values, .. } | ComponentKind::SimpleBlock { values, .. } => has_comparison(values),
-    })
+    values
+        .iter()
+        .take_while(|value| !value.is_colon())
+        .any(|value| value.is_delim(b'<') || value.is_delim(b'>') || value.is_delim(b'='))
+}
+
+fn parse_named_style_feature(tokens: &[ComponentValue]) -> Option<(&ParserString, Option<&[ComponentValue]>)> {
+    let colon = tokens.iter().position(ComponentValue::is_colon);
+    let [name] = trim_whitespace(&tokens[..colon.unwrap_or(tokens.len())]) else {
+        return None;
+    };
+    let name = name.ident_string().filter(|name| name.starts_with_ascii("--"))?;
+    let query = colon.map(|colon| strip_important(&tokens[colon + 1..]));
+    if query.is_some_and(|values| !values.is_empty() && !declaration_value_is_valid(values)) {
+        return None;
+    }
+    Some((name, query))
 }
 
 fn validate_style_feature(tokens: &[ComponentValue]) -> bool {
-    let tokens = trim_whitespace(tokens);
-    // A `<style-feature-value>` is a `<declaration-value>`, which holds no top-level `!`.
-    if tokens.iter().any(|value| value.is_delim(b'!')) {
-        return false;
-    }
     if has_comparison(tokens) {
-        return true;
+        return !tokens.iter().any(|value| value.is_delim(b'!'));
     }
-    let colon = tokens.iter().position(ComponentValue::is_colon);
-    let name_tokens = trim_whitespace(&tokens[..colon.unwrap_or(tokens.len())]);
-    matches!(name_tokens, [value] if value.ident().is_some())
+    parse_named_style_feature(tokens).is_some()
 }
 
 fn evaluate_style_feature(
@@ -2957,19 +2940,13 @@ fn evaluate_style_feature(
     if has_comparison(tokens) {
         // A range parses as the query parser has it, as it did when C++ evaluated it.
         let Some(range) = parse_style_range(tokens) else {
-            return ConditionEvaluation::Invalid;
+            return ConditionEvaluation::Unknown;
         };
         return evaluate_style_range(store, registry, &range, context, recursion_depth + 1);
     }
-    let colon = tokens.iter().position(ComponentValue::is_colon);
-    let name_tokens = trim_whitespace(&tokens[..colon.unwrap_or(tokens.len())]);
-    let [name] = name_tokens else {
-        return ConditionEvaluation::Invalid;
+    let Some((name, query)) = parse_named_style_feature(tokens) else {
+        return ConditionEvaluation::Unknown;
     };
-    let Some(name) = name.ident_string() else {
-        return ConditionEvaluation::Invalid;
-    };
-    let query = colon.map(|colon| &tokens[colon + 1..]);
     evaluate_named_style_feature(store, registry, name, query, context, recursion_depth)
 }
 
@@ -3164,7 +3141,7 @@ pub(crate) fn evaluate_retained_container_style_feature(
     match result {
         ConditionEvaluation::Match(true) => MatchResult::True,
         ConditionEvaluation::Match(false) => MatchResult::False,
-        ConditionEvaluation::Invalid | ConditionEvaluation::NotHandled | ConditionEvaluation::Cyclic => {
+        ConditionEvaluation::Unknown | ConditionEvaluation::NotHandled | ConditionEvaluation::Cyclic => {
             MatchResult::Unknown
         }
     }
@@ -3178,25 +3155,11 @@ fn evaluate_style_query(
     recursion_depth: u32,
 ) -> ConditionEvaluation {
     let Some(expression) = parse_boolean_expression(tokens, &mut validate_style_feature) else {
-        return ConditionEvaluation::Invalid;
+        return ConditionEvaluation::Unknown;
     };
     evaluate_parsed_boolean_expression(&expression, &mut |feature| {
         evaluate_style_feature(store, registry, feature, context, recursion_depth + 1)
     })
-}
-
-fn validate_if_test(tokens: &[ComponentValue]) -> bool {
-    let test = trim_whitespace(tokens);
-    let [test] = test else {
-        return false;
-    };
-    let Some((name, values)) = test.function() else {
-        return false;
-    };
-    if name.eq_ignore_ascii_case("style") {
-        return parse_boolean_expression(values, &mut validate_style_feature).is_some();
-    }
-    true
 }
 
 fn evaluate_if_condition(
@@ -3210,8 +3173,11 @@ fn evaluate_if_condition(
     {
         return ConditionEvaluation::Match(true);
     }
-    let Some(expression) = parse_boolean_expression(tokens, &mut validate_if_test) else {
-        return ConditionEvaluation::Invalid;
+    let Some(expression) = parse_boolean_expression(
+        tokens,
+        &mut |tokens| matches!(tokens, [test] if test.function().is_some()),
+    ) else {
+        return ConditionEvaluation::Unknown;
     };
     evaluate_parsed_boolean_expression(&expression, &mut |test| {
         let test = trim_whitespace(test);
@@ -3227,7 +3193,7 @@ fn evaluate_if_condition(
             return match parse_and_evaluate_media_if_condition(&source, environment) {
                 Some(MatchResult::True) => ConditionEvaluation::Match(true),
                 Some(MatchResult::False | MatchResult::Unknown) => ConditionEvaluation::Match(false),
-                None => ConditionEvaluation::Invalid,
+                None => ConditionEvaluation::Unknown,
             };
         }
         if name.eq_ignore_ascii_case("supports") {
@@ -3238,10 +3204,10 @@ fn evaluate_if_condition(
             return match parse_and_evaluate_supports_if_condition(&source, parse_context) {
                 Some(MatchResult::True) => ConditionEvaluation::Match(true),
                 Some(MatchResult::False | MatchResult::Unknown) => ConditionEvaluation::Match(false),
-                None => ConditionEvaluation::Invalid,
+                None => ConditionEvaluation::Unknown,
             };
         }
-        ConditionEvaluation::Match(false)
+        ConditionEvaluation::Unknown
     })
 }
 
@@ -3920,7 +3886,7 @@ fn replace_if_function(
                     .unwrap_or(value.len());
                 return substitute_tokens(store, registry, &value[start..], context, recursion_depth + 1);
             }
-            ConditionEvaluation::Match(false) | ConditionEvaluation::Invalid => {}
+            ConditionEvaluation::Match(false) | ConditionEvaluation::Unknown => {}
             ConditionEvaluation::Cyclic => return TokenResolution::Cyclic,
             ConditionEvaluation::NotHandled => return TokenResolution::NotHandled,
         }
@@ -4064,7 +4030,7 @@ fn replace_attr_function(
                 return attr_fallback(store, registry, arguments, comma, false, context, recursion_depth);
             };
             let mut source = serialize_tokens(&number);
-            source.extend_from_slice(&unit);
+            source.extend(unit.into_iter().map(ascii_lowercase));
             parse_substitution_values(&source).expect("serialized number and unit form a component value")
         }
         AttrSyntax::Syntax(syntax) => {
@@ -5038,103 +5004,6 @@ mod tests {
     }
 }
 
-/// A document's registry of custom properties, which the document holds a reference to: a style
-/// transaction that read it holds one of its own, so a change makes the registry anew rather than
-/// writing the one a transaction may still read.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_registry_create() -> *const c_void {
-    Arc::into_raw(Arc::new(CustomPropertyRegistry::empty())).cast()
-}
-
-/// Makes the registry of one document anew with its effective registered custom properties,
-/// gives up the document's reference to `registry`, the one it replaces, and answers the new one.
-///
-/// # Safety
-/// `registry` must be the document's live registry from `rust_custom_property_registry_create`
-/// or this function, which it gives up, and `registrations` must point at `registration_count`
-/// valid entries.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_custom_property_registry_update(
-    registry: *const c_void,
-    context: *const FfiCustomPropertyRegistryContext,
-    registrations: *const FfiCustomPropertyRegistration,
-    registration_count: usize,
-) -> *const c_void {
-    let Some(context) = (unsafe { context.as_ref() }) else {
-        return registry;
-    };
-    let registrations = if registration_count == 0 {
-        &[]
-    } else {
-        unsafe { ak::slice_from_raw_parts(registrations, registration_count) }
-    };
-    // SAFETY: Guaranteed by the caller.
-    drop(unsafe { Arc::from_raw(registry.cast::<CustomPropertyRegistry>()) });
-    let mut registry = CustomPropertyRegistry::empty();
-    registry.document_url = unsafe { crate::bytes_from_raw(context.document_url, context.document_url_length) }
-        .unwrap_or_default()
-        .to_vec();
-    registry.document_base_url =
-        unsafe { crate::bytes_from_raw(context.document_base_url, context.document_base_url_length) }
-            .unwrap_or_default()
-            .to_vec();
-    registry.registrations.reserve(registrations.len());
-    for registration in registrations {
-        let name = registration
-            .name
-            .to_utf16()
-            .expect("invalid registered custom property name");
-        let initial_source = if registration.has_initial_value {
-            let units = registration
-                .initial_value
-                .to_utf16()
-                .expect("invalid registered custom property initial value");
-            Some(RetainedString::from_utf16(&units).expect("invalid registered custom property initial value"))
-        } else {
-            None
-        };
-        if registration.syntax.is_null() {
-            continue;
-        }
-        // SAFETY: The host lends its counted reference to the parsed syntax for the call.
-        let syntax = unsafe {
-            let syntax = registration.syntax.cast::<SyntaxNode>();
-            Arc::increment_strong_count(syntax);
-            Arc::from_raw(syntax)
-        };
-        // SAFETY: The host lends a live style value for the call; the registry keeps a reference of
-        //         its own for as long as it holds the registration.
-        let computed_initial = unsafe {
-            RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(
-                registration.computed_initial_value.cast(),
-            ))
-        };
-        // SAFETY: As above.
-        let specified_initial = (!registration.specified_initial_value.is_null()).then(|| unsafe {
-            RetainedStyleValueData::from_retained_pointer(crate::css::style_value::retain_style_value(
-                registration.specified_initial_value.cast(),
-            ))
-        });
-        registry.registrations.insert(
-            Utf16FlyString::from_utf16(&name),
-            RegisteredCustomProperty {
-                syntax,
-                inherits: registration.inherits,
-                initial_source,
-                computed_initial,
-                specified_initial,
-            },
-        );
-    }
-    Arc::into_raw(Arc::new(registry)).cast()
-}
-
-/// Gives up the document's reference to its registry.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_registry_destroy(registry: OwnedArc<CustomPropertyRegistry>) {
-    drop(registry);
-}
-
 /// Takes a reference of its own to the document registry `registry`, for a style update that
 /// reads it beside the document, which may make the document's registry anew meanwhile.
 ///
@@ -5210,14 +5079,4 @@ pub unsafe extern "C" fn rust_custom_property_store_for_each_entry(
         }
         current = store.parent.as_deref();
     }
-}
-
-/// How many custom properties `store` declares itself, for an animation overlay both those the animations sample and
-/// those that follow the font they set.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_custom_property_store_declared_count(store: &CustomPropertyStore) -> usize {
-    store.declared_count()
-        + store
-            .sampled_beneath_animated_font()
-            .map_or(0, |sampled| sampled.declared_count())
 }

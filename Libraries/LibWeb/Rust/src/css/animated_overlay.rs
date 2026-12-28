@@ -148,6 +148,20 @@ impl AnimatedOverlay {
         &self.entries
     }
 
+    /// Whether the overlay shows the very values `other` shows, by the identity of each value.
+    pub(crate) fn shows_same_values_as(&self, other: &Self) -> bool {
+        self.implicit_will_change == other.implicit_will_change
+            && self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(&other.entries).all(|(entry, other)| {
+                entry.property == other.property
+                    && entry.value == other.value
+                    && entry.inherited == other.inherited
+                    && entry.result_of_transition == other.result_of_transition
+                    && entry.post_compute_adjustment == other.post_compute_adjustment
+                    && entry.follows_animated_font == other.follows_animated_font
+            })
+    }
+
     /// A hash of what the overlay animates, which overlays holding the same values hash alike, in whatever order they
     /// hold them.
     pub(crate) fn content_hash(&self) -> u64 {
@@ -280,8 +294,7 @@ pub extern "C" fn rust_animated_overlay_effective_value(
 
 /// Whether the values of `overlay`'s animations may have substituted against the element's custom properties: they did,
 /// or `overlay` keeps no preparation that says otherwise.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_overlay_may_read_custom_properties(overlay: &AnimatedOverlay) -> bool {
+pub(crate) fn animated_overlay_may_read_custom_properties(overlay: &AnimatedOverlay) -> bool {
     overlay
         .animation_preparation
         .as_ref()
@@ -289,8 +302,7 @@ pub extern "C" fn rust_animated_overlay_may_read_custom_properties(overlay: &Ani
 }
 
 /// Whether an animation in `overlay`, rather than a transition, sets `property` over the style `record`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_animated_overlay_animates_over_record(
+pub(crate) fn animated_overlay_animates_over_record(
     overlay: &AnimatedOverlay,
     record: &crate::css::style::pipeline::Record,
     property: u16,

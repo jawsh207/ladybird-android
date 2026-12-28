@@ -35,6 +35,7 @@ use super::STUB_CODE_LIMIT;
 use super::STUB_ZONE_LIMIT;
 use super::call::Field;
 use super::call::NewMemory;
+use super::register_dump_counts;
 use super::target_registers;
 use crate::CompileFailure;
 use crate::asm::Address;
@@ -88,7 +89,10 @@ pub fn generate_call_stub<M: PortableMacroAssembler>(
     if layout.object_flag_is_ecmascript_function == 0 || runtime.jit_call == 0 || runtime.finish_direct_call == 0 {
         return Ok(None);
     }
-    generate_stub::<M>(runtime, false).map(Some)
+    generate_stub::<M>(runtime, &Snapshot::new(), local::SIZE, |codegen| {
+        codegen.emit_call_stub(false)
+    })
+    .map(Some)
 }
 
 /// Generates the construct stub (see `Codegen::emit_call_stub()`), or
@@ -108,22 +112,26 @@ pub fn generate_construct_stub<M: PortableMacroAssembler>(
     {
         return Ok(None);
     }
-    generate_stub::<M>(runtime, true).map(Some)
+    generate_stub::<M>(runtime, &Snapshot::new(), local::SIZE, |codegen| {
+        codegen.emit_call_stub(true)
+    })
+    .map(Some)
 }
 
-/// Generates the code of the call stub, or with `construct` of the construct
-/// stub (see `Codegen::emit_call_stub()`).
-fn generate_stub<M: PortableMacroAssembler>(
+/// Generates the code of a stub that `emit` emits, whose frame (if it sets one up) has `locals_size` bytes of locals.
+/// `snapshot` has the lists of `runtime` that the stub reads.
+pub(super) fn generate_stub<M: PortableMacroAssembler>(
     runtime: &RuntimeInfo,
-    construct: bool,
+    snapshot: &Snapshot,
+    locals_size: u32,
+    emit: impl FnOnce(&mut Codegen<'_, '_, M>) -> Result<(), CompileFailure>,
 ) -> Result<Column<u8>, CompileFailure> {
     // NB: A stub has no graph to build: the graph stays empty. The zone holds the lists of the code generator.
     let zone = ak::Zone::new(STUB_ZONE_LIMIT, c"JIT stub");
     let graph = Graph::new_in(&zone);
     let allocation = Allocation::new_in(&zone);
-    // NB: A stub is code for no executable. It reads no list of the runtime info.
-    let snapshot = Snapshot::new();
     let (_, pinned) = target_registers::<M>();
+    let (gpr_dump_count, fpr_dump_count) = register_dump_counts::<M>();
     let mut code = Column::new(STUB_CODE_LIMIT, c"JIT stub code");
     let mut masm = M::new(&mut code, &zone);
     let exit_stub = masm.new_label();
@@ -134,23 +142,22 @@ fn generate_stub<M: PortableMacroAssembler>(
             masm,
             graph: &graph,
             allocation: &allocation,
-            snapshot: &snapshot,
+            snapshot,
             work: &zone,
             decoded_instructions: ZoneMap::new_in(&zone),
             runtime,
             // NB: Stubs are shared by all code, and embed no cells.
             cell_encoding: super::cell_encoding(runtime),
-            embedded: zone.alloc(crate::relocation::EmbeddedCells::new_in(
+            embedded: zone.alloc(crate::relocation::EmbeddedCells::new(
                 &[],
                 super::cell_encoding(runtime),
-                &zone,
             )),
             stress: crate::snapshot::StressOptions::default(),
             pinned,
-            frame: M::frame(GprSet::EMPTY, FprSet::EMPTY, local::SIZE),
+            frame: M::frame(GprSet::EMPTY, FprSet::EMPTY, locals_size),
             locals: Locals::default(),
-            gpr_dump_count: 0,
-            fpr_dump_count: 0,
+            gpr_dump_count,
+            fpr_dump_count,
             block_labels: &[],
             landing_blocks: &[],
             next_blocks: &[],
@@ -169,6 +176,8 @@ fn generate_stub<M: PortableMacroAssembler>(
             leave_stubs: ZoneVec::new_in(&zone),
             leave_frame: None,
             leave_tail: exit_stub,
+            slow_path_thunks: ZoneVec::new_in(&zone),
+            inline_frame_stubs: ZoneVec::new_in(&zone),
             frame_initialization_stub: None,
             slow_path_values: None,
             input_of_operand: ZoneMap::new_in(&zone),
@@ -181,6 +190,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             spare_bytes: ZoneVec::new_in(&zone),
             invalidation_points: ZoneVec::new_in(&zone),
             fused_probe_failure: None,
+            fused_comparison: None,
             deferred_direct_calls: ZoneVec::new_in(&zone),
             deferred_allocations: ZoneVec::new_in(&zone),
             deferred_storage_growths: ZoneVec::new_in(&zone),
@@ -195,7 +205,7 @@ fn generate_stub<M: PortableMacroAssembler>(
             requested_temps: &[],
             undeclared_saves_area_uses: core::cell::RefCell::new(ZoneVec::new_in(&zone)),
         };
-        codegen.emit_call_stub(construct)?;
+        emit(&mut codegen)?;
         let mut cells = crate::asm::NoCells::default();
         codegen.masm.finish(&mut cells).map_err(super::assembly_failure)?;
         if cells.held {
@@ -373,7 +383,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.store64(&counter, scratch);
     }
 
-    fn stub_local(&self, offset: u32) -> StoreAddress {
+    pub(super) fn stub_local(&self, offset: u32) -> StoreAddress {
         StoreAddress::outside_heap(self.frame.local(M::STACK_POINTER, offset))
     }
 
@@ -435,6 +445,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // The callee must be an object.
         self.branch_on_tag(Condition::NotEqual, callee_value, value::OBJECT_TAG, scratch, slow);
         self.emit_unbox_cell(function_register, callee_value);
+
+        // NB: The target of a bound function is called from here again.
+        let call_function = self.masm.new_label();
+        self.masm.bind(call_function);
         self.masm
             .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
 
@@ -458,9 +472,8 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.bind(not_native);
         }
 
-        // Binding only a receiver leaves the argument list intact. Use the ordinary ECMAScript
-        // call path for the target, including its realm and environment checks. A fallback still
-        // reads the original call from the caller's frame.
+        // Binding only a receiver leaves the argument list intact, so call the target like any other
+        // function, with that receiver. A fallback still reads the original call from the caller's frame.
         if !construct && layout.bound_function_class != 0 {
             self.emit_load_class(temp, function_register);
             self.masm
@@ -478,19 +491,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
                 function_register,
                 &Address::new(function_register, layout.bound_function_target as i32),
             );
-            self.masm
-                .load16(temp, &Address::new(function_register, offsets.object_flags as i32));
-            self.masm.branch_test32(
-                Condition::Zero,
-                temp,
-                u32::from(layout.object_flag_is_ecmascript_function),
-                slow,
-            );
             let this_local = self.stub_local(local::THIS);
             self.masm.store64(&this_local, receiver);
             let callee_local = self.stub_local(local::CALLEE);
             self.box_cell_with_tag(temp, function_register, value::OBJECT_TAG);
             self.masm.store64(&callee_local, temp);
+            self.masm.jump(call_function);
         } else {
             self.masm.jump(slow);
         }

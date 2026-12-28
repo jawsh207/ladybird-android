@@ -17,6 +17,7 @@ use ak::Utf16String;
 use libcompositing_rust::css_pixels::CssPixels;
 use libcompositing_rust::display_list::canvas_2d_recorder::ColorSpace;
 use libcompositing_rust::filter_bytes::filter_functions_graph;
+use libcompositing_rust::video_frame_hold::VideoFrameHold;
 use libgfx_rust::IntSize;
 use libgfx_rust::filter::Filter;
 use libgfx_rust::font::FrozenFontList;
@@ -26,6 +27,7 @@ use libweb_rust::canvas_values::{
     self, CanvasColorStyle, CanvasEnvironment, CanvasFilterEntry, CanvasFontEnvironment, CanvasFontMetrics,
     CanvasFontSelection, CanvasParsedFont, CanvasStyleValue, FfiColorResolutionStyle,
 };
+use libweb_rust::compositor::active_video_sink::ActiveVideoSink;
 use libweb_rust::compositor::connection::CompositorConnection;
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::hooks::{IMAGE_REQUEST_STATE_BROKEN, IMAGE_REQUEST_STATE_COMPLETELY_AVAILABLE};
@@ -33,7 +35,7 @@ use libweb_rust::dom::node::NodeCell;
 use libweb_rust::html::image::current_request_state;
 
 use super::drawing_state::{CanvasColor, DrawingState};
-use super::host::{CompositorTransport, TransportAbi, VideoFrameHold};
+use super::host::{CompositorTransport, TransportAbi};
 use crate::bindings::conversions::CppInterface;
 use crate::bindings::cpp_cell::vm_of_cell;
 use crate::bindings::dom_node::DomNode;
@@ -43,6 +45,7 @@ use crate::bindings::interface::{Ref, cell_into_abi};
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::on_main_thread;
 use crate::bindings::wrapper::wrap_wrappable_in_realm;
+use crate::canvas_2d::compositor_memory::CompositorMemory;
 use crate::css::font_computer::{FontComputerRef, font_computer_for_font_source};
 use crate::dom::document::CppDocument;
 use crate::html::canvas_text_drawing_styles::{
@@ -91,9 +94,11 @@ unsafe extern "C" {
         source_kind: CanvasImageSourceKind,
         raster_width: i32,
         raster_height: i32,
+        premultiply_alpha: bool,
         out_rasterized: *mut bool,
     ) -> *mut c_void;
-    fn web_canvas_2d_capture_video_frame(source: *mut c_void, out_frame: *mut CapturedVideoFrameAbi) -> bool;
+    #[expect(improper_ctypes, reason = "C++ holds the sink opaque, by pointer")]
+    fn web_canvas_2d_video_sink_to_capture(source: *mut c_void) -> *const ActiveVideoSink;
     #[expect(improper_ctypes, reason = "C++ holds the connection opaque, by pointer")]
     fn web_canvas_2d_video_transport(source: *mut c_void, out_transport: *mut TransportAbi) -> bool;
 }
@@ -225,21 +230,6 @@ pub(crate) enum Usability {
     InvalidState(Utf16String),
 }
 
-/// `CapturedVideoFrame` of Canvas2DContextBase.cpp.
-#[repr(C)]
-struct CapturedVideoFrameAbi {
-    hold: *mut c_void,
-    sink_handle: u64,
-    generation: u64,
-}
-
-/// A frame of a video, which the hold keeps until the Compositor has drawn it.
-pub(crate) struct CapturedVideoFrame {
-    pub(crate) hold: VideoFrameHold,
-    pub(crate) sink_handle: u64,
-    pub(crate) generation: u64,
-}
-
 /// The canvas of a context: an HTMLCanvasElement, which is C++, or an OffscreenCanvas.
 #[derive(Clone, Copy)]
 pub(crate) enum Canvas {
@@ -257,6 +247,12 @@ impl Canvas {
             Self::Element(cell) => cell,
             Self::Offscreen(canvas) => NonNull::new(cell_into_abi(canvas)).expect("a cell is not null"),
         }
+    }
+
+    /// Notes the size that the bitmap of the canvas, or another object of its context, has in the Compositor now.
+    pub(crate) fn set_size_in_compositor(self, memory: &CompositorMemory, size: usize) {
+        // SAFETY: The context that holds the canvas keeps its cell alive.
+        unsafe { memory.set_size(self.cell(), size) };
     }
 
     /// The cell of the canvas element, or null for an OffscreenCanvas.
@@ -753,7 +749,7 @@ impl CanvasImageSourceKind {
 
     /// The frame of an image, if it has one.
     pub(crate) fn frame(self, source: CppInterface) -> Option<ImageFrameHandle> {
-        self.frame_rasterized_at(source, 0, 0).map(|(frame, _)| frame)
+        self.frame_rasterized_at(source, 0, 0, true).map(|(frame, _)| frame)
     }
 
     /// The frame of an image, as frame() returns it, except that a vector image is rasterized at the
@@ -763,6 +759,7 @@ impl CanvasImageSourceKind {
         source: CppInterface,
         raster_width: i32,
         raster_height: i32,
+        premultiply_alpha: bool,
     ) -> Option<(ImageFrameHandle, bool)> {
         let mut rasterized = false;
         let frame = unsafe {
@@ -771,6 +768,7 @@ impl CanvasImageSourceKind {
                 self,
                 raster_width,
                 raster_height,
+                premultiply_alpha,
                 &raw mut rasterized,
             )
         };
@@ -780,23 +778,9 @@ impl CanvasImageSourceKind {
 }
 
 /// The frame of the video that its element shows, if it shows one.
-pub(crate) fn capture_video_frame(video: CppInterface) -> Option<CapturedVideoFrame> {
-    let mut frame = CapturedVideoFrameAbi {
-        hold: core::ptr::null_mut(),
-        sink_handle: 0,
-        generation: 0,
-    };
-    // SAFETY: The wrapper is a live HTMLVideoElement, and LibWeb hands over a reference to the hold.
-    if !unsafe { web_canvas_2d_capture_video_frame(video.cell_ptr().as_ptr(), &raw mut frame) } {
-        return None;
-    }
-    let hold = NonNull::new(frame.hold).expect("LibWeb passes the hold of the frame");
-    Some(CapturedVideoFrame {
-        // SAFETY: LibWeb handed over a reference to the hold.
-        hold: unsafe { VideoFrameHold::adopt(hold) },
-        sink_handle: frame.sink_handle,
-        generation: frame.generation,
-    })
+pub(crate) fn capture_video_frame(video: CppInterface) -> Option<Rc<VideoFrameHold>> {
+    // SAFETY: The wrapper is a live HTMLVideoElement, which keeps its sink until the frame is captured.
+    unsafe { web_canvas_2d_video_sink_to_capture(video.cell_ptr().as_ptr()).as_ref() }?.capture_current_frame()
 }
 
 /// A transport to a new context in the Compositor of the page of the video, if the page has a Compositor.

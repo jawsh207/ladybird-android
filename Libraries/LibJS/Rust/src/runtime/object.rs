@@ -918,8 +918,9 @@ impl Object {
     }
 
     pub fn unsafe_set_shape(&self, shape: Gc<Shape>) {
+        let old_shape = self.shape();
         self.shape.set(shape);
-        self.ensure_named_storage_capacity(shape.property_count());
+        self.make_room_for_added_properties(old_shape);
     }
 
     /// Gives an object that is about to get its properties a dictionary shape, which no other object has and which
@@ -3818,7 +3819,7 @@ impl Object {
                 .set(shape.create_put_transition(vm, property_key, attributes));
         }
         let new_offset = self.shape().property_count() - 1;
-        self.ensure_named_storage_capacity(self.shape().property_count());
+        self.make_room_for_added_properties(shape);
         self.initialize_direct(new_offset, value);
         Some(new_offset)
     }
@@ -4790,6 +4791,25 @@ impl Object {
         self.move_named_storage_out_of_line(old_capacity, new_capacity);
     }
 
+    /// Grows the storage if it has no room for the properties of the object's shape, which it got after `old_shape`.
+    #[inline(always)]
+    fn make_room_for_added_properties(&self, old_shape: Gc<Shape>) {
+        let old_capacity = self.named_storage_capacity();
+        if self.shape().property_count() > old_capacity {
+            self.grow_named_storage_for_added_properties(old_shape, old_capacity);
+        }
+    }
+
+    #[inline(never)]
+    fn grow_named_storage_for_added_properties(&self, old_shape: Gc<Shape>, old_capacity: u32) {
+        let shape = self.shape();
+        // NB: The first storage of an object without any has not been outgrown.
+        if old_capacity != 0 && old_shape.property_count() + 1 == shape.property_count() {
+            old_shape.note_object_outgrew_storage();
+        }
+        self.move_named_storage_out_of_line(old_capacity, shape.capacity_for_storage_growth(old_capacity));
+    }
+
     /// NB: The capacity of the storage never shrinks, which JIT code that added properties to an object it allocated
     ///     relies on.
     #[inline(never)]
@@ -4841,12 +4861,12 @@ impl Object {
     fn set_indexed_array_like_size_field(&self, size: u32) {
         let had_none = self.indexed_array_like_size.get() == 0;
         self.indexed_array_like_size.set(size);
-        // NB: Realms tell by this whether their %Array.prototype% and %Object.prototype%, which have prototype shapes
-        //     while the realms rely on it, may have got indexed properties (see `runtime::realm_watchpoints`). Code the
+        // NB: Realms rely on their %Array.prototype% and %Object.prototype%, which have prototype shapes while they do,
+        //     having no indexed properties until this tells them (see `runtime::realm_watchpoints`). Code the
         //     JIT compiles appends elements only to arrays that inherit from %Array.prototype%, which are neither, and
         //     its pops never make the number non-zero.
         if had_none && size != 0 && self.shape().is_prototype_shape() {
-            realm_watchpoints::note_first_indexed_property_of_prototype();
+            realm_watchpoints::note_first_indexed_property_of_prototype(self.vm(), self);
         }
     }
 
@@ -5652,9 +5672,10 @@ impl Object {
     /// The first `count` elements of the packed storage, at most as many as its span has, in a rooted list.
     pub fn indexed_packed_elements_prefix<'vm>(&self, vm: &'vm Vm, count: u32) -> MarkedVec<'vm, Value> {
         let count = count.min(self.indexed_packed_elements_span_size());
-        let elements = MarkedVec::with_capacity(vm, count as usize);
-        for index in 0..count {
-            elements.push(self.indexed_element(index));
+        let elements = MarkedVec::new(vm);
+        // SAFETY: Copying the elements runs no code.
+        unsafe {
+            self.with_indexed_packed_elements_from(0, |values| elements.extend_from_slice(&values[..count as usize]));
         }
         elements
     }
@@ -5732,9 +5753,16 @@ impl Object {
 
     /// Copies the first elements of packed storage into `destination`.
     pub fn copy_indexed_packed_elements(&self, destination: &mut [Value]) {
-        assert!(destination.len() <= self.indexed_packed_elements_span_size() as usize);
+        self.copy_indexed_packed_elements_from(0, destination);
+    }
+
+    /// Copies a range of packed elements without holding a borrow of the backing store.
+    #[inline]
+    pub(crate) fn copy_indexed_packed_elements_from(&self, start: u32, destination: &mut [Value]) {
+        let count = self.indexed_packed_elements_span_size();
+        assert!(start <= count && destination.len() <= (count - start) as usize);
         for (index, element) in destination.iter_mut().enumerate() {
-            *element = self.indexed_element(index as u32);
+            *element = self.indexed_element(start + index as u32);
         }
     }
 

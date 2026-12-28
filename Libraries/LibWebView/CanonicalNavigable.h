@@ -157,9 +157,8 @@ public:
     Web::HTML::PreparedNavigationDescriptor prepare_navigation(URL::URL, Web::HTML::DocumentResource = {}, Web::Bindings::NavigationHistoryBehavior = Web::Bindings::NavigationHistoryBehavior::Auto);
     // The popup of a WebExtension shows pages of its extension only.
     bool is_navigation_refused_by_extension_popup(URL::URL const&) const;
-    // NB: A navigation with a source document that the UI process found no source for makes no request.
-    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, Optional<WebContentPage::SourceOfNavigation> = {}, StartedInBrowserUI = StartedInBrowserUI::No);
-    void admit_navigation(URL::URL, Utf16String navigation_id, Web::HTML::NavigationStartRequest, Optional<WebContentPage::SourceOfNavigation>, WebContentPage& worker, StartedInBrowserUI);
+    void begin_navigation(Web::HTML::PreparedNavigationDescriptor, WebContentPage::NavigationInitiator);
+    void admit_navigation(URL::URL, Utf16String navigation_id, Web::HTML::NavigationStartRequest, WebContentPage::NavigationInitiator, WebContentPage& worker);
 
     CanonicalBrowsingContext::BrowsingContextAndDocument obtain_a_browsing_context_to_use_for_a_navigation_response(NavigationParams const&);
 
@@ -275,7 +274,11 @@ public:
     // A history operation activated the entry. It commits the navigation it names, or with none named, the ongoing
     // navigation admitted before the operation's sequence number.
     void apply_history_entry_updates(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&);
-    void did_commit_navigation(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&, Web::HTML::HostedNavigableState, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host);
+    struct NavigationTransition {
+        Optional<Web::Bindings::NavigationType> type;
+        RefPtr<NavigationLoader> loader;
+    };
+    void did_commit_navigation(CanonicalSessionHistoryEntry&, Web::HTML::HistoryEntryUpdates const&, Web::HTML::HostedNavigableState, u64 operation_sequence_number, Optional<Utf16String const&> navigation_id, RefPtr<WebContentPage> host, NavigationTransition = {});
 
     OngoingNavigation const& ongoing_navigation() const { return m_ongoing_navigation; }
     Optional<Utf16String const&> ongoing_navigation_id() const;
@@ -297,13 +300,13 @@ public:
     void retain_blob_url_token(URL::BlobURLEntry::Token);
 
     void set_ongoing_navigation(CanonicalNavigation::Start);
-    void begin_evaluating_javascript_url(URL::URL const&, Utf16String const& navigation_id, WebContentPage& host);
+    Web::HTML::JavaScriptURLTarget begin_evaluating_javascript_url(URL::URL const&, Utf16String const& navigation_id, WebContentPage& host, Web::HTML::TargetSnapshotParams);
     void set_ongoing_navigation_to_traversal(Web::HTML::CrossProcessId operation_id);
     void clear_ongoing_navigation_traversal(Web::HTML::CrossProcessId operation_id);
     void clear_ongoing_navigation();
     void cancel_navigation_for_client(WebContentClient&);
     void did_finish_finalizing_navigation(Utf16String const& navigation_id);
-    void did_cancel_navigation(Utf16String navigation_id);
+    void did_cancel_navigation(Utf16String navigation_id, Optional<Utf16String> tracked_load_id = {});
     Optional<Utf16String> tracked_load_navigation_id() const;
 
     ActiveDocumentLoad const& active_document_load() const { return m_active_document_load; }
@@ -336,8 +339,7 @@ private:
 
     struct WaitingNavigation {
         Web::HTML::PreparedNavigationDescriptor navigation;
-        Optional<WebContentPage::SourceOfNavigation> source;
-        StartedInBrowserUI started_in_browser_ui { StartedInBrowserUI::No };
+        WebContentPage::NavigationInitiator initiator;
         BlobURLHandle blob_url;
     };
     struct Handoff {

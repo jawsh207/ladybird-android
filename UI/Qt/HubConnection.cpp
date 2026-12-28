@@ -24,6 +24,7 @@
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
 #include <UI/Qt/WebUIPage.h>
@@ -56,8 +57,9 @@ HubConnection* HubConnection::the_if_connected()
     return s_the;
 }
 
-void HubConnection::did_initialize()
+void HubConnection::did_initialize(Optional<URL::URL> new_tab_page_override)
 {
+    m_new_tab_page_override = move(new_tab_page_override);
     m_did_initialize = true;
     set_peer_owns_this_process(true);
 }
@@ -385,6 +387,11 @@ void HubConnection::window_request(WebView::WindowRequest request, IPC::Reply<Op
     Application::the().do_window_request(request, move(reply));
 }
 
+void HubConnection::extension_idle_time(IPC::Reply<u64> reply)
+{
+    query_system_idle_seconds([reply = move(reply)](u64 seconds) { reply(seconds); });
+}
+
 void HubConnection::extension_history_search(WebView::ExtensionHistorySearch search, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply)
 {
     auto answer = [reply = move(reply)](Vector<WebView::HistoryEntry> entries) {
@@ -541,6 +548,17 @@ void HubConnection::pip_set_video_size(u64 view_id, Gfx::IntSize video_size)
 void HubConnection::pip_close(u64 view_id)
 {
     Application::the().close_picture_in_picture_window(view_id);
+}
+
+void HubConnection::new_tab_page_override_changed(Optional<URL::URL> url)
+{
+    if (m_new_tab_page_override == url)
+        return;
+    m_new_tab_page_override = move(url);
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        if (auto* window = as_if<BrowserWindow>(widget))
+            window->new_tab_page_url_changed();
+    }
 }
 
 void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts)
@@ -989,6 +1007,12 @@ void HubConnection::private_host_settings_forgotten()
     Application::settings().forget_private_host_settings();
 }
 
+void HubConnection::view_refresh_extension_menu(u64 view_id, u64 request_id, WebView::ExtensionMenu menu)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->extension_menu_request_id == request_id && view->on_refresh_extension_menu)
+        view->on_refresh_extension_menu(menu);
+}
+
 void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuRequest request)
 {
     if (auto* view = RemoteView::find(view_id))
@@ -1079,10 +1103,16 @@ void HubConnection::view_activate_tab_and_window(u64 view_id)
         view->on_activate_tab_and_window();
 }
 
-void HubConnection::view_discard(u64 view_id)
+void HubConnection::view_set_tab_successor(u64 view_id, Optional<u64> successor_id)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->set_tab_successor(successor_id);
+}
+
+void HubConnection::view_discard(u64 view_id, u64 generation)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_discard)
-        view->on_discard();
+        view->on_discard(generation);
 }
 
 void HubConnection::view_close(u64 view_id)
@@ -1216,6 +1246,12 @@ void HubConnection::view_before_browser_initiated_navigation(u64 view_id)
         view->on_before_browser_initiated_navigation();
 }
 
+void HubConnection::view_history_traversal_from_input(u64 view_id, u64 input_id)
+{
+    if (auto* view = RemoteView::find(view_id))
+        view->did_traverse_history_from_input(input_id);
+}
+
 void HubConnection::view_request_accept_dialog(u64 view_id)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_accept_dialog)
@@ -1306,12 +1342,18 @@ void HubConnection::view_pointer_lock_change(u64 view_id, bool locked, String ho
         view->on_pointer_lock_change(locked, host);
 }
 
-void HubConnection::view_request_color_picker(u64 view_id, Color current_color)
+void HubConnection::view_request_color_picker(u64 view_id, u64 picker_id, Color current_color)
 {
     if (auto* view = RemoteView::find(view_id); view && view->on_request_color_picker)
-        view->on_request_color_picker(move(current_color));
+        view->on_request_color_picker(picker_id, move(current_color));
     else
-        async_view_color_picker_update(view_id, Optional<Color> {}, Web::HTML::ColorPickerUpdateState::Closed);
+        async_view_color_picker_update(view_id, picker_id, Optional<Color> {}, Web::HTML::ColorPickerUpdateState::Closed);
+}
+
+void HubConnection::view_withdraw_color_picker(u64 view_id)
+{
+    if (auto* view = RemoteView::find(view_id); view && view->on_withdraw_color_picker)
+        view->on_withdraw_color_picker();
 }
 
 void HubConnection::view_request_paste_confirmation(u64 view_id, IPC::Reply<bool> reply)
