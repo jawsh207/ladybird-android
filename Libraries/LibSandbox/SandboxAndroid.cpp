@@ -12,6 +12,8 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 namespace Sandbox {
@@ -26,10 +28,34 @@ ErrorOr<void> add_android_system_paths(Vector<PathRule>& paths)
     return {};
 }
 
+// The system's libraries behave as the Android version that an app is made for expects, and so does SELinux, by the app's
+// domain. The system tells them the version as it starts an app. A helper is started by the app instead, and counts as
+// made for the newest version until this. On phones that came with Android 17 or later, that has libcutils share memory
+// in a way that SELinux only grants apps made for Android 17, so that MediaCodec could give the codecs nothing to decode.
+static void adopt_target_sdk_version_of_app()
+{
+    // The app sets it for the Hub (HubConnection.cpp).
+    auto const* value = getenv("LADYBIRD_TARGET_SDK_VERSION");
+    if (!value)
+        return;
+    auto version = StringView { value, strlen(value) }.to_number<int>();
+    if (!version.has_value())
+        return;
+    // The NDK doesn't declare this, as apps needn't call it.
+    auto* library = dlopen("libdl_android.so", RTLD_NOW | RTLD_LOCAL);
+    auto set_version = library ? reinterpret_cast<void (*)(int)>(dlsym(library, "android_set_application_target_sdk_version")) : nullptr;
+    if (!set_version) {
+        warnln("Could not tell the system's libraries the Android version that the app is made for: {}", dlerror());
+        return;
+    }
+    set_version(*version);
+}
+
 void open_android_binder()
 {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] {
+        adopt_target_sdk_version_of_app();
         auto* library = dlopen("libbinder_ndk.so", RTLD_NOW | RTLD_LOCAL);
         if (!library) {
             warnln("Could not load libbinder_ndk.so: {}", dlerror());

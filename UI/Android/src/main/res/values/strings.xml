@@ -219,6 +219,10 @@
     <string name="memory_tagging">Memory tagging (experimental)</string>
     <string name="memory_tagging_summary">Closes pages that misuse memory</string>
     <string name="advanced_restart_note">Changes to these take effect when the app is closed and opened again.</string>
+    <string name="trust_self_signed">Offer to trust self-signed certificates</string>
+    <string name="trust_self_signed_summary">Asks before it opens such a site, often a router\'s</string>
+    <string name="trust_invalid">Offer to trust any certificate that fails verification</string>
+    <string name="trust_invalid_summary">Also asks for expired ones and ones of another site</string>
     <string name="unload_tabs">Unload tabs you haven\'t looked at</string>
     <string name="unload_tabs_summary">%1$s. A tab reloads when you return to it.</string>
     <string name="never">Never</string>

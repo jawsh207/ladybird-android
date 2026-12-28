@@ -43,6 +43,9 @@
 #include <WebContent/Worker/ServiceWorkerHost.h>
 #include <WebContent/Worker/ServiceWorkerResponseBodySource.h>
 
+template<typename... Values>
+struct GC::IsUntracedCapture<IPC::Reply<Values...>> : TrueType { };
+
 namespace WebWorker {
 
 static WeakPtr<ServiceWorkerHost>& fetch_event_host()
@@ -420,17 +423,21 @@ void ServiceWorkerHost::registration_update_via_cache_changed(Web::ServiceWorker
 }
 
 // https://w3c.github.io/ServiceWorker/#service-worker-postmessage-options
-void ServiceWorkerHost::dispatch_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord message, AK::Duration timeout)
+void ServiceWorkerHost::dispatch_message_event(Web::ServiceWorker::ServiceWorkerMessageSource source, URL::Origin const& origin, Web::HTML::SerializedTransferRecord message, AK::Duration timeout, IPC::Reply<> reply)
 {
     if (!m_global_scope)
         return;
 
     // 6.2. Queue a task on the DOM manipulation task source to run the following steps:
     auto record = make<Web::HTML::SerializedTransferRecord>(move(message));
-    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_settings_object(*m_global_scope), GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *this }, move(source), origin, move(record), timeout), [](auto& protected_this, auto& source, auto& origin, auto& record, auto timeout) {
+    Web::HTML::queue_global_task(Web::HTML::Task::Source::DOMManipulation, Web::HTML::relevant_settings_object(*m_global_scope), GC::create_function(GC::Heap::the(), GC::captures(NonnullRefPtr { *this }, move(source), origin, move(record), timeout, move(reply)), [](auto& protected_this, auto& source, auto& origin, auto& record, auto timeout, auto& reply) {
         auto event_id = Web::ServiceWorker::dispatch_message_event(*protected_this->m_global_scope, source, origin, move(*record), protected_this.ptr(), [](void* ctx, bool has_pending_events) {
             static_cast<ServiceWorkerHost*>(ctx)->pending_events_changed(has_pending_events);
         });
+
+        // NB: If the event is active, the Hub was told so above. It has to know that before it hears that the event was
+        //     dispatched.
+        reply();
         if (event_id == 0)
             return;
 

@@ -212,6 +212,10 @@
     <string name="memory_tagging">وسم الذاكرة (تجريبي)</string>
     <string name="memory_tagging_summary">يغلق الصفحات التي تسيء استخدام الذاكرة</string>
     <string name="advanced_restart_note">تسري هذه التغييرات عند إغلاق التطبيق وإعادة فتحه.</string>
+    <string name="trust_self_signed">عرض الوثوق بالشهادات الموقّعة ذاتيًا</string>
+    <string name="trust_self_signed_summary">يسأل قبل فتح موقع كهذا، كما هو حال أجهزة التوجيه غالبًا</string>
+    <string name="trust_invalid">عرض الوثوق بأي شهادة يفشل التحقق منها</string>
+    <string name="trust_invalid_summary">يسأل أيضًا عن الشهادات المنتهية أو الخاصة بموقع آخر</string>
     <string name="unload_tabs">إلغاء تحميل علامات التبويب التي لم تنظر إليها</string>
     <string name="unload_tabs_summary">%1$s. يُعاد تحميل علامة التبويب عند الرجوع إليها.</string>
     <string name="never">أبدًا</string>

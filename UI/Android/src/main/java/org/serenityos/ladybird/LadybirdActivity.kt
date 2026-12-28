@@ -3978,6 +3978,15 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 }
             }
             note(getString(R.string.advanced_restart_note))
+            toggle(R.drawable.ic_lock, getString(R.string.trust_self_signed), getString(R.string.trust_self_signed_summary), settings.offersToTrustSelfSigned) {
+                settings.setOffersToTrustSelfSigned(it)
+                refreshSettingsPages()
+            }
+            if (settings.offersToTrustSelfSigned) {
+                toggle(null, getString(R.string.trust_invalid), getString(R.string.trust_invalid_summary), settings.offersToTrustInvalid) {
+                    settings.setOffersToTrustInvalid(it)
+                }
+            }
             link(R.drawable.ic_tab, getString(R.string.unload_tabs), getString(R.string.unload_tabs_summary, unloadTabsName(settings.unloadTabsAfterMinutes))) {
                 chooseSetting(getString(R.string.unload_tabs), arrayOf(getString(R.string.never), getString(R.string.after_30_minutes), getString(R.string.after_1_hour), getString(R.string.after_2_hours), getString(R.string.after_4_hours), getString(R.string.after_8_hours)),
                     listOf(0, 30, 60, 120, 240, 480), settings.unloadTabsAfterMinutes) { settings.setUnloadTabsAfterMinutes(it) }
