@@ -15,6 +15,10 @@ explains how releases are made.
 - Games and animations that draw many circles into a canvas run faster.
 - Canvas drawings that use many `hsl()` colors, such as rainbow effects and some charts, draw faster.
 - Pages that change the pixels of a picture over and over, such as photo filters, run faster.
+- The new tab page shows your bookmarks: up to eight, in two rows below a row of your most visited sites. Without
+  bookmarks, there are two rows of sites. Its top is smaller, with the name and the logo on the left.
+- A new tab shows the new tab page rather than the keyboard and a list of recent pages, which open when you tap the address
+  bar or the search field.
 - What reads the video and sound files of sites runs in an isolated process, as the pages do, without the app's
   permissions or files. The parts of the engine that play video and sound and use the camera can do less, too.
 
