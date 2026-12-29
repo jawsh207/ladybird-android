@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Counter test</title>
+<style>
+body { margin: 0; height: 100vh; overflow: hidden; font: 14px sans-serif; background: #fff; }
+.box { position: absolute; left: 5vw; top: 14vh; width: 80vw; height: 70vh; overflow: hidden; border: 2px solid #333; border-radius: 12px; box-sizing: border-box; padding: 8px; }
+.count { font: bold 24px monospace; }
+#result { position: absolute; z-index: 9; left: 0; right: 0; top: 0; padding: 12px; background: #fff; font: bold 20px sans-serif; }
+</style>
+<div id="result">Starting…</div>
+<script>
+const LARGE_BOXES = 4, WARM_UP = 2000, DURATION = 10000;
+const colors = ["#fdd", "#dfd", "#ddf", "#ffd"];
+const result = document.getElementById("result");
+const boxes = [];
+for (let i = 0; i < LARGE_BOXES; ++i) {
+    const box = document.createElement("div");
+    box.className = "box";
+    box.style.background = colors[i];
+    const count = document.createElement("div");
+    count.className = "count";
+    count.textContent = "0";
+    const text = document.createElement("div");
+    text.textContent = "The text in this box stays the same while the number above it changes. ".repeat(40);
+    box.append(count, text);
+    document.body.append(box);
+    boxes.push({ box, count });
+}
+let start, measuredFrom, frames = 0, longest = 0, last;
+function frame(now) {
+    start ??= now;
+    const elapsed = now - start;
+    boxes.forEach(({ box, count }, i) => {
+        const angle = elapsed / 700 + i * 1.6;
+        box.style.transform = `translate(${Math.sin(angle) * 5}vw, ${Math.cos(angle) * 8}vh)`;
+        count.textContent = Math.floor(elapsed) + i;
+    });
+    if (elapsed >= WARM_UP) {
+        if (measuredFrom === undefined) {
+            measuredFrom = now;
+            result.textContent = "Measuring…";
+        } else {
+            ++frames;
+            longest = Math.max(longest, now - last);
+        }
+        last = now;
+        if (now - measuredFrom >= DURATION) {
+            result.textContent = `${(frames * 1000 / (now - measuredFrom)).toFixed(1)} fps, longest frame ${longest.toFixed(0)} ms`;
+            return;
+        }
+    }
+    requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
