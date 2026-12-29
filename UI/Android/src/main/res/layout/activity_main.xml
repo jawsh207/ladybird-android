@@ -148,6 +148,15 @@
                         android:rotation="22"
                         android:src="@drawable/christmas_hat"
                         android:visibility="gone" />
+
+                    <ImageView
+                        android:id="@+id/easter_ears"
+                        android:layout_width="20dp"
+                        android:layout_height="15dp"
+                        android:layout_gravity="top|center_horizontal"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/easter_ears"
+                        android:visibility="gone" />
                 </FrameLayout>
 
                 <ImageButton

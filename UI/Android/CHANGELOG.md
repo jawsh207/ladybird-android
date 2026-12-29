@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Added
+- The tab counter wears bunny ears from Palm Sunday to Easter Monday. It follows the Orthodox Easter where your phone's region
+  does, such as in Greece. The red hat around Christmas stays.
+
 ### Changed
 - Games and animations that draw many circles into a canvas run faster.
 - Pages that change the pixels of a picture over and over, such as photo filters, run faster.
