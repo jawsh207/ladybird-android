@@ -30,6 +30,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
 import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -51,7 +52,10 @@ internal class BrowsingTest : BrowserTest() {
 
             onView(withId(R.id.tab_switcher_button)).perform(click())
             onView(withId(R.id.switcher_new_tab)).perform(click())
-            onView(withId(R.id.url_field)).perform(replaceText(server.url("/second")), pressImeActionButton())
+            // Until the user taps the address bar, nothing covers the new tab page.
+            onView(withId(R.id.ntp_search)).check(matches(isDisplayed()))
+            onView(withId(R.id.suggestions)).check(matches(not(isDisplayed())))
+            onView(withId(R.id.url_field)).perform(click(), replaceText(server.url("/second")), pressImeActionButton())
             server.waitForReport("shown", "/second")
             waitForTabCount(scenario, 2)
             waitForPageColor(scenario, Color.rgb(30, 30, 200))

@@ -5,12 +5,12 @@
     android:background="?attr/selectableItemBackground"
     android:gravity="center_horizontal"
     android:orientation="vertical"
-    android:paddingTop="8dp"
-    android:paddingBottom="8dp">
+    android:paddingTop="6dp"
+    android:paddingBottom="6dp">
 
     <FrameLayout
-        android:layout_width="60dp"
-        android:layout_height="60dp"
+        android:layout_width="@dimen/ntp_tile_icon"
+        android:layout_height="@dimen/ntp_tile_icon"
         android:background="@drawable/bg_ntp_tile">
 
         <!-- refreshNewTabPage tints it with a color picked by the site's host. -->
