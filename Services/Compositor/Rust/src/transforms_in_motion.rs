@@ -72,6 +72,8 @@ struct ChangingTransform {
     keeps_changing: bool,
     times_of_latest_changes_of_content: VecDeque<MonotonicTime>,
     content_keeps_changing: bool,
+    /// The share of the content that each of its latest changes lay in, up to as many as make up steady motion.
+    shares_of_content_latest_changes_lay_in: VecDeque<f32>,
     time_kept_at_rest: Duration,
     came_to_rest_at: Option<MonotonicTime>,
 }
@@ -83,6 +85,7 @@ impl ChangingTransform {
             keeps_changing: false,
             times_of_latest_changes_of_content: VecDeque::new(),
             content_keeps_changing: false,
+            shares_of_content_latest_changes_lay_in: VecDeque::new(),
             time_kept_at_rest: SHORTEST_TIME_KEPT_AT_REST,
             came_to_rest_at: None,
         }
@@ -103,16 +106,29 @@ impl ChangingTransform {
         }
     }
 
-    fn change_content(&mut self, now: MonotonicTime) {
+    fn change_content(&mut self, share: f32, now: MonotonicTime) {
         self.content_keeps_changing |= note_change(&mut self.times_of_latest_changes_of_content, now);
+        self.shares_of_content_latest_changes_lay_in.push_back(share);
+        if self.shares_of_content_latest_changes_lay_in.len() > COUNT_OF_CHANGES_OF_STEADY_MOTION {
+            self.shares_of_content_latest_changes_lay_in.pop_front();
+        }
     }
 
-    fn content_keeps_changing_at(&self, now: MonotonicTime) -> bool {
-        self.content_keeps_changing
+    /// The share of the content that keeps changing. A change of more than that now and then does not count, as a layer
+    /// is worth having between two of them.
+    fn share_of_content_that_keeps_changing_at(&self, now: MonotonicTime) -> f32 {
+        let content_keeps_changing = self.content_keeps_changing
             && self
                 .times_of_latest_changes_of_content
                 .back()
-                .is_some_and(|&latest_change| now - latest_change < SHORTEST_TIME_KEPT_AT_REST)
+                .is_some_and(|&latest_change| now - latest_change < SHORTEST_TIME_KEPT_AT_REST);
+        if !content_keeps_changing {
+            return 0.0;
+        }
+        self.shares_of_content_latest_changes_lay_in
+            .iter()
+            .copied()
+            .fold(1.0, f32::min)
     }
 
     /// Answers whether the transform came to rest.
@@ -206,11 +222,12 @@ impl TransformsInMotion {
             .collect()
     }
 
-    /// Notes that the page published other content for the transforms at `now`.
-    pub fn content_changed(&mut self, nodes: &[SpatialNodeIndex], now: MonotonicTime) {
-        for node in nodes {
-            if let Some(transform) = self.changing_transforms.get_mut(node) {
-                transform.change_content(now);
+    /// Notes that the page published other content for the transforms at `now`, each with the share of its content that
+    /// what changed lies in.
+    pub fn content_changed(&mut self, nodes_with_changed_shares: &[(SpatialNodeIndex, f32)], now: MonotonicTime) {
+        for &(node, share) in nodes_with_changed_shares {
+            if let Some(transform) = self.changing_transforms.get_mut(&node) {
+                transform.change_content(share, now);
             }
         }
     }
@@ -276,17 +293,17 @@ impl TransformsInMotion {
             MAXIMUM_COUNT_OF_TRANSFORMS_IN_MOTION
         };
         self.too_many_show = visible.len() > count_that_fits;
-        // A layer whose content keeps changing is rastered at every step all the same. It only saves rastering the page
-        // around it, which takes at most the area of the viewport, and is composited on top. So layers of such content
-        // are not worth it once they cover more than the viewport together, as where they overlap.
+        // What keeps changing in a layer is rastered at every step all the same. There, the layer only saves rastering the
+        // page around it, which takes at most the area of the viewport, and is composited on top. So layers are not worth
+        // it once what keeps changing in them covers more than the viewport together, as where they overlap.
         let area_of_changing_content: i64 = visible
             .iter()
-            .filter(|(node, _)| {
-                self.changing_transforms
-                    .get(node)
-                    .is_some_and(|transform| transform.content_keeps_changing_at(self.latest_note))
+            .map(|(node, area)| {
+                let share = self.changing_transforms.get(node).map_or(0.0, |transform| {
+                    transform.share_of_content_that_keeps_changing_at(self.latest_note)
+                });
+                (*area as f64 * f64::from(share)) as i64
             })
-            .map(|&(_, area)| area)
             .sum();
         let area_worth_layers = if self.changing_content_covers_too_much {
             viewport_area / 4 * 3
@@ -438,15 +455,16 @@ mod tests {
         let areas_of = |area: i64| -> Vec<(SpatialNodeIndex, i64)> { nodes.iter().map(|&node| (node, area)).collect() };
         let mut transforms = TransformsInMotion::default();
         let mut now = 0;
-        let mut move_for = |transforms: &mut TransformsInMotion, frame_count: i64, content_changes: bool| {
+        let mut move_for = |transforms: &mut TransformsInMotion, frame_count: i64, changed_share: Option<f32>| {
             for _ in 0..frame_count {
                 now += FRAME;
                 transforms.latest_note = at(now);
                 for &node in &nodes {
                     transforms.transform_changed(node, at(now));
                 }
-                if content_changes {
-                    transforms.content_changed(&nodes, at(now));
+                if let Some(share) = changed_share {
+                    let changes: Vec<(SpatialNodeIndex, f32)> = nodes.iter().map(|&node| (node, share)).collect();
+                    transforms.content_changed(&changes, at(now));
                 }
             }
         };
@@ -455,13 +473,13 @@ mod tests {
         };
 
         // Content that stays the same gets layers, however large.
-        move_for(&mut transforms, 10, false);
+        move_for(&mut transforms, 10, None);
         assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
         // So does content that changed a few times.
-        move_for(&mut transforms, 3, true);
+        move_for(&mut transforms, 3, Some(1.0));
         assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
 
-        move_for(&mut transforms, 10, true);
+        move_for(&mut transforms, 10, Some(1.0));
         assert_eq!(
             count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveLayersToLargest),
             4
@@ -473,10 +491,18 @@ mod tests {
         assert_eq!(count_of_layers(&mut transforms, 250, WhenTooManyShow::GiveNoLayers), 4);
         assert_eq!(count_of_layers(&mut transforms, 251, WhenTooManyShow::GiveNoLayers), 0);
 
-        // And once it stays the same for a while.
-        move_for(&mut transforms, 40, false);
+        // Small parts that change count for no more than they cover, and larger ones only if they keep changing.
+        move_for(&mut transforms, 4, Some(0.05));
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
+        move_for(&mut transforms, 1, Some(1.0));
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
+        move_for(&mut transforms, 3, Some(1.0));
         assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 0);
-        move_for(&mut transforms, 40, false);
+
+        // It also gets them once it stays the same for a while.
+        move_for(&mut transforms, 40, None);
+        assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 0);
+        move_for(&mut transforms, 40, None);
         assert_eq!(count_of_layers(&mut transforms, 900, WhenTooManyShow::GiveNoLayers), 4);
     }
 

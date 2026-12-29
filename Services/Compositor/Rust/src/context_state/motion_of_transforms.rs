@@ -32,7 +32,8 @@ impl ContextState {
         }
     }
 
-    /// Notes which transforms in motion the page published other content for than `previous_list` has.
+    /// Notes which transforms in motion the page published other content for than `previous_list` has, once the scroll
+    /// offsets are those of the published tree.
     pub(super) fn note_content_the_page_changed(&mut self, previous_list: Option<Rc<DisplayList>>, now: MonotonicTime) {
         let Some(previous_list) = previous_list else {
             return;
@@ -41,9 +42,11 @@ impl ContextState {
         if transforms.is_empty() {
             return;
         }
-        let transforms_with_other_content = self
-            .scene
-            .transforms_with_other_content_than_in(&previous_list, &transforms);
+        let transforms_with_other_content = self.scene.transforms_with_other_content_than_in(
+            &previous_list,
+            &transforms,
+            self.scroll_state_snapshot.device_offsets(),
+        );
         self.transforms_in_motion
             .content_changed(&transforms_with_other_content, now);
     }

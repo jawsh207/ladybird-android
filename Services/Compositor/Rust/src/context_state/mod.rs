@@ -976,7 +976,6 @@ impl ContextState {
         let previous_list = self.scene.display_list().clone();
         self.scene.install(Rc::new(update.display_list), update.tree, now);
         self.note_transforms_the_page_changed(previous_tree, now);
-        self.note_content_the_page_changed(previous_list, now);
         self.keyboard_scroll_controller.forget_target();
         let previous_scroll_state = std::mem::replace(&mut self.scroll_state_snapshot, update.scroll_state_snapshot);
         self.restart_caret_blink(update.caret_blink_cycle_start_time_ns, now);
@@ -996,6 +995,7 @@ impl ContextState {
             &scroll_offsets_of_known_nodes,
             Some(previous_scroll_state),
         );
+        self.note_content_the_page_changed(previous_list, now);
         self.adopt_keyboard_scroll_state(update.keyboard_scroll_state);
         true
     }
