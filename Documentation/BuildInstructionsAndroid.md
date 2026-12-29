@@ -46,8 +46,7 @@ The tests in [UI/Android/src/androidTest](../UI/Android/src/androidTest/java/org
 person does: they load pages, open and close tabs, go back and forward, type in a form, copy text, change the theme,
 play videos and restart the app with open tabs. Another test asks Android whether the processes that read what sites send
 are isolated from the app, and whether the sandbox is on in every helper but the camera's, whose permission it lacks. The
-pages come from a server in the test, so they
-need no internet. On the x86_64 emulator:
+pages come from a server in the test, so they need no internet. On the x86_64 emulator:
 
 ```sh
 UI/Android/build-native.sh x86_64
@@ -110,7 +109,8 @@ the `android` branch.
 ## Versions and releases
 
 The version is in [UI/Android/version.properties](../UI/Android/version.properties), as `major.minor.patch`, or
-`major.minor.patch.fix` for a fix between two releases. It stays below 1.0 while the port is in alpha. The version code that Android orders versions by follows from it.
+`major.minor.patch.fix` for a fix between two releases. It stays below 1.0 while the port is in alpha. The version code
+that Android orders versions by follows from it.
 [UI/Android/CHANGELOG.md](../UI/Android/CHANGELOG.md) lists what each release changed, with what's coming under
 "Unreleased". The release's changelog in the store listing is made from those notes and has to stay within 400
 characters, as F-Droid shows 500: when the notes are longer, `release.sh` stops before it changes anything, and asks
@@ -146,17 +146,38 @@ at a time.
 [UI/Android/check-advisories.py](../UI/Android/check-advisories.py) tells which of upstream's published security
 advisories the latest release, the newest prerelease and `android` may lack the fix of.
 
-`release.sh` can also build a release on a computer, without publishing it:
+### Releasing from a computer
+
+When Actions doesn't work, a computer that has the keys can take the same steps. Nothing tests the commit then, so run
+the app's tests on an emulator first. Start from `android` as it is on GitHub, in a clean tree:
 
 ```sh
-UI/Android/release.sh 0.2.0  # Builds Build/release/Vedalia-0.2.0-arm64-v8a.apk
+git fetch origin
+git switch -c release-0.2.0 origin/android
+UI/Android/release.sh prepare 0.2.0
+UI/Android/release.sh build
+UI/Android/release.sh sign Build/release/Vedalia-0.2.0-arm64-v8a-unsigned.apk  # Prints the APK's SHA-256
+UI/Android/release.sh draft
 ```
 
-This makes the same commit as `prepare`, tags it as `v0.2.0`, and builds and signs the APK. The commit and the tag stay
-on the computer, as `android` only takes commits from pull requests.
+Try the draft's APK on a phone. Then publish it, on the same branch:
 
-To turn a prerelease into a release by hand, run `gh release edit v0.2.0 --prerelease=false --latest` and then
-`UI/Android/fdroid-repo.sh --publish`.
+```sh
+UI/Android/release.sh publish <SHA-256>  # Tags the commit, and makes the draft a prerelease
+gh release edit v0.2.0 --repo kleops9/ladybird-android --prerelease=false --latest
+UI/Android/fdroid-repo.sh --publish
+```
+
+The last two commands turn a prerelease into the release, and also do that for one that release.yml made. Leave them out
+to publish only a prerelease.
+
+Once Actions works again, push the branch and merge it into `android` with a pull request, as `android` doesn't have the
+version until then. release.yml does nothing for a version that has a tag.
+
+`UI/Android/release.sh 0.2.0` only builds: it makes the commit of `prepare`, tags it, and builds and signs
+`Build/release/Vedalia-0.2.0-arm64-v8a.apk`. All of that stays on the computer.
+
+### The keys
 
 Releases are signed with the key in the keystore that `LADYBIRD_KEYSTORE` names, with `LADYBIRD_KEY_ALIAS`,
 `LADYBIRD_KEYSTORE_PASSWORD` and `LADYBIRD_KEY_PASSWORD`. The script reads them from
@@ -181,9 +202,32 @@ The workflows take the keys from GitHub environments that only the branch `andro
 | `publish-prerelease` | A deploy key that pushes the versions' tags | Yes |
 | `publish-release` | Nothing | Yes |
 | `fdroid` | The key that signs the F-Droid repository's index, and a deploy key for that repository | No, but it runs after `publish-release` |
+| `upstream-merge` | The token that [upstream-merge.yml](../.github/workflows/upstream-merge.yml) pushes with | No |
 
 [UI/Android/upload-signing-secrets.sh](../UI/Android/upload-signing-secrets.sh) copies them there from a computer that has
 them. GitHub doesn't give them back, so keep a copy that isn't online.
+
+### If a key leaks
+
+First stop what could use it: turn off Actions, as under "Pausing the automation", and reject the runs that wait for an
+approval. Then look for releases, tags, deploy keys and commits that nobody can explain. After that, it depends on what
+leaked:
+
+- **The deploy keys** (`TAG_DEPLOY_KEY` and `FDROID_DEPLOY_KEY`): delete them under Settings › Deploy keys, here or in
+  the F-Droid repository. `upload-signing-secrets.sh` makes new ones.
+- **`UPSTREAM_MERGE_TOKEN`:** delete it in the settings of the account that made it, under Developer settings, make a
+  new one, and set it in the environment `upstream-merge`. It acts as that account, so check what the account did.
+- **The F-Droid repository's key:** make a new one with `fdroid init`, publish the repository with it, and put the new
+  fingerprint and QR code in the README. Everyone who added the repository has to remove it and add it again.
+  `fdroid-repo.sh` refuses to publish with another key than before, so that check has to be passed over once.
+- **The app's key:** this is the worst case, as whoever has it can sign an APK that Android takes for an update of
+  Vedalia. Tell users at once to update only from this repository's releases or its F-Droid repository. Uploading
+  another key isn't enough, as Android refuses an update that another key signed. There are two ways on, and neither is
+  prepared:
+  - an app with another application ID and key, which everyone has to install anew, without their data,
+  - a proof that the old key hands over to a new one, which `apksigner rotate` makes. Android's documentation doesn't
+    recommend that for Android 12 and earlier, which the app supports, and a phone that hasn't updated yet still trusts
+    the old key. `release.sh` would have to learn it, as it refuses an APK that another key signed.
 
 ### The F-Droid repository
 
@@ -247,3 +291,40 @@ The workflow needs the secret `UPSTREAM_MERGE_TOKEN`, a fine-grained personal ac
 and write access to contents, workflows, pull requests and issues. The token that Actions gives a workflow can't push
 commits that change workflows, which upstream's often do. The secret belongs in the environment `upstream-merge`, which
 only the `android` branch can use, rather than in the repository's secrets, which a workflow on any branch can read.
+
+## The automation
+
+What happens without anyone starting it. Times are those of Amsterdam, except for the workflows, whose times are UTC,
+and which GitHub can start hours late:
+
+| When | What | Where |
+|-|-|-|
+| Every 3 hours | Looks at new issues and comments, and opens a pull request for a bug whose cause it finds | Scheduled task, [issues.md](../.claude/automation/issues.md) |
+| Every day at 17:00 | Reports to the owner's phone, and changes nothing | Scheduled task, [daily-report.md](../.claude/automation/daily-report.md) |
+| Sunday, Tuesday and Thursday, 04:17 | Merges upstream into the branch `upstream-merge` | [upstream-merge.yml](../.github/workflows/upstream-merge.yml) |
+| Monday, Wednesday and Friday, 06:30 | Finishes that merge, and prepares the next version | Scheduled task, [upstream.md](../.claude/automation/upstream.md) |
+| Sunday, 04:23 | Offers the newest prerelease as the release | [weekly-release.yml](../.github/workflows/weekly-release.yml) |
+
+The scheduled tasks run in Claude's cloud, on the owner's account at claude.ai, where their times and models are set.
+The two that change something act on GitHub as `vedalia-bot`, which can push branches and open pull requests. The
+rulesets and the environments keep it from merging into `android` and from approving a release.
+[CLAUDE.md](../CLAUDE.md) has the rules for them. The daily report looks for security advisories that the releases lack
+the fix of, for which it also needs access to upstream's repository.
+
+Nothing gets into `android` and nothing is published without the owner:
+
+1. **A pull request** is merged by the owner, once its tests passed and its debug APK did well on a phone.
+2. **A version** starts with a merge that changes `version.properties`, and waits for `sign-draft` and
+   `publish-prerelease`.
+3. **A release** waits for `publish-release`.
+
+### Pausing the automation
+
+- **The scheduled tasks:** turn each off at https://claude.ai/code/routines.
+- **The workflows:** under Settings › Actions › General, choose "Disable actions". No workflow starts then, so no pull
+  request can be merged either, as the required tests don't run. To stop only one, open it under Actions, and choose
+  "Disable workflow" in its menu.
+- **`vedalia-bot`:** remove it under Settings › Collaborators, which also ends what a task that is still running can do.
+
+A run that waits for an approval does nothing until it gets one, so it doesn't have to be stopped. After 30 days it
+counts as rejected.
