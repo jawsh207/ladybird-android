@@ -179,4 +179,12 @@ internal abstract class BrowserTest {
         File(instrumentation.targetContext.cacheDir, "failed-test.png").outputStream().use { screenshot.compress(Bitmap.CompressFormat.PNG, 100, it) }
         screenshot.recycle()
     }
+
+    protected companion object {
+        /**
+         * H.264 video with AAC sound, as most sites' videos have. It's
+         * media-source/mp4/test-av-384k-44100Hz-1ch-320x240-30fps-10kfr.mp4 of the web platform tests.
+         */
+        const val MP4_VIDEO = "h264-aac-320x240.mp4"
+    }
 }

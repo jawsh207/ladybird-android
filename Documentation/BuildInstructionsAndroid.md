@@ -44,8 +44,9 @@ Debug builds are optimized with line tables, so backtraces show functions and li
 
 The tests in [UI/Android/src/androidTest](../UI/Android/src/androidTest/java/org/serenityos/ladybird) use the app as a
 person does: they load pages, open and close tabs, go back and forward, type in a form, copy text, change the theme,
-play a video and restart the app with open tabs. Another test asks Android whether the processes that read pages are
-isolated from the app, and whether the sandbox is on in every helper. The pages come from a server in the test, so they
+play videos and restart the app with open tabs. Another test asks Android whether the processes that read what sites send
+are isolated from the app, and whether the sandbox is on in every helper but the camera's, whose permission it lacks. The
+pages come from a server in the test, so they
 need no internet. On the x86_64 emulator:
 
 ```sh

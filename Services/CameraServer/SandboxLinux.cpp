@@ -23,7 +23,7 @@ ErrorOr<void> apply_sandbox(StringView)
     // graphics buffers.
     Sandbox::prepare_android_graphics_buffers();
     Sandbox::open_android_binder();
-    TRY(Sandbox::restrict_filesystem_to_android_system());
+    TRY(Sandbox::restrict_filesystem_to_android_system(Sandbox::UsesGPU::No));
     auto policy = Sandbox::android_system_service_seccomp_policy();
     policy.allow_epoll();
     TRY(policy.install());

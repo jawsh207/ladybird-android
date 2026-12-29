@@ -341,14 +341,15 @@ static bool is_sandboxed_on_android(ProcessType type)
         return false;
     return type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::RequestServer || type == ProcessType::WebRTCClient
         || type == ProcessType::MediaServer || type == ProcessType::VideoDecoderServer || type == ProcessType::Compositor
-        || type == ProcessType::AudioServer || type == ProcessType::CameraServer;
+        || type == ProcessType::AudioServer || type == ProcessType::CameraServer || type == ProcessType::ScreenCaptureServer;
 }
 
 // Helpers that need neither the network nor the system's devices and services run in isolated processes, whose user
 // can't open the app's files or reach the other helpers' memory. Their file broker opens what their sandbox allows.
 static bool is_isolated_on_android(ProcessType type)
 {
-    return is_sandboxed_on_android(type) && (type == ProcessType::WebContent || type == ProcessType::ImageDecoder);
+    return is_sandboxed_on_android(type)
+        && (type == ProcessType::WebContent || type == ProcessType::ImageDecoder || type == ProcessType::MediaServer);
 }
 #endif
 

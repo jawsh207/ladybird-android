@@ -51,7 +51,7 @@ ErrorOr<void> apply_sandbox(StringView, StringView, [[maybe_unused]] StringView 
     Sandbox::open_android_binder();
     Vector<Sandbox::PathRule> paths;
     TRY(Sandbox::add_path_if_exists(paths, resource_root, Sandbox::PathRule::Access::ReadOnly));
-    TRY(Sandbox::restrict_filesystem_to_android_system(move(paths)));
+    TRY(Sandbox::restrict_filesystem_to_android_system(Sandbox::UsesGPU::Yes, move(paths)));
 #endif
 
     Sandbox::SeccompPolicy policy;
