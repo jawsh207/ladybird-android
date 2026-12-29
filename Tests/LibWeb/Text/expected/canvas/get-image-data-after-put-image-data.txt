@@ -1,0 +1,22 @@
+{} moved pixels: true
+{} opaque pixels: true
+{} transparent colors: true
+{} new translucent colors: true
+{"alpha":false} moved pixels: true
+{"alpha":false} opaque pixels: true
+{"alpha":false} transparent colors: true
+{"alpha":false} new translucent colors: true
+{"colorSpace":"display-p3"} moved pixels: true
+{"colorSpace":"display-p3"} opaque pixels: true
+{"colorSpace":"display-p3"} transparent colors: true
+{"colorSpace":"display-p3"} new translucent colors: true
+{"willReadFrequently":true} moved pixels: true
+{"willReadFrequently":true} opaque pixels: true
+{"willReadFrequently":true} transparent colors: true
+{"willReadFrequently":true} new translucent colors: true
+Written: 255
+Cleared: 0
+Filled: 9
+One pixel written: 0,0,0,0,255,255,255,255
+In another color space: 255
+Reset: 0
