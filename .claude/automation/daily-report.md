@@ -1,9 +1,9 @@
 # Task: daily report
 
-Runs every day at 20:00, Europe/Amsterdam. **Read-only:** change nothing on GitHub or in the repository, and push
+Runs every day at 17:00, Europe/Amsterdam. **Read-only:** change nothing on GitHub or in the repository, and push
 nothing. Follow the rules for cloud tasks in `CLAUDE.md`.
 
-Look at `kleops9/ladybird-android` on GitHub since yesterday 20:00. The report goes to the owner's phone, so write at
+Look at `kleops9/ladybird-android` on GitHub since yesterday 17:00. The report goes to the owner's phone, so write at
 most 15 short lines in plain words, with links. Leave out a part that has nothing in it. If nothing happened and nothing
 waits, send one line.
 
