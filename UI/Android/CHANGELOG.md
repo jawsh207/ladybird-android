@@ -14,6 +14,8 @@ explains how releases are made.
   bookmarks, there are two rows of sites. Its top is smaller, with the name and the logo on the left.
 - A new tab shows the new tab page rather than the keyboard and a list of recent pages, which open when you tap the address
   bar or the search field.
+- What reads the video and sound files of sites runs in an isolated process, as the pages do, without the app's
+  permissions or files. The parts of the engine that play video and sound and use the camera can do less, too.
 
 ## 0.4.5.1 (2026-12-28)
 

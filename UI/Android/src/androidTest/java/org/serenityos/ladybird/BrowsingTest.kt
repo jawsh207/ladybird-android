@@ -376,6 +376,43 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** Android's own decoder shows the picture where the phone has one, as the app has none for H.264. */
+    @Test
+    fun playsAnMp4WithSound() = PageServer().use { server ->
+        server.serve("/video.mp4", "video/mp4", instrumentation.context.assets.open(MP4_VIDEO).use { it.readBytes() })
+        server.servePage("/video", "MP4", body = """
+            <video playsinline src="/video.mp4" style="display: block; width: 100%; height: 100%"></video>
+            <script>
+                const video = document.querySelector("video");
+                video.addEventListener("error", () => report("video", "error " + video.error.code + ": " + video.error.message));
+                video.addEventListener("canplay", () => report("video", "ready"), { once: true });
+                // A picture that was decoded has more than one color, unlike the black of one that wasn't.
+                function hasPicture() {
+                    const canvas = document.createElement("canvas");
+                    canvas.width = canvas.height = 32;
+                    const context = canvas.getContext("2d");
+                    context.drawImage(video, 0, 0, 32, 32);
+                    const { data } = context.getImageData(0, 0, 32, 32);
+                    return data.some((value, i) => i % 4 !== 3 && Math.abs(value - data[i % 4]) > 32);
+                }
+                onclick = () => {
+                    video.play().catch(error => report("video", "didn't start: " + error));
+                    const timer = setInterval(() => {
+                        if (video.currentTime < 1 || !hasPicture())
+                            return;
+                        clearInterval(timer);
+                        report("video", "shows " + video.videoWidth + "x" + video.videoHeight);
+                    }, 250);
+                };
+            </script>
+        """)
+        browse(server.url("/video")) { scenario ->
+            server.waitForReport("video", "ready")
+            touchPage(scenario)
+            server.waitForReport("video", "shows 320x240")
+        }
+    }
+
     /**
      * A video in full screen goes on in a small window when the user leaves the app. Players such as YouTube's stop when
      * their page gets small, or much smaller than the screen, so the page must see neither. The toolbar stays away, also

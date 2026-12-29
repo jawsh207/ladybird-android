@@ -17,13 +17,6 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(Sandbox::install_no_new_privileges());
     TRY(Sandbox::configure_runtime());
 
-#if defined(AK_OS_ANDROID)
-    // MediaCodec decodes in the system's codec service, which it talks to over Binder and shares buffers with.
-    Sandbox::prepare_android_media_codecs();
-    TRY(Sandbox::restrict_filesystem_to_android_system());
-    TRY(Sandbox::android_system_service_seccomp_policy().install());
-    return {};
-#else
     auto executable_path = TRY(Core::System::current_executable_path());
     auto build_root = LexicalPath::dirname(LexicalPath::dirname(executable_path));
 
@@ -33,6 +26,11 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(Sandbox::add_path_if_exists(paths, LexicalPath::join(build_root, "lib"sv).string(), Sandbox::PathRule::Access::ReadOnly));
     TRY(Sandbox::add_loaded_library_directories(paths, build_root));
     TRY(Sandbox::add_path_if_exists(paths, "/proc/self"sv, Sandbox::PathRule::Access::ReadOnly));
+#if defined(AK_OS_ANDROID)
+    // This reads what sites send, so it runs in an isolated process and reaches none of the system's services. Android's
+    // own decoders are in the VideoDecoderServer.
+    TRY(Sandbox::add_android_system_paths(paths));
+#endif
 
     TRY(Sandbox::restrict_filesystem(paths.span()));
 
@@ -46,7 +44,6 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(policy.install());
 
     return {};
-#endif
 }
 
 }

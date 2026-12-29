@@ -33,6 +33,8 @@ use libmedia_rust::video_decoder::{DecodeCompletedCallback, DecodeIntent, Storag
 use libmedia_rust::video_frame::VideoFrame;
 use libmedia_rust::video_frame_metadata::{FramePlaneLayout, frame_plane_layout};
 use std::sync::Arc;
+#[cfg(target_os = "android")]
+use std::time::Instant;
 
 // FFmpeg's libopenh264 wrapper has no flush callback. Its reference pictures and end-of-stream state survive
 // avcodec_flush_buffers(), so the next keyframe after a seek needs a fresh decoder.
@@ -54,13 +56,20 @@ pub struct FFmpegVideoDecoder {
     // What one of Android's decoders would be opened with, until the first frame was sent.
     #[cfg(target_os = "android")]
     android_decoder_candidate: Option<DecoderParameters>,
-    // What the software decoder is opened with again if the one of Android's that took over from it fails.
+    // Whether the stream can go on in the MediaServer's software decoder if the one of Android's that has it fails.
     #[cfg(target_os = "android")]
-    software_fallback: Option<DecoderParameters>,
+    has_software_fallback: bool,
     // One of Android's decoders failed as the stream ended, which the next output tells.
     #[cfg(target_os = "android")]
     failed_at_end_of_stream: bool,
+    // Until when one of Android's decoders may take to give its next frame, once the stream has ended.
+    #[cfg(target_os = "android")]
+    draining_deadline: Option<Instant>,
 }
+
+/// How long one of Android's decoders may take for each frame that is left when the stream ends.
+#[cfg(target_os = "android")]
+const TIME_LIMIT_FOR_DRAINING_A_FRAME: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(target_os = "android")]
 struct DecoderParameters {
@@ -103,30 +112,63 @@ impl FFmpegVideoDecoder {
         if track_type_from_codec_id(codec.codec_id()) != TrackType::Video {
             return None;
         }
-        if !library.has_decoder(codec.codec_id()) {
+        // Our FFmpeg has only Android's decoders for these, which capabilities_of_android() tells of.
+        #[cfg(target_os = "android")]
+        if matches!(codec.codec_id(), CodecID::H264 | CodecID::H265) {
             return None;
         }
-        // H.264 and H.265 are decoded by the device, and few devices go beyond 8 bits with 4:2:0 chroma, which are the
-        // profiles up to High and Main. FFmpeg can't read the frames of more bits that they would give either.
-        #[cfg(target_os = "android")]
-        {
-            let profile_is_beyond_8_bits = match codec.codec_id() {
-                CodecID::H264 => codec
-                    .h264_parameters()
-                    .is_some_and(|parameters| parameters.profile_idc > 100),
-                CodecID::H265 => codec
-                    .h265_parameters()
-                    .is_some_and(|parameters| parameters.profile_idc > 1),
-                _ => false,
-            };
-            if profile_is_beyond_8_bits {
-                return None;
-            }
+        if !library.has_decoder(codec.codec_id()) {
+            return None;
         }
         Some(DecoderCapabilities {
             smooth: true,
             power_efficient: false,
         })
+    }
+
+    /// What Android's own decoders decode, which the VideoDecoderServer hosts: they're reached over Binder, which the
+    /// MediaServer has no access to, as it reads what sites send.
+    #[cfg(target_os = "android")]
+    pub fn capabilities_of_android(codec: &ParsedCodec) -> Option<DecoderCapabilities> {
+        // Few devices go beyond 8 bits with 4:2:0 chroma, which are the profiles up to High and Main, and 0 for VP9.
+        // FFmpeg can't read the frames of more bits that they would give either.
+        let profile_is_beyond_8_bits = match codec.codec_id() {
+            CodecID::H264 => codec
+                .h264_parameters()
+                .is_some_and(|parameters| parameters.profile_idc > 100),
+            CodecID::H265 => codec
+                .h265_parameters()
+                .is_some_and(|parameters| parameters.profile_idc > 1),
+            CodecID::VP9 => codec.vp9_parameters().is_some_and(|parameters| parameters.profile > 0),
+            _ => return None,
+        };
+        if profile_is_beyond_8_bits {
+            return None;
+        }
+        Some(DecoderCapabilities {
+            smooth: true,
+            power_efficient: false,
+        })
+    }
+
+    /// A decoder of the codec that is one of Android's.
+    #[cfg(target_os = "android")]
+    pub fn try_create_for_android(
+        codec_id: CodecID,
+        codec_initialization_data: &[u8],
+    ) -> DecoderErrorOr<Box<dyn VideoDecoder>> {
+        let library = FFmpegLibrary::bundled();
+        let mut decoder = Self::try_create_with_library(library, codec_id, codec_initialization_data)?;
+        // Android's decoders are configured with the size of the frames, which only the first frame tells for VP9. The
+        // software decoder that is open until then never gets a frame.
+        if codec_id == CodecID::VP9 {
+            decoder.android_decoder_candidate = Some(DecoderParameters {
+                library,
+                codec_id,
+                codec_initialization_data: codec_initialization_data.to_vec(),
+            });
+        }
+        Ok(Box::new(decoder))
     }
 
     pub fn try_create_with_library(
@@ -212,15 +254,13 @@ impl FFmpegVideoDecoder {
             frames_awaiting_output: VideoFramesAwaitingOutput::default(),
             bitstream_analysis,
             #[cfg(target_os = "android")]
-            android_decoder_candidate: (codec_id == CodecID::VP9).then(|| DecoderParameters {
-                library,
-                codec_id,
-                codec_initialization_data: codec_initialization_data.to_vec(),
-            }),
+            android_decoder_candidate: None,
             #[cfg(target_os = "android")]
-            software_fallback: None,
+            has_software_fallback: false,
             #[cfg(target_os = "android")]
             failed_at_end_of_stream: false,
+            #[cfg(target_os = "android")]
+            draining_deadline: None,
         })
     }
 
@@ -233,75 +273,68 @@ impl FFmpegVideoDecoder {
             .map_err(|result| session_creation_error(codec_id, result))
     }
 
-    /// Moves to one of Android's decoders, if the stream has one, before its first frame goes to the software decoder:
-    /// they're configured with the size of the frames, which only the first frame tells for VP9. A stream that none
-    /// decodes, or whose frames FFmpeg can't read from it, stays with the software decoder.
+    /// Opens the one of Android's decoders that try_create_for_android() is for, as the first frame tells the size of the
+    /// frames. If there's none, or FFmpeg couldn't read its frames, the stream goes on with the next decoder, which is
+    /// the MediaServer's in software.
     #[cfg(target_os = "android")]
-    fn try_moving_to_android_decoder(&mut self, coded_frame: &CodedFrame) {
+    fn open_android_decoder_for_first_frame(&mut self, coded_frame: &CodedFrame) -> DecoderErrorOr<()> {
         use libmedia_rust::codecs::vp9;
-        let Some(candidate) = self.android_decoder_candidate.take() else {
-            return;
+        let Some(candidate) = &self.android_decoder_candidate else {
+            return Ok(());
         };
-        let Some(header) = vp9::parse_frame_header(coded_frame.data()) else {
-            return;
+        let header = vp9::parse_frame_header(coded_frame.data())
+            // Profile 0 is 8 bits with 4:2:0 chroma, which Android's decoders give frames FFmpeg can read.
+            .filter(|header| header.profile == 0 && header.size.width() > 0 && header.size.height() > 0);
+        let Some(header) = header else {
+            return Err(DecoderError::with_description(
+                DecoderErrorCategory::NotImplemented,
+                "Android's decoder isn't given this kind of VP9",
+            ));
         };
-        // Profile 0 is 8 bits with 4:2:0 chroma, which Android's decoders give frames FFmpeg can read.
-        if header.profile != 0 || header.size.width() <= 0 || header.size.height() <= 0 {
-            return;
-        }
         let mut options = decoder_options();
         options.coded_width = header.size.width() as u32;
         options.coded_height = header.size.height() as u32;
         options.prefers_android_decoder = true;
-        match FFmpegDecoderSession::create(
+        self.session = FFmpegDecoderSession::create(
             candidate.library,
             candidate.codec_id,
             &candidate.codec_initialization_data,
             &options,
-        ) {
-            Ok(session) => {
-                self.session = session;
-                self.name = ffmpeg_decoder_name(candidate.library, "Android", candidate.codec_id);
-                self.software_fallback = Some(candidate);
-            }
-            Err(result) => ak::dbgln!(
-                "FFmpegVideoDecoder: Decoding {} in software, as Android's decoder couldn't be opened: {}",
-                candidate.codec_id,
-                session_creation_error(candidate.codec_id, result)
-            ),
-        }
+        )
+        .map_err(|result| {
+            DecoderError::format(
+                DecoderErrorCategory::NotImplemented,
+                format_args!(
+                    "Android's decoder couldn't be opened: {}",
+                    session_creation_error(candidate.codec_id, result)
+                ),
+            )
+        })?;
+        self.name = ffmpeg_decoder_name(candidate.library, "Android", candidate.codec_id);
+        self.android_decoder_candidate = None;
+        self.has_software_fallback = true;
+        Ok(())
     }
 
-    /// Goes back to the software decoder if one of Android's failed, and returns the error that has the frames submitted
-    /// again from a keyframe on. Android's decoders can fail at any time: some only once they get a frame, as where the
-    /// system keeps the app and the codec's service from sharing memory, and others when another app needs the codec.
-    /// If the frames themselves are at fault, the software decoder fails as well, and that error is returned as it is.
+    /// Turns an error of one of Android's decoders into the one that has the stream go on with the next decoder, from a
+    /// keyframe on, if the MediaServer has one in software. Android's decoders can fail at any time: some only once they
+    /// get a frame, as where the system keeps the app and the codec's service from sharing memory, and others when another
+    /// app needs the codec. If the frames themselves are at fault, the software decoder fails as well and tells.
     #[cfg(target_os = "android")]
-    fn recover_from_android_decoder_error(&mut self, error: DecoderError) -> DecoderError {
-        if matches!(
-            error.category(),
-            DecoderErrorCategory::TryAgain | DecoderErrorCategory::NeedsMoreInput | DecoderErrorCategory::EndOfStream
-        ) {
+    fn error_of_android_decoder(&self, error: DecoderError) -> DecoderError {
+        if !self.has_software_fallback
+            || matches!(
+                error.category(),
+                DecoderErrorCategory::TryAgain
+                    | DecoderErrorCategory::NeedsMoreInput
+                    | DecoderErrorCategory::EndOfStream
+            )
+        {
             return error;
         }
-        let Some(fallback) = self.software_fallback.take() else {
-            return error;
-        };
-        match Self::create_session(fallback.library, fallback.codec_id, &fallback.codec_initialization_data) {
-            Ok(session) => self.session = session,
-            Err(_) => return error,
-        }
-        ak::dbgln!(
-            "FFmpegVideoDecoder: Decoding {} in software from here on, as Android's decoder failed: {}",
-            fallback.codec_id,
-            error
-        );
-        self.name = ffmpeg_decoder_name(fallback.library, "Software", fallback.codec_id);
-        self.pending_frame = None;
-        self.frames_awaiting_output.flush();
-        DecoderError::with_description(
-            DecoderErrorCategory::NeedsResubmission,
-            "Android's decoder failed, so the software decoder needs the frames",
+        DecoderError::format(
+            DecoderErrorCategory::NotImplemented,
+            format_args!("Android's decoder failed: {error}"),
         )
     }
 
@@ -543,7 +576,10 @@ impl VideoDecoder for FFmpegVideoDecoder {
             }
         }
         #[cfg(target_os = "android")]
-        self.try_moving_to_android_decoder(coded_frame);
+        {
+            self.draining_deadline = None;
+            self.open_android_decoder_for_first_frame(coded_frame)?;
+        }
         let mut pictures_output_for_frame = 1;
         if coded_frame.codec_id() == CodecID::VP9 {
             pictures_output_for_frame = vp9::shown_frame_count(coded_frame.data());
@@ -553,16 +589,18 @@ impl VideoDecoder for FFmpegVideoDecoder {
                 .add(coded_frame, bitstream_metadata, intent, pictures_output_for_frame)?;
         let result = send_coded_frame(&mut self.session, coded_frame, key);
         #[cfg(target_os = "android")]
-        let result = result.map_err(|error| self.recover_from_android_decoder_error(error));
+        let result = result.map_err(|error| self.error_of_android_decoder(error));
         result
     }
 
     fn signal_end_of_stream(&mut self) {
         let result = self.session.send_end_of_stream();
         #[cfg(target_os = "android")]
-        if self.software_fallback.is_some()
-            && !matches!(result.status(), FFmpegStatus::Success | FFmpegStatus::EndOfFile)
         {
+            self.draining_deadline = Some(Instant::now() + TIME_LIMIT_FOR_DRAINING_A_FRAME);
+        }
+        #[cfg(target_os = "android")]
+        if self.has_software_fallback && !matches!(result.status(), FFmpegStatus::Success | FFmpegStatus::EndOfFile) {
             self.failed_at_end_of_stream = true;
             return;
         }
@@ -579,7 +617,7 @@ impl VideoDecoder for FFmpegVideoDecoder {
     ) -> DecoderErrorOr<Arc<VideoFrame>> {
         #[cfg(target_os = "android")]
         if std::mem::take(&mut self.failed_at_end_of_stream) {
-            return Err(self.recover_from_android_decoder_error(DecoderError::with_description(
+            return Err(self.error_of_android_decoder(DecoderError::with_description(
                 DecoderErrorCategory::Unknown,
                 "Android's decoder failed at the end of the stream",
             )));
@@ -589,19 +627,32 @@ impl VideoDecoder for FFmpegVideoDecoder {
             let result = self.session.receive_frame();
 
             #[cfg(target_os = "android")]
-            if self.software_fallback.is_some()
+            if self.has_software_fallback
                 && !matches!(
                     result.status(),
                     FFmpegStatus::Success | FFmpegStatus::TryAgain | FFmpegStatus::EndOfFile
                 )
             {
-                return Err(self.recover_from_android_decoder_error(DecoderError::format(
+                return Err(self.error_of_android_decoder(DecoderError::format(
                     DecoderErrorCategory::Unknown,
                     format_args!(
                         "Android's decoder gave no frame, with code {}",
                         hexadecimal_with_sign(result.error_code())
                     ),
                 )));
+            }
+
+            // Android's decoders work on their own time, and FFmpeg also has no frame when one only tells the format of
+            // its frames. After the end of the stream, that doesn't mean that there are none left.
+            #[cfg(target_os = "android")]
+            if let Some(deadline) = self.draining_deadline {
+                match result.status() {
+                    FFmpegStatus::Success => {
+                        self.draining_deadline = Some(Instant::now() + TIME_LIMIT_FOR_DRAINING_A_FRAME);
+                    }
+                    FFmpegStatus::TryAgain if Instant::now() < deadline => continue,
+                    _ => self.draining_deadline = None,
+                }
             }
 
             match result.status() {
@@ -802,6 +853,7 @@ impl VideoDecoder for FFmpegVideoDecoder {
         #[cfg(target_os = "android")]
         {
             self.failed_at_end_of_stream = false;
+            self.draining_deadline = None;
         }
     }
 

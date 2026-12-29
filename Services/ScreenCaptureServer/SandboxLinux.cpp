@@ -45,7 +45,7 @@ ErrorOr<void> apply_sandbox(StringView)
 
 #if defined(AK_OS_ANDROID)
     // Android has no source to capture the screen from here, so the helper only serves the connection the Hub hands it.
-    TRY(Sandbox::restrict_filesystem_to_android_system());
+    TRY(Sandbox::restrict_filesystem_to_android_system(Sandbox::UsesGPU::No));
     TRY(Sandbox::android_system_service_seccomp_policy().install());
     return {};
 #else
