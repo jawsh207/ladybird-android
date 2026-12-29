@@ -805,3 +805,74 @@ pub fn resolve_font(
         serialized: serialized.into_utf16_string(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::css::color_resolution::EMPTY_INPUT;
+
+    /// The color as a canvas resolves it when the fast path of its color cache leaves it to the full parser.
+    fn parse_and_resolve(source: &str) -> [u8; 4] {
+        // NB: The tests can't make the string that parse_color() takes, as C++ does.
+        let color = with_canvas_parse_context(SPECIAL_CONTEXT_CANVAS_CONTEXT_GENERIC_VALUE, None, |context| {
+            let (minimum, maximum) = (f64::from(f32::MIN), f64::from(f32::MAX));
+            parse_entire_css_primitive_from_source(
+                context,
+                VALUE_TYPE_COLOR,
+                source.as_bytes().into(),
+                minimum,
+                maximum,
+            )
+        });
+        let color = RetainedStyleValueData::from_arc(color.unwrap());
+        let length = FfiLengthResolutionContext::default();
+        let context = AbsolutizationContext {
+            length: &length,
+            scheme: Some(PREFERRED_COLOR_SCHEME_LIGHT),
+            resolved_viewport_relative_length: Cell::new(false),
+            tree_counting: None,
+            random_base_values: &[],
+            document_base_url: &[],
+            style_sheet_resource_context: None,
+            current_color: None,
+        };
+        let color = match absolutize(color.data(), &context) {
+            Some(Absolutized::Changed(value)) => value,
+            Some(Absolutized::Unchanged) | None => color,
+        };
+        let Rgba { r, g, b, a } = to_color(color.data(), &EMPTY_INPUT).unwrap();
+        [r, g, b, a]
+    }
+
+    #[test]
+    fn simple_hsl_colors_match_the_full_parser() {
+        let hues = (0..360).step_by(5).map(|hue| hue.to_string()).chain(
+            [
+                "-150", "7.3", "359.9", "725", "1e10", "1e39", "-1e39", "1e300", "+.5", "-0",
+            ]
+            .map(String::from),
+        );
+        let percentages = [
+            "-10", "0", "0.1", "12.5", "30", "33.3", "50", "58", "66.67", "80", "99.9", "100", "1e300",
+        ];
+        // With and without commas, and with an alpha that a byte can't hold exactly.
+        for hue in hues {
+            for saturation in percentages {
+                for lightness in percentages {
+                    for source in [
+                        format!("hsl({hue}, {saturation}%, {lightness}%)"),
+                        format!("hsla({hue}, {saturation}%, {lightness}%, 33.3%)"),
+                        format!("hsl({hue} {saturation}% {lightness}%)"),
+                        format!("hsl({hue} {saturation} {lightness} / 0.5)"),
+                    ] {
+                        assert_eq!(
+                            crate::parse_simple_color_ascii(source.as_bytes()),
+                            Some(parse_and_resolve(&source)),
+                            "{source}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

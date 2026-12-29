@@ -13,6 +13,7 @@ explains how releases are made.
 
 ### Changed
 - Games and animations that draw many circles into a canvas run faster.
+- Canvas drawings that use many `hsl()` colors, such as rainbow effects and some charts, draw faster.
 - Pages that change the pixels of a picture over and over, such as photo filters, run faster.
 - What reads the video and sound files of sites runs in an isolated process, as the pages do, without the app's
   permissions or files. The parts of the engine that play video and sound and use the camera can do less, too.

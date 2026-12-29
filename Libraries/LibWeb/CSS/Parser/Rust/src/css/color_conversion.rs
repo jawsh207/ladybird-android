@@ -12,7 +12,7 @@ pub type Components = [f32; 4];
 
 // Colors are converted in double precision with the full-precision matrices of CSS Color 4's sample code, since the hue
 // of a color with little chroma is very sensitive to rounding.
-type Color = [f64; 4];
+pub(crate) type Color = [f64; 4];
 type Matrix = [[f64; 3]; 3];
 
 pub const RGB: u8 = 0;
@@ -317,7 +317,7 @@ fn rectangular_to_polar(color: Color) -> Color {
 }
 
 // Algorithm from https://drafts.csswg.org/css-color-3/#hsl-color
-fn hsl_color_to_srgb(color: Color) -> Color {
+pub(crate) fn hsl_color_to_srgb(color: Color) -> Color {
     let mut hue = color[0] % 360.0;
     if hue < 0.0 {
         hue += 360.0;
