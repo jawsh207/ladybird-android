@@ -515,6 +515,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             givePasskeysToEngine()
             // The user may have chosen another default browser in Android's settings.
             reportDefaultBrowserStatus()
+            // The day may be another one by now.
+            updateSeason()
             for (device in CAPTURE_DEVICES) {
                 val authorization = captureAuthorization(device)
                 val reported = reportedCaptureAuthorizations[device]
@@ -1682,10 +1684,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.post { showWaitingPageDialogs() }
     }
 
-    /** From the first of December until Epiphany, the tab counter wears a hat. */
-    private fun isChristmasTime(): Boolean {
-        val today = java.time.LocalDate.now()
-        return today.monthValue == 12 || (today.monthValue == 1 && today.dayOfMonth <= 6)
+    /**
+     * The country in the phone's settings, or what its language suggests if there is none. The language chosen for this
+     * app in Android's settings says nothing about it.
+     */
+    private fun phoneCountry(): String {
+        val locale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            getSystemService(android.app.LocaleManager::class.java).systemLocales[0]
+        else
+            android.content.res.Resources.getSystem().configuration.locales[0]
+        return locale.country.ifEmpty { android.icu.util.ULocale.addLikelySubtags(android.icu.util.ULocale.forLocale(locale)).country }
+    }
+
+    /** Around Christmas, the tab counter wears a hat, and around Easter a bunny's ears. */
+    private fun updateSeason() {
+        val season = Season.of(LocalDate.now(), phoneCountry())
+        binding.christmasHat.isVisible = season == Season.CHRISTMAS
+        binding.easterEars.isVisible = season == Season.EASTER
     }
 
     private fun updateTabCount() {
@@ -1694,7 +1709,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val incognito = activeTab?.isIncognito == true
         val count = tabs.count { it.isIncognito == incognito }
         binding.tabCount.text = if (count > 99) ":D" else count.toString()
-        binding.christmasHat.isVisible = isChristmasTime()
+        updateSeason()
         val normal = tabs.count { !it.isIncognito }
         binding.tabSwitcher.switcherSegmentNormal.text = resources.getQuantityString(R.plurals.open_tabs, normal, normal)
         binding.tabSwitcher.switcherIncognitoCount.text = tabs.count { it.isIncognito }.toString()

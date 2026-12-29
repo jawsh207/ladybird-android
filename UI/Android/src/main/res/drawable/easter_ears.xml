@@ -1,0 +1,13 @@
+<!-- Bunny ears that stand on the tab counter around Easter. The thin gray line keeps them apart from a light toolbar. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp" android:height="15dp"
+    android:viewportWidth="32" android:viewportHeight="24">
+    <path android:fillColor="#FFFFFF" android:strokeColor="#66000000" android:strokeWidth="0.8"
+        android:pathData="M9.5,23.4C6,17 4.6,9 6.4,3.8C7.4,0.8 10.2,0.8 11.6,3.6C14,8.4 15,16 14.6,23.4Z" />
+    <path android:fillColor="#F48FB1"
+        android:pathData="M10.6,21.5C8.3,16 7.4,9.6 8.4,5.4C8.8,3.8 9.7,3.8 10.4,5.3C12.2,9.4 13,15.6 12.8,21.5Z" />
+    <path android:fillColor="#FFFFFF" android:strokeColor="#66000000" android:strokeWidth="0.8"
+        android:pathData="M22.5,23.4C26,17 27.4,9 25.6,3.8C24.6,0.8 21.8,0.8 20.4,3.6C18,8.4 17,16 17.4,23.4Z" />
+    <path android:fillColor="#F48FB1"
+        android:pathData="M21.4,21.5C23.7,16 24.6,9.6 23.6,5.4C23.2,3.8 22.3,3.8 21.6,5.3C19.8,9.4 19,15.6 19.2,21.5Z" />
+</vector>
