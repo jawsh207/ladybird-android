@@ -37,18 +37,18 @@ ErrorOr<void> restrict_filesystem(bool allow_gpu_driver)
 ErrorOr<void> apply_sandbox(StringView)
 {
 #if defined(AK_OS_ANDROID)
-    // The file broker covers every thread, so the file system is restricted here, once the decoders have started. They
-    // decode through MediaCodec, in the system's codec service, which they reach over Binder.
+    // The decoders are Android's: MediaCodec, which decodes in the system's codec service. It is reached over Binder and
+    // hands over the pictures in graphics buffers. The file broker covers every thread, so the file system is restricted
+    // here, once both are set up. The service uses the hardware, and this process doesn't.
     TRY(Sandbox::install_no_new_privileges());
     TRY(Sandbox::configure_runtime());
+    Sandbox::prepare_android_graphics_buffers();
     Sandbox::prepare_android_media_codecs();
-    TRY(Sandbox::restrict_filesystem_to_android_system());
-#endif
-
+    TRY(Sandbox::restrict_filesystem_to_android_system(Sandbox::UsesGPU::No));
+    TRY(Sandbox::android_system_service_seccomp_policy().install());
+    return {};
+#else
     Sandbox::SeccompPolicy policy;
-#if defined(AK_OS_ANDROID)
-    policy.allow_android_device_operations();
-#endif
     policy.allow_readonly_file_opens();
     policy.allow_filesystem_metadata_queries();
     policy.allow_file_descriptor_operations();
@@ -63,6 +63,7 @@ ErrorOr<void> apply_sandbox(StringView)
     TRY(policy.install());
 
     return {};
+#endif
 }
 
 }

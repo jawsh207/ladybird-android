@@ -30,6 +30,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
 import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -51,7 +52,10 @@ internal class BrowsingTest : BrowserTest() {
 
             onView(withId(R.id.tab_switcher_button)).perform(click())
             onView(withId(R.id.switcher_new_tab)).perform(click())
-            onView(withId(R.id.url_field)).perform(replaceText(server.url("/second")), pressImeActionButton())
+            // Until the user taps the address bar, nothing covers the new tab page.
+            onView(withId(R.id.ntp_search)).check(matches(isDisplayed()))
+            onView(withId(R.id.suggestions)).check(matches(not(isDisplayed())))
+            onView(withId(R.id.url_field)).perform(click(), replaceText(server.url("/second")), pressImeActionButton())
             server.waitForReport("shown", "/second")
             waitForTabCount(scenario, 2)
             waitForPageColor(scenario, Color.rgb(30, 30, 200))
@@ -369,6 +373,43 @@ internal class BrowsingTest : BrowserTest() {
         browse(server.url("/video")) { scenario ->
             server.waitForReport("video", "plays")
             waitForPageColor(scenario, Color.rgb(28, 88, 214), tolerance = 24)
+        }
+    }
+
+    /** Android's own decoder shows the picture where the phone has one, as the app has none for H.264. */
+    @Test
+    fun playsAnMp4WithSound() = PageServer().use { server ->
+        server.serve("/video.mp4", "video/mp4", instrumentation.context.assets.open(MP4_VIDEO).use { it.readBytes() })
+        server.servePage("/video", "MP4", body = """
+            <video playsinline src="/video.mp4" style="display: block; width: 100%; height: 100%"></video>
+            <script>
+                const video = document.querySelector("video");
+                video.addEventListener("error", () => report("video", "error " + video.error.code + ": " + video.error.message));
+                video.addEventListener("canplay", () => report("video", "ready"), { once: true });
+                // A picture that was decoded has more than one color, unlike the black of one that wasn't.
+                function hasPicture() {
+                    const canvas = document.createElement("canvas");
+                    canvas.width = canvas.height = 32;
+                    const context = canvas.getContext("2d");
+                    context.drawImage(video, 0, 0, 32, 32);
+                    const { data } = context.getImageData(0, 0, 32, 32);
+                    return data.some((value, i) => i % 4 !== 3 && Math.abs(value - data[i % 4]) > 32);
+                }
+                onclick = () => {
+                    video.play().catch(error => report("video", "didn't start: " + error));
+                    const timer = setInterval(() => {
+                        if (video.currentTime < 1 || !hasPicture())
+                            return;
+                        clearInterval(timer);
+                        report("video", "shows " + video.videoWidth + "x" + video.videoHeight);
+                    }, 250);
+                };
+            </script>
+        """)
+        browse(server.url("/video")) { scenario ->
+            server.waitForReport("video", "ready")
+            touchPage(scenario)
+            server.waitForReport("video", "shows 320x240")
         }
     }
 

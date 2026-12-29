@@ -421,18 +421,18 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         hideTabSwitcherIfShown()
     }
 
-    /** Opens a new tab for the user to type in, as the app's shortcuts do. */
+    /** Opens a new tab over whatever is on screen, as the app's shortcuts do. */
     private fun openEmptyTab(incognito: Boolean) {
         closeEverythingOverTabs()
         openStartPage(incognito)
     }
 
-    /** Opens a new tab that stays empty until the user goes somewhere, and with [typing] lets them type an address. */
-    private fun openStartPage(incognito: Boolean, typing: Boolean = true) {
+    /**
+     * Opens a new tab that stays empty until the user goes somewhere. The address bar waits for a tap, as its suggestions
+     * would cover the new tab page.
+     */
+    private fun openStartPage(incognito: Boolean) {
         createTab(null, activate = true, incognito = incognito)
-        if (typing)
-            binding.urlField.requestFocus()
-        // This includes the suggestions, which cover the start page while the user types.
         if (binding.content.isLaidOut)
             animate(binding.content, R.anim.screen_open)
     }
@@ -515,6 +515,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             givePasskeysToEngine()
             // The user may have chosen another default browser in Android's settings.
             reportDefaultBrowserStatus()
+            // The day may be another one by now.
+            updateSeason()
             for (device in CAPTURE_DEVICES) {
                 val authorization = captureAuthorization(device)
                 val reported = reportedCaptureAuthorizations[device]
@@ -616,10 +618,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         menuPopup?.dismiss()
         // The activity handles these changes itself so tabs survive them, but the chrome's views keep the colors, text
         // sizes and texts they were made with. AppCompat may call this twice for one change.
-        if (chromeConfiguration() != builtChromeConfiguration)
+        if (chromeConfiguration() != builtChromeConfiguration) {
             rebuildUi()
-        else
+        } else {
             updateSwitcherColumns()
+            // Its tiles are as wide as the screen has room for.
+            if (binding.ntp.root.isVisible)
+                refreshNewTabPage()
+        }
     }
 
     /** What the views of the chrome are made for. Other changes, such as rotation, only lay them out again. */
@@ -865,7 +871,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             ToolbarButton.NONE -> {}
             // As in Chrome, a new tab of the kind the user is in: normal or incognito.
             ToolbarButton.NEW_TAB -> openStartPage(incognito = tab.isIncognito)
-            ToolbarButton.NEW_INCOGNITO_TAB -> openStartPage(incognito = true, typing = false)
+            ToolbarButton.NEW_INCOGNITO_TAB -> openStartPage(incognito = true)
             ToolbarButton.BACK -> tab.view?.impl?.traverseHistory(-1)
             ToolbarButton.FORWARD -> tab.view?.impl?.traverseHistory(1)
             ToolbarButton.RELOAD -> tab.view?.impl?.reload()
@@ -1267,21 +1273,36 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.ntp.ntpSearch.setOnClickListener { binding.urlField.requestFocus() }
     }
 
+    /** Shows a row of the most visited sites and two of bookmarks, or two of sites while there are no bookmarks. */
     private fun refreshNewTabPage() {
-        val grid = binding.ntp.ntpTiles
+        val bookmarks = store.bookmarks.take(2 * NTP_COLUMNS).map { it.title to it.url }
+        val sites = store.mostVisited(if (bookmarks.isEmpty()) 2 * NTP_COLUMNS else NTP_COLUMNS).map { it.title to it.url }
+        showTiles(binding.ntp.ntpTilesLabel, binding.ntp.ntpTiles, sites)
+        showTiles(binding.ntp.ntpBookmarksLabel, binding.ntp.ntpBookmarks, bookmarks)
+    }
+
+    /** Fills [grid] with a tile for each title and address, and hides it and its [label] if there are none. */
+    private fun showTiles(label: View, grid: GridLayout, entries: List<Pair<String, String>>) {
+        label.isVisible = entries.isNotEmpty()
+        grid.isVisible = entries.isNotEmpty()
         grid.removeAllViews()
-        val entries = store.mostVisited(8)
-        binding.ntp.ntpTilesLabel.isVisible = entries.isNotEmpty()
-        for (entry in entries) {
+        // The first icon starts and the last one ends where the headings and the search field do. On wide screens, the
+        // tiles stay together at the start.
+        val icon = resources.getDimensionPixelSize(R.dimen.ntp_tile_icon)
+        val margin = resources.getDimensionPixelSize(R.dimen.ntp_margin)
+        val columnWidth = ((dp(resources.configuration.screenWidthDp) - 2 * margin - icon) / (NTP_COLUMNS - 1))
+            .coerceIn(icon, icon + 2 * margin)
+        (grid.layoutParams as ViewGroup.MarginLayoutParams).marginStart = margin - (columnWidth - icon) / 2
+        for ((title, url) in entries) {
             val tile = layoutInflater.inflate(R.layout.item_ntp_tile, grid, false)
-            val host = BrowserStore.hostOf(entry.url)
+            val host = BrowserStore.hostOf(url)
             tile.findViewById<TextView>(R.id.tile_letter).apply {
                 text = host.firstOrNull()?.uppercase() ?: "?"
                 backgroundTintList = ColorStateList.valueOf(getColor(TILE_COLORS[Math.floorMod(host.hashCode(), TILE_COLORS.size)]))
             }
-            tile.findViewById<TextView>(R.id.tile_title).text = entry.title.ifBlank { host }
-            tile.setOnClickListener { navigate(entry.url) }
-            tile.layoutParams = GridLayout.LayoutParams(GridLayout.spec(GridLayout.UNDEFINED), GridLayout.spec(GridLayout.UNDEFINED, 1f)).apply { width = 0 }
+            tile.findViewById<TextView>(R.id.tile_title).text = title.ifBlank { host }
+            tile.setOnClickListener { navigate(url) }
+            tile.layoutParams = GridLayout.LayoutParams().apply { width = columnWidth }
             grid.addView(tile)
         }
     }
@@ -1682,10 +1703,23 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.post { showWaitingPageDialogs() }
     }
 
-    /** From the first of December until Epiphany, the tab counter wears a hat. */
-    private fun isChristmasTime(): Boolean {
-        val today = java.time.LocalDate.now()
-        return today.monthValue == 12 || (today.monthValue == 1 && today.dayOfMonth <= 6)
+    /**
+     * The country in the phone's settings, or what its language suggests if there is none. The language chosen for this
+     * app in Android's settings says nothing about it.
+     */
+    private fun phoneCountry(): String {
+        val locale = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            getSystemService(android.app.LocaleManager::class.java).systemLocales[0]
+        else
+            android.content.res.Resources.getSystem().configuration.locales[0]
+        return locale.country.ifEmpty { android.icu.util.ULocale.addLikelySubtags(android.icu.util.ULocale.forLocale(locale)).country }
+    }
+
+    /** Around Christmas, the tab counter wears a hat, and around Easter a bunny's ears. */
+    private fun updateSeason() {
+        val season = Season.of(LocalDate.now(), phoneCountry())
+        binding.christmasHat.isVisible = season == Season.CHRISTMAS
+        binding.easterEars.isVisible = season == Season.EASTER
     }
 
     private fun updateTabCount() {
@@ -1694,7 +1728,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val incognito = activeTab?.isIncognito == true
         val count = tabs.count { it.isIncognito == incognito }
         binding.tabCount.text = if (count > 99) ":D" else count.toString()
-        binding.christmasHat.isVisible = isChristmasTime()
+        updateSeason()
         val normal = tabs.count { !it.isIncognito }
         binding.tabSwitcher.switcherSegmentNormal.text = resources.getQuantityString(R.plurals.open_tabs, normal, normal)
         binding.tabSwitcher.switcherIncognitoCount.text = tabs.count { it.isIncognito }.toString()
@@ -3040,8 +3074,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 moveTabToGroup(tab, group)
                 updateTabCount()
             }
-            if (!tab.isIncognito)
-                binding.urlField.requestFocus()
         }
         switcher.switcherGroupBack.setOnClickListener { closeGroupView() }
         switcher.switcherGroupTitle.setOnClickListener { openGroup?.let { renameGroup(it) } }
@@ -3593,7 +3625,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             divider()
         } else {
             add(R.drawable.ic_add, R.string.new_tab) { openStartPage(incognito = false) }
-            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { openStartPage(incognito = true, typing = false) }
+            add(R.drawable.ic_incognito, R.string.new_incognito_tab) { openStartPage(incognito = true) }
             divider()
             add(R.drawable.ic_history, R.string.history) { showHistory() }
             add(R.drawable.ic_star_border, R.string.bookmarks) { showBookmarks() }
@@ -5422,6 +5454,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         dialog.setOnDismissListener {
             openScreens.removeAll { it.first === dialog }
             onClosed?.invoke()
+            // The bookmarks and the history may have changed on the screen.
+            if (binding.ntp.root.isVisible)
+                refreshNewTabPage()
         }
     }
 
@@ -5900,6 +5935,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private external fun execMainEventLoop()
 
     companion object {
+        /** How many tiles the new tab page has in a row. */
+        private const val NTP_COLUMNS = 4
+
         /** The colors of the new tab page's tiles, the brand's, one picked for each site by its host. */
         private val TILE_COLORS = intArrayOf(R.color.tile_1, R.color.tile_2, R.color.tile_3, R.color.tile_4, R.color.tile_5, R.color.tile_6)
 

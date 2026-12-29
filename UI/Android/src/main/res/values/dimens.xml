@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The new tab page: the space at its sides, and the size of the cards with the sites' letters -->
+    <dimen name="ntp_margin">24dp</dimen>
+    <dimen name="ntp_tile_icon">60dp</dimen>
+</resources>

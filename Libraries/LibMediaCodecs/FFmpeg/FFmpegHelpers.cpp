@@ -66,8 +66,6 @@ char const* android_decoder_name(CodecID codec_id)
         return "hevc_mediacodec";
     case CodecID::VP9:
         return "vp9_mediacodec";
-    case CodecID::AAC:
-        return "aac_mediacodec";
     default:
         return nullptr;
     }

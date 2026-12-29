@@ -10,8 +10,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Checks what Android says of the engine's processes while a page is open: that those that read what a site sends are
- * isolated from the app, and that the sandbox is on in every helper. Without either, pages look the same as ever.
+ * Checks what Android says of the engine's processes while a page is open that uses nearly all of them: that
+ * those that read what a site sends and need nothing of the system are isolated from the app, and that the sandbox is on
+ * in every helper. Without either, pages look the same as ever.
  *
  * The app can't look at isolated processes, so this asks as the shell, which can.
  */
@@ -34,7 +35,7 @@ internal class IsolationTest : BrowserTest() {
 
     @Test
     fun isolatesWhatReadsPages() = withPage { helpers ->
-        for (name in listOf(RENDERER, IMAGE_DECODER)) {
+        for (name in ISOLATED) {
             val found = helpers().filter { it.name == name }
             assertTrue("There's no $name", found.isNotEmpty())
             for (helper in found) {
@@ -43,7 +44,7 @@ internal class IsolationTest : BrowserTest() {
             }
         }
         // Android gives each isolated process another user, so one can't reach into another either.
-        val uids = helpers().filter { it.name == RENDERER || it.name == IMAGE_DECODER }.map { it.uid }
+        val uids = helpers().filter { it.name in ISOLATED }.map { it.uid }
         assertEquals("Isolated processes share a user", uids.distinct(), uids)
     }
 
@@ -59,17 +60,42 @@ internal class IsolationTest : BrowserTest() {
         // The ban on new executable memory is a filter of its own, which sets no_new_privs too. With only that, there's
         // one filter more than the app has. The sandbox adds two.
         val appFilters = statusOf(Process.myPid())["Seccomp_filters"]?.toInt() ?: return@withPage
-        for (helper in helpers().filter { it.name == RENDERER || it.name == IMAGE_DECODER })
+        for (helper in helpers().filter { it.name in ISOLATED })
             assertTrue("Too few filters, where the app has $appFilters: $helper", helper.filterCount!! >= appFilters + 2)
     }
 
-    /** Opens a page with an image, and runs [check] with a function that lists the engine's processes. */
+    /**
+     * Opens a page that uses every helper but the camera's, which needs a permission, and the screen capture's, which
+     * Android has no use for, and runs [check] with a function that lists the engine's processes.
+     */
     private fun withPage(check: (() -> List<Helper>) -> Unit) = PageServer().use { server ->
-        server.servePage("/", "Isolation", body = """<img src="$IMAGE" onload='report("image", "shown")'>""")
-        browse(server.url("/")) {
+        server.serve("/video.mp4", "video/mp4", instrumentation.context.assets.open(MP4_VIDEO).use { it.readBytes() })
+        server.servePage("/", "Isolation", body = """
+            <img src="$IMAGE" onload='report("image", "shown")'>
+            <video loop playsinline src="/video.mp4"></video>
+            <script>
+                const video = document.querySelector("video");
+                video.addEventListener("canplay", () => report("video", "ready"), { once: true });
+                video.addEventListener("timeupdate", () => { if (video.currentTime > 0) report("video", "plays"); });
+                const connection = new RTCPeerConnection();
+                connection.createDataChannel("test");
+                connection.createOffer().then(offer => connection.setLocalDescription(offer))
+                    .then(() => report("webrtc", "started"), error => report("webrtc", "failed: " + error));
+                onclick = () => video.play().catch(error => report("video", "didn't start: " + error));
+            </script>
+        """)
+        browse(server.url("/")) { scenario ->
             server.waitForReport("image", "shown")
-            val names = helpers().map { it.name }
-            assertTrue("Only found $names", names.containsAll(listOf(HUB, RENDERER, IMAGE_DECODER)))
+            server.waitForReport("webrtc", "started")
+            server.waitForReport("video", "ready")
+            touchPage(scenario)
+            server.waitForReport("video", "plays")
+            var missing = emptySet<String>()
+            waitUntil {
+                missing = USED - helpers().map { it.name }.toSet()
+                missing.isEmpty()
+            }
+            assertTrue("Not running: $missing", missing.isEmpty())
             check(::helpers)
         }
     }
@@ -95,6 +121,10 @@ internal class IsolationTest : BrowserTest() {
         const val HUB = "libladybird-hub.so"
         const val RENDERER = "libladybird-render.so"
         const val IMAGE_DECODER = "libladybird-image.so"
+        const val MEDIA_READER = "libladybird-media.so"
+        val ISOLATED = setOf(RENDERER, IMAGE_DECODER, MEDIA_READER)
+        /** What the test's page needs, in addition to the isolated ones. */
+        val USED = ISOLATED + HUB + setOf("gpu", "net", "video", "audio", "webrtc").map { "$HELPER_PREFIX$it.so" }
         /** Android's Process.FIRST_APP_ZYGOTE_ISOLATED_UID to LAST_ISOLATED_UID, for the device's first user. */
         val ISOLATED_UIDS = 90000..99999
         /** A PNG of one pixel. */
