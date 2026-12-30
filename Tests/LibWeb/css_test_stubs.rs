@@ -28,7 +28,6 @@ extern "C" fn ladybird_utf16_string_create_uninitialized(length: usize, has_lati
         header.write(ak::Utf16StringDataHeader {
             reference_count: std::sync::atomic::AtomicU32::new(1),
             length_in_code_units: u32::try_from(length).unwrap(),
-            length_in_code_points: std::sync::atomic::AtomicU32::new(u32::MAX),
             hash: std::sync::atomic::AtomicU32::new(0),
             flags: std::sync::atomic::AtomicU32::new(if has_latin1_storage { 0 } else { ak::HAS_UTF16_STORAGE }),
         });
@@ -37,9 +36,9 @@ extern "C" fn ladybird_utf16_string_create_uninitialized(length: usize, has_lati
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ladybird_utf16_fly_string_from_utf8(data: *const u8, length: usize) -> usize {
+unsafe extern "C" fn ladybird_utf16_fly_string_from_latin1(data: *const u8, length: usize) -> usize {
     let bytes = unsafe { ak::slice_from_raw_parts(data, length) };
-    let units = std::str::from_utf8(bytes).unwrap().encode_utf16().collect::<Vec<_>>();
+    let units: Vec<_> = bytes.iter().copied().map(u16::from).collect();
     unsafe { ladybird_utf16_fly_string_from_utf16(units.as_ptr(), units.len()) }
 }
 

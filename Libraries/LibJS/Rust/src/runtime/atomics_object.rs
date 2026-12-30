@@ -21,7 +21,6 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -268,7 +267,7 @@ fn do_wait(
         AtomicWaitResult::TimedOut => "timed-out",
         AtomicWaitResult::Woken => "ok",
     };
-    Ok(Value::from_string(PrimitiveString::create_from_utf8(vm, result)))
+    Ok(Value::from_utf8(vm, result))
 }
 
 // 25.4.3.17 AtomicReadModifyWrite ( typedArray, index, value, op ), https://tc39.es/ecma262/#sec-atomicreadmodifywrite
@@ -393,12 +392,7 @@ impl AtomicsObject {
         );
 
         // 25.4.18 Atomics [ %Symbol.toStringTag% ], https://tc39.es/ecma262/#sec-atomics-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Atomics")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Atomics");
     }
 
     // 25.4.4 Atomics.add ( typedArray, index, value ), https://tc39.es/ecma262/#sec-atomics.add

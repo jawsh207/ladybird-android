@@ -7,11 +7,16 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.5.2 (2026-12-30)
+
 ### Added
 - The tab counter wears bunny ears from Palm Sunday to Easter Monday. It follows the Orthodox Easter where your phone's region
   does, such as in Greece. The red hat around Christmas stays.
 
 ### Changed
+- The Ladybird engine as of 30 December 2026. Pages can start to load sooner, as they fetch scripts, styles and pictures
+  earlier and use the connections that they open ahead. Back and forward no longer wait for a page that is still reloading,
+  WebM videos start sooner, and downloads use a secure connection where the site asked for it.
 - Games and animations that draw many circles into a canvas run faster.
 - Animations that move large parts of a page and change them at the same time run faster.
 - Canvas drawings that use many `hsl()` colors, such as rainbow effects and some charts, draw faster.

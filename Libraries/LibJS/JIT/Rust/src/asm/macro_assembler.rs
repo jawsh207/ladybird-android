@@ -135,10 +135,13 @@ pub trait PortableMacroAssembler: Sized {
     /// What the register allocator may use.
     const ALLOCATABLE_GPRS: GprSet;
     const ALLOCATABLE_FPRS: FprSet;
-    /// The register shifts by a register amount take the amount in, on targets that shift by one register only.
-    const SHIFT_AMOUNT_GPR: Option<Gpr>;
     const STACK_POINTER: Gpr;
     const FRAME_POINTER: Gpr;
+
+    /// The register that must hold a shift count, if the target requires one.
+    fn shift_amount_gpr() -> Option<Gpr> {
+        None
+    }
 
     /// The macro assembler of the same target that writes into memory that lives for `'a`.
     type In<'a>: PortableMacroAssembler;
@@ -322,9 +325,24 @@ pub trait PortableMacroAssembler: Sized {
     /// at `limit` (unsigned).
     fn branch_if_stack_pointer_below(&mut self, limit: &Address, target: Label);
     fn branch64_imm(&mut self, condition: Condition, lhs: Gpr, imm: i64, target: Label);
-    /// Compares the high 16 bits of the value with an immediate, which must fit in a byte as a signed number, for
-    /// equality or inequality. May clobber `temp`, which can be the value register.
-    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label);
+    /// Extracts the high 16 bits of `value` into `dst` for one or more
+    /// calls to `branch_extracted_high16()`. The encoding is target-specific.
+    fn extract_high16_for_compare(&mut self, dst: Gpr, value: Gpr) {
+        self.sar64_imm(dst, value, 48);
+    }
+
+    /// Compares the result of `extract_high16_for_compare()` for equality or
+    /// inequality with an immediate that fits in a byte as a signed number.
+    fn branch_extracted_high16(&mut self, condition: Condition, extracted: Gpr, imm: u16, target: Label) {
+        self.branch32_imm(condition, extracted, i32::from(imm.cast_signed()), target);
+    }
+
+    /// A single high word comparison. May clobber `temp`, which can be the value register.
+    fn branch_high16(&mut self, condition: Condition, value: Gpr, imm: u16, temp: Gpr, target: Label) {
+        self.extract_high16_for_compare(temp, value);
+        self.branch_extracted_high16(condition, temp, imm, target);
+    }
+
     /// Like `branch_high16()`, for the high 32 bits.
     fn branch_high32(&mut self, condition: Condition, value: Gpr, imm: u32, temp: Gpr, target: Label);
     /// Compares `lhs` with `cell`, which the code holds where `finish()` lists it.
@@ -343,8 +361,12 @@ pub trait PortableMacroAssembler: Sized {
     /// Compares `lhs` with `compressed`, the compressed pointer of a cell, which the code holds where `finish()` lists
     /// it.
     fn branch32_cell(&mut self, condition: Condition, lhs: Gpr, compressed: CompressedCell, target: Label);
-    /// Branches if the byte at `address` is zero or nonzero.
-    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label);
+    /// Branches if the masked byte at `address` is zero or nonzero.
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, mask: u8, target: Label);
+    /// Branches if the masked 16-bit value at `address` is zero or nonzero.
+    fn branch_test16_memory(&mut self, condition: Condition, address: &Address, mask: u16, target: Label);
+    /// Compares the byte at `address`, zero-extended, with `imm`.
+    fn branch8_memory_imm(&mut self, condition: Condition, address: &Address, imm: u8, target: Label);
     /// Compares the 16-bit value at `address`, zero-extended, with `imm`.
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label);
     /// Compares the 32-bit value at `address` with `rhs`.
@@ -356,6 +378,7 @@ pub trait PortableMacroAssembler: Sized {
     /// Branches on `value & mask`; `condition` is one of Zero, NonZero,
     /// Negative or PositiveOrZero.
     fn branch_test32(&mut self, condition: Condition, value: Gpr, mask: u32, target: Label);
+    fn branch_test32_register(&mut self, condition: Condition, value: Gpr, mask: Gpr, target: Label);
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label);
     /// Sets `dst` to 1 if `lhs condition rhs`, else 0.
     fn compare32_set(&mut self, condition: Condition, dst: Gpr, lhs: Gpr, rhs: Gpr);
@@ -369,6 +392,9 @@ pub trait PortableMacroAssembler: Sized {
     // Control flow.
     /// Takes no code if `target` is bound right after it.
     fn jump(&mut self, target: Label);
+    /// Jumps to the one of `targets` that `value`, a 32-bit integer, is the index of when counting from `first`, or to
+    /// `otherwise` if there is none. The targets are in a table after the code.
+    fn jump_through_table(&mut self, value: Gpr, first: i32, targets: &[Label], otherwise: Label);
     /// Jumps to `target`, whose code starts with `store_passed_index()` and gets `index` there, in a reserved scratch
     /// register.
     fn jump_passing_index(&mut self, index: u32, target: Label);

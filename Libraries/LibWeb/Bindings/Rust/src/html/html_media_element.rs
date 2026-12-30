@@ -22,7 +22,6 @@ use libmediaclient_rust::remote_playback_manager::RemotePlaybackManager;
 use libweb_rust::dom::bindings::{
     self as dom_bindings, HAVE_NOTHING, InterfaceObjectRef, MEDIA_ERR_SRC_NOT_SUPPORTED, MediaElementOps,
     MediaException, MediaFlag, MediaNumber, MediaObject, MediaProviderKind, MediaStep, MediaSteps, RemoteFetchData,
-    register_media_element_ops,
 };
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
@@ -30,12 +29,10 @@ use libweb_rust::media_element_playback_manager;
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class};
-use crate::bindings::dom_node::{DomNode, dom_exception};
+use crate::bindings::dom_node::DomNode;
 use crate::bindings::environment_settings_object::settings_object_of_realm;
 use crate::bindings::event_target::CppEventTarget;
-use crate::bindings::interface::{
-    Ref, cell_from_abi, cell_into_abi, interface_cell, interface_object_ref, realm_of_node_document,
-};
+use crate::bindings::interface::{Ref, cell_into_abi, interface_cell, interface_object_ref, realm_of_node_document};
 use crate::bindings::promise::promise_from_abi;
 use crate::bindings::world::{self, BrandedCallContext, StoredPromise, ToWorldValue};
 use crate::bindings::{Exception, WebIdlResult};
@@ -48,7 +45,7 @@ use crate::html::audio_track_list::AudioTrackList;
 use crate::html::cors_setting_attribute::cors_setting_attribute_from_keyword;
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::create_a_potential_cors_request;
-use crate::html::html_video_element::{fetch_poster_frame, invoke_video_frame_request_callbacks};
+use crate::html::html_video_element::invoke_video_frame_request_callbacks;
 use crate::html::media_error::MediaError;
 use crate::html::media_stream_playback::{ActivityOf, MediaStreamPlayback};
 use crate::html::media_track::MediaTrackBase;
@@ -95,32 +92,29 @@ unsafe extern "C" {
     fn web_html_media_element_release_active_video_sink(element: *mut c_void) -> bool;
 }
 
-/// Registers what these bindings do for media elements, which each agent does as it starts.
-pub(crate) fn register() {
-    register_media_element_ops(MediaElementOps {
-        fetch_media_resource,
-        media_source_ready_state_is_closed,
-        media_source_set_has_ever_been_attached,
-        media_source_set_assigned_to_media_element,
-        media_source_set_ready_state_to_open_and_fire_sourceopen_event,
-        media_source_detach_from_media_element,
-        create_media_stream_playback,
-        audio_track_added: |element, track| on_audio_track_added(Vm::of_this_thread(), &DomNode::from(element), track),
-        video_track_added: |element, track| on_video_track_added(Vm::of_this_thread(), &DomNode::from(element), track),
-        set_video_dimensions_from_selected_video_track,
-        enable_an_audio_track_if_none_is_enabled,
-        select_a_video_track_if_none_is_selected,
-        has_video_track,
-        remove_all_audio_and_video_tracks,
-        time_marches_on: |element, reason| text_track_list(element).time_marches_on(Vm::of_this_thread(), reason),
-        unset_active_flag_of_cues: |element| text_track_list(element).unset_active_flag_of_cues(),
-        text_track_tasks_removed: |element| {
-            TextTrackList::media_element_tasks_removed(Vm::of_this_thread(), text_track_list(element));
-        },
-        fetch_poster_frame,
-        invoke_video_frame_request_callbacks,
-    });
-}
+/// What libweb_rust has the bindings do for media elements.
+pub(crate) const HOOKS: MediaElementOps = MediaElementOps {
+    fetch_media_resource,
+    media_source_ready_state_is_closed,
+    media_source_set_has_ever_been_attached,
+    media_source_set_assigned_to_media_element,
+    media_source_set_ready_state_to_open_and_fire_sourceopen_event,
+    media_source_detach_from_media_element,
+    create_media_stream_playback,
+    audio_track_added: |element, track| on_audio_track_added(Vm::of_this_thread(), &DomNode::from(element), track),
+    video_track_added: |element, track| on_video_track_added(Vm::of_this_thread(), &DomNode::from(element), track),
+    set_video_dimensions_from_selected_video_track,
+    enable_an_audio_track_if_none_is_enabled,
+    select_a_video_track_if_none_is_selected,
+    has_video_track,
+    remove_all_audio_and_video_tracks,
+    time_marches_on: |element, reason| text_track_list(element).time_marches_on(Vm::of_this_thread(), reason),
+    unset_active_flag_of_cues: |element| text_track_list(element).unset_active_flag_of_cues(),
+    text_track_tasks_removed: |element| {
+        TextTrackList::media_element_tasks_removed(Vm::of_this_thread(), text_track_list(element));
+    },
+    invoke_video_frame_request_callbacks,
+};
 
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
 fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u32) -> NonNull<c_void> {
@@ -152,7 +146,7 @@ fn fetch_media_resource(element: &NodeCell, first_byte: u64, fetch_generation: u
     );
 
     // 4. Set request's client to the media element's node document's relevant settings object.
-    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm_of_node_document(element.as_ptr()));
+    let settings_object = settings_object_of_realm(Vm::of_this_thread(), realm_of_node_document(element.cell()));
     request.client = Some(FetchClient::SettingsObject(settings_object));
 
     // 5. Set request's initiator type to destination.
@@ -269,7 +263,7 @@ pub extern "C" fn web_rust_html_media_element_process_response(
     let response = response.unsafe_response();
 
     // 1. Let global be the media element's node document's relevant global object.
-    let global = realm_of_node_document(element.as_ptr());
+    let global = realm_of_node_document(element.cell());
 
     if let ExtractedHeaderListValues::Values(accept_ranges) = response
         .header_list
@@ -454,13 +448,11 @@ fn playback_manager(this: &DomNode) -> Option<Rc<RemotePlaybackManager>> {
 }
 
 fn audio_track_list(this: &DomNode) -> Ref<AudioTrackList> {
-    // SAFETY: LibWeb returns the live cell of the AudioTrackList of the element, which the element keeps alive.
-    unsafe { cell_from_abi(media_element_track_list(this.as_ptr(), TrackListKind::Audio)) }
+    interface_cell(&media_element_track_list(this.as_ptr(), TrackListKind::Audio)).object()
 }
 
 fn video_track_list(this: &DomNode) -> Ref<VideoTrackList> {
-    // SAFETY: LibWeb returns the live cell of the VideoTrackList of the element, which the element keeps alive.
-    unsafe { cell_from_abi(media_element_track_list(this.as_ptr(), TrackListKind::Video)) }
+    interface_cell(&media_element_track_list(this.as_ptr(), TrackListKind::Video)).object()
 }
 
 pub(super) fn has_video_track(element: &NodeCell) -> bool {
@@ -521,8 +513,7 @@ pub(crate) fn remove_video_track(vm: &Vm, this: &DomNode, video_track: Ref<Video
 
 fn selected_video_track(this: &DomNode) -> Option<Ref<VideoTrack>> {
     let video_track = dom_bindings::media_selected_video_track(this.on_main_thread(), this.cell())?;
-    // SAFETY: The object is the live cell of a VideoTrack.
-    Some(unsafe { cell_from_abi(video_track.as_ptr()) })
+    Some(interface_cell(&video_track).object())
 }
 
 pub(crate) fn select_video_track(this: &DomNode, video_track: Option<Ref<VideoTrack>>) {
@@ -609,9 +600,11 @@ fn remove_all_audio_and_video_tracks(element: &NodeCell) {
 }
 
 fn text_track_list(element: &NodeCell) -> Ref<TextTrackList> {
-    let text_tracks = media_element_track_list(DomNode::from(element).as_ptr(), TrackListKind::Text);
-    // SAFETY: LibWeb returns the live cell of the TextTrackList of the element, which the element keeps alive.
-    unsafe { cell_from_abi(text_tracks) }
+    interface_cell(&media_element_track_list(
+        DomNode::from(element).as_ptr(),
+        TrackListKind::Text,
+    ))
+    .object()
 }
 
 fn dispatch_track_event(vm: &Vm, list: &CppEventTarget, name: &'static str, track: VideoTrackOrAudioTrackOrTextTrack) {
@@ -873,13 +866,13 @@ fn steps(this: &DomNode, steps: MediaSteps, value: f64) -> WebIdlResult<()> {
 fn media_result(exception: MediaException) -> WebIdlResult<()> {
     match exception {
         MediaException::None => Ok(()),
-        MediaException::IndexSizeError => Err(Exception::Dom(
+        MediaException::IndexSizeError => Err(Exception::dom(
             "IndexSizeError",
-            Utf16String::from_utf8("Volume must be in the range 0.0 to 1.0, inclusive"),
+            "Volume must be in the range 0.0 to 1.0, inclusive",
         )),
-        MediaException::NotSupportedError => Err(Exception::Dom(
+        MediaException::NotSupportedError => Err(Exception::dom(
             "NotSupportedError",
-            Utf16String::from_utf8("Playback rate is outside of the supported range."),
+            "Playback rate is outside of the supported range.",
         )),
     }
 }
@@ -887,8 +880,7 @@ fn media_result(exception: MediaException) -> WebIdlResult<()> {
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-error
 pub(crate) fn error(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<Ref<MediaError>>> {
     let error = dom_bindings::media_object(this.on_main_thread(), this.cell(), MediaObject::Error);
-    // SAFETY: The object is the live cell of a MediaError.
-    Ok(error.map(|error| unsafe { cell_from_abi(error.as_ptr()) }))
+    Ok(error.map(|error| interface_cell(&error).object()))
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-srcobject
@@ -898,14 +890,14 @@ pub(crate) fn src_object(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlRe
     let Some((kind, provider)) = dom_bindings::media_src_object(this.on_main_thread(), this.cell()) else {
         return Ok(None);
     };
-    let provider = provider.as_ptr();
-    // SAFETY: The provider is the live cell of an object of its kind.
+    let cell = provider.cell().as_ptr();
+    // SAFETY: The provider is a live object of its kind.
     Ok(unsafe {
         match kind {
             MediaProviderKind::None => None,
-            MediaProviderKind::MediaStream => Some(MediaProvider::MediaStream(cell_from_abi(provider))),
-            MediaProviderKind::MediaSource => Some(MediaProvider::MediaSource(AnyMediaSource::from_abi(provider))),
-            MediaProviderKind::Blob => Some(MediaProvider::Blob(AnyBlob::from_abi(provider))),
+            MediaProviderKind::MediaStream => Some(MediaProvider::MediaStream(interface_cell(&provider).object())),
+            MediaProviderKind::MediaSource => Some(MediaProvider::MediaSource(AnyMediaSource::from_abi(cell))),
+            MediaProviderKind::Blob => Some(MediaProvider::Blob(AnyBlob::from_abi(cell))),
         }
     })
 }
@@ -1078,7 +1070,7 @@ fn play_with_promise(vm: &Vm, this: &NodeCell, promise: StoredPromise) {
     if !dom_bindings::media_step(on_main_thread, this, MediaStep::IsAllowedToPlay) {
         promise.reject_with_exception(
             vm,
-            dom_exception(
+            Exception::dom(
                 "NotAllowedError",
                 "Media playback is not allowed without user interaction",
             ),
@@ -1089,8 +1081,7 @@ fn play_with_promise(vm: &Vm, this: &NodeCell, promise: StoredPromise) {
     // 2. If the media element's error attribute is not null and its code is MEDIA_ERR_SRC_NOT_SUPPORTED, then return a
     //    promise rejected with a "NotSupportedError" DOMException.
     if let Some(error) = dom_bindings::media_object(on_main_thread, this, MediaObject::Error) {
-        // SAFETY: The object is the live cell of a MediaError.
-        let error: Ref<MediaError> = unsafe { cell_from_abi(error.as_ptr()) };
+        let error = interface_cell(&error).object::<MediaError>();
         if error.code == u16::from(MEDIA_ERR_SRC_NOT_SUPPORTED) {
             promise.reject_with_exception(vm, Exception::Dom("NotSupportedError", error.message.clone()));
             return;
@@ -1098,10 +1089,7 @@ fn play_with_promise(vm: &Vm, this: &NodeCell, promise: StoredPromise) {
     }
 
     // 3. Let promise be a new promise and append promise to the list of pending play promises.
-    // SAFETY: The promise is live.
-    unsafe {
-        dom_bindings::append_media_pending_play_promise(on_main_thread, this, promise.raw().as_non_null().cast());
-    }
+    dom_bindings::append_media_pending_play_promise(on_main_thread, this, promise.into());
 
     // 4. Run the internal play steps for the media element.
     dom_bindings::media_steps(on_main_thread, this, MediaSteps::InternalPlaySteps, 0.0);
@@ -1152,8 +1140,7 @@ pub(crate) fn video_tracks(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdl
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-texttracks
 pub(crate) fn text_tracks(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult<Ref<TextTrackList>> {
-    // SAFETY: LibWeb returns the live cell of the TextTrackList of the element, which the element keeps alive.
-    Ok(unsafe { cell_from_abi(media_element_track_list(this.as_ptr(), TrackListKind::Text)) })
+    Ok(text_track_list(this.cell()))
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#dom-media-addtexttrack

@@ -74,13 +74,13 @@ add_custom_command(
 # A cross build's vcpkg tools are built for the target, so they can't run here; it looks for the host's brotli instead,
 # skipping CMAKE_PROGRAM_PATH, where vcpkg's toolchain puts the target's tools.
 if (CMAKE_CROSSCOMPILING)
-    find_program(BROTLI_EXECUTABLE brotli NO_CMAKE_PATH)
+    ladybird_find_program(BROTLI_EXECUTABLE brotli NO_CMAKE_PATH)
 else()
     set(brotli_hints "")
     if (NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "" AND NOT "${VCPKG_TARGET_TRIPLET}" STREQUAL "")
         list(APPEND brotli_hints "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/tools/brotli")
     endif()
-    find_program(BROTLI_EXECUTABLE brotli HINTS ${brotli_hints})
+    ladybird_find_program(BROTLI_EXECUTABLE brotli HINTS ${brotli_hints})
 endif()
 
 if (BROTLI_EXECUTABLE)

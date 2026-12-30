@@ -112,6 +112,7 @@ pub struct DownloadOptions {
 /// What the downloads ask of the browser while they handle an event.
 pub trait Host {
     fn options(&self) -> DownloadOptions;
+    fn should_upgrade_to_https(&self, id: DownloadId, url: &Url) -> bool;
     /// Fails with `AlreadyExists` if there is a file at the destination that may not be replaced.
     fn move_file(&self, from: &Path, to: &Path, may_replace: bool) -> Result<()>;
     /// The operating system checks a file before it is first opened, as long as the file carries the mark that browsers
@@ -552,10 +553,9 @@ impl Downloads {
         let entry = &mut self.entries[index];
         let format = entry.record_format();
         let download = &mut entry.download;
-        let opened = files::temporary_path(&entry.temporary_directory, &download.destination, id, format)
-            .and_then(|path| Ok((files::open(&path, MustBeNew::Yes)?, path)));
-        let (file, temporary_path) = match opened {
-            Ok(opened) => opened,
+        let temporary_path = files::temporary_path(&entry.temporary_directory, &download.destination, id, format);
+        let file = match files::open(&temporary_path, MustBeNew::Yes) {
+            Ok(file) => file,
             Err(error) => {
                 download.failed_to_save = true;
                 self.fail(id, format!("Unable to save downloaded file: {error}"));
@@ -581,7 +581,7 @@ impl Downloads {
 
     /// Requests the file that the browser does not have a response for.
     pub fn request(&mut self, id: DownloadId) {
-        self.request_whole_file(id);
+        self.request_whole_file(id, None);
     }
 
     /// Has the first segment take the body of a response that the browser has, which then comes as that of the request.
@@ -602,7 +602,51 @@ impl Downloads {
         }
     }
 
-    fn request_whole_file(&mut self, id: DownloadId) {
+    fn prepare_request(&mut self, id: DownloadId, redirect: Option<Url>) -> bool {
+        let Some(index) = self.index_of(id) else {
+            return false;
+        };
+        let entry = &mut self.entries[index];
+        let download = &mut entry.download;
+        let Some(transfer) = &mut entry.transfer else {
+            return false;
+        };
+        if download.status != DownloadStatus::InProgress {
+            return false;
+        }
+
+        let target = redirect.as_ref().unwrap_or_else(|| download.effective_url());
+        let upgrade = target.scheme() == "http" && self.host.should_upgrade_to_https(id, target);
+        if !upgrade && redirect.is_none() {
+            return true;
+        }
+        let mut url = redirect.unwrap_or_else(|| download.effective_url().clone());
+        if upgrade {
+            url.set_scheme("https");
+        }
+        if transfer.credentials == DownloadCredentials::SameOrigin
+            && !url.origin().is_same_origin(&download.effective_url().origin())
+        {
+            transfer.credentials = DownloadCredentials::Omit;
+        }
+        download.redirected_url = Some(url);
+        if transfer.range_validator.is_some() {
+            if transfer.can_restart_from_zero || entry.retry.is_some() {
+                self.discard_partial_file(id);
+                self.did_update(id);
+            } else {
+                self.fail(id, "Cannot resume the download from a different origin");
+            }
+            return false;
+        }
+        self.did_update(id);
+        true
+    }
+
+    fn request_whole_file(&mut self, id: DownloadId, redirect: Option<Url>) {
+        if !self.prepare_request(id, redirect) {
+            return;
+        }
         let request = RequestId(self.next_token());
         let Some((download, transfer)) = self.in_progress(id) else {
             return;
@@ -619,14 +663,17 @@ impl Downloads {
         self.start(request);
     }
 
-    fn request_segment(&mut self, id: DownloadId, segment_index: usize) {
+    fn request_segment(&mut self, id: DownloadId, segment_index: usize) -> bool {
+        if !self.prepare_request(id, None) {
+            return false;
+        }
         let request = RequestId(self.next_token());
         let Some((download, transfer)) = self.in_progress(id) else {
-            return;
+            return false;
         };
         let segment = &mut transfer.segments[segment_index];
         if segment.is_complete() {
-            return;
+            return true;
         }
         segment.request_is_ranged = true;
         let range = if segment.end_offset == UNBOUNDED {
@@ -645,6 +692,7 @@ impl Downloads {
             if_range: validator.and_then(|validator| validator.strongest().map(str::to_owned)),
         };
         self.start(request);
+        true
     }
 
     fn start(&mut self, request: NewRequest) {
@@ -675,15 +723,8 @@ impl Downloads {
             self.fail(id, "Received an invalid redirect location while downloading file");
             return;
         };
-        if transfer.credentials == DownloadCredentials::SameOrigin
-            && !url.origin().is_same_origin(&download.effective_url().origin())
-        {
-            transfer.credentials = DownloadCredentials::Omit;
-        }
-        download.redirected_url = Some(url);
         self.stop_request(id, 0);
-        self.did_update(id);
-        self.request_whole_file(id);
+        self.request_whole_file(id, Some(url));
     }
 
     // Responses
@@ -794,7 +835,12 @@ impl Downloads {
             }
         }
 
-        let (_, transfer) = self.in_progress(id).expect("nothing ended the download");
+        let Some((_, transfer)) = self.in_progress(id) else {
+            return;
+        };
+        if transfer.segments[segment_index].request != Some(request) {
+            return;
+        }
         transfer.segments[segment_index].response_is_validated = true;
         self.actions.push_back(Action::ResumeBody(request));
         self.did_update(id);
@@ -958,7 +1004,9 @@ impl Downloads {
         }
 
         for segment_index in 1..plan.len() {
-            self.request_segment(id, segment_index);
+            if !self.request_segment(id, segment_index) {
+                return;
+            }
         }
         self.watch_for_stalls(id);
     }
@@ -1097,7 +1145,7 @@ impl Downloads {
                 transfer.segments[segment_index].pending_request = Some(wake);
             }
         } else if requests_whole_file {
-            self.request_whole_file(id);
+            self.request_whole_file(id, None);
         } else {
             self.request_segment(id, segment_index);
         }
@@ -1130,7 +1178,6 @@ impl Downloads {
     }
 
     fn restart_from_zero(&mut self, id: DownloadId, reason_if_exhausted: &str) {
-        let now = self.now;
         let Some((_, transfer)) = self.in_progress(id) else {
             return;
         };
@@ -1139,6 +1186,11 @@ impl Downloads {
             return;
         }
         transfer.restart_count += 1;
+        self.discard_partial_file(id);
+    }
+
+    fn discard_partial_file(&mut self, id: DownloadId) {
+        let now = self.now;
         self.stop_all_requests(id);
         self.remove_record(id);
 
@@ -1157,7 +1209,7 @@ impl Downloads {
             self.fail(id, format!("Unable to save downloaded file: {error}"));
             return;
         }
-        self.request_whole_file(id);
+        self.request_whole_file(id, None);
     }
 
     // What the user does
@@ -1241,7 +1293,9 @@ impl Downloads {
         let is_incomplete = |&index: &usize| !transfer.segments[index].is_complete();
         let segments: Vec<_> = (0..segment_count).filter(is_incomplete).take(connections).collect();
         for segment_index in segments {
-            self.request_segment(id, segment_index);
+            if !self.request_segment(id, segment_index) {
+                return;
+            }
         }
         if segment_count > 1 {
             self.watch_for_stalls(id);
@@ -1285,7 +1339,7 @@ impl Downloads {
             transfer.can_restart_from_zero = true;
             transfer.credentials = retry.credentials;
             transfer.may_replace_destination = retry.may_replace_destination;
-            self.request_whole_file(id);
+            self.request_whole_file(id, None);
         }
     }
 
@@ -1537,7 +1591,7 @@ impl Downloads {
                 {
                     segment.pending_request = None;
                     if requests_whole_file {
-                        self.request_whole_file(download);
+                        self.request_whole_file(download, None);
                     } else {
                         self.request_segment(download, segment_index);
                     }

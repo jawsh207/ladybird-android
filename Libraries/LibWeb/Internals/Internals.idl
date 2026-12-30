@@ -124,8 +124,10 @@ interface Internals {
     const unsigned short BUTTON_RIGHT = 2;
 
     undefined sendText(HTMLElement target, DOMString text, optional unsigned short modifiers = 0);
-    undefined sendTextThroughUIProcess(DOMString text);
+    undefined sendTextThroughUIProcess(DOMString text, optional unsigned short modifiers = 0);
     undefined sendKeyThroughUIProcess(DOMString keyName, optional unsigned short modifiers = 0);
+    // Presses the key with Ctrl, as one that the platform binds to the text editing command, or to none for null.
+    undefined sendTextEditingKeyThroughUIProcess(DOMString keyName, DOMString? commandName);
     undefined grantTransientActivation();
     // Whether this page blocks popups that script opens without the user's activation. Tests run with it off.
     undefined setBlocksPopUps(boolean blocks);
@@ -511,16 +513,21 @@ interface Internals {
     // Resolves with the empty string once a request waits for the background page of an extension that starts.
     Promise<DOMString> extensionRequestHeldAtStart();
     Promise<DOMString> noExtensionEventWaitsForRequest(USVString url);
-    // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read: "history-visit" with the
-    // JSON {url, title, time} records a visit of the page, "history-remove" with the JSON {url} removes the page,
-    // "bookmarks-set" with a JSON array of items sets the bookmarks, "sessions-close" with the JSON {extension, url,
-    // time} records a closed tab for the extension with that ID. Resolves with the empty string, or with why it could not.
+    // Plays the part of the UI for the history, bookmarks and closed tabs that extensions read.
+    // "history-visit" with {url, title, time, typed} records a visit. "history-title" with {url, title} changes its title.
+    // "history-remove" with {url} removes the page.
+    // "bookmarks-set" takes {extension, items}. "bookmarks-change" reports a bookmark edit.
+    // "sessions-close" with {extension, url, time} records a closed tab for the extension with that ID.
+    // sessions-keep-values saves a tab or window's extension values before close.
+    // sessions-release-values restores or forgets those values.
+    // Resolves with the empty string, or with why it could not.
     Promise<DOMString> changeHistoryForTesting(DOMString action, DOMString json);
     // How many speculative connections, lookups and prefetches this process made so far.
     unsigned long long speculativeRequestCount();
     // Clicks the toolbar button of the extension with the ID, in the tab of this page. Resolves with the empty string
     // once the click is sent, or with why it was not.
     Promise<DOMString> clickExtensionAction(DOMString id);
+    Promise<DOMString> extensionOmniboxForTesting(DOMString action, DOMString query);
     // Resolves with what the toolbar button of the extension with the ID shows for the tab of this page, as JSON.
     Promise<DOMString> extensionActionState(DOMString id);
     // Resolves with the empty string once the background page of the loaded extension with the ID has loaded, or with

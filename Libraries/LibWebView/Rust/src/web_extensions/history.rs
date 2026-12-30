@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The history API, which reads the history of the session that is not private. The UI keeps the history, so the Hub
+//! The history API, for the history of the session that is not private. The UI keeps the history, so the Hub
 //! checks a call here, asks the UI, and builds the answer here from what the UI found.
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history
 
@@ -12,7 +12,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::{Map, Value, json};
 
-use super::api::{MAX_TIME, time_of};
+use super::api::{MAX_TIME, expect_properties, time_of};
+use super::tabs::optional_string;
 
 /// The number of pages that history.search() finds when the query names none, as in the other browser.
 const DEFAULT_MAX_RESULTS: u64 = 100;
@@ -77,6 +78,50 @@ pub fn search(arguments: &[Value], now: i64) -> Result<Search, String> {
     })
 }
 
+// The transitions of history.addUrl() that the history store distinguishes.
+#[repr(u8)]
+pub enum HistoryTransition {
+    Link,
+    Omnibox,
+    Reload,
+    Other,
+}
+
+pub struct Visit<'a> {
+    pub url: &'a str,
+    pub title: &'a str,
+    pub time: i64,
+    pub transition: HistoryTransition,
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history/addUrl
+pub fn visit(arguments: &[Value], now: i64) -> Result<Visit<'_>, String> {
+    let [Value::Object(details)] = arguments else {
+        return Err("history.addUrl() takes a details object".to_owned());
+    };
+    expect_properties(details, &["url", "title", "visitTime", "transition"])?;
+    // The Hub parses the URL and checks that the history store accepts it.
+    let url = optional_string(details, "url")?.ok_or("Missing URL")?;
+    let title = optional_string(details, "title")?.unwrap_or_default();
+    let time = time_of(details.get("visitTime"), "visitTime")?.unwrap_or(now);
+    if time > now {
+        return Err("visitTime cannot be in the future".to_owned());
+    }
+    let transition = match optional_string(details, "transition")?.unwrap_or("link") {
+        "link" => HistoryTransition::Link,
+        "typed" => HistoryTransition::Omnibox,
+        "reload" => HistoryTransition::Reload,
+        "auto_bookmark" | "auto_subframe" | "manual_subframe" => HistoryTransition::Other,
+        _ => return Err("Unsupported history transition".to_owned()),
+    };
+    Ok(Visit {
+        url,
+        title,
+        time,
+        transition,
+    })
+}
+
 /// The ID of the page with the URL, which is the same for as long as the browser runs.
 fn id_of(url: &str) -> String {
     let mut hasher = DefaultHasher::new();
@@ -84,13 +129,18 @@ fn id_of(url: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The HistoryItem of a page that the UI found, which it gives as an object with the url, title, visitCount and
-/// lastVisitTime of the page, or none if the object is not such.
+/// The HistoryItem of a page that the UI found, which it gives as an object with the url, title, visitCount,
+/// typedCount and lastVisitTime of the page, or none if the object is not such.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history/HistoryItem
 fn history_item(page: &Value) -> Option<Value> {
     let url = page.get("url")?.as_str()?;
     let title = page.get("title").and_then(Value::as_str).unwrap_or_default();
     let visit_count = page.get("visitCount")?.as_i64()?.max(0);
+    let typed_count = page
+        .get("typedCount")
+        .and_then(Value::as_i64)
+        .unwrap_or_default()
+        .max(0);
     let last_visit_time = page.get("lastVisitTime")?.as_i64()?;
     let mut item = Map::new();
     item.insert("id".to_owned(), Value::String(id_of(url)));
@@ -98,6 +148,7 @@ fn history_item(page: &Value) -> Option<Value> {
     item.insert("title".to_owned(), Value::String(title.to_owned()));
     item.insert("lastVisitTime".to_owned(), json!(last_visit_time));
     item.insert("visitCount".to_owned(), json!(visit_count));
+    item.insert("typedCount".to_owned(), json!(typed_count));
     Some(Value::Object(item))
 }
 
@@ -122,6 +173,11 @@ pub fn search_result(pages_json: &str, max_results: u32) -> String {
 pub fn visited_event(page_json: &str) -> Option<String> {
     let page = serde_json::from_str::<Value>(page_json).ok()?;
     Some(json!([history_item(&page)?]).to_string())
+}
+
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history/onTitleChanged
+pub fn title_changed_event(url: &str, title: &str) -> String {
+    json!([{ "id": id_of(url), "url": url, "title": title }]).to_string()
 }
 
 /// The most URLs that one history.onVisitRemoved names. A removal of more says that all history was removed, which

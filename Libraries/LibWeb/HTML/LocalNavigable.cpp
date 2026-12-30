@@ -19,6 +19,7 @@
 #include <AK/Utf16StringBuilder.h>
 #include <AK/Variant.h>
 #include <LibCompositing/RustFFI.h>
+#include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
 #include <LibFetch/ContentSecurityPolicy/Directives/DirectiveOperations.h>
 #include <LibFetch/Fetch/Fetching/Checks.h>
@@ -323,7 +324,9 @@ void LocalNavigable::remove_from_all_local_navigables()
 void LocalNavigable::finalize()
 {
     destroy_compositor_context();
-    DOM::RustFFI::rust_html_finalize_local_navigable(&m_local_core);
+    // NB: The load event of the container document may go ahead without this navigable, and scheduling that allocates.
+    if (auto* delayer = DOM::RustFFI::rust_html_finalize_local_navigable(&m_local_core))
+        Core::deferred_invoke([delayer] { DOM::RustFFI::rust_html_end_container_document_load_event_delay(delayer); });
     Base::finalize();
 }
 
@@ -988,7 +991,7 @@ void LocalNavigable::set_root_container_state(ReplicatedContainerState state)
     bool scroll_mode_changed = m_root_container_state.element.suppresses_viewport_scrolling != state.element.suppresses_viewport_scrolling;
     m_root_container_state = move(state);
     if (scroll_mode_changed && active_document())
-        active_document()->set_needs_layout_update(DOM::SetNeedsLayoutReason::FrameScrollingAttributeChange);
+        active_document()->set_needs_layout_update(DOM::RustFFI::LayoutUpdateReason::FrameScrollingAttributeChange);
 
     // The container's used color scheme decides whether the canvas is opaque.
     if (used_color_scheme_changed && active_document()) {
@@ -1819,7 +1822,7 @@ void finalize_a_cross_document_navigation(GC::Ref<LocalNavigable> navigable, Use
 
                 // AD-HOC: Trigger a relayout in the container document for size negotiation with SVG documents.
                 if (auto container = navigable->container())
-                    container->set_needs_layout_update(DOM::SetNeedsLayoutReason::FinalizeACrossDocumentNavigation);
+                    container->set_needs_layout_update(DOM::RustFFI::LayoutUpdateReason::FinalizeACrossDocumentNavigation);
             }),
         });
 }
@@ -2110,7 +2113,7 @@ Optional<CSSPixelRect> LocalNavigable::to_local_root_viewport_rect(CSSPixelRect 
         if (!layout_node || !Painting::has_committed_box(*layout_node))
             return {};
 
-        auto offset = Painting::absolute_position(*layout_node);
+        auto offset = content_navigable_viewport_rect(*ancestor->container(), *layout_node).location();
         for (auto& point : points)
             point = Painting::rect_to_viewport(*layout_node, { point.translated(offset), {} }, Layout::RustFFI::ViewportSpace::LayoutViewport).location();
 
@@ -2178,7 +2181,7 @@ void LocalNavigable::set_viewport_size(CSSPixelSize size, InvalidateDisplayList 
         if (previous_viewport_size != size)
             document->invalidate_style_for_viewport_change(previous_viewport_size);
         document->set_needs_media_query_evaluation_for_viewport_change();
-        document->set_needs_layout_update(DOM::SetNeedsLayoutReason::NavigableSetViewportSize);
+        document->set_needs_layout_update(DOM::RustFFI::LayoutUpdateReason::NavigableSetViewportSize);
     }
 
     if (auto document = active_document()) {
@@ -2839,7 +2842,7 @@ static bool lists_a_dark_scheme(ReadonlySpan<Utf16FlyString> schemes)
 static bool visible_page_background_is_dark(DOM::Document const& document, Layout::BegunRead const& read)
 {
     auto is_dark = [](Color color) {
-        return Compositing::RustFFI::ladybird_web_force_dark_canvas_is_already_dark(color.red(), color.green(), color.blue());
+        return Compositing::RustFFI::ladybird_web_force_dark_canvas_is_already_dark(color.value());
     };
     auto canvas = document.canvas_background_color(read);
     auto const* viewport = document.layout_node(read);

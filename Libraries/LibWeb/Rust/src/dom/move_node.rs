@@ -156,7 +156,7 @@ fn begin_move(
     // A move keeps the identities in the style engine's tree, so every node on either side of it is named before the
     // move is recorded against them.
     if node.is_connected() {
-        take_in_pending_style_arrivals(document);
+        take_in_pending_style_arrivals(main_thread, document);
     }
 
     let holds_a_propagating_state_source =
@@ -290,7 +290,7 @@ pub(crate) fn move_node(
             id_map::element_moved(main_thread, inclusive_descendant, old_parent_root, new_root);
             moved_named_elements.note(main_thread, inclusive_descendant);
         }
-        moved_named_elements.finish(main_thread, node.document());
+        moved_named_elements.finish(node.document());
     }
 
     crate::css::style::arrival_walk::record_node_moved(main_thread, node, old_parent, new_parent);

@@ -323,6 +323,9 @@ void CanonicalNavigable::begin_navigation(Web::HTML::PreparedNavigationDescripto
         return;
     }
 
+    if (is_top_level_traversable() && user_involvement == Web::HTML::UserNavigationInvolvement::BrowserUI)
+        traversable.end_earlier_traversals();
+
     // NB: The page hosting navigable's active document, which has its container if any process does, runs steps 11,
     //     12, and 17.
 
@@ -1442,8 +1445,8 @@ ErrorOr<NonnullRefPtr<WebContentPage>> CanonicalNavigable::obtain_page_to_host_i
     auto current_entry_descriptor = [&] {
         // NB: Until the update for its creation, the navigable's entry is the one initializing it created.
         if (auto const* current_entry = traversable.session_history().get_the_target_history_entry(*this, traversable.session_history().current_step()))
-            return current_entry->descriptor();
-        return active_session_history_entry()->descriptor();
+            return traversable.session_history().entry_descriptor(*current_entry);
+        return traversable.session_history().entry_descriptor(*active_session_history_entry());
     };
 
     // The host takes the navigable's node over once the document it is to display is activated; until then, the page
@@ -1928,6 +1931,17 @@ void CanonicalNavigable::document_completely_finished_loading(CanonicalDocument&
     tell_extensions_of_completion(*this, document);
 }
 
+static void tell_extensions_of_dom_content_loaded(CanonicalNavigable const& navigable)
+{
+    ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(navigable);
+    if (!navigable.is_top_level_traversable())
+        return;
+    for (auto const& extension : Application::extension_registry().extensions()) {
+        if (auto* background_page = extension->background_page())
+            background_page->top_level_document_did_dispatch_dom_content_loaded(navigable);
+    }
+}
+
 void CanonicalNavigable::document_did_dispatch_dom_content_loaded(CanonicalDocument& document)
 {
     // NB: A document that document.open() replaced the contents of fires DOMContentLoaded again, which extensions are
@@ -1938,13 +1952,7 @@ void CanonicalNavigable::document_did_dispatch_dom_content_loaded(CanonicalDocum
     document.set_has_dispatched_dom_content_loaded();
     if (&document != &active_document())
         return;
-    ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(*this);
-    if (is_top_level_traversable()) {
-        for (auto const& extension : Application::extension_registry().extensions()) {
-            if (auto* background_page = extension->background_page())
-                background_page->top_level_document_did_dispatch_dom_content_loaded(*this);
-        }
-    }
+    tell_extensions_of_dom_content_loaded(*this);
 }
 
 void CanonicalNavigable::send_completely_finished_loading_to_container() const
@@ -1986,6 +1994,7 @@ void CanonicalNavigable::apply_history_entry_updates(CanonicalSessionHistoryEntr
         if (m_document_state_populated_by_history_job == entry.document_state)
             m_document_state_populated_by_history_job = document_state;
         entry.document_state = move(document_state);
+        top_level_traversable().did_replace_document_state_of(entry);
     }
     auto& state = *entry.document_state;
     if (updates.navigation_same_site_status.has_value())
@@ -2088,7 +2097,7 @@ void CanonicalNavigable::did_commit_navigation(CanonicalSessionHistoryEntry& ent
     auto commit = document != previous_document ? ExtensionWebNavigation::Commit::NewDocument : ExtensionWebNavigation::Commit::Traversal;
     ExtensionWebNavigation::navigation_did_commit(*this, previous_url, commit, { .navigation_type = transition.type, .loader = transition.loader.ptr() });
     if (document != previous_document && document->has_dispatched_dom_content_loaded())
-        ExtensionWebNavigation::active_document_did_dispatch_dom_content_loaded(*this);
+        tell_extensions_of_dom_content_loaded(*this);
     if (document != previous_document && document->is_completely_loaded())
         tell_extensions_of_completion(*this, *document);
 

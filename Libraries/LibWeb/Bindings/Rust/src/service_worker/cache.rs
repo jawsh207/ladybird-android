@@ -14,8 +14,8 @@ use core::ptr::NonNull;
 use ak::Utf16String;
 use libhttp_rust::header_list::HeaderList;
 use libjs_rust::api::{
-    Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Object, PrimitiveString, PropertyKey,
-    Realm, Throw, Trace, Value, Visitor, Vm,
+    Array, EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, MarkedVec, Object, PropertyKey, Realm, Throw,
+    Trace, Value, Visitor, Vm,
 };
 
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
@@ -1082,10 +1082,7 @@ pub extern "C" fn web_rust_service_worker_cache_process_response(
         // 1. If response’s aborted flag is set, reject responsePromise with an "AbortError" DOMException and abort
         //    these steps.
         if record.aborted {
-            response_promise.reject_with_exception(
-                vm,
-                Exception::Dom("AbortError", Utf16String::from_utf8("Fetch request was aborted")),
-            );
+            response_promise.reject_with_exception(vm, Exception::dom("AbortError", "Fetch request was aborted"));
             return;
         }
 
@@ -1112,14 +1109,11 @@ pub unsafe extern "C" fn web_rust_service_worker_cache_operation_failed(callback
 
     let exception = match error {
         0 => Exception::type_error("The cache operation failed"),
-        1 => Exception::Dom(
+        1 => Exception::dom(
             "InvalidStateError",
-            Utf16String::from_utf8("The cache operation adds a request that an earlier operation added"),
+            "The cache operation adds a request that an earlier operation added",
         ),
-        2 => Exception::Dom(
-            "SecurityError",
-            Utf16String::from_utf8("Cache storage is not available to this context"),
-        ),
+        2 => Exception::dom("SecurityError", "Cache storage is not available to this context"),
         _ => Exception::Thrown(Throw::new(Value::from_object(quota_exceeded_error::create(
             request.promise.realm(),
             Utf16String::from_utf8("The cache could not be stored"),
@@ -1199,7 +1193,7 @@ pub unsafe extern "C" fn web_rust_service_worker_cache_operation_finished_with_n
         let values = MarkedVec::with_capacity(vm, names.as_slice().len());
         for name in names.as_slice() {
             let name = Utf16String::from_utf16(name.as_slice());
-            values.push(Value::from_string(PrimitiveString::create(vm, name)));
+            values.push(Value::from_utf16_string(vm, name));
         }
         let array = Array::create_from_list(vm, realm, &values);
         request

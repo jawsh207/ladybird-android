@@ -32,6 +32,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .expect("the target has enough floating point registers")
     }
 
+    pub(super) fn branch_on_object_flags(&mut self, condition: Condition, object: Gpr, mask: u16, target: Label) {
+        let flags = Address::new(object, self.runtime.offsets.object_flags as i32);
+        self.masm.branch_test16_memory(condition, &flags, mask, target);
+    }
+
     /// Branches on the truthiness of `value`: to `if_true` or `if_false` for
     /// objects (falsy only if they are `[[IsHTMLDDA]]`), strings (falsy only
     /// if empty) and doubles other than NaN, to `low_bits` for booleans,
@@ -58,26 +63,26 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             value::CANONICAL_NAN as i64,
             low_bits,
         );
+        self.masm.extract_high16_for_compare(scratch, value);
         if self.htmldda_objects_may_exist() {
             let not_object = self.masm.new_label();
-            self.branch_on_tag(Condition::NotEqual, value, value::OBJECT_TAG, scratch, not_object);
+            self.masm
+                .branch_extracted_high16(Condition::NotEqual, scratch, value::OBJECT_TAG, not_object);
             self.emit_unbox_cell(scratch, value);
-            self.masm.load16(
-                scratch,
-                &Address::new(scratch, self.runtime.offsets.object_flags as i32),
-            );
-            self.masm.branch_test32(
+            self.branch_on_object_flags(
                 Condition::Zero,
                 scratch,
-                u32::from(self.runtime.layout.object_flag_is_htmldda),
+                self.runtime.layout.object_flag_is_htmldda,
                 if_true,
             );
             self.masm.jump(if_false);
             self.masm.bind(not_object);
         } else {
-            self.branch_on_tag(Condition::Equal, value, value::OBJECT_TAG, scratch, if_true);
+            self.masm
+                .branch_extracted_high16(Condition::Equal, scratch, value::OBJECT_TAG, if_true);
         }
-        self.branch_on_tag(Condition::NotEqual, value, value::STRING_TAG, scratch, not_string);
+        self.masm
+            .branch_extracted_high16(Condition::NotEqual, scratch, value::STRING_TAG, not_string);
         self.emit_unbox_cell(scratch, value);
         self.masm.load32(
             scratch,
@@ -94,8 +99,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             value::tagged(value::CELL_TAG_BITS) as i64,
             fallback,
         );
-        self.masm.shl64_imm(scratch, value, 1);
-        self.masm.branch_test64(Condition::NonZero, scratch, u64::MAX, if_true);
+        self.masm.branch_test64(Condition::NonZero, value, !(1 << 63), if_true);
         self.masm.jump(if_false);
     }
 
@@ -103,7 +107,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `extract_and_branch_on_tag`, since this may leave `temp` unchanged.
     pub(super) fn branch_on_tag(&mut self, condition: Condition, value: Gpr, tag: u16, temp: Gpr, target: Label) {
         const { assert!(value::TAG_SHIFT == 48) };
-        if tag & value::CELL_TAG_BITS == value::CELL_TAG_BITS {
+        if matches!(tag, value::NULL_TAG | value::UNDEFINED_TAG) {
+            // These tags have no payload. Compare the whole value directly.
+            self.masm
+                .branch64_imm(condition, value, value::tagged(tag) as i64, target);
+        } else if tag & value::CELL_TAG_BITS == value::CELL_TAG_BITS {
             self.masm.branch_high16(condition, value, tag, temp, target);
         } else {
             // NB: The values that are neither doubles nor cells, and NaN, have only zeros between their tag and the low
@@ -182,7 +190,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Branches to `fail` unless input `index` of `node` has `tag`, which
     /// takes no code if the graph knows that it does.
     pub(super) fn branch_unless_input_has_tag(&mut self, node: NodeId, index: usize, tag: u16, fail: Label) {
-        if self.graph.known_tag(self.graph.node(node).inputs[index]) != Some(tag) {
+        if self.graph.known_input_tag(node, index) != Some(tag) {
             let (value, scratch) = (self.input(node, index), self.pinned.scratch);
             self.branch_on_tag(Condition::NotEqual, value, tag, scratch, fail);
         }

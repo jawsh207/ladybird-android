@@ -26,13 +26,17 @@ use super::visual_context::dirty::VisualContextBoxDirtyKind;
 use crate::css::css_pixels::{CssPixelPoint, FfiCssPixelPoint};
 use crate::css::style::index::StyleAtomID;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
+use crate::html::decoded_image::DecodedImageDataRef;
+use crate::html::html_video_element;
 use crate::html::image_provider;
 use crate::layout::LayoutNodeArena;
 use crate::layout::generated_image::GeneratedImage;
 use crate::layout::node_data::NodeSlotId;
 use crate::layout::replaced_sizing::SizeWithAspectRatio;
 use crate::layout::tree_update_marks::MarkedBox;
+use crate::painting::image_content::ImageContent;
 use crate::render_state::{ArenaChange, DocumentHost};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -500,14 +504,12 @@ pub unsafe extern "C" fn render_state_set_element_image_paint_facts(
 unsafe fn shown_image_paint_facts(element: &NodeCell) -> Option<ImagePaintFacts> {
     // SAFETY: Guaranteed by the caller.
     let (image_data, natural_size) = unsafe { image_provider::shown_image_of(element) }?;
-    // SAFETY: Guaranteed by the caller; the element keeps its image data alive.
-    let content = unsafe { image_provider::content_of_image_data(image_data) };
     // SAFETY: Guaranteed by the caller.
     let (preserve_aspect_ratio_align, preserve_aspect_ratio_meet_or_slice) =
         unsafe { image_provider::shown_image_preserve_aspect_ratio(element) };
     Some(ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&natural_size),
-        content,
+        content: image_data.map_or(ImageContent::None, DecodedImageDataRef::content),
         preserve_aspect_ratio_align,
         preserve_aspect_ratio_meet_or_slice,
     })
@@ -533,11 +535,11 @@ pub unsafe extern "C" fn render_state_set_element_shown_image_paint_facts(
 
 /// The facts of the image of generated content `image` that a box shows.
 fn generated_image_paint_facts(image: &GeneratedImage) -> ImagePaintFacts {
-    // SAFETY: The image data is null or live, and the image is only used on the main thread.
-    let content = unsafe { image_provider::content_of_image_data(image.image_data()) };
     ImagePaintFacts {
         natural: SizeWithAspectRatio::from_ffi(&image.shown_natural_size()),
-        content,
+        content: image
+            .image_data()
+            .map_or(ImageContent::None, DecodedImageDataRef::content),
         ..ImagePaintFacts::default()
     }
 }
@@ -571,37 +573,6 @@ pub unsafe extern "C" fn render_state_set_row_shown_image_paint_facts(
     }
 }
 
-/// The image data of the image an image box `node` shows, or null, with the natural size it shows it at in
-/// `natural_size`: that of the image of generated content it owns, if any, or else that of its element `element`, which
-/// may be null. Answers in `shows_image` whether the box shows an image.
-///
-/// # Safety
-///
-/// `host` must be a live document host, on the document's thread, and `element` null or a live element.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_layout_box_shown_image(
-    host: &DocumentHost,
-    node: NodeSlotId,
-    element: Option<&NodeCell>,
-    natural_size: &mut FfiNaturalSize,
-    shows_image: &mut bool,
-) -> *mut c_void {
-    let generated = host
-        .host_tables()
-        .with_owned_image(node, |image| (image.image_data(), image.shown_natural_size()));
-    if let Some((image_data, shown_natural_size)) = generated {
-        *shows_image = true;
-        *natural_size = shown_natural_size;
-        return image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr);
-    }
-    let Some(element) = element else {
-        *shows_image = false;
-        return core::ptr::null_mut();
-    };
-    // SAFETY: Guaranteed by the caller.
-    unsafe { rust_html_element_shown_image(element, natural_size, shows_image) }
-}
-
 /// Writes the natural size of the C++ HTML::DecodedImageData `image_data` to `natural_size`: that of the option of an
 /// image-set() at `resolution` it is the image of, or its own where that is 0.
 ///
@@ -615,7 +586,29 @@ pub unsafe extern "C" fn rust_image_data_natural_size(
     natural_size: &mut FfiNaturalSize,
 ) {
     // SAFETY: Guaranteed by the caller.
-    *natural_size = unsafe { image_provider::natural_size_of_image_data_at(image_data, resolution) };
+    *natural_size = unsafe { DecodedImageDataRef::from_cell(image_data) }.natural_size_at(resolution);
+}
+
+/// The facts of the poster frame of the video element `video`, if it has one.
+///
+/// # Safety
+///
+/// The element must be live, and the call must be made on the main thread.
+pub(crate) unsafe fn poster_frame_paint_facts(video: &NodeCell) -> Option<ImagePaintFacts> {
+    // SAFETY: Guaranteed by the caller.
+    let image_data = unsafe { image_provider::poster_frame_of(video) }?;
+    Some(ImagePaintFacts {
+        natural: SizeWithAspectRatio::from_ffi(&image_data.natural_size()),
+        content: image_data.content(),
+        ..Default::default()
+    })
+}
+
+/// Writes the natural size of the playback area of the video element `video`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_video_element_natural_size(video: EntryNode<'_>, natural_size: &mut FfiNaturalSize) {
+    let (_, video) = video.enter();
+    *natural_size = html_video_element::natural_size(video);
 }
 
 /// The C++ HTML::DecodedImageData that the element `element` shows in its image box, or null, with the natural size it
@@ -637,12 +630,12 @@ pub unsafe extern "C" fn rust_html_element_shown_image(
     };
     *shows_image = true;
     *natural_size = shown_natural_size;
-    image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr)
+    image_data.map_or(core::ptr::null_mut(), |image_data| image_data.cell().as_ptr())
 }
 
 /// # Safety
 ///
-/// `host` must be a live document host, on the document's thread, and the poster frame `facts` names, if any, must be
+/// `host` must be a live document host, on the document's thread, and the video element `facts` names, if any, must be
 /// live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn render_state_set_video_paint_facts(

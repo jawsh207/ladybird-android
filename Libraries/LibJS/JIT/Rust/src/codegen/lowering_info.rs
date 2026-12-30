@@ -220,6 +220,7 @@ pub struct LoweringInfo {
 
 impl LoweringInfo {
     /// Takes its inputs in registers, from which it computes its value (if it has one) in a register, and nothing else.
+    #[inline(always)]
     fn plain(node: &Node) -> Self {
         Self {
             inputs: InputConstraints::all(InputConstraint::Register, node.inputs.len()),
@@ -229,7 +230,7 @@ impl LoweringInfo {
                 OutputConstraint::None
             },
             temps: 0,
-            clobbers: if node.op.properties().is_call {
+            clobbers: if node.op.is_call() {
                 Clobbers::CallerSaved
             } else {
                 Clobbers::Nothing
@@ -433,11 +434,10 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain
         },
         // NB: Comparisons and int32 arithmetic take a constant right-hand side as an immediate.
+        // A checked product still needs both operands to check for negative zero.
+        Op::Int32Binary { op: BinaryOp::Mul } => plain.with_immediate(1),
         // The quotient of a remainder.
-        Op::Int32Binary { op: BinaryOp::Mod } => LoweringInfo {
-            in_place: InPlace::FirstInput,
-            ..plain.with_immediate(1).with_temps(1)
-        },
+        Op::Int32Binary { op: BinaryOp::Mod } => plain.with_immediate(1).with_temps(1),
         Op::Int32Binary {
             op: BinaryOp::LeftShift | BinaryOp::RightShift | BinaryOp::UnsignedRightShift,
         }
@@ -448,7 +448,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             ..plain.with_shift_amount(1)
         },
         Op::Int32Binary {
-            op: BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor,
+            op: BinaryOp::Add | BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor,
         }
         | Op::Int32WrappingBinary {
             op: BinaryOp::Add | BinaryOp::Mul,
@@ -550,7 +550,7 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
         Op::AddNamed { .. } | Op::StoreNamed { .. } => plain.with_immediate(1).with_object_address(2).with_temps(1),
         Op::Jump { .. } => plain,
         Op::Branch { condition, .. } => branch_lowering_info(*condition, plain),
-        Op::BranchTruthy { .. } | Op::BranchOnPc { .. } => plain,
+        Op::BranchTruthy { .. } | Op::BranchOnPc { .. } | Op::Int32Switch { .. } => plain,
         Op::Return => LoweringInfo {
             inputs: InputConstraints::all(InputConstraint::Fixed(FixedRegister::Return), 1),
             ..plain
@@ -616,11 +616,15 @@ pub fn lowering_info(node: &Node) -> LoweringInfo {
             in_place: InPlace::FirstInput,
             ..plain
         },
-        Op::Float64Min | Op::Float64Max | Op::CallFloat64Function { .. } | Op::Float64Compare { .. } => plain,
+        Op::Float64Min | Op::Float64Max => LoweringInfo {
+            in_place: InPlace::EitherInput,
+            ..plain
+        },
+        Op::CallFloat64Function { .. } | Op::Float64Compare { .. } => plain,
         Op::Float64ToInt32 | Op::Float64ToUint8Clamped | Op::CheckFloat64Int32 => plain,
         Op::Uint32ToFloat64 | Op::StringAddress | Op::StringLength | Op::LoadStringCodeUnit => plain,
         Op::SingleCharacterString => plain,
-        Op::SameValue | Op::StrictlyEquals { .. } => plain.saving_registers(),
+        Op::SameValue | Op::StrictlyEquals { .. } | Op::StringOrder => plain.saving_registers(),
         // Both string addresses, then their storage words.
         Op::StringEqualsValue { short_string, .. } if *short_string != 0 => plain.with_temps(1).saving_registers(),
         Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => plain.with_temps(2).saving_registers(),
@@ -726,7 +730,9 @@ fn branch_lowering_info(condition: BranchCondition, plain: LoweringInfo) -> Lowe
         | BranchCondition::HtmlDdaObject
         | BranchCondition::ResolvedString => plain,
         // NB: Comparisons take a constant right-hand side as an immediate.
-        BranchCondition::Int32(_) | BranchCondition::TaggedEquals { .. } => plain.with_immediate(1),
+        BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } | BranchCondition::TaggedEquals { .. } => {
+            plain.with_immediate(1)
+        }
         // The address of the object.
         BranchCondition::Date => plain.with_temps(1),
         BranchCondition::HoleFillableArray => plain,

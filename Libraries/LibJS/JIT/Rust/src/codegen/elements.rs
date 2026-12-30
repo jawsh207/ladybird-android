@@ -59,13 +59,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Continues where the object at `object` is a typed array, of any
     /// kind, and branches to `fail` otherwise.
     fn branch_unless_typed_array(&mut self, object: Gpr, fail: Label) {
-        let scratch = self.pinned.scratch;
-        self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::Zero,
-            scratch,
-            u32::from(self.runtime.layout.object_flag_is_typed_array),
+            object,
+            self.runtime.layout.object_flag_is_typed_array,
             fail,
         );
     }
@@ -73,61 +70,37 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Continues where the elements of the object at `object` are of `kind`,
     /// and branches to `fail` otherwise.
     pub(super) fn branch_unless_elements_kind(&mut self, object: Gpr, kind: ElementsKind, fail: Label) {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         if let ElementsKind::TypedArray(element) = kind {
             self.branch_unless_typed_array(object, fail);
-            self.masm
-                .load8(scratch, &Address::new(object, layout.typed_array_kind as i32));
-            let kind_value = self.typed_array_kind_value(element);
-            self.masm
-                .branch32_imm(Condition::NotEqual, scratch, i32::from(kind_value), fail);
+            self.masm.branch8_memory_imm(
+                Condition::NotEqual,
+                &Address::new(object, layout.typed_array_kind as i32),
+                self.typed_array_kind_value(element),
+                fail,
+            );
             return;
         }
-        self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::NonZero,
-            scratch,
-            u32::from(layout.object_flag_is_typed_array | layout.object_flag_may_interfere),
+            object,
+            layout.object_flag_is_typed_array | layout.object_flag_may_interfere,
             fail,
         );
-        self.masm.load8(
-            scratch,
-            &Address::new(object, layout.object_indexed_storage_kind as i32),
-        );
+        let storage = Address::new(object, layout.object_indexed_storage_kind as i32);
         let ok = self.masm.new_label();
-        self.masm.branch32_imm(
-            Condition::Equal,
-            scratch,
-            i32::from(layout.indexed_storage_kind_packed),
-            ok,
-        );
+        self.masm
+            .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_packed, ok);
         if kind == ElementsKind::Holey {
-            self.masm.branch32_imm(
-                Condition::Equal,
-                scratch,
-                i32::from(layout.indexed_storage_kind_holey),
-                ok,
-            );
+            self.masm
+                .branch8_memory_imm(Condition::Equal, &storage, layout.indexed_storage_kind_holey, ok);
         }
 
         // A hoisted check can run before the loop tests its length. Treat an empty array as packed
         // with zero capacity. A plain object can use the elements pointer for a named property.
-        self.masm.branch32_imm(
-            Condition::NotEqual,
-            scratch,
-            i32::from(layout.indexed_storage_kind_none),
-            fail,
-        );
         self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
-            Condition::Zero,
-            scratch,
-            u32::from(layout.object_flag_has_magical_length),
-            fail,
-        );
+            .branch8_memory_imm(Condition::NotEqual, &storage, layout.indexed_storage_kind_none, fail);
+        self.branch_on_object_flags(Condition::Zero, object, layout.object_flag_has_magical_length, fail);
         self.masm.bind(ok);
     }
 
@@ -149,14 +122,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// created and never changes, regardless of its elements storage kind.
     pub(super) fn emit_check_array(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let (object, scratch) = (self.input(node, 1), self.pinned.scratch);
+        let object = self.input(node, 1);
         self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
-        self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::Zero,
-            scratch,
-            u32::from(self.runtime.layout.object_flag_has_magical_length),
+            object,
+            self.runtime.layout.object_flag_has_magical_length,
             exit,
         );
     }
@@ -349,17 +320,13 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let source = self.input(node, 2);
         match element {
             TypedArrayElement::Uint8Clamped => {
-                let (clamp_low, clamp_high, store) =
-                    (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
+                let store = self.masm.new_label();
                 self.masm.move32(scratch, source);
-                self.masm.branch32_imm(Condition::LessThan, scratch, 0, clamp_low);
-                self.masm.branch32_imm(Condition::GreaterThan, scratch, 255, clamp_high);
-                self.masm.jump(store);
-                self.masm.bind(clamp_low);
-                self.masm.move_imm32(scratch, 0);
-                self.masm.jump(store);
-                self.masm.bind(clamp_high);
-                self.masm.move_imm32(scratch, 255);
+                self.masm.branch32_imm(Condition::BelowOrEqual, scratch, 255, store);
+                // Out of range, a negative value stores zero. A positive
+                // value stores 255, the low byte of -1.
+                self.masm.shr32_imm(scratch, scratch, 31);
+                self.masm.sub32_imm(scratch, scratch, 1);
                 self.masm.bind(store);
                 self.masm.store8(&address, scratch);
             }

@@ -77,12 +77,13 @@ public:
         }
         auto url = engine.suggestions_url_for_query(query);
         WebView::UIRequestSession session(is_private);
-        auto client = session.client();
-        if (!url.has_value() || client.is_error()) {
+        RefPtr<Requests::Request> request;
+        if (url.has_value())
+            request = session.start_request("GET"sv, *url, HTTP::HeaderList::create(), {}, HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials::Yes);
+        if (!request) {
             on_response({ .had_network_error = true, .response_code = {}, .content_type = {}, .body = {} });
             return [] { };
         }
-        auto request = client.value()->start_request("GET"sv, *url, HTTP::Cookie::SameSiteContext::same_site());
         auto request_id = m_next_request_id++;
         request->set_buffered_request_finished_callback(
             [session = move(session), this, request_id, on_response = move(on_response)](u64, Requests::RequestTimingInfo const&, Optional<Requests::NetworkError> const& network_error,
@@ -680,7 +681,7 @@ TEST_CASE(autocomplete)
     // A service without a history database of its own leaves extension searches to the store of the UI.
     {
         auto search_completed = false;
-        app->autocomplete_service().search_history({ .text = "lady"_string, .visited_since = {}, .visited_until = {}, .max_results = 10 }, [&](auto entries) {
+        app->autocomplete_service().search_history({ .text = "lady"_string, .visited_since_in_milliseconds = 0, .visited_until_in_milliseconds = 0, .max_results = 10 }, [&](auto entries) {
             VERIFY(!entries.has_value());
             search_completed = true;
         });

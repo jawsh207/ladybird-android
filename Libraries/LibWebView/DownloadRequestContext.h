@@ -62,8 +62,6 @@ public:
 
     HTTP::Cookie::SameSiteContext same_site_context() const;
     Optional<HTTP::NetworkIsolationKey> network_isolation_key() const;
-    // A page without a partition, such as one in a sandboxed top-level document, is a third party that has no cookies.
-    bool may_include_credentials() const;
 
     Saved save() const;
 

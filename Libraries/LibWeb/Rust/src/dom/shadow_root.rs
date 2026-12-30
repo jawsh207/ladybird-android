@@ -18,7 +18,6 @@ use super::bindings::main_thread_and_node;
 use super::document_shadow_roots;
 use super::document_shadow_roots::ShadowRootList;
 use super::element_steps::run_removing_steps;
-use super::hooks;
 use super::hooks::IsSubtreeRoot;
 use super::layout_invalidation::LayoutTreeUpdateReason;
 use super::layout_invalidation::set_needs_layout_tree_update;
@@ -42,6 +41,7 @@ use super::slots::SHADOW_ROOT_IS_USER_AGENT_INTERNAL;
 use super::slots::SHADOW_ROOT_SERIALIZABLE;
 use super::slots::SLOT_ASSIGNMENT_MANUAL;
 use super::slots::ShadowRootCore;
+use super::slots::note_assigned_slot_changed;
 use super::strings::FlyStringField;
 use super::strings::units_contain_ascii;
 use super::strings::units_contain_ascii_uppercase;
@@ -56,7 +56,6 @@ use crate::css::style::style_nodes;
 use crate::css::style::tree::TreeScopeID;
 use crate::html::custom_element_registry::CustomElementDefinition;
 use crate::html::custom_element_registry::CustomElementRegistry;
-use crate::html::custom_element_registry::RawCustomElementRegistry;
 use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::is_value;
 use crate::html::custom_element_registry::look_up_a_custom_element_definition;
@@ -318,7 +317,7 @@ pub(crate) fn attach_a_shadow_root(
 
     // NB: This takes the children out of the flat tree until a slot takes them.
     for child in element.children().filter(|child| child.is_element()) {
-        hooks::note_element_assigned_slot_changed(main_thread, child);
+        note_assigned_slot_changed(child);
     }
     if let Some(source) = propagating_state_source {
         republish_focus_within(source);
@@ -335,17 +334,13 @@ pub struct ShadowRootInit {
     pub slot_assignment: u8,
     pub clonable: bool,
     pub serializable: bool,
-    pub custom_element_registry: Option<RawCustomElementRegistry>,
+    pub custom_element_registry: Option<Option<CustomElementRegistry>>,
 }
 
 /// https://dom.spec.whatwg.org/#dom-element-attachshadow
 ///
 /// Can run script, see [`attach_a_shadow_root`].
-///
-/// # Safety
-///
-/// The registry of `init` must be null or live.
-pub unsafe fn attach_shadow(
+pub fn attach_shadow(
     cx: impl OnMainThread,
     this: &NodeCell,
     init: &ShadowRootInit,
@@ -353,13 +348,10 @@ pub unsafe fn attach_shadow(
     let (mut main_thread, this) = main_thread_and_node(cx, this);
 
     // 1. Let registry be this’s node document’s custom element registry.
-    let mut registry = CustomElementRegistry::of_document(this.document());
-
     // 2. If init["customElementRegistry"] exists, then set registry to it.
-    if let Some(custom_element_registry) = init.custom_element_registry {
-        // SAFETY: Guaranteed by the caller.
-        registry = unsafe { custom_element_registry.get() };
-    }
+    let registry = init
+        .custom_element_registry
+        .unwrap_or_else(|| CustomElementRegistry::of_document(this.document()));
 
     // 3. If registry is non-null, registry’s is scoped is false, and registry is not this’s node document’s custom
     //    element registry, then throw a "NotSupportedError" DOMException.

@@ -6,10 +6,6 @@
 
 //! %Temporal.PlainTime.prototype%.
 
-use ak::Utf16String;
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -25,17 +21,17 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::intl::date_time_format::{FormattableDateTime, format_date_time};
 use crate::runtime::intl::date_time_format_constructor::{OptionDefaults, OptionRequired, create_date_time_format};
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::object::define_prototype;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
 use crate::runtime::realm::Realm;
 use crate::runtime::temporal::abstract_operations::{
     ArithmeticOperation, DurationOperation, SecondsPrecision, Unit, UnitDefault, UnitGroup, UnitValue,
-    get_temporal_fractional_second_digits_option, get_temporal_overflow_option, get_temporal_unit_valued_option,
-    is_partial_temporal_object, maximum_temporal_duration_rounding_increment, temporal_unit_to_string,
-    to_seconds_string_precision_record, validate_temporal_rounding_increment, validate_temporal_unit_value,
+    get_options_or_string_option, get_temporal_fractional_second_digits_option, get_temporal_overflow_option,
+    get_temporal_unit_valued_option, is_partial_temporal_object, maximum_temporal_duration_rounding_increment,
+    temporal_unit_to_string, to_seconds_string_precision_record, validate_temporal_rounding_increment,
+    validate_temporal_unit_value,
 };
 use crate::runtime::temporal::plain_time::{
     Completeness, PlainTime, add_duration_to_time, compare_time_record, create_temporal_time,
@@ -51,48 +47,18 @@ pub(crate) static MICROSECOND_GETTER: RawNativeFunctionPointer = raw_native!(Pla
 pub(crate) static NANOSECOND_GETTER: RawNativeFunctionPointer = raw_native!(PlainTimePrototype::nanosecond_getter);
 
 // 4.3 Properties of the Temporal.PlainTime Prototype Object, https://tc39.es/proposal-temporal/#sec-properties-of-the-temporal-plaintime-prototype-object
-#[repr(C)]
-#[derive(Trace)]
-pub struct PlainTimePrototype {
-    base: Object,
-}
-
-define_object_class!(PlainTimePrototype, extends: [Object], methods: {
-    initialize: PlainTimePrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(PlainTimePrototype);
 
 fn typed_this_plain_time(vm: &Vm) -> ThrowCompletionOr<Gc<PlainTime>> {
     typed_this_object::<PlainTime>(vm, "Temporal.PlainTime")
 }
 
-fn string_value(vm: &Vm, string: &str) -> Value {
-    Value::from_string(PrimitiveString::create(vm, Utf16String::from_utf8(string)))
-}
-
 impl PlainTimePrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<PlainTimePrototype> {
-        realm.create_prototype_object(vm, |_| PlainTimePrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 4.3.2 Temporal.PlainTime.prototype[ %Symbol.toStringTag% ], https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype-%symbol.tostringtag%
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_utf8(vm, "Temporal.PlainTime")),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Temporal.PlainTime");
 
         let define_getter = |name: &PropertyKey, getter| {
             object.define_native_accessor(
@@ -338,8 +304,6 @@ impl PlainTimePrototype {
 
     // 4.3.14 Temporal.PlainTime.prototype.round ( roundTo ), https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype.round
     fn round(vm: &Vm) -> ThrowCompletionOr<Value> {
-        let realm = vm.current_realm().expect("a builtin runs in a realm");
-
         let round_to_value = vm.argument(0);
 
         // 1. Let plainTime be the this value.
@@ -352,24 +316,12 @@ impl PlainTimePrototype {
         }
 
         // 4. If roundTo is a String, then
-        let round_to = if round_to_value.is_string() {
-            // a. Let paramString be roundTo.
-            let param_string = round_to_value;
-
-            // b. Set roundTo to OrdinaryObjectCreate(null).
-            let round_to = Object::create(vm, realm, None);
-
-            // c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
-            round_to
-                .create_data_property_or_throw(vm, &NAMES.smallestUnit, param_string)
-                .must();
-            round_to
-        }
+        //     a. Let paramString be roundTo.
+        //     b. Set roundTo to OrdinaryObjectCreate(null).
+        //     c. Perform ! CreateDataPropertyOrThrow(roundTo, "smallestUnit", paramString).
         // 5. Else,
-        else {
-            // a. Set roundTo to ? GetOptionsObject(roundTo).
-            get_options_object(vm, round_to_value)?
-        };
+        //     a. Set roundTo to ? GetOptionsObject(roundTo).
+        let round_to = get_options_or_string_option(vm, round_to_value, &NAMES.smallestUnit)?;
 
         // 6. NOTE: The following steps read options and perform independent validation in alphabetical order
         //    (GetRoundingIncrementOption reads "roundingIncrement" and GetRoundingModeOption reads "roundingMode").
@@ -471,7 +423,7 @@ impl PlainTimePrototype {
         );
 
         // 12. Return TimeRecordToString(roundResult, precision.[[Precision]]).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &time_record_to_string(&round_result, precision.precision),
         ))
@@ -502,7 +454,7 @@ impl PlainTimePrototype {
 
         // 4. Return ? FormatDateTime(dateFormat, plainTime).
         let formatted = format_date_time(vm, &date_format, &FormattableDateTime::PlainTime(plain_time))?;
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 
     // 4.3.18 Temporal.PlainTime.prototype.toJSON ( ), https://tc39.es/proposal-temporal/#sec-temporal.plaintime.prototype.tojson
@@ -512,7 +464,7 @@ impl PlainTimePrototype {
         let plain_time = typed_this_plain_time(vm)?;
 
         // 3. Return TimeRecordToString(plainTime.[[Time]], AUTO).
-        Ok(string_value(
+        Ok(Value::from_utf8(
             vm,
             &time_record_to_string(&plain_time.time(), SecondsPrecision::Auto),
         ))

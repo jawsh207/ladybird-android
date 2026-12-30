@@ -96,6 +96,7 @@ public:
 
     // Only the given sites' states, for a process that shows those sites and no others.
     Web::Permissions::PermissionSnapshot snapshot_for(Vector<URL::Origin> const& top_level_origins) const;
+    // The decisions that the session holds itself for the permission, which the Android port's settings list.
     Vector<SiteDecision> site_decisions(Web::Permissions::PermissionName) const;
 
     // The earliest time at which run_expiry() has something to expire.

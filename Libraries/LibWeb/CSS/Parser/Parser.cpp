@@ -14,7 +14,6 @@
 
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -64,14 +63,6 @@ NonnullRefPtr<StyleSheetState> Parser::create_css_stylesheet(RustStyleSheetParse
 {
     auto rules = parse.native_rules();
     return StyleSheetState::create(move(rules), const_cast<DOM::Document*>(m_document.ptr()), move(media_list), move(location));
-}
-
-RefPtr<StyleValue const> Parser::parse_as_css_value(Utf16View source, PropertyID property_id)
-{
-    auto parsed_value = parse_css_value_from_source(property_id, source);
-    if (parsed_value.is_error())
-        return nullptr;
-    return parsed_value.release_value();
 }
 
 // https://html.spec.whatwg.org/multipage/images.html#parsing-a-sizes-attribute

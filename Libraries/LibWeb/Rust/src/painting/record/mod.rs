@@ -32,9 +32,9 @@ use crate::css::css_pixels::CssPixelRect;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::display_list::builder::{PendingInlineClip, RecordedDisplayList};
-use crate::painting::display_list::commands::{ContextRef, SpatialNodeIndex};
+use crate::painting::display_list::commands::{Blend, ContextRef, SpatialNodeIndex};
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
-use crate::painting::display_list::recorder::{DisplayListRecorder, ImageBlend};
+use crate::painting::display_list::recorder::DisplayListRecorder;
 use crate::painting::paintable_data::{InlineBoxPieceRecord, PaintableData};
 use crate::painting::record::frame_inputs::FrameInputs;
 use crate::painting::record::svg_resources::SvgResourceWalk;
@@ -162,6 +162,7 @@ pub struct PaintRecorder<'a, O: Observer> {
     pub(crate) scratch: &'a mut scratch::RecordingScratch,
     pub(crate) resources: resources::RecordingResourceManifest,
     line_root_positions: Option<(NodeSlotId, crate::painting::paintable_geometry::LineRootPagePositions)>,
+    pub(crate) cells_by_column: paint::table_backgrounds::CellsByColumn,
     // The spaces of the frame's tree against the window of the recording, for one that does not hold the whole
     // document.
     pub(crate) window_spaces: Option<window::WindowSpaces<'a>>,
@@ -276,11 +277,6 @@ impl<O: Observer> PaintRecorder<'_, O> {
         )
     }
 
-    /// Whether the SVG images the recording draws are classified for force dark: in a mask, force dark is suspended.
-    pub(crate) fn vector_image_classifies_for_force_dark(&self) -> bool {
-        self.recorder.force_dark_settings().is_some()
-    }
-
     /// The placeholder a command that paints the SVG image of `request` names until publication patches in the id of
     /// the records the host rendered the image as.
     pub(crate) fn vector_image_placeholder(
@@ -298,7 +294,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
         has_active_view_box: bool,
         dest_rect: libgfx_rust::FloatRect,
         object_size: Option<crate::css::css_pixels::CssPixelSize>,
-        blend: ImageBlend,
+        blend: Blend,
     ) {
         use libgfx_rust::CompositingAndBlendingOperator;
         // NB: The destination is in device pixels, and the accumulated scale doesn't include the device pixel ratio.
@@ -328,9 +324,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
             geometry.raster_scale,
             Arc::clone(image),
             self.vector_image_color_scheme(source.owner()),
-            self.vector_image_classifies_for_force_dark(),
         ));
-        if blend.operator != CompositingAndBlendingOperator::Normal {
+        if blend.compositing_and_blending_operator != CompositingAndBlendingOperator::Normal {
             let dest_device_rect = libgfx_rust::enclosing_int_rect(dest_rect);
             if dest_device_rect.is_empty() {
                 return;
@@ -705,9 +700,8 @@ impl<O: Observer> PaintRecorder<'_, O> {
         };
         let effects = style.effects();
         let is_visible = crate::painting::style_queries::is_visible(self.source, paintable);
-        let empty_cells_property_applies = self.display(paintable).is_internal_table()
-            && style.empty_cells() == crate::css::css_enums::empty_cells::HIDE
-            && crate::painting::paint_order::first_paint_child(self.source, paintable).is_none();
+        let empty_cells_property_applies =
+            paint::table_backgrounds::is_empty_cell_hidden_by_property(self.source, paintable);
         let has_backdrop_filter = effects.backdrop_filter.operations.length != 0;
         let paints_border_image = paint::border_image::paints_border_image(style);
         let mut facts = BasePaintFacts {

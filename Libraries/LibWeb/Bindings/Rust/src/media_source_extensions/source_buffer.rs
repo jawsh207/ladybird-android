@@ -30,9 +30,9 @@ use libweb_rust::dom::bindings::{
 use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::conversions::BufferSource;
-use crate::bindings::dom_node::{DomNode, dom_exception};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi, interface_cell};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 use crate::clipboard::clipboard::string_to_code_points;
@@ -355,7 +355,7 @@ impl Deref for AnySourceBuffer {
             Self::SourceBuffer(source_buffer) => source_buffer,
             Self::ManagedSourceBuffer(source_buffer) => {
                 let source_buffer: &ManagedSourceBuffer = source_buffer;
-                source_buffer.parent()
+                source_buffer
             }
         }
     }
@@ -423,12 +423,6 @@ impl Wrappable for SourceBuffer {
     }
 }
 
-impl GetTheParent for SourceBuffer {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 /// The TextTrackKind of a Media::Track::Kind, numbered as KIND_STRINGS in html/media_track.rs numbers them.
 fn media_track_kind_to_text_track_kind(kind: u8) -> TextTrackKind {
     match kind {
@@ -441,11 +435,11 @@ fn media_track_kind_to_text_track_kind(kind: u8) -> TextTrackKind {
 }
 
 fn source_buffer_removed_error() -> Exception {
-    dom_exception("InvalidStateError", "SourceBuffer has been removed")
+    Exception::dom("InvalidStateError", "SourceBuffer has been removed")
 }
 
 fn source_buffer_updating_error() -> Exception {
-    dom_exception("InvalidStateError", "SourceBuffer is updating")
+    Exception::dom("InvalidStateError", "SourceBuffer is updating")
 }
 
 impl SourceBuffer {
@@ -579,9 +573,9 @@ impl SourceBuffer {
         // 3. If the [[generate timestamps flag]] equals true and the new value equals "segments",
         //    then throw a TypeError exception and abort these steps.
         if self.published_state().generate_timestamps_flag && mode == AppendMode::Segments {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"Cannot set mode to 'segments' when generate timestamps flag is true",
-            )));
+            return Err(Exception::type_error(
+                "Cannot set mode to 'segments' when generate timestamps flag is true",
+            ));
         }
 
         // 4. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -595,7 +589,7 @@ impl SourceBuffer {
         // 5. If the [[append state]] equals PARSING_MEDIA_SEGMENT, then throw an InvalidStateError exception
         //    and abort these steps.
         if self.published_state().parsing_media_segment {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "Cannot change mode while parsing a media segment",
             ));
@@ -658,7 +652,7 @@ impl SourceBuffer {
         // 5. If the [[append state]] equals PARSING_MEDIA_SEGMENT, then throw an InvalidStateError exception and abort
         //    these steps.
         if self.published_state().parsing_media_segment {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "Cannot set timestampOffset while parsing a media segment",
             ));
@@ -712,9 +706,9 @@ impl SourceBuffer {
         // 3. If the new value is less than 0 or greater than or equal to appendWindowEnd then throw a TypeError exception
         //    and abort these steps.
         if append_window_start < 0.0 || append_window_start >= self.append_window_end.get() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"appendWindowStart must be at least 0 and less than appendWindowEnd",
-            )));
+            return Err(Exception::type_error(
+                "appendWindowStart must be at least 0 and less than appendWindowEnd",
+            ));
         }
 
         // 4. Update the attribute to the new value.
@@ -743,17 +737,15 @@ impl SourceBuffer {
 
         // 3. If the new value equals NaN, then throw a TypeError and abort these steps.
         if append_window_end.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"appendWindowEnd must not be NaN",
-            )));
+            return Err(Exception::type_error("appendWindowEnd must not be NaN"));
         }
 
         // 4. If the new value is less than or equal to appendWindowStart then throw a TypeError exception and abort these
         //    steps.
         if append_window_end <= self.append_window_start.get() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"appendWindowEnd must be greater than appendWindowStart",
-            )));
+            return Err(Exception::type_error(
+                "appendWindowEnd must be greater than appendWindowStart",
+            ));
         }
 
         // 5. Update the attribute to the new value.
@@ -780,12 +772,12 @@ impl SourceBuffer {
         // FIXME: Support MediaSourceExtensions in workers.
         // SAFETY: The media element is live, where there is one.
         let Some(media_element) = (unsafe { DomNode::from_ptr(self.media_source.media_element_ptr()) }) else {
-            return Err(dom_exception("InvalidStateError", "Unsupported in workers"));
+            return Err(Exception::dom("InvalidStateError", "Unsupported in workers"));
         };
 
         // 2. If the updating attribute equals true, then throw an InvalidStateError exception and abort these steps.
         if self.updating.get() {
-            return Err(dom_exception("InvalidStateError", "SourceBuffer is already updating"));
+            return Err(Exception::dom("InvalidStateError", "SourceBuffer is already updating"));
         }
 
         // 3. Let recent element error be determined as follows:
@@ -802,7 +794,7 @@ impl SourceBuffer {
 
         // 4. If recent element error is true, then throw an InvalidStateError exception and abort these steps.
         if recent_element_error {
-            return Err(dom_exception("InvalidStateError", "Element has a recent error"));
+            return Err(Exception::dom("InvalidStateError", "Element has a recent error"));
         }
 
         // 5. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -904,12 +896,12 @@ impl SourceBuffer {
         // 2. If the readyState attribute of the parent media source is not in the "open" state
         //    then throw an InvalidStateError exception and abort these steps.
         if self.media_source.ready_state_value() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 3. If the range removal algorithm is running, then throw an InvalidStateError exception and abort these steps.
         if self.range_removal_running.get() {
-            return Err(dom_exception("InvalidStateError", "SourceBuffer is removing a range"));
+            return Err(Exception::dom("InvalidStateError", "SourceBuffer is removing a range"));
         }
 
         // 4. If the updating attribute equals true, then run the following steps:
@@ -944,7 +936,7 @@ impl SourceBuffer {
     pub(crate) fn change_type(&self, cx: &BrandedCallContext<'_>, r#type: Utf16String) -> WebIdlResult<()> {
         // 1. If type is an empty string then throw a TypeError exception and abort these steps.
         if r#type.is_empty() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(b"Type cannot be empty")));
+            return Err(Exception::type_error("Type cannot be empty"));
         }
 
         // 2. If this object has been removed from the sourceBuffers attribute of the parent media source,
@@ -962,7 +954,7 @@ impl SourceBuffer {
         //    with the types specified (currently or previously) of SourceBuffer objects in the sourceBuffers
         //    attribute of the parent media source, then throw a NotSupportedError exception and abort these steps.
         if !type_is_supported(&r#type) {
-            return Err(dom_exception("NotSupportedError", "Type is not supported"));
+            return Err(Exception::dom("NotSupportedError", "Type is not supported"));
         }
 
         // 5. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -1018,24 +1010,18 @@ impl SourceBuffer {
         // 3. If duration equals NaN, then throw a TypeError exception and abort these steps.
         let duration = self.media_source.duration_value();
         if duration.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"MediaSource duration is NaN",
-            )));
+            return Err(Exception::type_error("MediaSource duration is NaN"));
         }
 
         // 4. If start is negative or greater than duration, then throw a TypeError exception and abort these steps.
         if start < 0.0 || start > duration {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"Removal range start is outside of the duration",
-            )));
+            return Err(Exception::type_error("Removal range start is outside of the duration"));
         }
 
         // 5. If end is less than or equal to start or end equals NaN, then throw a TypeError exception and abort
         //    these steps.
         if end <= start || end.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"Removal range end does not follow its start",
-            )));
+            return Err(Exception::type_error("Removal range end does not follow its start"));
         }
 
         // 6. If the readyState attribute of the parent media source is in the "ended" state then run the following steps:
@@ -1417,11 +1403,9 @@ impl SourceBuffer {
                     let media_element = media_source.media_element();
 
                     //        7. Add new text track to the textTracks attribute on media element.
-                    // SAFETY: The media element returns the live cell of its list of text tracks.
-                    let media_element_text_tracks = unsafe {
-                        InterfaceCell::from_raw(media_element_track_list(media_element, TrackListKind::Text))
-                    }
-                    .object::<TextTrackList>();
+                    let media_element_text_tracks =
+                        interface_cell(&media_element_track_list(media_element, TrackListKind::Text))
+                            .object::<TextTrackList>();
                     media_element_text_tracks.add_track(vm, new_text_track);
                     // NOTE: This should trigger TextTrackList [HTML] logic to queue a task to fire an event named addtrack
                     //       using TrackEvent with the track attribute initialized to new text track, at the TextTrackList

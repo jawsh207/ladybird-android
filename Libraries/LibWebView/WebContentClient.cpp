@@ -42,6 +42,7 @@
 #include <LibWebView/ExtensionBackgroundPage.h>
 #include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -867,6 +868,11 @@ Optional<CanonicalNavigable&> WebContentClient::hosted_navigable(Web::HTML::Cros
     return result;
 }
 
+void WebContentClient::render_svg_icon(Core::AnonymousBuffer const& data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme, IPC::ReplyCallback<Optional<Gfx::ShareableBitmap>> reply)
+{
+    async_render_svg_icon(m_unassigned_initial_page_id.value(), data, size, color_scheme, move(reply));
+}
+
 void WebContentClient::close_server_if_unused()
 {
     if (m_requested_close)
@@ -1262,10 +1268,14 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             answer(ExtensionIdle::set_idle_time_for_testing(argument));
             return;
         }
-        if (action.is_one_of("click-action"sv, "action-state"sv)) {
+        if (action.is_one_of("click-action"sv, "action-state"sv, "omnibox"sv)) {
             auto view = view_id.has_value() ? ViewImplementation::find_view_by_id(*view_id) : Optional<ViewImplementation&> {};
             if (!view.has_value()) {
                 answer("The page has no view"_string);
+                return;
+            }
+            if (action == "omnibox"sv) {
+                answer(ExtensionOmnibox::input_for_testing(*view, argument));
                 return;
             }
             answer(action == "click-action"sv ? ExtensionActions::click_for_testing(*view, argument) : ExtensionActions::state_for_testing(*view, argument));
@@ -1289,7 +1299,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
             ExtensionTabs::play_ui_for_testing(*view, action, argument, move(answer));
             return;
         }
-        if (action.is_one_of("history-visit"sv, "history-remove"sv, "bookmarks-set"sv, "sessions-close"sv)) {
+        if (action.is_one_of("history-visit"sv, "history-title"sv, "history-remove"sv, "bookmarks-set"sv, "bookmarks-change"sv, "bookmarks-edit-folder"sv, "bookmarks-last-modified"sv, "sessions-close"sv, "sessions-keep-values"sv, "sessions-release-values"sv)) {
             answer(ExtensionPlaces::play_ui_for_testing(action, argument));
             return;
         }
@@ -1327,7 +1337,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
                 answer(String {});
                 return;
             }
-            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+            background_page->when_loaded([answer = move(answer)](Optional<String> error) {
                 answer(error.has_value() ? error.release_value() : String {});
             });
             return;
@@ -1374,7 +1384,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
                 answer("No loaded extension with the ID has a background page"_string);
                 return;
             }
-            background_page->when_loaded_for_testing([answer = move(answer)](Optional<String> error) {
+            background_page->when_loaded([answer = move(answer)](Optional<String> error) {
                 answer(error.has_value() ? error.release_value() : String {});
             });
             return;
@@ -1399,7 +1409,7 @@ void WebContentClient::did_request_extension_change_for_testing(Web::PageId page
         }
         if (view_id.has_value())
             ExtensionTabs::register_extension_for_testing(*view_id, extension.value()->uuid());
-        background_page->when_loaded_for_testing([loaded = loaded.serialized(), answer = move(answer)](Optional<String> error) {
+        background_page->when_loaded([loaded = loaded.serialized(), answer = move(answer)](Optional<String> error) {
             answer(error.has_value() ? error.release_value() : loaded);
         });
     });
@@ -1823,10 +1833,8 @@ void WebContentClient::request_video_presentation_channel()
 
 ErrorOr<void> WebContentClient::connect_audio_server_client(IPC::ChannelEnd<AudioServerEndpoint> client)
 {
-    // The server knows of the permission and the authorizations before any client gets its connection. One that dies as
-    // it is told of them is replaced once.
-    if (ensure_audio_server_controller().is_error())
-        TRY(ensure_audio_server_controller());
+    // The server knows of the permission and the authorizations before any client gets its connection.
+    TRY(ensure_audio_server_controller());
     return connect_new_audio_server_client(*m_audio_server_client, m_audio_tab_id, move(client));
 }
 
@@ -1834,17 +1842,12 @@ ErrorOr<void> WebContentClient::ensure_audio_server_controller()
 {
     auto* previous_controller = m_audio_server_client.ptr();
     TRY(ensure_audio_server_is_running(m_audio_server_client, child_id(), is_private()));
-    if (m_audio_server_client.ptr() == previous_controller)
-        return {};
-    // A server that isn't told everything gets no clients; the next attempt starts over with another.
-    if (auto result = initialize_audio_server_controller(); result.is_error()) {
-        m_audio_server_client->shutdown();
-        return result.release_error();
-    }
+    if (m_audio_server_client.ptr() != previous_controller)
+        initialize_audio_server_controller();
     return {};
 }
 
-ErrorOr<void> WebContentClient::initialize_audio_server_controller()
+void WebContentClient::initialize_audio_server_controller()
 {
     m_audio_server_client->on_capture_requested = [weak_self = make_weak_ptr<WebContentClient>()](u64 tab_id, ByteString const&, Audio::PlaybackGroupId group, IPC::Reply<bool> reply) {
         auto self = weak_self.strong_ref();
@@ -1864,14 +1867,15 @@ ErrorOr<void> WebContentClient::initialize_audio_server_controller()
             auto self = weak_self.strong_ref();
             return self && tab_id == self->m_audio_tab_id;
         });
+    // NB: Clients are connected through the same channel as these, so the server knows of them all by then, and nothing
+    //     has to wait for its process to start.
     if (m_audio_capture_permitted)
-        TRY(tell_audio_server_of_capture_permission());
+        m_audio_server_client->async_set_capture_permission(m_audio_tab_id, true, expect_helper_to_reply(*m_audio_server_client));
     // A muted group is never heard: the mutes land before the authorizations.
     for (auto group : m_muted_audio_playback_groups)
         m_audio_server_client->async_mute_playback_group(m_audio_tab_id, group);
     for (auto group : m_authorized_audio_playback_groups)
-        TRY(tell_audio_server_of_playback_authorization(group));
-    return {};
+        m_audio_server_client->async_authorize_playback_group(m_audio_tab_id, group, expect_helper_to_reply(*m_audio_server_client));
 }
 
 String WebContentClient::audio_capture_permission_key(URL::URL const& url)
@@ -2376,7 +2380,8 @@ static void did_select_display_capture_source(WeakPtr<WebContentClient> const& r
 ErrorOr<void> WebContentClient::start_display_capture_selection(u64 session_id, ScreenCapture::SelectionOptions options)
 {
     TRY(ensure_screen_capture_server());
-    m_screen_capture_server_client->async_start_selection(session_id, options, [weak_self = make_weak_ptr<WebContentClient>(), session_id](auto result) {
+    m_screen_capture_server_client->async_start_selection(session_id, options, [weak_self = make_weak_ptr<WebContentClient>(), session_id, system_prompt = OwnPtr<SystemPromptScope> { make<SystemPromptScope>() }](auto result) mutable {
+        system_prompt = nullptr;
         did_select_display_capture_source(weak_self, session_id, move(result));
     });
     return {};

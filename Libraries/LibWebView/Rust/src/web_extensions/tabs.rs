@@ -23,6 +23,7 @@ use super::api::{self, MAX_ARGUMENTS_LENGTH};
 use super::cookies;
 use super::manifest::{ContentScriptWorld, Manifest, RunAt};
 use super::parse_url;
+use super::sessions;
 use super::ui_text::sanitize_ui_text;
 use super::window_model::{Window, WindowState};
 use super::windows::{self, WINDOW_ID_CURRENT};
@@ -401,16 +402,16 @@ pub enum Action {
         tab_id: u64,
         per_tab: bool,
     },
-    /// tabs.sendMessage(): sends the message, as JSON, to the content scripts of the extension in the tab, or in the
-    /// named frame or document of it, and resolves with the first answer.
+    /// tabs.sendMessage(): sends the message, as JSON, to the content scripts and the other pages of the extension in the
+    /// tab, or in the named frame or document of it, and resolves with the first answer.
     SendMessage {
         tab_id: u64,
         frame_id: Option<u64>,
         document_id: Option<[u64; 2]>,
         message_json: String,
     },
-    /// tabs.connect(): opens a port with the name, as JSON, to the content scripts of the extension in the tab, or in
-    /// the named frame or document of it, and resolves with the ID of the port.
+    /// tabs.connect(): opens a port with the name, as JSON, to the content scripts and the other pages of the extension
+    /// in the tab, or in the named frame or document of it, and resolves with the ID of the port.
     Connect {
         tab_id: u64,
         frame_id: Option<u64>,
@@ -509,6 +510,7 @@ pub struct TabAccess {
     has_cookies_permission: bool,
     pub(super) has_scripting_permission: bool,
     has_search_permission: bool,
+    pub(super) session_values: Option<sessions::Values>,
     host_permissions: MatchPatternSet,
     has_all_urls: bool,
     has_active_tab_permission: bool,
@@ -804,6 +806,7 @@ impl TabAccess {
             has_cookies_permission: false,
             has_scripting_permission: false,
             has_search_permission: false,
+            session_values: None,
             host_permissions: MatchPatternSet::default(),
             has_all_urls: false,
             has_active_tab_permission: false,
@@ -828,6 +831,11 @@ impl TabAccess {
         self.has_cookies_permission = manifest.permissions.has("cookies");
         self.has_scripting_permission = manifest.permissions.has("scripting");
         self.has_search_permission = manifest.permissions.has("search");
+        if manifest.permissions.has("sessions") {
+            self.session_values.get_or_insert_default();
+        } else {
+            self.session_values = None;
+        }
         self.has_active_tab_permission = manifest.permissions.has("activeTab");
         if !self.has_active_tab_permission {
             self.active_tabs.clear();
@@ -855,6 +863,12 @@ impl TabAccess {
 
     /// Returns whether the tab lost its activeTab grant on navigation or close.
     pub fn tab_did_change(&mut self, tab_id: u64, url: Option<&str>) -> bool {
+        // An unannounced tab has no TabRemoved event. Recently closed values have their own target.
+        if url.is_none()
+            && let Some(values) = &mut self.session_values
+        {
+            values.forget(sessions::Target::Tab(tab_id));
+        }
         if let Some(origin) = self.active_tabs.get(&tab_id)
             && url.and_then(web_origin).as_ref() != Some(origin)
         {
@@ -1106,7 +1120,7 @@ impl TabAccess {
     /// called, with its arguments as a JSON array, given the tabs in the order of their windows and places, the windows,
     /// and the tab of the page, if it is in one.
     pub fn handle_request(
-        &self,
+        &mut self,
         function: &str,
         arguments_json: &str,
         tabs: &[Tab],
@@ -1124,6 +1138,15 @@ impl TabAccess {
         let Ok(Value::Array(arguments)) = serde_json::from_str::<Value>(arguments_json) else {
             return Err(error("The arguments are not a list".to_owned()));
         };
+        if let Some(function) = function.strip_prefix("sessions.") {
+            let Some(values) = &mut self.session_values else {
+                return Err(error("No sessions permission".to_owned()));
+            };
+            return values
+                .handle(function, &arguments, tabs, windows, caller.into())
+                .map(Action::Result)
+                .map_err(error);
+        }
         self.handle(function, &arguments, tabs, windows, caller).map_err(error)
     }
 
@@ -1949,8 +1972,8 @@ mod tests {
 
     #[test]
     fn an_error_names_the_unknown_tab_of_the_request() {
-        let access = access(&["tabs"]);
-        let request = |function: &str, arguments: &str| {
+        let mut access = access(&["tabs"]);
+        let mut request = |function: &str, arguments: &str| {
             access
                 .handle_request(function, arguments, &tabs(), &windows(), None)
                 .unwrap_err()
@@ -2497,6 +2520,37 @@ mod tests {
         let mut without = self::access(&[]);
         assert!(!without.grant_active_tab(1, page));
         assert!(!without.may_inject_into(page, None, false, Some(1)));
+    }
+
+    #[test]
+    fn closing_a_duplicate_before_its_first_window_report_releases_its_session_quota() {
+        use super::super::{storage::SESSION_QUOTA_BYTES, window_model::WindowModel};
+
+        let mut access = access(&["sessions"]);
+        let reported = &tabs()[..1];
+        let values = access.session_values.as_mut().unwrap();
+        // Including the key and both JSON quotes, the duplicate fills the remaining half of the quota.
+        let value = Value::String("x".repeat(SESSION_QUOTA_BYTES / 2 - 3));
+        values
+            .handle(
+                "setTabValue",
+                &[json!(1), json!("k"), value],
+                reported,
+                &[],
+                Caller::default(),
+            )
+            .unwrap();
+        let mut model = WindowModel::default();
+        assert!(model.tab_opened(2, false, true, 0).is_empty());
+        values.duplicate_tab(1, 2);
+        let write = |access: &mut TabAccess| {
+            access.handle_request("sessions.setTabValue", r#"[1,"other",1]"#, reported, &windows(), None)
+        };
+        access.tab_did_change(2, Some("https://a.example/"));
+        assert!(write(&mut access).is_err());
+        access.tab_did_change(2, None);
+        assert!(model.tab_closed(2, true, 1).is_empty());
+        write(&mut access).unwrap();
     }
 
     #[test]

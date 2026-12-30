@@ -8,24 +8,26 @@
 //! The fetches of the speculative HTML parser,
 //! https://html.spec.whatwg.org/multipage/parsing.html#speculative-html-parser
 
+use ak::Utf16String;
+use encoding_rs::{Encoding, UTF_8};
 use libjs_rust::api::{Trace, Vm};
+use libtextcodec_rust::encoding_for_label;
 use liburl_rust::Url;
-use libweb_html_tokenizer::preload_scanner::{
-    PreloadScannerAction, PreloadScannerCorsSetting, PreloadScannerDestination, PreloadScannerEntry,
-};
-use libweb_rust::dom::hooks::SpeculativeFetch;
+use libweb_html_tokenizer::preload_scanner::{PreloadScannerAction, PreloadScannerCorsSetting, PreloadScannerEntry};
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::html::image_hooks::SpeculativeFetch;
+use libweb_rust::html::speculative_html_parser::destination_from_preload_scanner;
 
 use libfetch_rust::infrastructure::http::request::Mode;
 use libhttp_rust::cache::vary_field_names;
 
-use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
-use crate::dom::document::CppDocument;
+use crate::dom::document::{CppDocument, document_of};
 use crate::fetch::fetching::{
     BodyIntent, FetchAlgorithms, ProcessResponse, ProcessResponseConsumeBody, ProcessResponseConsumeBodySteps,
     ProcessResponseSteps, UseParallelQueue, fetch,
 };
 use crate::fetch::infrastructure::http::requests::{
-    Destination, InfrastructureRequest, ParserMetadata, destination_to_record, materialize,
+    CppRequest, Destination, InfrastructureRequest, Initiator, ParserMetadata, destination_to_record, materialize,
 };
 use crate::fetch::infrastructure::http::response_view::{CppResponseView, ResponseFields};
 use crate::fetch::infrastructure::http::responses::{BodyBytes, CppResponse};
@@ -33,32 +35,15 @@ use crate::fetch::response::is_ok_status;
 use crate::html::cors_setting_attribute::{CORSSettingAttribute, cors_settings_attribute_credentials_mode};
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::{
-    create_a_potential_cors_request, resolve_a_module_integrity_metadata, set_up_the_module_script_request,
+    compile_a_speculatively_fetched_classic_script, create_a_potential_cors_request,
+    resolve_a_module_integrity_metadata, set_up_the_module_script_request,
 };
-use crate::html::html_link_element::{fetch_priority_state, referrer_policy_state};
+use crate::html::html_link_element::{fetch_priority_state, preconnect_uses_credentials, referrer_policy_state};
 use crate::html::preload_entry::{
-    PreloadEntry, PreloadEntryRef, PreloadKey, has_preloaded_resource, set_preloaded_resource,
+    PreloadEntry, PreloadEntryRef, PreloadKey, RequestFields, has_preloaded_resource, set_preloaded_resource,
 };
 use crate::html::script_fetch_options::ScriptFetchOptions;
 use crate::loader::resource_loader;
-
-fn destination_from_preload_scanner(destination: PreloadScannerDestination) -> Option<Destination> {
-    match destination {
-        PreloadScannerDestination::None => None,
-        PreloadScannerDestination::Font => Some(Destination::Font),
-        PreloadScannerDestination::Image => Some(Destination::Image),
-        PreloadScannerDestination::Script => Some(Destination::Script),
-        PreloadScannerDestination::Style => Some(Destination::Style),
-        PreloadScannerDestination::Track => Some(Destination::Track),
-        PreloadScannerDestination::AudioWorklet => Some(Destination::AudioWorklet),
-        PreloadScannerDestination::JSON => Some(Destination::Json),
-        PreloadScannerDestination::PaintWorklet => Some(Destination::PaintWorklet),
-        PreloadScannerDestination::ServiceWorker => Some(Destination::ServiceWorker),
-        PreloadScannerDestination::SharedWorker => Some(Destination::SharedWorker),
-        PreloadScannerDestination::Worker => Some(Destination::Worker),
-        PreloadScannerDestination::Text => Some(Destination::Text),
-    }
-}
 
 fn cors_setting_from_preload_scanner(cors_setting: PreloadScannerCorsSetting) -> CORSSettingAttribute {
     match cors_setting {
@@ -68,9 +53,19 @@ fn cors_setting_from_preload_scanner(cors_setting: PreloadScannerCorsSetting) ->
     }
 }
 
-#[derive(Clone, Copy, Trace)]
+#[derive(Clone, Trace)]
 struct SpeculativeResourceFetch {
     entry: PreloadEntryRef,
+
+    /// What compiling the response takes, if it is a classic script.
+    #[gc(untraced)]
+    classic_script: Option<SpeculativeClassicScript>,
+}
+
+#[derive(Clone)]
+struct SpeculativeClassicScript {
+    request: CppRequest,
+    character_encoding: &'static Encoding,
 }
 
 fn issue_speculative_fetch(vm: &Vm, document: &CppDocument, url: &Url, entry: &PreloadScannerEntry<'_>) {
@@ -80,11 +75,39 @@ fn issue_speculative_fetch(vm: &Vm, document: &CppDocument, url: &Url, entry: &P
         cors_setting_from_preload_scanner(entry.cors_setting),
     );
     request.client = Some(FetchClient::SettingsObject(document.relevant_settings_object()));
-    start_speculative_fetch(vm, document, &request);
+    request.referrer_policy = referrer_policy_state(Some(&entry.referrer_policy.into())).to_record();
+    request.priority = fetch_priority_state(Some(&entry.fetch_priority.into())).to_record();
+
+    // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
+    // 24. If element uses srcset or picture, set request's initiator to "imageset".
+    if entry.action == PreloadScannerAction::Image && !(entry.srcset.is_empty() && entry.picture_sources.is_empty()) {
+        request.initiator = Some(Initiator::ImageSet);
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    // 23. If el has a charset attribute, then let encoding be the result of getting an encoding from the value of the
+    //     charset attribute.
+    //     If el does not have a charset attribute, or if getting an encoding failed, then let encoding be el's node
+    //     document's the encoding.
+    let classic_script_encoding = (entry.action == PreloadScannerAction::ClassicScript).then(|| {
+        entry
+            .charset
+            .and_then(|charset| encoding_for_label(Utf16String::from(charset).as_units()))
+            .or_else(|| Encoding::for_label(document.character_encoding().as_bytes()))
+            .unwrap_or(UTF_8)
+    });
+
+    start_speculative_fetch(vm, document, &request, classic_script_encoding);
 }
 
-/// Fetches `request`, and offers the response to the normal parser's fetch of the same resource.
-fn start_speculative_fetch(vm: &Vm, document: &CppDocument, request: &InfrastructureRequest) {
+/// Fetches `request`, and offers the response to the normal parser's fetch of the same resource. The response is a
+/// classic script in `classic_script_encoding`, if given, unless the response tells its encoding.
+fn start_speculative_fetch(
+    vm: &Vm,
+    document: &CppDocument,
+    request: &InfrastructureRequest,
+    classic_script_encoding: Option<&'static Encoding>,
+) {
     let key = PreloadKey::create(request);
 
     // NB: A preload with the same key already is this document's request for the resource, and its entry is there for
@@ -101,8 +124,14 @@ fn start_speculative_fetch(vm: &Vm, document: &CppDocument, request: &Infrastruc
     //         the way a preload is, through the document's map of preloaded resources, from the moment the speculative
     //         fetch starts: the normal parser's fetch then waits for this one instead of starting its own. That fetch
     //         still runs main fetch's checks before using the response.
-    let preload_entry = PreloadEntry::create_speculative(vm);
-    let steps = SpeculativeResourceFetch { entry: preload_entry };
+    let preload_entry = PreloadEntry::create_speculative(vm, RequestFields::of(&request));
+    let steps = SpeculativeResourceFetch {
+        entry: preload_entry,
+        classic_script: classic_script_encoding.map(|character_encoding| SpeculativeClassicScript {
+            request: request.clone(),
+            character_encoding,
+        }),
+    };
 
     // The fetch stays alive via ResourceLoader's GC::Root callbacks for the duration of the
     // network request, so we don't need to retain the FetchController.
@@ -111,7 +140,7 @@ fn start_speculative_fetch(vm: &Vm, document: &CppDocument, request: &Infrastruc
         &request,
         &FetchAlgorithms {
             body_intent: BodyIntent::ConsumeForCallback,
-            process_response: Some(ProcessResponseSteps::new(vm, steps)),
+            process_response: Some(ProcessResponseSteps::new(vm, steps.clone())),
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
         },
         UseParallelQueue::No,
@@ -124,8 +153,8 @@ fn start_speculative_fetch(vm: &Vm, document: &CppDocument, request: &Infrastruc
     set_preloaded_resource(vm, document, key, preload_entry);
 }
 
-/// Whether the normal parser's fetch may use `response`, the response of a speculative fetch.
-fn normal_parser_may_use(response: &ResponseFields) -> bool {
+/// Whether the normal parser's fetch may use `response`, the response of the speculative fetch that `entry` is for.
+fn normal_parser_may_use(response: &ResponseFields, entry: &PreloadEntry) -> bool {
     // NB: A failed response may differ the next time, for example when a script before the element is what makes the
     //     resource available.
     if response.is_network_error() {
@@ -137,29 +166,54 @@ fn normal_parser_may_use(response: &ResponseFields) -> bool {
     }
 
     // NB: The preload key doesn't hold the request headers a response varies on, and the normal parser's request
-    //     may send others (e.g. a script may have set a cookie since). Accept-Encoding doesn't change in between.
-    vary_field_names(&*response.header_list.borrow())
-        .is_some_and(|names| names.iter().all(|name| name == b"accept-encoding"))
+    //     may send others. The entry compares them, except for cookies, which a script may have set since: They are not
+    //     known here, so a response that varies on them has no field names, as one that varies on everything.
+    let Some(varied_names) = vary_field_names(&*response.header_list.borrow()) else {
+        return false;
+    };
+
+    // NB: The entry compares what the requests send to the first server. A redirect can change the referrer on the way,
+    //     by the referrer policy of the document, which may be another one by the time of the normal parser's request.
+    if response.url_list.len() > 1 && varied_names.iter().any(|name| name == b"referer") {
+        return false;
+    }
+    entry.set_varied_names(varied_names)
 }
 
 impl ProcessResponse for SpeculativeResourceFetch {
     fn process_response(&self, _vm: &Vm, response: &CppResponseView) {
         // NB: The normal parser's fetch gets no response it may not use, and fetches on its own. The headers tell, so it
         //     doesn't wait for the body. The speculative fetch goes on, as the HTTP cache may store its response.
-        if !normal_parser_may_use(&response.describe_without_body()) {
+        if !normal_parser_may_use(&response.describe_without_body(), &self.entry) {
             self.entry.cancel();
         }
     }
 }
 
 impl ProcessResponseConsumeBody for SpeculativeResourceFetch {
-    fn process_response(&self, _vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // NB: A response that the HTTP cache may not store is still the response to this document's one request for the
         //     resource, as it is for a preload link, so it is handed over like any other.
         let BodyBytes::ByteSequence(byte_sequence) = body_bytes else {
             self.entry.cancel();
             return;
         };
+
+        // NB: The scripts that block the parser one after the other would otherwise also compile one after the other. The
+        //     entry holds the compilation, so one that no fetch asks for goes with it.
+        if let Some(classic_script) = &self.classic_script
+            && !self.entry.cancelled()
+            && !self.entry.discarded()
+        {
+            self.entry
+                .set_compilation(compile_a_speculatively_fetched_classic_script(
+                    vm,
+                    &classic_script.request,
+                    classic_script.character_encoding,
+                    response,
+                    byte_sequence,
+                ));
+        }
 
         // NB: Keep the filtered response, which main fetch uses as is. Unfiltered, it would be treated as same-origin.
         let preloaded_response = CppResponse::clone_of(response);
@@ -224,7 +278,7 @@ fn issue_speculative_module_fetch(
     // NB: The request has no initiator type: only the fetch that uses the response reports its timing.
     set_up_the_module_script_request(&mut request, &options);
 
-    start_speculative_fetch(vm, document, &request);
+    start_speculative_fetch(vm, document, &request, None);
 }
 
 /// https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
@@ -253,19 +307,24 @@ fn issue_speculative_module_script_fetch(vm: &Vm, document: &CppDocument, url: &
 
 /// NB: A preconnect or dns-prefetch link fetches nothing, so it never goes into the list of speculative fetch URLs. Its
 ///     effect is what the link element has when the normal HTML parser processes it.
-fn warm_up_connection(document: &CppDocument, action: PreloadScannerAction, url: &Url) {
+fn warm_up_connection(document: &CppDocument, url: &Url, entry: &PreloadScannerEntry<'_>) {
     if document.is_decoded_svg() {
         return;
     }
 
     // https://html.spec.whatwg.org/multipage/links.html#preconnect
     // https://html.spec.whatwg.org/multipage/links.html#link-type-dns-prefetch:fetch-and-process-the-linked-resource-2
-    if action == PreloadScannerAction::Preconnect {
+    if entry.action == PreloadScannerAction::Preconnect {
         // 4. If url's scheme is not an HTTP(S) scheme, then return.
         if !matches!(url.scheme(), "http" | "https") {
             return;
         }
-        resource_loader::preconnect(Some(document), url, &document.fallback_base_url());
+        let use_credentials = preconnect_uses_credentials(
+            cors_setting_from_preload_scanner(entry.cors_setting),
+            &document.relevant_settings_object().origin(),
+            url,
+        );
+        resource_loader::preconnect(Some(document), url, &document.fallback_base_url(), use_credentials);
         return;
     }
 
@@ -273,22 +332,20 @@ fn warm_up_connection(document: &CppDocument, action: PreloadScannerAction, url:
 }
 
 /// https://html.spec.whatwg.org/multipage/parsing.html#speculative-fetch
-#[unsafe(no_mangle)]
-pub extern "C" fn web_html_issue_speculative_fetch(
-    document: &LentCppCell<cpp_class::Document>,
-    speculative_fetch: &SpeculativeFetch<'_>,
-) {
-    let vm = document.vm();
-    let document = CppDocument::from_lent(document);
+pub(crate) fn issue_speculative_fetch_for(document: &NodeCell, speculative_fetch: &SpeculativeFetch<'_>) {
+    let vm = Vm::of_this_thread();
+    let document = document_of(vm, document);
     let &SpeculativeFetch { url, entry } = speculative_fetch;
 
     match entry.action {
         PreloadScannerAction::Base => unreachable!("a base element fetches nothing"),
         PreloadScannerAction::Preconnect | PreloadScannerAction::DnsPrefetch => {
-            warm_up_connection(&document, entry.action, url);
+            warm_up_connection(&document, url, entry);
         }
         PreloadScannerAction::ModulePreload => issue_speculative_modulepreload_fetch(vm, &document, url, entry),
         PreloadScannerAction::ModuleScript => issue_speculative_module_script_fetch(vm, &document, url, entry),
-        PreloadScannerAction::Fetch => issue_speculative_fetch(vm, &document, url, entry),
+        PreloadScannerAction::Fetch | PreloadScannerAction::Image | PreloadScannerAction::ClassicScript => {
+            issue_speculative_fetch(vm, &document, url, entry);
+        }
     }
 }

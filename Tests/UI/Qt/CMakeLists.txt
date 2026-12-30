@@ -44,6 +44,7 @@ set(TEST_SOURCES
     TestPageCover.cpp
     TestPasskeyPopover.cpp
     TestPermissionPromptPopover.cpp
+    TestPopoverControls.cpp
     TestPopoverFading.cpp
     TestPopoverScrolling.cpp
     TestProcessManagerWindow.cpp
@@ -96,7 +97,7 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
     add_test(NAME TestUIQt COMMAND TestUIQt WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
     if (LINUX AND NOT ANDROID)
-        find_program(DBUS_DAEMON dbus-daemon)
+        ladybird_find_program(DBUS_DAEMON dbus-daemon)
         if (DBUS_DAEMON)
             ladybird_test("TestSettingsPortal.cpp" UI/Qt LIBS ladybird_impl Qt::DBus)
             ladybird_import_qt_plugin(TestSettingsPortal QOffscreenIntegrationPlugin)
@@ -120,7 +121,7 @@ if (TARGET Qt6::QOffscreenIntegrationPlugin)
     # FIXME: On Windows, UBSan stops browser startup when Qt stores a captureless action callback.
     if (APPLE OR LINUX)
         foreach(target IN ITEMS TestBrowserUI TestBrowserPermissions)
-            ladybird_test("${target}.cpp" UI/Qt CUSTOM_MAIN LibMain LIBS ladybird_impl)
+            ladybird_test("${target}.cpp" UI/Qt CUSTOM_MAIN ladybird_impl)
             ladybird_import_qt_plugin(${target} QOffscreenIntegrationPlugin)
             add_dependencies(${target} ladybird_build_resource_files ${ladybird_helper_processes})
             if (APPLE)

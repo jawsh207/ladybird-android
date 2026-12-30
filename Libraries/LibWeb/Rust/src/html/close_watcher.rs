@@ -21,10 +21,10 @@
 //! The state of the window itself and the cancel event of dialogs are C++'s, which the algorithms here reach through
 //! hooks.
 
+use crate::bindings_hooks::bindings_hooks;
 use crate::stage::OnMainThread;
 use core::cell::Cell;
 use core::cell::UnsafeCell;
-use std::sync::OnceLock;
 
 use libgc_api::Trace;
 
@@ -33,16 +33,15 @@ use crate::dom::dispatch::{CANCEL, EVENT_INIT_CANCELABLE, fire_an_event};
 use crate::dom::document::is_fully_active;
 use crate::dom::event_target::EventTargetCell;
 use crate::dom::event_target::EventTargetRef;
-use crate::dom::hooks;
-use crate::dom::hooks::WindowStep;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::with_rooted_node_list;
-use crate::dom::trace::InterfaceObjectRef;
-use crate::dom::trace::WrappableMember;
+use crate::dom::trace::{InterfaceObjectMember, InterfaceObjectRef};
 use crate::html::dialog;
+use crate::html::navigable_container::node_navigable;
 use crate::html::popover;
 use crate::html::window::WindowCore;
+use crate::html::window_hooks;
 use crate::stage::MainThread;
 
 /// The id of a close watcher, unique among those its manager ever established.
@@ -59,7 +58,7 @@ enum CloseWatcherAction {
     Dialog(NodeMember),
     /// The internal close watcher of a CloseWatcher object, which the Rust bindings own.
     /// https://html.spec.whatwg.org/multipage/interaction.html#internal-close-watcher
-    Script(WrappableMember),
+    Script(InterfaceObjectMember),
 }
 
 /// A CloseWatcherAction held on the stack, across script.
@@ -80,9 +79,7 @@ impl CloseWatcherAction {
             Self::Dialog(dialog) => HeldAction::Dialog(
                 unsafe { NodeRef::from_member(dialog) }.expect("a dialog close watcher has its dialog"),
             ),
-            Self::Script(object) => {
-                HeldAction::Script(unsafe { object.interface_object() }.expect("a script close watcher has its object"))
-            }
+            Self::Script(object) => HeldAction::Script(object.get().expect("a script close watcher has its object")),
         }
     }
 
@@ -199,7 +196,7 @@ unsafe impl Trace for CloseWatcherManager {
 
 /// The close watcher manager of `window`.
 fn manager_of<'a>(main_thread: &mut MainThread<'_>, window: EventTargetRef) -> &'a CloseWatcherManager {
-    let manager = hooks::close_watcher_manager(main_thread, window);
+    let manager = (window_hooks::hooks(main_thread).close_watcher_manager)(window.cell());
     // SAFETY: The window owns the manager, and outlives the borrow, which nothing holds across script.
     unsafe { manager.as_ref() }
 }
@@ -211,8 +208,7 @@ fn associated_document_is_fully_active(window: EventTargetRef) -> bool {
         .is_some_and(is_fully_active)
 }
 
-/// What the Rust bindings do for the internal close watchers of CloseWatcher objects, which register it with
-/// [`register_close_watcher_script_ops`].
+/// What the Rust bindings do for the internal close watchers of CloseWatcher objects.
 pub struct CloseWatcherScriptOps {
     /// Fires an event named cancel at `object`, a CloseWatcher object, with the cancelable attribute initialized to
     /// `cancelable`, and answers the result.
@@ -221,18 +217,8 @@ pub struct CloseWatcherScriptOps {
     pub fire_close_event: fn(object: InterfaceObjectRef),
 }
 
-static SCRIPT_OPS: OnceLock<CloseWatcherScriptOps> = OnceLock::new();
-
 fn script_ops() -> &'static CloseWatcherScriptOps {
-    SCRIPT_OPS
-        .get()
-        .expect("the bindings register the close watcher operations before any close watcher exists")
-}
-
-/// Registers what the Rust bindings do for the internal close watchers of CloseWatcher objects, which each agent does as
-/// it starts, before any close watcher exists in it. All of them register the same operations, of which the first stay.
-pub fn register_close_watcher_script_ops(ops: CloseWatcherScriptOps) {
-    SCRIPT_OPS.get_or_init(|| ops);
+    &bindings_hooks().close_watchers
 }
 
 /// Runs the cancel action of a close watcher that does `action`, given `can_prevent_close`.
@@ -368,7 +354,7 @@ fn request_to_close(
     //    history-action activation; otherwise false.
     let can_prevent_close = !require_history_action_activation
         || (manager.groups().len() < manager.allowed_number_of_groups.get() as usize
-            && hooks::window_step(main_thread, window, WindowStep::HasHistoryActionActivation));
+            && (window_hooks::hooks(main_thread).has_history_action_activation)(window.cell()));
 
     // 7. Set closeWatcher's is running cancel action to true.
     // NB: The close watcher is active, which find() answered above, and nothing changed the groups since.
@@ -393,7 +379,7 @@ fn request_to_close(
         assert!(can_prevent_close);
 
         // 2. Consume history-action user activation given window.
-        hooks::window_step(main_thread, window, WindowStep::ConsumeHistoryActionUserActivation);
+        (window_hooks::hooks(main_thread).consume_history_action_user_activation)(window.cell());
 
         // 3. Return false.
         return false;
@@ -547,7 +533,11 @@ pub fn establish_for_script(
 
     // AD-HOC: Not in spec explicitly, but this should account for detached iframes too. See
     //         /close-watcher/frame-removal.html WPT.
-    if hooks::window_step(&mut main_thread, window, WindowStep::NavigableHasBeenDestroyed) {
+    let document = WindowCore::of_event_target(&window).associated_document();
+    if document
+        .and_then(node_navigable)
+        .is_some_and(|navigable| navigable.has_been_destroyed())
+    {
         return Err(CloseWatcherException::NavigableDestroyed);
     }
 
@@ -562,12 +552,10 @@ pub fn establish_for_script(
     //      the cancelable attribute initialized to canPreventClose.
     //    - closeAction being to fire an event named close at this.
     //    - getEnabledState being to return true.
-    let member = WrappableMember::null();
-    member.set(object.cell());
     Ok(establish_a_close_watcher(
         &mut main_thread,
         window,
-        CloseWatcherAction::Script(member),
+        CloseWatcherAction::Script(object.into()),
     ))
 }
 

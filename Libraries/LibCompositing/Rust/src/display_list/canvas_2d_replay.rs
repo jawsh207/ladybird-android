@@ -7,7 +7,7 @@
 use super::builder::read_command;
 use super::canvas_2d::for_each_canvas_2d_command;
 use super::commands::{
-    Canvas2DClearCanvas, Canvas2DClearRect, Canvas2DClipPath, Canvas2DColorSpace, Canvas2DCompositing,
+    Blend, Canvas2DClearCanvas, Canvas2DClearRect, Canvas2DClipPath, Canvas2DColorSpace, Canvas2DCompositing,
     Canvas2DDrawCanvas, Canvas2DDrawGlyphRuns, Canvas2DDrawImageFrame, Canvas2DDrawVideoFrame, Canvas2DFillPath,
     Canvas2DGlyphRun, Canvas2DPaint, Canvas2DPaintKind, Canvas2DPatternRepetition, Canvas2DPutImageFrame,
     Canvas2DPutPixels, Canvas2DSetTransform, Canvas2DSolidFillPath, Canvas2DSolidStrokePath, Canvas2DStrokePath,
@@ -95,7 +95,7 @@ impl<'a, Bounds> Draw<'a, Bounds> {
         Bounds: Fn(&mut P) -> FloatRect,
     {
         let layers_need_bounds =
-            self.compositing.has_shadow || (self.compositing.has_filter && self.compositing.filter_in_bitmap_space);
+            self.compositing.has_shadow() || (self.compositing.has_filter() && self.compositing.filter_in_bitmap_space);
         layers_need_bounds.then(|| (self.bounds)(painter))
     }
 }
@@ -313,10 +313,10 @@ impl Canvas2DState {
             dash_offset: command.dash_offset,
         };
         let mut outset = command.thickness / 2.0;
-        if command.join_style == JoinStyle::Miter {
+        if matches!(command.join_style, JoinStyle::Miter) {
             outset *= command.miter_limit.max(1.0);
         }
-        if command.cap_style == CapStyle::Square {
+        if matches!(command.cap_style, CapStyle::Square) {
             outset = outset.max(command.thickness / 2.0 * std::f32::consts::SQRT_2);
         }
         let bytes = span_bytes(payload, command.path_data);
@@ -394,7 +394,7 @@ impl Canvas2DState {
         painter.with_image(source, &mut |painter, image| {
             self.draw_with_compositing(painter, &draw, paint, |painter, paint| {
                 let image_draw = ImageDraw {
-                    compositing_and_blending_operator: paint.compositing_and_blending_operator,
+                    blend: paint.blend,
                     opacity: paint.opacity,
                     filter_bytes: Span::new(paint.filter_bytes),
                     ..image_draw
@@ -415,7 +415,7 @@ impl Canvas2DState {
         // 5. When shadows are drawn, render the shadow from image B, using the current shadow styles, creating image C.
         // 6. When shadows are drawn, composite C within the clipping region over the current output bitmap using the
         //    current compositing and blending operator.
-        if draw.compositing.has_shadow {
+        if draw.compositing.has_shadow() {
             self.draw_shadow(painter, draw, &paint, &mut draw_source);
         }
 
@@ -423,7 +423,7 @@ impl Canvas2DState {
         //    blending operator.
         let operator = draw.compositing.compositing_and_blending_operator;
         if !affects_pixels_not_covered_by_source(operator) {
-            paint.compositing_and_blending_operator = operator;
+            paint.blend = Blend::with_destination(operator);
             return self.draw_filtered(painter, draw, &paint, &mut draw_source);
         }
         // NB: A draw only touches the pixels that it covers. For the operators that also affect uncovered pixels, the
@@ -463,7 +463,7 @@ impl Canvas2DState {
             PaintSource::Color(color)
                 if (is_moved_path || is_blurred_geometry)
                     && matches!(operator, Operator::Normal | Operator::SourceOver)
-                    && !draw.compositing.has_filter =>
+                    && !draw.compositing.has_filter() =>
             {
                 let mut shadow_matrix = self.matrix;
                 shadow_matrix.values[4] += shadow.offset_x;
@@ -486,9 +486,10 @@ impl Canvas2DState {
                 //     A layer without bounds is as large as the clipping region, which makes each draw that casts a
                 //     shadow cost as much as a draw that fills the canvas. An operator that also affects the pixels that
                 //     the shadow does not cover needs the layer to span the clipping region.
-                let content_bounds = (!affects_pixels_not_covered_by_source(operator) && !draw.compositing.has_filter)
-                    .then(|| bounds_in_canvas_pixels(self.matrix, draw.bounds_for_layer(painter)))
-                    .flatten();
+                let content_bounds = (!affects_pixels_not_covered_by_source(operator)
+                    && !draw.compositing.has_filter())
+                .then(|| bounds_in_canvas_pixels(self.matrix, draw.bounds_for_layer(painter)))
+                .flatten();
                 set_matrix(painter, AffineTransform::identity());
                 painter.push_layer(&ReplayLayer {
                     blend_mode: operator,
@@ -516,7 +517,7 @@ impl Canvas2DState {
         paint: &Paint<'_, P::Raster>,
         draw_source: &mut impl FnMut(&mut P, &Paint<'_, P::Raster>),
     ) {
-        if !draw.compositing.has_filter {
+        if !draw.compositing.has_filter() {
             return draw_source(painter, paint);
         }
         // https://html.spec.whatwg.org/multipage/canvas.html#filters
@@ -536,7 +537,7 @@ impl Canvas2DState {
             draw.bounds_for_layer(painter).filter(|bounds| is_finite_rect(*bounds))
         };
         painter.push_layer(&ReplayLayer {
-            blend_mode: paint.compositing_and_blending_operator,
+            blend_mode: paint.blend.compositing_and_blending_operator,
             filter_bytes: draw.filter.as_ptr(),
             filter_bytes_size: draw.filter.len(),
             content_bounds: content_bounds.into(),
@@ -544,7 +545,7 @@ impl Canvas2DState {
         });
         set_matrix(painter, self.matrix);
         let unfiltered_paint = Paint {
-            compositing_and_blending_operator: Operator::Normal,
+            blend: Blend::NORMAL,
             ..*paint
         };
         draw_source(painter, &unfiltered_paint);
@@ -575,7 +576,7 @@ fn filled_shape(bytes: &[u8], winding_rule: WindingRule) -> Shape<'_> {
 fn solid_source_over<'a, R>(color: Color, global_alpha: f32) -> Paint<'a, R> {
     Paint {
         opacity: global_alpha,
-        compositing_and_blending_operator: Operator::SourceOver,
+        blend: Blend::with_destination(Operator::SourceOver),
         ..Paint::new(PaintSource::Color(color))
     }
 }
@@ -597,7 +598,7 @@ fn clear_rect<P: ReplayPainter + ?Sized>(painter: &mut P, rect: FloatRect, color
 
 fn replace_everything_inside_clip<P: ReplayPainter + ?Sized>(painter: &mut P, color: Color) {
     let paint = Paint {
-        compositing_and_blending_operator: Operator::Copy,
+        blend: Blend::with_destination(Operator::Copy),
         anti_aliased: false,
         ..Paint::new(PaintSource::Color(color))
     };
@@ -663,7 +664,7 @@ fn with_paint<R>(
         _ if colors.is_empty() => paints_nothing,
         // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-createlineargradient
         // If x0 = x1 and y0 = y1, then the linear gradient must paint nothing.
-        Canvas2DPaintKind::LinearGradient if style.start_point == style.end_point => paints_nothing,
+        Canvas2DPaintKind::LinearGradient if { style.start_point } == { style.end_point } => paints_nothing,
         Canvas2DPaintKind::LinearGradient => PaintSource::Gradient(Gradient {
             start_point: style.start_point,
             end_point: style.end_point,
@@ -672,7 +673,7 @@ fn with_paint<R>(
         // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-createradialgradient
         // 1. If x0 = x1 and y0 = y1 and r0 = r1, then the radial gradient must paint nothing. Return.
         Canvas2DPaintKind::RadialGradient
-            if style.start_point == style.end_point && style.start_radius == style.end_radius =>
+            if { style.start_point } == { style.end_point } && style.start_radius == style.end_radius =>
         {
             paints_nothing
         }

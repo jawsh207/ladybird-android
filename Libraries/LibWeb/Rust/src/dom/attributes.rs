@@ -767,10 +767,14 @@ fn handle_attribute_changes_of(
         enqueue_an_attribute_changed_callback_reaction(
             main_thread,
             element,
-            parts.local_name().raw_identity(),
-            parts.namespace().map_or(0, |namespace| namespace.raw_identity()),
+            parts.local_name(),
+            parts.namespace(),
             || (old_value.map(to_string), new_value.map(to_string)),
         );
+    }
+
+    if value_changed {
+        element::queue_content_blocker_removals_if_observed(element);
     }
 
     if !has_namespace
@@ -823,7 +827,7 @@ fn handle_attribute_changes_of(
             & ELEMENT_EXTRA_HAS_REFLECTED_TOKEN_LISTS
             != 0
     {
-        reflected_token_lists::attribute_changed(main_thread, element, parts.local_name().units());
+        reflected_token_lists::attribute_changed(element, parts.local_name().units());
     }
     // NB: So do the objects of the reflecting IDL attributes of an SVG element that keeps them in its rarer extras.
     if !has_namespace
@@ -968,17 +972,10 @@ fn set_classes(main_thread: &mut MainThread<'_>, element: NodeRef, value: Option
     let mut filter_bits = 0u64;
     let mut parsed_classes = SmallVec::<[ak::Utf16FlyString; 8]>::new();
     let append_class = |start: usize, end: usize| {
-        let class = match units {
-            _ if start == 0 && end == length => fly_string_of(value),
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) if units[start..end].is_ascii() => {
-                // SAFETY: ASCII is UTF-8.
-                ak::Utf16FlyString::from_utf8(unsafe { core::str::from_utf8_unchecked(&units[start..end]) })
-            }
-            Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-                let code_units: Vec<u16> = units[start..end].iter().map(|&unit| u16::from(unit)).collect();
-                ak::Utf16FlyString::from_utf16(&code_units)
-            }
-            Utf16StringUnits::Utf16(units) => ak::Utf16FlyString::from_utf16(&units[start..end]),
+        let class = if start == 0 && end == length {
+            fly_string_of(value)
+        } else {
+            ak::Utf16View::from(units).slice(start..end).into()
         };
         // SAFETY: The class is a live string.
         filter_bits |= unsafe { name_filter_bit(class.raw_identity()) };
@@ -1266,30 +1263,6 @@ pub(crate) fn remove_an_attribute_by_namespace_and_local_name(
 
     // 3. Return attr.
     attribute.is_some()
-}
-
-/// "Remove an attribute by namespace and local name", answering whether there was an attribute to remove.
-/// https://dom.spec.whatwg.org/#concept-element-attributes-remove-by-namespace
-///
-/// # Safety
-///
-/// The element must be live, `namespace_uri` the raw word of a live interned string or 0, `local_name` that of a live
-/// interned string, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_dom_remove_an_attribute_by_namespace_and_local_name(
-    element: EntryNode<'_>,
-    namespace_uri: usize,
-    local_name: usize,
-) -> bool {
-    let (mut main_thread, element) = element.enter();
-    // SAFETY: The strings are live for the call.
-    let (namespace_uri, local_name) = unsafe {
-        (
-            (namespace_uri != 0).then(|| BorrowedString::from_raw(namespace_uri)),
-            BorrowedString::from_raw(local_name),
-        )
-    };
-    remove_an_attribute_by_namespace_and_local_name(&mut main_thread, element, namespace_uri, local_name)
 }
 
 /// Steps 2 to 6 of toggleAttribute(qualifiedName, force). The caller runs step 1 before.

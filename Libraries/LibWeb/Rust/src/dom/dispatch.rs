@@ -4,18 +4,18 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! Dispatching an event: building the event's path from the cores of the targets it passes, walking it in the
-//! capturing and bubbling phases, and invoking the listeners of each target, which event_listeners.rs keeps. The steps
-//! that need the JavaScript side of an event, such as running the callback of a listener, are those of the bindings, which
-//! depend on this crate and so register them with it (see EventHooks).
+//! Dispatching an event: building the event's path from the cores of the targets it passes, walking it in the capturing
+//! and bubbling phases, and invoking the listeners of each target, which event_listeners.rs keeps. The steps that need
+//! the JavaScript side of an event, such as running the callback of a listener, are those of the bindings, see
+//! EventHooks.
 //! https://dom.spec.whatwg.org/#concept-event-dispatch
 
 use core::ffi::c_void;
 use core::ops::ControlFlow;
 use core::ptr::NonNull;
 use std::collections::VecDeque;
-use std::sync::OnceLock;
 
+use super::document::{UpdateLayoutReason, update_layout};
 use super::element_steps;
 use super::element_steps::ActivationBehaviorStep;
 use super::event::EVENT_PHASE_AT_TARGET;
@@ -46,6 +46,10 @@ use super::node_class::NodeClassId;
 use super::node_core::NodeType;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNodeRef;
+use super::trace::InterfaceObjectRef;
+use crate::animations::animation::AnimationRecordRef;
+use crate::animations::pending_animation_events::FfiPendingAnimationEvent;
+use crate::bindings_hooks::bindings_hooks;
 use crate::dom::element_core::BUTTON_TYPE_STATE_RESET;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::html::attr_associated::ReflectedElementAttribute;
@@ -64,6 +68,7 @@ use crate::html::press_targets::is_disabled_form_control;
 use crate::html::radio_button_group::forget_legacy_pre_activation_state;
 use crate::html::window::WindowCore;
 use crate::stage::MainThread;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 
 crate::stage::main_thread_ffi_entries!(without_host);
 
@@ -99,7 +104,7 @@ enum InvocationPhase {
     Bubbling,
 }
 
-/// The steps of dispatching an event that the Rust bindings have, which register them with [`register_event_hooks`].
+/// The steps of dispatching an event that the Rust bindings have.
 pub struct EventHooks {
     /// Steps 6 to 15 of inner invoke for a listener with the callback `callback`. Answers whether the callback threw.
     /// https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
@@ -109,13 +114,11 @@ pub struct EventHooks {
         invocation_target_in_shadow_tree: bool,
         passive: bool,
     ) -> bool,
-    /// See [`listener_is_of_world_of_event`].
     pub listener_is_of_world_of_event: fn(event: &EventCell, callback: ListenerCallback<'_>) -> bool,
     /// Whether the event is a PointerEvent whose pointerType is "mouse".
     pub is_mouse_pointer_event: fn(event: &EventCell) -> bool,
     /// Retargets the touch lists of the event against its currentTarget, if it is a TouchEvent.
     pub retarget_touch_lists: fn(event: &EventCell),
-    /// See [`set_target_of_coalesced_events`].
     pub set_target_of_coalesced_events: fn(event: &EventCell),
     /// Steps 1 and 2 of the event timing modifications of dispatch for `event`, whose target's relevant global object
     /// is the Window `window`: computes the event's interactionId and answers the PerformanceEventTiming that
@@ -152,16 +155,58 @@ pub struct EventHooks {
     /// WindowProxy, and it is composed.
     pub create_focus_event:
         fn(target: &NodeCell, event_type: FocusEventType, related_target: Option<&NodeCell>) -> EventRef,
-    /// See [`create_page_transition_event`].
+    /// Creates a trusted CommandEvent named command, whose source is the element `source`.
+    pub create_command_event: fn(source: &NodeCell, command: ak::Utf16String) -> EventRef,
+    /// Creates a trusted FormDataEvent named formdata of `form_data`, a FormData object.
+    pub create_formdata_event: fn(form_data: InterfaceObjectRef) -> EventRef,
+    /// Creates a trusted SubmitEvent named submit.
+    pub create_submit_event: fn(submitter: Option<&NodeCell>) -> EventRef,
+    /// Creates a trusted ToggleEvent, whose oldState and newState are "open" or "closed".
+    pub create_toggle_event: fn(
+        event_type: ak::Utf16FlyString,
+        cancelable: bool,
+        old_state_is_open: bool,
+        new_state_is_open: bool,
+        source: Option<&NodeCell>,
+    ) -> EventRef,
     pub create_page_transition_event: fn(event_name: ak::Utf16FlyString, persisted: bool) -> EventRef,
     /// Creates a trusted ContentVisibilityAutoStateChangeEvent whose skipped attribute is `skipped`.
     pub create_content_visibility_auto_state_change_event: fn(skipped: bool) -> EventRef,
-    /// See [`add_event_handler_listener`].
+    /// Fires a synthetic pointer event at `target`, whose type is the interned string `event_type`, with the not
+    /// trusted flag set as `not_trusted` says, while the UIEvents::KeyModifier keys `modifiers` are held. Answers
+    /// whether it was not canceled. Can run script, allocate and change the tree.
+    /// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
+    pub fire_a_synthetic_pointer_event: fn(
+        target: &NodeCell,
+        event_type: ak::Utf16FlyString,
+        not_trusted: bool,
+        modifiers: u32,
+        unsafe_creation_time: f64,
+    ) -> bool,
+    /// What activation behaviors read of the event, if it is a MouseEvent.
+    pub mouse_event_facts: fn(event: &EventCell) -> Option<MouseEventFacts>,
+    /// Creates the click event for `control`, the labeled control of a label element, from the click `original` on the
+    /// label. Its position in its target is that in `control`, as of the layout of its document, which is up to date.
+    pub create_click_for_labeled_control: fn(control: &NodeCell, original: &EventCell) -> EventRef,
     pub add_event_handler_listener: AddEventHandlerListener,
-    /// See [`connect_storage_for_storage_event_listener`].
     pub connect_storage_for_storage_event_listener: fn(window: &EventTargetCell),
-    /// See [`notify_page_that_window_listens_for_gamepad_events`].
     pub notify_page_that_window_listens_for_gamepad_events: fn(window: &EventTargetCell),
+    /// Creates the event that the pending animation event queue held for the animation, and dispatches it at its target.
+    pub dispatch_pending_animation_event: fn(animation: &AnimationRecordRef, event: &FfiPendingAnimationEvent),
+}
+
+/// What activation behaviors read of a MouseEvent.
+#[derive(Clone, Copy)]
+pub struct MouseEventFacts {
+    pub detail: i32,
+    /// Whether the modifier key of the platform for opening a link in a new tab was held.
+    pub platform_ctrl_key: bool,
+    /// Whether another one of the ctrl, shift, alt and meta keys was held.
+    pub other_modifier_key: bool,
+    pub created_in_isolated_world: bool,
+    /// The offset from the padding edge of the target, in CSS pixels.
+    pub offset_x: f64,
+    pub offset_y: f64,
 }
 
 /// See [`add_event_handler_listener`].
@@ -397,6 +442,68 @@ pub(crate) fn fire_an_event_at(main_thread: &mut MainThread<'_>, target: EventTa
     dispatch_event_at(main_thread, event, target);
 }
 
+/// Fires a synthetic pointer event at `element`, whose type is the interned string with the raw word `event_type`, a
+/// constant, with the not trusted flag set as `not_trusted` says, while the UIEvents::KeyModifier keys `modifiers` are
+/// held. Answers whether it was not canceled.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-synthetic-pointer-event
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_a_synthetic_pointer_event(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event_type: usize,
+    not_trusted: bool,
+    modifiers: u32,
+) -> bool {
+    let unsafe_creation_time = unsafe_shared_current_time();
+    fire_a_synthetic_pointer_event_at(
+        main_thread,
+        element,
+        event_type,
+        not_trusted,
+        modifiers,
+        unsafe_creation_time,
+    )
+}
+
+pub(crate) fn mouse_event_facts(main_thread: &mut MainThread<'_>, event: EventRef) -> Option<MouseEventFacts> {
+    (hooks(main_thread).mouse_event_facts)(event.cell())
+}
+
+/// Fires a click event at `control`, the labeled control of a label element that was clicked with `original`. It is a
+/// copy of `original` that keeps its properties, with its offsets relative to `control`.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn click_labeled_control(main_thread: &mut MainThread<'_>, control: NodeRef, original: EventRef) {
+    update_layout(
+        main_thread,
+        control.document(),
+        UpdateLayoutReason::HTMLLabelElementActivationBehavior,
+    );
+    let click = (hooks(main_thread).create_click_for_labeled_control)(control.cell(), original.cell());
+    dispatch_event_at(main_thread, click, control.into());
+}
+
+/// Like [`fire_a_synthetic_pointer_event`], with the creation time of the triggering input.
+pub(crate) fn fire_a_synthetic_pointer_event_at(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event_type: usize,
+    not_trusted: bool,
+    modifiers: u32,
+    unsafe_creation_time: f64,
+) -> bool {
+    // SAFETY: The interned string is a constant.
+    let event_type = unsafe { ak::Utf16FlyString::from_raw_borrowed(event_type) };
+    (hooks(main_thread).fire_a_synthetic_pointer_event)(
+        element.cell(),
+        event_type,
+        not_trusted,
+        modifiers,
+        unsafe_creation_time,
+    )
+}
+
 /// Fires a focus event of the type `event_type` at `node` or at its relevant global object, as `at` says, with
 /// `related_target` as its relatedTarget, the WindowProxy of that relevant global object as its view, and the composed
 /// flag set. https://html.spec.whatwg.org/multipage/interaction.html#fire-a-focus-event
@@ -439,6 +546,88 @@ pub(crate) fn fire_input_event(
     let input_type = unsafe { ak::Utf16FlyString::from_raw_borrowed(input_type) };
     let event = (hooks(main_thread).create_input_event)(target.cell(), input_type, data);
     dispatch_event_at(main_thread, event, EventTargetRef::from(target));
+}
+
+/// Fires an event named command at `target`, using CommandEvent, with its command attribute initialized to `command`,
+/// its source attribute initialized to `source`, a button element, and its cancelable attribute initialized to true,
+/// and answers whether it was not canceled.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_command_event(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    source: NodeRef,
+    command: ak::Utf16String,
+) -> bool {
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = (hooks(main_thread).create_command_event)(source.cell(), command);
+    dispatch_event_at(main_thread, event, target.into()).not_canceled
+}
+
+/// Fires an event named formdata at `form`, using FormDataEvent, with the formData attribute initialized to
+/// `form_data`, a FormData object, and the bubbles attribute initialized to true.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_formdata_event(main_thread: &mut MainThread<'_>, form: NodeRef, form_data: InterfaceObjectRef) {
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = (hooks(main_thread).create_formdata_event)(form_data);
+    dispatch_event_at(main_thread, event, form.into());
+}
+
+/// Fires an event named submit at `form`, using SubmitEvent, with the submitter attribute initialized to `submitter`,
+/// and the bubbles and cancelable attributes initialized to true, and answers whether it was not canceled.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_submit_event(main_thread: &mut MainThread<'_>, form: NodeRef, submitter: Option<NodeRef>) -> bool {
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = (hooks(main_thread).create_submit_event)(submitter.as_ref().map(NodeRef::cell));
+    dispatch_event_at(main_thread, event, form.into()).not_canceled
+}
+
+/// Fires an event named `event_type` at `element`, using ToggleEvent, with the oldState and newState attributes
+/// initialized to "open" or "closed" as `old_state_is_open` and `new_state_is_open` say, and the source attribute
+/// initialized to `source`, and answers whether it was not canceled.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_toggle_event(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    event_type: ak::Utf16FlyString,
+    cancelable: bool,
+    old_state_is_open: bool,
+    new_state_is_open: bool,
+    source: Option<NodeRef>,
+) -> bool {
+    // NB: The event stays on the stack while listeners run, which keeps it alive.
+    let event = (hooks(main_thread).create_toggle_event)(
+        event_type,
+        cancelable,
+        old_state_is_open,
+        new_state_is_open,
+        source.as_ref().map(NodeRef::cell),
+    );
+    dispatch_event_at(main_thread, event, element.into()).not_canceled
+}
+
+/// Fires an event named beforetoggle at `element` as it opens or closes, see [`fire_toggle_event`].
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn fire_beforetoggle_event(
+    main_thread: &mut MainThread<'_>,
+    element: NodeRef,
+    cancelable: bool,
+    old_state_is_open: bool,
+    source: Option<NodeRef>,
+) -> bool {
+    fire_toggle_event(
+        main_thread,
+        element,
+        ak::fly_string!("beforetoggle"),
+        cancelable,
+        old_state_is_open,
+        !old_state_is_open,
+        source,
+    )
 }
 
 /// Fires a contentvisibilityautostatechange event at `target`, using ContentVisibilityAutoStateChangeEvent, with its
@@ -488,18 +677,19 @@ pub(super) fn dispatch_event_at(
     )
 }
 
-static HOOKS: OnceLock<EventHooks> = OnceLock::new();
-
-fn hooks(_main_thread: &mut MainThread<'_>) -> &'static EventHooks {
-    HOOKS
-        .get()
-        .expect("the bindings register the event hooks before any event exists")
+/// Creates `event`, which the pending animation event queue held for `animation`, and dispatches it at its target.
+///
+/// Can run script, allocate and change the tree.
+pub(crate) fn dispatch_pending_animation_event(
+    main_thread: &mut MainThread<'_>,
+    animation: &AnimationRecordRef,
+    event: &FfiPendingAnimationEvent,
+) {
+    (hooks(main_thread).dispatch_pending_animation_event)(animation, event);
 }
 
-/// Registers the steps of dispatching an event that the bindings have, which each agent does as it starts, before any
-/// event exists in it. All of them register the same steps, of which the first stay.
-pub fn register_event_hooks(hooks: EventHooks) {
-    HOOKS.get_or_init(|| hooks);
+fn hooks(_main_thread: &mut MainThread<'_>) -> &'static EventHooks {
+    &bindings_hooks().events
 }
 
 /// Steps 6 to 15 of inner invoke for `listener`: works out the global objects of the event's currentTarget and of the
@@ -570,7 +760,7 @@ pub(super) fn add_event_handler_listener(
 /// The Window of `document` that `which` asks for, if any, which C++ keeps.
 ///
 /// Runs no script, and leaves the tree as it is.
-pub(super) fn window_of_document(
+pub(crate) fn window_of_document(
     _main_thread: &mut MainThread<'_>,
     document: NodeRef,
     which: WindowOfDocument,

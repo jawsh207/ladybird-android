@@ -68,6 +68,12 @@ fn resolution_flag() -> (Rc<Cell<bool>>, AddMediaSourcePromise) {
     (resolved, promise)
 }
 
+fn add_live_source(event_loop: &ManuallyPumpedEventLoop, manager: &PlaybackManager, source: &Arc<LiveDemuxer>) {
+    let (source_added, promise) = resolution_flag();
+    manager.add_live_source(source, promise);
+    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+}
+
 fn mono_audio() -> SampleSpecification {
     SampleSpecification::new(48_000, ChannelMap::mono())
 }
@@ -306,9 +312,7 @@ fn a_live_source_plays_as_it_is_given_audio() {
     let manager = create_manager(&event_loop, PlaybackMode::Live);
 
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -436,22 +440,6 @@ impl Demuxer for RealtimeStartDemuxer {
         self.inner.get_preferred_track_for_type(track_type)
     }
 
-    fn name(&self) -> String {
-        self.inner.name()
-    }
-
-    fn select_fast_seek_target_for_track(&self, track: &Track, target: Duration, mode: SeekMode) -> Duration {
-        self.inner.select_fast_seek_target_for_track(track, target, mode)
-    }
-
-    fn duration_of_track(&self, track: &Track) -> DecoderErrorOr<Duration> {
-        self.inner.duration_of_track(track)
-    }
-
-    fn total_duration(&self) -> DecoderErrorOr<Duration> {
-        self.inner.total_duration()
-    }
-
     fn start_time_realtime(&self) -> Option<UnixDateTime> {
         self.start_time_realtime
     }
@@ -460,13 +448,7 @@ impl Demuxer for RealtimeStartDemuxer {
         self.inner.earliest_possible_position()
     }
 
-    fn scan_state(&self) -> Arc<DemuxerScanState> {
-        self.inner.scan_state()
-    }
-
-    fn set_scan_state_change_handler(&self, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
-        self.inner.set_scan_state_change_handler(event_loop, handler);
-    }
+    forward_to_inner_demuxer!();
 }
 
 fn add_source_with_realtime_start(
@@ -536,29 +518,7 @@ impl Demuxer for UndecodablePreferredAudioDemuxer {
         self.inner.get_preferred_track_for_type(track_type)
     }
 
-    fn name(&self) -> String {
-        self.inner.name()
-    }
-
-    fn select_fast_seek_target_for_track(&self, track: &Track, target: Duration, mode: SeekMode) -> Duration {
-        self.inner.select_fast_seek_target_for_track(track, target, mode)
-    }
-
-    fn duration_of_track(&self, track: &Track) -> DecoderErrorOr<Duration> {
-        self.inner.duration_of_track(track)
-    }
-
-    fn total_duration(&self) -> DecoderErrorOr<Duration> {
-        self.inner.total_duration()
-    }
-
-    fn scan_state(&self) -> Arc<DemuxerScanState> {
-        self.inner.scan_state()
-    }
-
-    fn set_scan_state_change_handler(&self, event_loop: EventLoopHandle, handler: Option<ScanStateChangeHandler>) {
-        self.inner.set_scan_state_change_handler(event_loop, handler);
-    }
+    forward_to_inner_demuxer!();
 }
 
 fn add_demuxer_and_wait(
@@ -637,9 +597,7 @@ fn a_live_playback_keeps_time_without_data() {
     let manager = create_manager(&event_loop, PlaybackMode::Live);
 
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -677,9 +635,7 @@ fn a_paused_live_playback_ends_once_its_sources_have() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -701,9 +657,7 @@ fn a_live_playback_played_while_a_source_is_being_added_goes_on() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     manager.start();
     manager.play();
     live_source.end();
@@ -725,9 +679,7 @@ fn a_live_playback_with_an_enabled_track_played_while_a_source_is_being_added_go
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = Rc::new(create_manager(&event_loop, PlaybackMode::Live));
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     assert!(!manager.audio_tracks().is_empty(), "Expected an audio track");
     manager.enable_an_audio_track(&manager.audio_tracks()[0], ResumeEndedPlayback::No);
     manager.start();
@@ -763,9 +715,7 @@ fn a_live_playback_with_no_tracks_enabled_ends_once_its_sources_have() {
     let event_loop = ManuallyPumpedEventLoop::create();
     let manager = create_manager(&event_loop, PlaybackMode::Live);
     let live_source = LiveDemuxer::create_for_audio(event_loop.handle(), 1, mono_audio(), Utf16String::default());
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
     manager.start();
     manager.play();
     // With no media arriving, nothing else wakes the loop to look at the state.
@@ -800,6 +750,28 @@ fn playing_a_live_playback_whose_sources_have_ended_ends_it_again() {
 
     manager.play();
     assert!(event_loop.pump_until(|| manager.state() == PlaybackState::Ended, Duration::from_seconds(2)));
+}
+
+// Presents the first video track over a channel of its own, and waits until its sink ticks.
+fn present_first_video_track(
+    event_loop: &Arc<ManuallyPumpedEventLoop>,
+    manager: &PlaybackManager,
+) -> (TestPresentationChannel, VideoPresentationSink) {
+    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
+    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
+    PlaybackManager::set_video_sink_ticking(handle, true);
+    let mut channel = TestPresentationChannel::create(event_loop);
+    channel.client.create_edge(handle).unwrap();
+    assert!(
+        channel.spin_until(
+            |channel| channel.ready_sinks.contains_key(&handle),
+            Duration::from_seconds(2)
+        ),
+        "The video edge never became ready"
+    );
+    let sink = channel.ready_sinks[&handle].clone();
+    assert!(channel.spin_until(|_| sink.is_ticking(), Duration::from_seconds(2)));
+    (channel, sink)
 }
 
 // RFC 6386, 9.1: A VP8 keyframe header for 64x36, followed by data that isn't a VP8 frame.
@@ -851,21 +823,8 @@ fn a_live_track_goes_on_past_media_it_cannot_decode() {
     };
     push_undecodable_keyframe();
 
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
-    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
-    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
-    PlaybackManager::set_video_sink_ticking(handle, true);
-    let mut channel = TestPresentationChannel::create(&event_loop);
-    channel.client.create_edge(handle).unwrap();
-    assert!(
-        channel.spin_until(
-            |channel| channel.ready_sinks.contains_key(&handle),
-            Duration::from_seconds(2)
-        ),
-        "The video edge never became ready"
-    );
+    add_live_source(&event_loop, &manager, &live_source);
+    let (mut channel, _) = present_first_video_track(&event_loop, &manager);
     manager.start();
     manager.play();
 
@@ -937,23 +896,8 @@ fn a_live_track_that_has_shown_a_frame_goes_on_past_media_it_cannot_decode() {
     push_keyframe();
     feed.start();
 
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
-    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
-    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
-    PlaybackManager::set_video_sink_ticking(handle, true);
-    let mut channel = TestPresentationChannel::create(&event_loop);
-    channel.client.create_edge(handle).unwrap();
-    assert!(
-        channel.spin_until(
-            |channel| channel.ready_sinks.contains_key(&handle),
-            Duration::from_seconds(2)
-        ),
-        "The video edge never became ready"
-    );
-    let sink = channel.ready_sinks[&handle].clone();
-    assert!(channel.spin_until(|_| sink.is_ticking(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
+    let (mut channel, sink) = present_first_video_track(&event_loop, &manager);
     manager.start();
     manager.play();
     let shown_frame = || {
@@ -1146,23 +1090,8 @@ fn play_a_live_track_whose_inter_frames_fail(failures_are_out_of_memory: bool) {
     let feed = Timer::create_repeating(event_loop.handle(), Duration::from_milliseconds(33), push_frame);
     feed.start();
 
-    let (source_added, promise) = resolution_flag();
-    manager.add_live_source(&live_source, promise);
-    assert!(event_loop.pump_until(|| source_added.get(), Duration::from_seconds(2)));
-    assert!(!manager.video_tracks().is_empty(), "Expected a video track");
-    let handle = manager.reserve_video_sink_handle(&manager.video_tracks()[0]);
-    PlaybackManager::set_video_sink_ticking(handle, true);
-    let mut channel = TestPresentationChannel::create(&event_loop);
-    channel.client.create_edge(handle).unwrap();
-    assert!(
-        channel.spin_until(
-            |channel| channel.ready_sinks.contains_key(&handle),
-            Duration::from_seconds(2)
-        ),
-        "The video edge never became ready"
-    );
-    let sink = channel.ready_sinks[&handle].clone();
-    assert!(channel.spin_until(|_| sink.is_ticking(), Duration::from_seconds(2)));
+    add_live_source(&event_loop, &manager, &live_source);
+    let (mut channel, sink) = present_first_video_track(&event_loop, &manager);
     manager.start();
     manager.play();
 

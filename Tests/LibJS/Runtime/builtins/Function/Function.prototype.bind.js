@@ -335,6 +335,30 @@ describe("length and name of bound functions", () => {
         expect(Math.max.bind().length).toBe(2);
     });
 
+    test("length and name of functions bound by compiled code", () => {
+        const bindOften = (target, ...args) => {
+            let bound;
+            for (let i = 0; i < 300; ++i) bound = target.bind(null, ...args);
+            const { length, name } = bound;
+            expect(Reflect.ownKeys(bound)).toEqual(["length", "name"]);
+            expect(Object.getPrototypeOf(bound)).toBe(Object.getPrototypeOf(target));
+            return [length, name];
+        };
+        const withLength = value => Object.defineProperty(function target() {}, "length", { value });
+
+        expect(bindOften(function target(a, b) {})).toEqual([2, "bound target"]);
+        expect(bindOften(function target(a, b) {}, 1, 2, 3)).toEqual([0, "bound target"]);
+        expect(bindOften(async function target(a, b) {}, 1)).toEqual([1, "bound target"]);
+        expect(bindOften(function* target(a, b) {}, 1)).toEqual([1, "bound target"]);
+        expect(bindOften(Array.prototype.push)).toEqual([1, "bound push"]);
+        expect(bindOften(withLength(-5))).toEqual([0, "bound target"]);
+        expect(bindOften(withLength(3.7), 1)).toEqual([2, "bound target"]);
+        expect(bindOften(withLength(Infinity), 1)).toEqual([Infinity, "bound target"]);
+        expect(bindOften(withLength(-Infinity))).toEqual([0, "bound target"]);
+        expect(bindOften(withLength(2147483648), 1)).toEqual([2147483647, "bound target"]);
+        expect(bindOften(withLength("7"))).toEqual([0, "bound target"]);
+    });
+
     test("a very deep chain of bound functions does not overflow the stack", () => {
         let f = function (...args) {
             return new.target ? { args } : args.length;
@@ -369,4 +393,34 @@ test("bind preserves arguments across a proxy's getPrototypeOf trap", () => {
         gc();
         expect(bound("last")).toEqual([...args, "last"]);
     }
+});
+
+test("bound arguments live as long as the bound function", () => {
+    function list(...args) {
+        return args.map(arg => arg.value ?? arg);
+    }
+    const bound = [];
+    for (let count = 0; count < 5; ++count) {
+        bound.push(list.bind(null, ...Array.from({ length: count }, (_, index) => ({ value: `${count}-${index}` }))));
+    }
+    bound.push(bound[1].bind(null, { value: "outer" }), bound[2].bind(null, { value: "outer" }));
+    for (let round = 0; round < 3; ++round) {
+        gc();
+        expect(bound[0]("x")).toEqual(["x"]);
+        expect(bound[1]()).toEqual(["1-0"]);
+        expect(bound[1]("x", "y")).toEqual(["1-0", "x", "y"]);
+        expect(bound[2]("x")).toEqual(["2-0", "2-1", "x"]);
+        expect(bound[4]("x")).toEqual(["4-0", "4-1", "4-2", "4-3", "x"]);
+        expect(bound[5]("x")).toEqual(["1-0", "outer", "x"]);
+        expect(bound[6]("x")).toEqual(["2-0", "2-1", "outer", "x"]);
+    }
+});
+
+test("undefined counts as a bound argument", () => {
+    function count() {
+        return arguments.length;
+    }
+    expect(count.bind(null)()).toBe(0);
+    expect(count.bind(null, undefined)()).toBe(1);
+    expect(count.bind(null, undefined, undefined)()).toBe(2);
 });

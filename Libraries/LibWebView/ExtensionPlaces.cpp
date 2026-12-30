@@ -11,11 +11,14 @@
 #include <AK/NeverDestroyed.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/Application.h>
+#include <LibWebView/BookmarkStore.h>
 #include <LibWebView/Extension.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
+#include <LibWebView/FaviconStore.h>
 #include <LibWebView/HistoryStore.h>
+#include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentPage.h>
 
 namespace WebView::ExtensionPlaces {
@@ -57,12 +60,38 @@ static HistoryStore& history_store_for_testing()
     return **store;
 }
 
-// The bookmarks of the tests, as the JSON of their items. A normal browser never has them.
-static String& bookmarks_for_testing()
+// Each test extension has its own bookmark tree so parallel tests can edit it independently.
+struct TestBookmarks {
+    AK_ALLOC_WITH_KMALLOC;
+
+    explicit TestBookmarks(JsonArray const& items)
+        : store(BookmarkStore::create_transient(items, *favicons))
+        , observer(store)
+    {
+    }
+
+    NonnullOwnPtr<FaviconStore> favicons { FaviconStore::create() };
+    BookmarkStore store;
+    struct Observer final : BookmarkStoreObserver {
+        using BookmarkStoreObserver::BookmarkStoreObserver;
+        virtual void bookmark_changed(BookmarkChange const& change) override
+        {
+            ExtensionPlaces::bookmark_changed(bookmark_change_json(change));
+        }
+    } observer;
+};
+
+static NeverDestroyed<HashMap<u64, NonnullOwnPtr<TestBookmarks>>> s_test_bookmarks;
+
+static BookmarkStore& bookmarks_for_testing(Extension const& extension)
 {
     VERIFY(is_test_mode());
-    static NeverDestroyed<String> items_json { "[]"_string };
-    return *items_json;
+    return s_test_bookmarks->ensure(extension.load_serial(), [] { return make<TestBookmarks>(JsonArray {}); })->store;
+}
+
+void extension_did_unload(Extension const& extension)
+{
+    s_test_bookmarks->remove(extension.load_serial());
 }
 
 // The closed tabs of the tests, most recently closed first, as the UI tells of them, for each extension, so that copies
@@ -87,21 +116,45 @@ static JsonObject page_json(ExtensionHistoryPage const& page)
     if (page.title.has_value())
         object.set("title"sv, *page.title);
     object.set("visitCount"sv, page.visit_count);
-    object.set("lastVisitTime"sv, page.last_visit_time.milliseconds_since_epoch());
+    object.set("typedCount"sv, page.typed_count);
+    object.set("lastVisitTime"sv, page.last_visit_time_in_milliseconds);
     return object;
 }
 
-static ExtensionHistoryPage page_of(HistoryEntry const& entry)
+ExtensionHistoryPage history_page(HistoryEntry const& entry)
 {
-    return { .url = entry.url, .title = entry.title, .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time };
+    return {
+        .url = entry.url,
+        .title = entry.title,
+        .visit_count = entry.visit_count,
+        .typed_count = entry.direct_visit_count,
+        .last_visit_time_in_milliseconds = entry.last_visited_time.milliseconds_since_epoch(),
+    };
+}
+
+static bool add_visit_for_testing(ExtensionHistoryVisit const& visit)
+{
+    auto recorded = history_store_for_testing().record_visit(visit.url, visit.title, UnixDateTime::from_milliseconds_since_epoch(visit.time_in_milliseconds), visit.transition);
+    if (!recorded.entry.has_value())
+        return false;
+    history_page_visited(history_page(*recorded.entry), recorded.title_changed);
+    return true;
+}
+
+static bool remove_history_entry_for_testing(URL::URL const& url)
+{
+    auto result = history_store_for_testing().remove_entry_for_url(url);
+    if (result == HistoryStore::Removal::Removed)
+        history_pages_removed(false, { url.serialize(URL::ExcludeFragment::Yes) });
+    return result != HistoryStore::Removal::Failed;
 }
 
 static Vector<ExtensionHistoryPage> search_history_for_testing(ExtensionHistorySearch const& search)
 {
-    auto entries = history_store_for_testing().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
+    auto entries = history_store_for_testing().list_entries(search.text, 0, search.max_results, { .visited_since = UnixDateTime::from_milliseconds_since_epoch(search.visited_since_in_milliseconds), .visited_until = UnixDateTime::from_milliseconds_since_epoch(search.visited_until_in_milliseconds), .with_favicons = false, .match_each_word = true });
     Vector<ExtensionHistoryPage> pages;
     for (auto const& entry : entries)
-        pages.append(page_of(entry));
+        pages.append(history_page(entry));
     return pages;
 }
 
@@ -148,6 +201,25 @@ static void closed_tab_restored(Request request, Optional<String> const& error, 
     });
 }
 
+// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/history/deleteUrl
+static ErrorOr<URL::URL, String> history_url_to_remove(Extension const& extension, StringView arguments_json)
+{
+    if (!extension.has_api_permission("history"sv))
+        return "The extension does not have the history permission"_string;
+    auto arguments = JsonValue::from_string(arguments_json);
+    if (arguments.is_error() || !arguments.value().is_array())
+        return "Invalid arguments"_string;
+    auto const& array = arguments.value().as_array();
+    if (array.size() != 1 || !array[0].is_string())
+        return "Expected a URL"_string;
+    auto url = URL::Parser::basic_parse(array[0].as_string());
+    if (!url.has_value())
+        return "Invalid URL"_string;
+    // Use the same key as the store when checking whether the page is bookmarked.
+    url->set_fragment({});
+    return url.release_value();
+}
+
 void handle_request(Extension const& extension, ExtensionAPIReply reply, StringView namespace_name, StringView function_name, StringView arguments_json)
 {
     auto reject = [&](String const& error) {
@@ -162,20 +234,26 @@ void handle_request(Extension const& extension, ExtensionAPIReply reply, StringV
         return Request { move(reply), extension.id() };
     };
     if (namespace_name == "bookmarks"sv) {
-        if (auto error = extension.bookmarks_check(function_name, arguments_json); error.has_value()) {
-            reject(error.release_value());
-            return;
-        }
+        auto edit = extension.bookmarks_request(function_name, arguments_json);
+        if (edit.is_error())
+            return reject(edit.release_error());
         auto done = [request = begin(), function = MUST(String::from_utf8(function_name)), arguments = MUST(String::from_utf8(arguments_json))](IPC::ReplyOr<String> items) {
             request.did_receive_reply();
             if (items.is_error())
                 return request.reply("The bookmarks are not available"_string, {});
             respond(request, Extension::bookmarks_result(function, arguments, items.value()));
         };
-        if (s_ui->read_bookmarks)
+        if (edit.value().has_value()) {
+            if (s_ui->edit_bookmarks)
+                s_ui->edit_bookmarks(*edit.value(), move(done));
+            else if (is_test_mode())
+                done(edit_bookmarks(bookmarks_for_testing(extension), *edit.value()));
+            else
+                done(IPC::ReplyError::PeerDisconnected);
+        } else if (s_ui->read_bookmarks)
             s_ui->read_bookmarks(move(done));
         else if (is_test_mode())
-            done(bookmarks_for_testing());
+            done(bookmarks_for_testing(extension).serialize_items().serialized());
         else
             done(IPC::ReplyError::PeerDisconnected);
         return;
@@ -212,6 +290,40 @@ void handle_request(Extension const& extension, ExtensionAPIReply reply, StringV
             done(IPC::ReplyError::PeerDisconnected);
         return;
     }
+    auto begin_history_change = [&] {
+        return [request = begin()](IPC::ReplyOr<bool> success) {
+            request.did_receive_reply();
+            if (success.is_error() || !success.value())
+                return request.reply("Could not change history"_string, {});
+            request.reply({}, "null"_string);
+        };
+    };
+    if (namespace_name == "history"sv && function_name == "deleteUrl"sv) {
+        auto url = history_url_to_remove(extension, arguments_json);
+        if (url.is_error())
+            return reject(url.release_error());
+        auto done = begin_history_change();
+        if (s_ui->remove_history_entry)
+            s_ui->remove_history_entry(url.value(), move(done));
+        else if (is_test_mode())
+            done(remove_history_entry_for_testing(url.value()));
+        else
+            done(IPC::ReplyError::PeerDisconnected);
+        return;
+    }
+    if (namespace_name == "history"sv && function_name == "addUrl"sv) {
+        auto visit = extension.history_visit(arguments_json);
+        if (visit.is_error())
+            return reject(visit.release_error());
+        auto done = begin_history_change();
+        if (s_ui->add_history_visit)
+            s_ui->add_history_visit(visit.value(), move(done));
+        else if (is_test_mode())
+            done(add_visit_for_testing(visit.value()));
+        else
+            done(IPC::ReplyError::PeerDisconnected);
+        return;
+    }
     if (namespace_name != "history"sv || function_name != "search"sv) {
         reject(MUST(String::formatted("{}.{}() is not supported", namespace_name, function_name)));
         return;
@@ -238,6 +350,20 @@ void handle_request(Extension const& extension, ExtensionAPIReply reply, StringV
         done(IPC::ReplyError::PeerDisconnected);
 }
 
+void keep_session_values(u64 source, bool is_window)
+{
+    for (auto const& extension : Application::extension_registry().extensions())
+        extension->keep_session_values(source, is_window);
+}
+
+void release_session_values(u64 source, bool is_window, Optional<u64> destination)
+{
+    if (!is_window && destination.has_value() && !ViewImplementation::find_view_by_id(*destination).has_value())
+        destination.clear();
+    for (auto const& extension : Application::extension_registry().extensions())
+        extension->release_session_values(source, is_window, destination);
+}
+
 static void fire_sessions_changed(Extension const& extension)
 {
     WebContentPage::for_each_extension_document(extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, "sessions.onChanged"_string, "[]"_string); }, WebContentPage::IncludeDocumentsToCommit::Yes);
@@ -251,20 +377,34 @@ void closed_tabs_changed()
     }
 }
 
-static void fire_history_event(StringView event_name, String const& arguments)
+static void fire_event(StringView permission, StringView event_name, String const& arguments)
 {
     auto name = MUST(String::from_utf8(event_name));
     for (auto const& extension : Application::extension_registry().extensions()) {
-        if (!extension->is_loaded() || !extension->has_api_permission("history"sv))
+        if (!extension->is_loaded() || !extension->has_api_permission(permission))
             continue;
         WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) { page.async_deliver_extension_event(document_id, {}, 0, name, arguments); }, WebContentPage::IncludeDocumentsToCommit::Yes);
     }
 }
 
-void history_page_visited(ExtensionHistoryPage const& page)
+void bookmark_changed(String const& change_json)
+{
+    Extension::for_each_bookmark_event(change_json, [](StringView name, String const& arguments) {
+        fire_event("bookmarks"sv, name, arguments);
+    });
+}
+
+void history_page_visited(ExtensionHistoryPage const& page, bool title_changed)
 {
     if (auto arguments = Extension::history_visited_event(page_json(page).serialized()); arguments.has_value())
-        fire_history_event("history.onVisited"sv, *arguments);
+        fire_event("history"sv, "history.onVisited"sv, *arguments);
+    if (title_changed && page.title.has_value())
+        history_title_changed(page.url, *page.title);
+}
+
+void history_title_changed(StringView url, StringView title)
+{
+    fire_event("history"sv, "history.onTitleChanged"sv, Extension::history_title_changed_event(url, title));
 }
 
 void history_pages_removed(bool all_history, Vector<String> const& urls)
@@ -272,19 +412,58 @@ void history_pages_removed(bool all_history, Vector<String> const& urls)
     JsonArray array;
     for (auto const& url : urls)
         array.must_append(url);
-    fire_history_event("history.onVisitRemoved"sv, Extension::history_visit_removed_event(all_history, array.serialized()));
+    fire_event("history"sv, "history.onVisitRemoved"sv, Extension::history_visit_removed_event(all_history, array.serialized()));
 }
 
 String play_ui_for_testing(StringView action, StringView json)
 {
-    if (action == "bookmarks-set"sv) {
-        bookmarks_for_testing() = MUST(String::from_utf8(json));
+    if (action == "bookmarks-change"sv) {
+        bookmark_changed(MUST(String::from_utf8(json)));
         return {};
     }
     auto parsed = JsonValue::from_string(json);
     if (parsed.is_error() || !parsed.value().is_object())
         return "Invalid JSON"_string;
     auto const& object = parsed.value().as_object();
+    if (action == "bookmarks-set"sv) {
+        auto extension = Application::extension_registry().find_by_id(object.get_string("extension"sv).value_or({}));
+        auto items = object.get_array("items"sv);
+        if (!extension || !items.has_value())
+            return "Expected an extension and its bookmarks"_string;
+        s_test_bookmarks->set(extension->load_serial(), make<TestBookmarks>(*items));
+        return {};
+    }
+    if (action.is_one_of("sessions-keep-values"sv, "sessions-release-values"sv)) {
+        auto source = object.get_u64("source"sv);
+        if (!source.has_value())
+            return "Invalid source"_string;
+        auto is_window = object.get_bool("window"sv).value_or(false);
+        if (action == "sessions-keep-values"sv)
+            keep_session_values(*source, is_window);
+        else
+            release_session_values(*source, is_window, object.get_u64("destination"sv));
+        return {};
+    }
+    if (action == "bookmarks-edit-folder"sv) {
+        auto extension = Application::extension_registry().find_by_id(object.get_string("extension"sv).value_or({}));
+        if (!extension)
+            return "Unknown extension"_string;
+        auto& store = bookmarks_for_testing(*extension);
+        auto id = object.get_string("id"sv).value_or({});
+        BookmarkStore::FolderChange folders { object.get_string("originalParentId"sv).copy(), object.get_string("parentId"sv).copy() };
+        if (!store.edit_folder(id, object.get_string("title"sv).copy(), move(folders)))
+            return "Could not save folder"_string;
+        return {};
+    }
+    if (action == "bookmarks-last-modified"sv) {
+        auto extension = Application::extension_registry().find_by_id(object.get_string("extension"sv).value_or({}));
+        if (!extension)
+            return "Unknown extension"_string;
+        auto item = bookmarks_for_testing(*extension).find_item_by_id(object.get_string("id"sv).value_or({}));
+        if (!item.has_value())
+            return "Unknown bookmark"_string;
+        return MUST(String::formatted("{}", item->last_modified.milliseconds_since_epoch()));
+    }
     auto url = URL::Parser::basic_parse(object.get_string("url"sv).value_or({}));
     if (!url.has_value())
         return "Invalid URL"_string;
@@ -303,18 +482,20 @@ String play_ui_for_testing(StringView action, StringView json)
     }
     auto& store = history_store_for_testing();
     if (action == "history-visit"sv) {
-        auto time = UnixDateTime::from_milliseconds_since_epoch(object.get_i64("time"sv).value_or(0));
+        auto time = object.get_i64("time"sv).value_or(0);
         auto title = object.get_string("title"sv);
-        store.record_visit(*url, title.has_value() ? Optional<String> { *title } : OptionalNone {}, time);
-        if (auto entry = store.entry_for_url(*url); entry.has_value())
-            history_page_visited(page_of(*entry));
+        auto transition = object.get_bool("typed"sv).value_or(false) ? HistoryVisitTransition::Omnibox : HistoryVisitTransition::Link;
+        add_visit_for_testing({ *url, title.has_value() ? Optional<String> { *title } : OptionalNone {}, time, transition });
+        return {};
+    }
+    if (action == "history-title"sv) {
+        auto title = object.get_string("title"sv).value_or({});
+        if (auto changed_url = store.update_title(*url, title); changed_url.has_value())
+            history_title_changed(*changed_url, title);
         return {};
     }
     if (action == "history-remove"sv) {
-        if (auto entry = store.entry_for_url(*url); entry.has_value()) {
-            store.remove_entry_for_url(*url);
-            history_pages_removed(false, { entry->url });
-        }
+        remove_history_entry_for_testing(*url);
         return {};
     }
     return "Unknown action"_string;

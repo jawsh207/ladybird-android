@@ -68,8 +68,14 @@ public:
 
     ~HistoryStore();
 
-    void record_visit(URL::URL const&, Optional<String> title = {}, UnixDateTime visited_at = UnixDateTime::now(), HistoryVisitTransition = HistoryVisitTransition::Link);
-    void update_title(URL::URL const&, String const& title);
+    struct RecordedVisit {
+        Optional<HistoryEntry> entry;
+        bool title_changed { false };
+    };
+
+    RecordedVisit record_visit(URL::URL const&, Optional<String> title = {}, UnixDateTime visited_at = UnixDateTime::now(), HistoryVisitTransition = HistoryVisitTransition::Link);
+    // Returns the normalized URL if an existing entry changed.
+    Optional<String> update_title(URL::URL const&, String const& title);
     void update_favicon(URL::URL const&, String const& favicon_hash, bool is_root_favicon = false);
 
     Optional<HistoryEntry> entry_for_url(URL::URL const&);
@@ -83,7 +89,12 @@ public:
     void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at = UnixDateTime::now());
     Vector<StoredOmniboxEngagement> omnibox_engagements(StringView input, size_t limit = 50);
 
-    void remove_entry_for_url(URL::URL const&, RemoveHistoryEntryEngagements = RemoveHistoryEntryEngagements::Yes);
+    enum class Removal {
+        Missing,
+        Removed,
+        Failed,
+    };
+    Removal remove_entry_for_url(URL::URL const&, RemoveHistoryEntryEngagements = RemoveHistoryEntryEngagements::Yes);
     // Returns the URLs of the entries that it removed.
     Vector<String> remove_entries_for_same_site(URL::URL const&);
     void remove_entries_accessed_since(UnixDateTime since);
@@ -117,8 +128,8 @@ private:
 
         virtual StringView name() = 0;
 
-        virtual void record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) = 0;
-        virtual void update_title(String const& url, String const& title) = 0;
+        virtual RecordedVisit record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) = 0;
+        virtual bool update_title(String const& url, String const& title) = 0;
         virtual void update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site) = 0;
 
         virtual Optional<HistoryEntry> entry_for_url(String const& url) = 0;
@@ -131,7 +142,7 @@ private:
         virtual void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at) = 0;
         virtual Vector<StoredOmniboxEngagement> omnibox_engagements(StringView normalized_url_input, StringView normalized_search_input, size_t limit) = 0;
 
-        virtual void remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) = 0;
+        virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) = 0;
         virtual Vector<String> remove_entries_for_same_site(StringView site_key) = 0;
         virtual void remove_entries_accessed_since(UnixDateTime since) = 0;
     };
@@ -147,8 +158,8 @@ private:
 
         virtual StringView name() override { return "transient"sv; }
 
-        virtual void record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) override;
-        virtual void update_title(String const& url, String const& title) override;
+        virtual RecordedVisit record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) override;
+        virtual bool update_title(String const& url, String const& title) override;
 
         virtual void update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site) override;
 
@@ -162,7 +173,7 @@ private:
         virtual void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at) override;
         virtual Vector<StoredOmniboxEngagement> omnibox_engagements(StringView normalized_url_input, StringView normalized_search_input, size_t limit) override;
 
-        virtual void remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
+        virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
         virtual Vector<String> remove_entries_for_same_site(StringView site_key) override;
         virtual void remove_entries_accessed_since(UnixDateTime since) override;
 
@@ -179,8 +190,8 @@ private:
 
         virtual StringView name() override { return "SQL"sv; }
 
-        virtual void record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) override;
-        virtual void update_title(String const& url, String const& title) override;
+        virtual RecordedVisit record_visit(String const& url, Optional<String> const& title, UnixDateTime visited_at, HistoryVisitTransition) override;
+        virtual bool update_title(String const& url, String const& title) override;
         virtual void update_favicon(String const& url, String const& favicon_hash, Optional<String> root_site) override;
 
         virtual Optional<HistoryEntry> entry_for_url(String const& url) override;
@@ -193,7 +204,7 @@ private:
         virtual void record_omnibox_engagement(OmniboxEngagement const&, UnixDateTime used_at) override;
         virtual Vector<StoredOmniboxEngagement> omnibox_engagements(StringView normalized_url_input, StringView normalized_search_input, size_t limit) override;
 
-        virtual void remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
+        virtual Removal remove_entry_for_url(String const& url, RemoveHistoryEntryEngagements) override;
         virtual Vector<String> remove_entries_for_same_site(StringView site_key) override;
         virtual void remove_entries_accessed_since(UnixDateTime since) override;
 

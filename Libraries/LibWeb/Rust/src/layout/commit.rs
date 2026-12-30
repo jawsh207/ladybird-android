@@ -477,6 +477,7 @@ impl<'tree> Commit<'_, 'tree> {
                 &arena.paintable_rows(),
                 node,
                 Some(link),
+                false,
             );
             arena.update_paint_order_inputs(node, inputs);
             return true;
@@ -502,6 +503,7 @@ impl<'tree> Commit<'_, 'tree> {
         let arena = self.arena_mut();
         arena.note_visual_context_box_dirty(node, VisualContextBoxDirtyKind::MovedWithDescendants);
         arena.note_reused_box_moved(node, link.placement.containing_block);
+        arena.note_backgrounds_behind_cell_changed(node);
         arena.note_scroll_offset_may_leave_range(node);
         arena
             .paintable_rows
@@ -741,7 +743,21 @@ impl<'tree> Commit<'_, 'tree> {
             ));
         }
         if keeps_committed_subtree {
-            self.arena_mut().refresh_paint_order_inputs(node);
+            // OPTIMIZATION: Committing new content for a line root settles which boxes are its atomic inlines, so a box
+            //               that was one and keeps its containing block still is.
+            let is_known_atomic_inline = !link_change.paint_order_link_inputs_changed
+                && self
+                    .arena()
+                    .committed_side_data(node)
+                    .prepared_order_inputs()
+                    .is_some_and(|inputs| inputs.is_atomic_inline_content());
+            let inputs = crate::painting::paint_order_plan::PaintOrderInputs::gather_with_link(
+                &self.arena().paintable_rows(),
+                node,
+                Some(link),
+                is_known_atomic_inline,
+            );
+            self.arena_mut().update_paint_order_inputs(node, inputs);
             return None;
         }
         let physical_lines = |fragment: &fragment_tree::Fragment| {
@@ -775,6 +791,7 @@ impl<'tree> Commit<'_, 'tree> {
             &self.arena().paintable_rows(),
             node,
             Some(link),
+            false,
         );
         if new_parent.is_some_and(|parent| {
             !self
@@ -897,6 +914,16 @@ impl<'tree> Commit<'_, 'tree> {
                 .request_full_visual_context_rebuild(
                     crate::painting::visual_context::dirty::VisualContextUpdateScope::FreshTree,
                 );
+        }
+        if change.placement_changed
+            || change.box_properties_changed
+            || (change.fragment_identity_changed
+                && self
+                    .arena()
+                    .node_style_if_live(node)
+                    .is_some_and(|style| style.empty_cells() == crate::css::css_enums::empty_cells::HIDE))
+        {
+            self.arena_mut().note_backgrounds_behind_cell_changed(node);
         }
         let painted_geometry_lives_in_enclosing_line_root = {
             let data = self.arena().data(node);
@@ -1534,6 +1561,7 @@ pub(crate) fn commit_replacing(
     pass_fragments: &fragment_tree::CompletedPassFragments,
 ) -> CommitNotifications {
     arena.note_layout_commit();
+    arena.note_font_fill_of_layout();
     let number = arena.layout_commit_count() as u32;
     let is_full_commit = arena.data(root).kind.get() == NodeKind::Viewport;
     arena.clear_page_rect_memo();

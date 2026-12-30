@@ -15,6 +15,7 @@ use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ForeignCellMember, Gc, Member, Object,
     PropertyKey, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call, construct,
 };
+use libweb_rust::html::custom_element_registry;
 
 use crate::bindings::conversions::{ToJs, to_promise_in_realm};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
@@ -234,9 +235,9 @@ impl CallbackTypeData {
 
         // AD-HOC: See CallbackTypeData::invoke().
         if refuse_from_inactive_window && relevant_settings.is_of_inactive_window() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                ak::Utf16String::from_utf8("Cannot run a callback from a window whose document is not fully active"),
+                "Cannot run a callback from a window whose document is not fully active",
             ));
         }
 
@@ -501,6 +502,18 @@ impl CallbackFunction {
     pub(crate) unsafe fn from_raw(callback: *mut c_void) -> Self {
         // SAFETY: Guaranteed by the caller.
         Self(unsafe { CallbackType::from_raw(callback) })
+    }
+
+    /// The callback function value that libweb_rust holds.
+    pub(crate) fn of_handle(callback: custom_element_registry::CallbackType) -> Self {
+        // SAFETY: The handle is that of a live callback, which libweb_rust has from handle().
+        unsafe { Self::from_raw(callback.cell().as_ptr()) }
+    }
+
+    /// The callback function value, as libweb_rust holds it.
+    pub(crate) fn handle(&self) -> custom_element_registry::CallbackType {
+        // SAFETY: The callback is live.
+        unsafe { custom_element_registry::CallbackType::from_cell(self.0.0.as_non_null().cast()) }
     }
 
     /// The callback function value that a C++ caller lends, which can be a callback function value whose object is not

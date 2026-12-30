@@ -422,6 +422,14 @@ impl Handler for Rc<Service> {
         Ok(message.apply(view))
     }
 
+    fn view_tools_menu_items(
+        &mut self,
+        message: messages::ViewToolsMenuItems,
+    ) -> Result<messages::ViewToolsMenuItemsResponse, Misbehavior> {
+        let view = self.browser.tab(message.view_id);
+        Ok(message.apply(view))
+    }
+
     fn view_session_history_snapshot(
         &mut self,
         message: messages::ViewSessionHistorySnapshot,
@@ -487,6 +495,9 @@ impl Handler for Rc<Service> {
     // Extension commands and toolbar actions belong to tabs, never popups or picture-in-picture windows.
     view_commands! { tab {
         extension_command_activated => ExtensionCommandActivated,
+        view_extension_omnibox_query => ViewExtensionOmniboxQuery,
+        view_delete_extension_suggestion => ViewDeleteExtensionSuggestion,
+        view_extension_omnibox_entered => ViewExtensionOmniboxEntered,
     } }
 
     fn extension_action_clicked(&mut self, message: messages::ExtensionActionClicked) -> Result<(), Misbehavior> {
@@ -544,6 +555,7 @@ impl Handler for Rc<Service> {
         toggle_devtools_enabled => ToggleDevtoolsEnabled,
         check_for_updates => CheckForUpdates,
         skip_update_version => SkipUpdateVersion,
+        download_update => DownloadUpdate,
         set_preferred_contrast => SetPreferredContrast,
         set_preferred_motion => SetPreferredMotion,
         set_user_agent_string => SetUserAgentString,
@@ -586,9 +598,13 @@ impl Handler for Rc<Service> {
         pause_active_downloads => PauseActiveDownloads,
         cancel_unresumable_downloads => CancelUnresumableDownloads,
         window_did_report => WindowDidReport,
+        bookmark_changed => BookmarkChanged,
         history_page_visited => HistoryPageVisited,
+        history_title_changed => HistoryTitleChanged,
         history_pages_removed => HistoryPagesRemoved,
         closed_tabs_changed => ClosedTabsChanged,
+        extension_keep_session_values => ExtensionKeepSessionValues,
+        extension_release_session_values => ExtensionReleaseSessionValues,
         update_settings => UpdateSettings,
         set_private_force_dark_for_host => SetPrivateForceDarkForHost,
         destroy_view => DestroyView,

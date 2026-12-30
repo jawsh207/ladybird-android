@@ -30,8 +30,8 @@ use crate::runtime::error_types::ErrorType;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::value::DecimalDigits;
 use crate::utf16::{
-    Utf16Display, Utf16StringBuilder, Utf16View, concatenate, concatenate_short_ascii_strings, has_fly_string_storage,
-    has_short_ascii_storage, to_utf16_fly_string, utf16_string_external_memory_size,
+    Utf16Display, Utf16StringBuilder, Utf16View, concatenate, has_fly_string_storage, to_utf16_fly_string,
+    utf16_string_external_memory_size,
 };
 
 define_cell!(PrimitiveString, PrimitiveString, external_memory_size: external_memory_size);
@@ -130,7 +130,7 @@ pub const ROPE_STRING_RHS_OFFSET: usize =
     core::mem::offset_of!(RopeString, base.storage) + core::mem::offset_of!(RopeParts, rhs);
 
 /// Concatenations of two non-empty strings with at least this many code units together are rope strings: anything
-/// shorter may be a short ASCII string instead.
+/// shorter may fit in an AK string's storage word.
 pub const ROPE_STRING_MIN_LENGTH: u32 = crate::utf16::MAX_SHORT_STRING_BYTE_COUNT as u32 + 1;
 
 #[repr(C)]
@@ -202,7 +202,10 @@ const MIN_COUNTED_STORAGE_SIZE: usize = 1024;
 /// The storage that a string brings to the heap. Storage that something else has as well, as a text node has that of its
 /// data, is not new: counting it each time a script reads the data would start collections that free none of it.
 fn size_of_new_storage(string: &Utf16String) -> usize {
-    if string.is_only_owner_of_storage() {
+    // Skip inspecting the allocation if even two bytes per code unit
+    // would be below the threshold used by both callers.
+    let may_count = string.length_in_code_units() >= MIN_COUNTED_STORAGE_SIZE / size_of::<u16>();
+    if may_count && string.is_only_owner_of_storage() {
         utf16_string_external_memory_size(string)
     } else {
         0
@@ -218,39 +221,40 @@ const REMEMBERED_KEY_CONCATENATION_DEPTH: usize = 3;
 pub(crate) const FLY_STRING_HASH_MULTIPLIER: u64 = 0x9e37_79b1_85eb_ca87;
 pub(crate) const FLY_STRING_HASH_SHIFT: u8 = 64 - crate::interpreter::vm::FLY_STRING_CACHE_SIZE.ilog2() as u8;
 
+impl Value {
+    /// A new string value of the characters of `string`.
+    #[inline]
+    pub fn from_utf8(vm: &Vm, string: &str) -> Value {
+        Value::from_string(PrimitiveString::create_from_utf8(vm, string))
+    }
+
+    /// A new string value that holds `string`.
+    #[inline]
+    pub fn from_utf16_string(vm: &Vm, string: Utf16String) -> Value {
+        Value::from_string(PrimitiveString::create(vm, string))
+    }
+}
+
 impl PrimitiveString {
     fn fly_string_cache_slot<'a>(vm: &'a Vm, string: &Utf16FlyString) -> &'a Cell<Option<Gc<Self>>> {
         let hash = (string.raw_identity() as u64).wrapping_mul(FLY_STRING_HASH_MULTIPLIER);
         &vm.fly_string_cache()[(hash >> FLY_STRING_HASH_SHIFT) as usize]
     }
 
-    fn short_flat_string(&self) -> Option<&Utf16String> {
-        let string = self.resolved_utf16_string()?;
-        has_short_ascii_storage(string).then_some(string)
-    }
-
-    /// The word that stores the string where it is short enough and all ASCII, whatever storage it has now: equal
-    /// strings have the same word.
-    pub(crate) fn short_ascii_word(&self) -> Option<u64> {
-        if let Some(string) = self.short_flat_string() {
-            return Some(string.raw_identity() as u64);
-        }
-        let view = self.utf16_string_view();
-        let length = view.length_in_code_units();
-        if length >= size_of::<usize>() {
+    /// Get the same inline word for equal keys, including strings whose
+    /// code units are still in a substring or a wider backing store.
+    #[inline]
+    pub(crate) fn short_string_word(&self) -> Option<u64> {
+        if self.length_in_utf16_code_units() >= size_of::<usize>() {
             return None;
         }
-        let mut characters = [0; size_of::<usize>()];
-        for (index, character) in characters[..length].iter_mut().enumerate() {
-            let code_unit = view.code_unit_at(index);
-            if !is_ascii(code_unit) {
-                return None;
-            }
-            *character = code_unit as u8;
+        if let Some(string) = self.resolved_utf16_string()
+            && ak::has_short_storage(string.raw_identity())
+        {
+            return Some(string.raw_identity() as u64);
         }
-        let string = Utf16String::from_ascii(&characters[..length]);
-        debug_assert!(has_short_ascii_storage(&string));
-        Some(string.raw_identity() as u64)
+        let string = Utf16String::try_from_short_view(self.utf16_string_view().as_ak_view())?;
+        ak::has_short_storage(string.raw_identity()).then_some(string.raw_identity() as u64)
     }
 
     fn try_create_short_flat_concatenated_string(
@@ -258,7 +262,9 @@ impl PrimitiveString {
         lhs: &PrimitiveString,
         rhs: &PrimitiveString,
     ) -> Option<Gc<PrimitiveString>> {
-        let string = concatenate_short_ascii_strings(lhs.short_flat_string()?, rhs.short_flat_string()?)?;
+        let string = lhs
+            .resolved_utf16_string()?
+            .try_concatenate_short(rhs.resolved_utf16_string()?)?;
         // Both operands are non-empty, so the result has at least two characters.
         Some(Self::create_from_nontrivial_fly_string(
             vm,
@@ -266,38 +272,88 @@ impl PrimitiveString {
         ))
     }
 
-    pub fn create(vm: &Vm, string: Utf16String) -> Gc<PrimitiveString> {
-        let view = Utf16View::of_string(&string);
-        if view.is_empty() {
-            return vm.empty_string();
+    // Check the tag and byte directly on short strings. Taking a view of
+    // the word here makes the caller spill and reassemble its bytes even
+    // when the string is longer than one character.
+    #[inline]
+    fn trivial_string(vm: &Vm, length: usize, raw: usize, first: impl FnOnce() -> u16) -> Option<Gc<PrimitiveString>> {
+        if length == 0 {
+            return Some(vm.empty_string());
         }
-
-        if view.length_in_code_units() == 1 {
-            let code_unit = view.code_unit_at(0);
-            if is_ascii(code_unit) {
-                return vm.single_ascii_character_string(code_unit as u8);
+        if length != 1 {
+            return None;
+        }
+        if ak::has_short_ascii_storage(raw) {
+            return Some(vm.single_ascii_character_string(ak::first_byte_of_short_ascii_storage(raw)));
+        }
+        if !ak::has_short_storage(raw) {
+            let unit = first();
+            if is_ascii(unit) {
+                return Some(vm.single_ascii_character_string(unit as u8));
             }
         }
+        None
+    }
 
-        if has_short_ascii_storage(&string) {
+    /// Map directly into the inline storage of a new cell, reusing the
+    /// original if the letters already have the requested case.
+    #[inline]
+    pub(crate) fn try_map_inline_case<const UPPERCASE: bool>(&self, vm: &Vm) -> Option<Gc<PrimitiveString>> {
+        let length = self.length_in_utf16_code_units();
+        if !(size_of::<usize>()..=INLINE_STRING_CAPACITY).contains(&length) {
+            return None;
+        }
+        let characters = self.flat_latin1_characters()?;
+        let mut original = [0; INLINE_STRING_CAPACITY];
+        copy_few_bytes(&mut original, characters);
+        let mut mapped = original;
+        if original.is_ascii() {
+            if UPPERCASE {
+                mapped.make_ascii_uppercase();
+            } else {
+                mapped.make_ascii_lowercase();
+            }
+        } else {
+            mapped = ak::try_map_latin1_case::<UPPERCASE, _>(original)?;
+        }
+        if mapped == original {
+            return Some(Gc::from_ref(self));
+        }
+        Some(Self::create_from_latin1(vm, &mapped[..length]))
+    }
+
+    pub fn create(vm: &Vm, string: Utf16String) -> Gc<PrimitiveString> {
+        if let Some(trivial) = Self::trivial_string(vm, string.length_in_code_units(), string.raw_identity(), || {
+            string.as_units().code_unit_at(0)
+        }) {
+            return trivial;
+        }
+
+        if ak::has_short_storage(string.raw_identity()) {
             return Self::create_from_nontrivial_fly_string(vm, &to_utf16_fly_string(&string));
         }
 
         Self::allocate_with_storage(vm, string)
     }
 
-    fn allocate_with_storage(vm: &Vm, string: Utf16String) -> Gc<PrimitiveString> {
+    /// Count new storage towards the next collection before sharing it with another owner.
+    /// Once the string is shared, create() treats its storage as already accounted for.
+    pub fn account_new_storage(vm: &Vm, string: &Utf16String) {
         // NB: Without this, a page could make long strings by the gigabyte before its cells started a collection.
-        let storage_size = size_of_new_storage(&string);
+        let storage_size = size_of_new_storage(string);
         if storage_size >= MIN_COUNTED_STORAGE_SIZE {
             vm.heap().did_allocate_external_memory(storage_size);
         }
+    }
+
+    fn allocate_with_storage(vm: &Vm, string: Utf16String) -> Gc<PrimitiveString> {
+        Self::account_new_storage(vm, &string);
         vm.heap().allocate(|_| Self::new(string))
     }
 
     /// The string, or a RangeError if it is longer than a string can be.
     pub fn try_create(vm: &Vm, string: Utf16String) -> ThrowCompletionOr<Gc<PrimitiveString>> {
-        if Utf16View::of_string(&string).length_in_code_units() > max_js_string_length() {
+        if string.length_in_code_units() > max_js_string_length() {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
         }
         Ok(Self::create(vm, string))
@@ -326,72 +382,68 @@ impl PrimitiveString {
         Some(Self::create_from_nontrivial_fly_string(vm, &string))
     }
 
-    /// Creates a string of the first `length` of `characters`, which are ASCII.
-    fn create_from_inline_characters(
-        vm: &Vm,
-        characters: [u8; INLINE_STRING_CAPACITY],
-        length: usize,
-    ) -> Gc<PrimitiveString> {
-        // The callers already handled empty strings and single ASCII characters.
-        debug_assert!((2..=INLINE_STRING_CAPACITY).contains(&length));
-        if length < size_of::<usize>() {
-            return Self::try_create_from_short_ascii(vm, &characters, length).expect("a short ASCII string");
+    pub fn create_from_latin1(vm: &Vm, characters: &[u8]) -> Gc<PrimitiveString> {
+        if !(size_of::<usize>()..=INLINE_STRING_CAPACITY).contains(&characters.len()) {
+            return Self::create(vm, Utf16String::from_latin1(characters));
         }
-        InlineString::create(vm, Utf16View::Ascii(&characters[..length]))
+        let view = if characters.is_ascii() {
+            Utf16View::Ascii(characters)
+        } else {
+            Utf16View::Latin1(characters)
+        };
+        InlineString::create(vm, view)
+    }
+
+    /// Keep a small Latin-1 result in the new cell. Larger buffers
+    /// can pass directly from the builder to the string.
+    pub(crate) fn create_from_builder(vm: &Vm, builder: Utf16StringBuilder) -> Gc<PrimitiveString> {
+        if builder.len() <= INLINE_STRING_CAPACITY
+            && let ak::Utf16View::Latin1(bytes) = builder.as_view()
+        {
+            return Self::create_from_latin1(vm, bytes);
+        }
+        Self::create(vm, builder.into_utf16_string())
     }
 
     pub fn create_from_utf16_view(vm: &Vm, string: Utf16View<'_>) -> Gc<PrimitiveString> {
-        if let Utf16View::Ascii(characters) = string {
-            return Self::create_from_ascii(vm, characters);
+        match string {
+            Utf16View::Ascii(bytes) => Self::create_from_ascii(vm, bytes),
+            Utf16View::Latin1(bytes) => Self::create_from_latin1(vm, bytes),
+            Utf16View::Utf16(_) => Self::create(vm, string.to_utf16_string()),
         }
-        Self::create(vm, string.to_utf16_string())
     }
 
-    /// Creates a string directly from concatenated views without intermediate `Utf16StringBuilder` allocations,
-    /// using inline ASCII storage whenever the concatenated result is short ASCII.
+    /// Create a string directly from concatenated views, keeping
+    /// Latin-1 bytes inline whenever they fit.
     pub fn create_from_views(vm: &Vm, views: &[Utf16View<'_>]) -> Gc<PrimitiveString> {
         let mut total_length = 0usize;
         let mut all_ascii = true;
         for view in views {
             total_length += view.length_in_code_units();
-            if !matches!(view, Utf16View::Ascii(_)) {
-                all_ascii = false;
+            match view {
+                Utf16View::Ascii(_) => {}
+                Utf16View::Latin1(_) => all_ascii = false,
+                Utf16View::Utf16(_) => return Self::create(vm, concatenate(views)),
             }
         }
         if total_length == 0 {
             return vm.empty_string();
         }
-        if all_ascii && total_length <= INLINE_STRING_CAPACITY {
-            if total_length == 1 {
-                let byte = views
-                    .iter()
-                    .find_map(|view| match view {
-                        Utf16View::Ascii([byte, ..]) => Some(*byte),
-                        _ => None,
-                    })
-                    .expect("total_length is 1");
-                return vm.single_ascii_character_string(byte);
-            }
+        let pieces = views.iter().map(|view| match view {
+            Utf16View::Ascii(bytes) | Utf16View::Latin1(bytes) => *bytes,
+            Utf16View::Utf16(_) => unreachable!("all views are one byte per code unit"),
+        });
+        if total_length <= INLINE_STRING_CAPACITY {
             let mut inline_characters = [0u8; INLINE_STRING_CAPACITY];
             let mut offset = 0usize;
-            for view in views {
-                let Utf16View::Ascii(bytes) = view else {
-                    unreachable!("all_ascii was checked");
-                };
-                inline_characters[offset..offset + bytes.len()].copy_from_slice(bytes);
+            for bytes in pieces {
+                copy_few_bytes(&mut inline_characters[offset..], bytes);
                 offset += bytes.len();
             }
-            return Self::create_from_inline_characters(vm, inline_characters, total_length);
+            return Self::create_from_latin1(vm, &inline_characters[..total_length]);
         }
         if all_ascii {
-            let string = Utf16String::from_latin1_concatenation(
-                total_length,
-                true,
-                views.iter().map(|view| match view {
-                    Utf16View::Ascii(bytes) => *bytes,
-                    _ => unreachable!("all_ascii was checked"),
-                }),
-            );
+            let string = Utf16String::from_latin1_concatenation(total_length, true, pieces);
             return Self::allocate_with_storage(vm, string);
         }
         Self::create(vm, concatenate(views))
@@ -402,16 +454,10 @@ impl PrimitiveString {
     }
 
     pub fn create_from_fly_string(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
-        let view = Utf16View::of_fly_string(string);
-        if view.is_empty() {
-            return vm.empty_string();
-        }
-
-        if view.length_in_code_units() == 1 {
-            let code_unit = view.code_unit_at(0);
-            if is_ascii(code_unit) {
-                return vm.single_ascii_character_string(code_unit as u8);
-            }
+        if let Some(trivial) = Self::trivial_string(vm, string.length_in_code_units(), string.raw_identity(), || {
+            string.as_units().code_unit_at(0)
+        }) {
+            return trivial;
         }
 
         Self::create_from_nontrivial_fly_string(vm, string)
@@ -429,6 +475,11 @@ impl PrimitiveString {
             return cached_string;
         }
         Self::create_from_uncached_fly_string(vm, string, cache_slot)
+    }
+
+    /// JIT code has already checked the fly string cache for this word.
+    pub(crate) fn create_after_short_string_cache_miss(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
+        Self::create_from_uncached_fly_string(vm, string, Self::fly_string_cache_slot(vm, string))
     }
 
     #[inline(never)]
@@ -451,7 +502,7 @@ impl PrimitiveString {
 
     /// The string of `string`, or a RangeError if it is longer than a string can be.
     pub fn try_create_from_fly_string(vm: &Vm, string: &Utf16FlyString) -> ThrowCompletionOr<Gc<PrimitiveString>> {
-        if Utf16View::of_fly_string(string).length_in_code_units() > max_js_string_length() {
+        if string.length_in_code_units() > max_js_string_length() {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::InvalidLength, &[&"string"]);
         }
         Ok(Self::create_from_fly_string(vm, string))
@@ -459,16 +510,10 @@ impl PrimitiveString {
 
     /// The interned string with these contents, see is_interned().
     pub fn create_interned(vm: &Vm, string: &Utf16FlyString) -> Gc<PrimitiveString> {
-        let view = Utf16View::of_fly_string(string);
-        if view.is_empty() {
-            return vm.empty_string();
-        }
-
-        if view.length_in_code_units() == 1 {
-            let code_unit = view.code_unit_at(0);
-            if is_ascii(code_unit) {
-                return vm.single_ascii_character_string(code_unit as u8);
-            }
+        if let Some(trivial) = Self::trivial_string(vm, string.length_in_code_units(), string.raw_identity(), || {
+            string.as_units().code_unit_at(0)
+        }) {
+            return trivial;
         }
 
         let cache_slot = Self::fly_string_cache_slot(vm, string);
@@ -528,14 +573,14 @@ impl PrimitiveString {
         if length > INLINE_STRING_CAPACITY {
             return None;
         }
-        let (Some(lhs_characters), Some(rhs_characters)) = (lhs.flat_ascii_characters(), rhs.flat_ascii_characters())
+        let (Some(lhs_characters), Some(rhs_characters)) = (lhs.flat_latin1_characters(), rhs.flat_latin1_characters())
         else {
             return None;
         };
         let mut characters = [0; INLINE_STRING_CAPACITY];
         copy_few_bytes(&mut characters, lhs_characters);
         copy_few_bytes(&mut characters[lhs_characters.len()..], rhs_characters);
-        Some(Self::create_from_inline_characters(vm, characters, length))
+        Some(Self::create_from_latin1(vm, &characters[..length]))
     }
 
     pub fn create_from_concatenation(
@@ -576,7 +621,7 @@ impl PrimitiveString {
             return short_flat_string;
         }
 
-        // OPTIMIZATION: Copying a few ASCII characters is cheaper than making a rope and resolving it later.
+        // OPTIMIZATION: Copying a few bytes is cheaper than making a rope and resolving it later.
         if let Some(inline_string) = Self::try_create_inline_concatenated_string(vm, &lhs, &rhs) {
             return inline_string;
         }
@@ -602,22 +647,15 @@ impl PrimitiveString {
             return string;
         }
 
-        // OPTIMIZATION: A few ASCII characters are copied rather than kept in their source, which a substring would keep
-        //               alive and copy out of when resolved.
+        // OPTIMIZATION: Copy a few Latin-1 bytes now so a substring does not have to keep the source alive.
         if code_unit_length <= INLINE_STRING_CAPACITY
-            && let Some(characters) = string.flat_ascii_characters()
+            && let Some(characters) = string.flat_latin1_characters()
         {
             let characters = &characters[code_unit_offset..];
-            if code_unit_length == 1 {
-                return vm.single_ascii_character_string(characters[0]);
-            }
             if code_unit_length < size_of::<usize>() {
-                return Self::try_create_from_short_ascii(vm, characters, code_unit_length)
-                    .expect("a short ASCII string");
+                return Self::create(vm, Utf16String::from_latin1_prefix(characters, code_unit_length));
             }
-            let mut copied_characters = [0; INLINE_STRING_CAPACITY];
-            copy_few_bytes(&mut copied_characters, &characters[..code_unit_length]);
-            return Self::create_from_inline_characters(vm, copied_characters, code_unit_length);
+            return Self::create_from_latin1(vm, &characters[..code_unit_length]);
         }
 
         Self::create_from_part_of_string(vm, string, code_unit_offset, code_unit_length)
@@ -631,6 +669,16 @@ impl PrimitiveString {
         code_unit_offset: usize,
         code_unit_length: usize,
     ) -> Gc<PrimitiveString> {
+        // A Latin-1 or UTF-16 fragment can fit inline too. Copying these
+        // units lets the entire source die without flattening a rope.
+        if code_unit_length < size_of::<usize>()
+            && let Some(source) = string.resolved_utf16_string()
+            && let Some(short) = Utf16String::try_from_short_view(
+                ak::Utf16View::from(source.as_units()).slice(code_unit_offset..code_unit_offset + code_unit_length),
+            )
+        {
+            return Self::create(vm, short);
+        }
         if code_unit_length == 1 {
             let code_unit = string.utf16_string_view().code_unit_at(code_unit_offset);
             if is_ascii(code_unit) {
@@ -680,7 +728,7 @@ impl PrimitiveString {
     }
 
     pub(crate) fn new(string: Utf16String) -> Self {
-        let length_in_utf16_code_units = Utf16View::of_string(&string).length_in_code_units();
+        let length_in_utf16_code_units = string.length_in_code_units();
         // NB: Callers that need to throw a RangeError must check the length before reaching this constructor.
         assert!(length_in_utf16_code_units <= max_js_string_length());
         let length_in_utf16_code_units = length_in_utf16_code_units as u32;
@@ -751,6 +799,30 @@ impl PrimitiveString {
 
     pub fn length_in_utf16_code_units(&self) -> usize {
         self.length_in_utf16_code_units.get() as usize
+    }
+
+    #[inline]
+    pub(crate) fn compare_code_units(&self, other: &Self) -> core::cmp::Ordering {
+        if core::ptr::eq(self, other) {
+            return core::cmp::Ordering::Equal;
+        }
+        match (self.deferred_kind(), other.deferred_kind()) {
+            (DeferredKind::None, DeferredKind::None) => self
+                .resolved_utf16_string()
+                .unwrap()
+                .cmp(other.resolved_utf16_string().unwrap()),
+            (DeferredKind::Inline | DeferredKind::InlineLatin1, DeferredKind::Inline | DeferredKind::InlineLatin1) => {
+                InlineString::bytes(self).cmp(InlineString::bytes(other))
+            }
+            _ => self.compare_views(other),
+        }
+    }
+
+    #[inline(never)]
+    fn compare_views(&self, other: &Self) -> core::cmp::Ordering {
+        self.utf16_string_view()
+            .as_ak_view()
+            .cmp(&other.utf16_string_view().as_ak_view())
     }
 
     pub fn code_unit_at(&self, index: usize) -> u16 {
@@ -985,18 +1057,16 @@ impl PrimitiveString {
         fly_string
     }
 
-    /// The characters of a string that is inline or resolved and ASCII.
+    /// The bytes of a flat string with one code unit per byte.
     #[inline(always)]
-    fn flat_ascii_characters(&self) -> Option<&[u8]> {
+    fn flat_latin1_characters(&self) -> Option<&[u8]> {
         match self.deferred_kind() {
-            DeferredKind::Inline => Some(InlineString::bytes(self)),
+            DeferredKind::Inline | DeferredKind::InlineLatin1 => Some(InlineString::bytes(self)),
             DeferredKind::None => match Utf16View::of_string(self.resolved_utf16_string()?) {
-                Utf16View::Ascii(characters) => Some(characters),
-                Utf16View::Latin1(_) | Utf16View::Utf16(_) => None,
+                Utf16View::Ascii(characters) | Utf16View::Latin1(characters) => Some(characters),
+                Utf16View::Utf16(_) => None,
             },
-            DeferredKind::Rope | DeferredKind::Substring | DeferredKind::InlineLatin1 | DeferredKind::InlineUtf16 => {
-                None
-            }
+            DeferredKind::Rope | DeferredKind::Substring | DeferredKind::InlineUtf16 => None,
         }
     }
 

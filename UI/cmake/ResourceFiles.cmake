@@ -51,6 +51,7 @@ set(ABOUT_PAGES
     downloads.html
     extensions.html
     history.html
+    layout-previews.js
     licenses.html
     logomark-bright.svg
     logomark-dark.svg

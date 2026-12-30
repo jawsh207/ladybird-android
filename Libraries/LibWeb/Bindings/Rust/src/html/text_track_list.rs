@@ -26,7 +26,7 @@ use libweb_rust::dom::queries::DOCUMENT_POSITION_FOLLOWING;
 use crate::bindings::WebIdlResult;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_node::DomNode;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::on_main_thread;
@@ -92,12 +92,6 @@ pub(crate) struct TextTrackList {
 impl Wrappable for TextTrackList {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for TextTrackList {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

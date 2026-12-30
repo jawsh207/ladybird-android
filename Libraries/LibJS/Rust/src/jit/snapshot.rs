@@ -11,8 +11,9 @@ use core::num::NonZeroU64;
 use libjs_abi::Builtin;
 use libjs_abi::host_member::HostMember;
 
-use libjs_jit::bytecode::{EnvironmentCoordinate, ExceptionHandler, FrameLayout, OpCode};
+use libjs_jit::bytecode::{EnvironmentCoordinate, ExceptionHandler, FrameLayout, InliningCost, OpCode};
 use libjs_jit::code::ExitKind;
+use libjs_jit::snapshot::FinalBindingSnapshot;
 use libjs_jit::snapshot::{
     AccessorFunctionSnapshot, CallFeedbackSnapshot, CellId, ClosureTemplateSnapshot, CompileOptions, ConstructTarget,
     DirectCallTarget, EnvironmentTemplateSnapshot, ExecutableSnapshot, FeedbackSnapshot, FieldDefinitionSnapshot,
@@ -33,11 +34,13 @@ use super::code::{ImportLoads, InlinedFunction, SnapshotExecutable, speculated_c
 use super::helper_calls::{NATIVE_INTRINSICS, builtin_intrinsic, constructor_intrinsic};
 use super::tier_up::CompileTarget;
 use crate::bytecode::executable::{Executable, PropertyLookupCacheEntryData, PropertyLookupCacheTier};
-use crate::bytecode::feedback::{CallFeedbackForwarding, CallSite, call_feedback_flags, keyed_feedback_bits};
+use crate::bytecode::feedback::{
+    CallFeedbackForwarding, CallSite, ExecutableFeedback, call_feedback_flags, keyed_feedback_bits,
+};
 use crate::bytecode::instruction::instruction_length_from_bytes;
 use crate::bytecode::{instruction_at, op};
 use crate::fast_hash::HashMap;
-use crate::gc::class::Extends;
+use crate::gc::class::{Extends, GcCell};
 use crate::gc::defer_gc::{DeferGc, Deferred};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
@@ -59,7 +62,7 @@ use crate::runtime::function_prototype::FunctionPrototype;
 use crate::runtime::module_environment::ExportTarget;
 use crate::runtime::module_namespace_object::ModuleNamespaceObject;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::attributes_for;
+use crate::runtime::object::{MAX_PLAIN_OBJECT_INLINE_CAPACITY, attributes_for};
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::proxy_object::ProxyObject;
 use crate::runtime::realm::Realm;
@@ -114,6 +117,8 @@ struct SnapshotBuilder<'vm> {
     target: CompileTarget,
     /// See `Executable::may_rely_on_stable_shapes()`.
     may_rely_on_stable_shapes: bool,
+    /// See `Executable::may_rely_on_unassigned_bindings()`.
+    may_rely_on_unassigned_bindings: bool,
     /// The words the compiled executable's frames start with (see `FunctionFrameFields`).
     compiled_function_fields: FunctionFrameFields,
     /// The closure templates of the compiled executable.
@@ -139,26 +144,38 @@ struct SnapshotBuilder<'vm> {
     iterator_kinds: u32,
 }
 
-/// The number of bytecode instructions of an executable that count for the limits on inlining it, like
-/// `libjs_jit::bytecode::inlined_instruction_count()`, counted up to one past `limit`.
+/// How much of the limits on inlining an executable takes, in instructions, like
+/// `libjs_jit::bytecode::inlined_instruction_count()`, or something above `limit`.
 fn instruction_count(executable: &Executable, limit: u32) -> u32 {
+    /// Callees with more bytecode than this for each instruction of the limit are not inlined, whatever they cost, which
+    /// spares looking at all instructions of large ones.
+    const MAX_BYTES_PER_INSTRUCTION: usize = 64;
     let bytecode = executable.bytecode();
-    let mut count = 0;
+    if bytecode.len() / MAX_BYTES_PER_INSTRUCTION > limit as usize {
+        return u32::MAX;
+    }
+    let mut cost = InliningCost::default();
     let mut offset = 0;
-    while offset < bytecode.len() && count <= limit {
-        let Ok(length) = instruction_length_from_bytes(bytecode[offset], bytecode, offset) else {
+    while offset < bytecode.len() {
+        let (Some(opcode), Ok(length)) = (
+            OpCode::from_u8(bytecode[offset]),
+            instruction_length_from_bytes(bytecode[offset], bytecode, offset),
+        ) else {
             break;
         };
         // NB: Definitions of fields with constant values are little more than a store each.
-        let defines_constant_field = bytecode[offset] == OpCode::DefineField as u8 && {
+        let defines_constant_field = opcode == OpCode::DefineField && {
             let value = instruction_at::<op::DefineField>(executable, offset as u32).value;
             (executable.registers_and_locals_count()..executable.head.registers_and_locals_and_constants_count.get())
                 .contains(&value.0.into())
         };
         offset += length;
-        count += u32::from(!defines_constant_field);
+        if !defines_constant_field {
+            cost.add(opcode);
+        }
     }
-    count
+    let feedback = executable.feedback().map(ExecutableFeedback::arith).unwrap_or_default();
+    cost.in_instructions(feedback.iter().map(core::cell::Cell::get))
 }
 
 /// The function `target` if JIT code could inline it by its size, but does not yet as it still warms up, which leaves
@@ -249,7 +266,7 @@ impl PrimitivePrototypes {
         }
     }
 
-    fn have_shape(&self, shape: Gc<Shape>) -> bool {
+    fn shapes(&self) -> impl Iterator<Item = Gc<Shape>> {
         let Self {
             string,
             number,
@@ -260,7 +277,11 @@ impl PrimitivePrototypes {
         [Some(string), Some(number), boolean, bigint, symbol]
             .into_iter()
             .flatten()
-            .any(|prototype| prototype.shape() == shape)
+            .map(|prototype| prototype.shape())
+    }
+
+    fn have_shape(&self, shape: Gc<Shape>) -> bool {
+        self.shapes().any(|prototype_shape| prototype_shape == shape)
     }
 }
 
@@ -512,6 +533,9 @@ impl SnapshotBuilder<'_> {
         ShapeSnapshot {
             shape: self.cell(shape),
             property_count: shape.property_count(),
+            // NB: Code makes no room inline for more than the largest size class holds.
+            property_count_after_additions: shape
+                .property_count_after_only_transitions(u32::from(MAX_PLAIN_OBJECT_INLINE_CAPACITY) + 1),
         }
     }
 
@@ -663,8 +687,14 @@ impl SnapshotBuilder<'_> {
         if sees_primitives {
             self.snapshot.drop_rows(&entries);
         }
+        let megamorphic_for_primitives = primitive_prototypes.shapes().any(|shape| {
+            cache
+                .megamorphic_entry_for_shape(shape, 0)
+                .is_some_and(|entry| !entry.base_is_object.get())
+        });
         PropertyCacheSnapshot {
             kind,
+            megamorphic_for_primitives,
             entries: self.snapshot.end(entries),
             primitive_method,
             proxy_get: List::empty(),
@@ -824,6 +854,11 @@ impl SnapshotBuilder<'_> {
             bits: value.0,
             inline_executable: caller.and_then(|caller| self.inline_executable_index(cell, caller)),
             cell: cell.map(|cell| self.cell(cell)),
+            is_plain_object: value.is_object() && core::ptr::eq(value.as_object().class(), Object::CLASS),
+            stable_shape: (self.may_rely_on_stable_shapes && value.is_object())
+                .then(|| value.as_object().shape())
+                .filter(|shape| shape.is_stable())
+                .map(|shape| self.cell(shape)),
             intrinsic: intrinsic_in_realm(self.vm, cell, realm),
             has_instance: self.ordinary_has_instance(value, realm),
             typed_array: value
@@ -1057,7 +1092,11 @@ impl SnapshotBuilder<'_> {
         if forwarding == Forwarding::Callback {
             self.describe_callback(&mut snapshot, call, target, caller);
         }
-        if forwarding == Forwarding::Call
+        let passes_arguments_on = match bound {
+            Some(bound) => bound.bound_arguments().is_empty(),
+            None => forwarding == Forwarding::Call,
+        };
+        if passes_arguments_on
             && let Some((function, entry)) = native_function_call_target(self.vm, target, caller.realm)
         {
             snapshot.native_call = Some(NativeCallTarget {
@@ -1068,9 +1107,9 @@ impl SnapshotBuilder<'_> {
                 host_member: host_member_of(self.vm, entry),
             });
         }
-        // NB: Only calls of inlining candidates use the bound values.
+        // NB: Only calls of inlining candidates and of native functions use the bound values.
         if let Some(bound) = bound
-            && snapshot.inline_executable.is_some()
+            && (snapshot.inline_executable.is_some() || snapshot.native_call.is_some())
         {
             // NB: The bound function, which the code checks the callee against and so embeds, keeps its bound values
             //     alive. The snapshot notes their cells, which keeps them in place until the code is installed.
@@ -1570,6 +1609,9 @@ impl SnapshotBuilder<'_> {
         let frames_read_private_environment_from_function =
             frame_function.is_some() && !executable.keeps_own_environments();
         let (imports, namespace_exports) = self.imports(entry);
+        let (captured_bindings, final_bindings) = arguments_function
+            .map(|function| self.captured_bindings(function, executable, realm))
+            .unwrap_or_default();
         ExecutableSnapshot {
             frames_read_private_environment_from_function,
             rest_parameter_is_only_forwarded: executable.rest_parameter_is_only_forwarded(),
@@ -1593,7 +1635,7 @@ impl SnapshotBuilder<'_> {
                 .all(|constant| !constant.is_string() || constant.as_string().is_interned()),
             short_string_constants: self.list(executable.constants().iter().map(|constant| {
                 if constant.is_string() {
-                    constant.as_string().short_ascii_word().unwrap_or(0)
+                    constant.as_string().short_string_word().unwrap_or(0)
                 } else {
                     0
                 }
@@ -1625,15 +1667,12 @@ impl SnapshotBuilder<'_> {
                 None => Some(self.compiled_function_fields),
                 Some(InlinedFunction::Builtin(_)) => None,
             },
-            environment: match entry.function {
-                Some(InlinedFunction::Ecmascript(function)) => {
-                    function.environment().map(|environment| self.cell(environment))
-                }
+            private_environment: match entry.function {
+                Some(InlinedFunction::Ecmascript(function)) => self.optional_cell(function.private_environment()),
                 _ => None,
             },
-            captured_bindings: arguments_function
-                .map(|function| self.captured_bindings(function, executable, realm))
-                .unwrap_or_default(),
+            captured_bindings,
+            final_bindings,
             imports,
             namespace_exports,
             builtin: match entry.function {
@@ -1675,18 +1714,25 @@ impl SnapshotBuilder<'_> {
         }
     }
 
-    /// Object values of captured bindings of functions whose lexical environment is always their closure's
-    /// environment, while the function has no other closure, so that every frame running the code sees these
-    /// bindings. Their loads are guarded, so a reassignment or a closure created later can change the value safely.
-    /// A binding whose guard failed at any of its loads changes, so none of its loads speculates on it again.
+    /// Captured bindings of functions whose lexical environment is always their closure's environment, while the
+    /// function has no other closure, so that every frame running the code sees these bindings.
+    ///
+    /// The first ones are those that hold objects but may be assigned again. Their loads are guarded, so a reassignment
+    /// or a closure created later can change the value safely. A binding whose guard failed at any of its loads
+    /// changes, so none of its loads speculates on it again.
+    ///
+    /// The others keep their values (see `DeclarativeEnvironment::final_binding_value()`), and the code depends on that.
     fn captured_bindings(
         &mut self,
         function: Gc<EcmascriptFunctionObject>,
         executable: Gc<Executable>,
         realm: Gc<Realm>,
-    ) -> List<(EnvironmentCoordinate, GlobalValueSnapshot)> {
+    ) -> (
+        List<(EnvironmentCoordinate, GlobalValueSnapshot)>,
+        List<FinalBindingSnapshot>,
+    ) {
         if function.allocates_function_environment() || function.shared_data().closure_count() != ClosureCount::One {
-            return List::empty();
+            return Default::default();
         }
         let loads = executable
             .jit_state()
@@ -1698,14 +1744,16 @@ impl SnapshotBuilder<'_> {
             .filter(|&&(_, pc)| exit_sites.contains(&(pc, ExitKind::UnexpectedValue)))
             .map(|&(coordinate, _)| coordinate)
             .collect();
+        let mut final_bindings: Vec<FinalBindingSnapshot> = Vec::new();
         let bindings = self.snapshot.begin::<(EnvironmentCoordinate, GlobalValueSnapshot)>();
         for &(coordinate, _) in loads {
             let is_captured = self
                 .snapshot
                 .rows_of(&bindings)
                 .iter()
-                .any(|(captured, _)| *captured == coordinate);
-            if changed.contains(&coordinate) || is_captured {
+                .any(|(captured, _)| *captured == coordinate)
+                || final_bindings.iter().any(|binding| binding.coordinate == coordinate);
+            if is_captured {
                 continue;
             }
             let mut environment = function.environment();
@@ -1724,13 +1772,28 @@ impl SnapshotBuilder<'_> {
             if coordinate.index as usize >= environment.binding_count.get() as usize {
                 continue;
             }
-            let value = environment.get_initialized_binding_value_direct(coordinate.index as usize);
-            if value.is_object() {
+            let index = coordinate.index as usize;
+            let is_immutable = !environment.binding_is_mutable(index);
+            if (is_immutable || self.may_rely_on_unassigned_bindings)
+                && let Some(value) = environment.final_binding_value(self.vm, index)
+            {
+                final_bindings.push(FinalBindingSnapshot {
+                    coordinate,
+                    value: self.global_value(value, realm, None),
+                    shared_data: self.cell(function.shared_data()),
+                    environment: self.cell(Gc::from_ref(environment)),
+                    is_immutable,
+                });
+                continue;
+            }
+            let value = environment.get_initialized_binding_value_direct(index);
+            if value.is_object() && !changed.contains(&coordinate) {
                 let row = (coordinate, self.global_value(value, realm, None));
                 self.snapshot.push(row);
             }
         }
-        self.snapshot.end(bindings)
+        let bindings = self.snapshot.end(bindings);
+        (bindings, self.snapshot.add(&final_bindings))
     }
 
     /// What the imports and the exports of imported namespace objects give that the executable of `entry` reads.
@@ -1960,6 +2023,7 @@ pub(super) fn capture_snapshot<'d>(
         indices: HashMap::default(),
         target,
         may_rely_on_stable_shapes: executable.may_rely_on_stable_shapes(),
+        may_rely_on_unassigned_bindings: executable.may_rely_on_unassigned_bindings(),
         compiled_function_fields,
         closure_templates: List::empty(),
         closure_samples: Vec::new(),

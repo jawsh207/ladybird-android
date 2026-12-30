@@ -10,6 +10,10 @@ mod rust_demangle;
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+#[cfg(test)]
+#[path = "../../../../Tests/LibRegex/unicode_test_stubs.rs"]
+mod unicode_test_stubs;
+
 pub(crate) mod cow_column;
 pub(crate) mod cow_map;
 pub mod encoding_declaration_prescan;
@@ -35,6 +39,7 @@ use ladybird_test_links as _;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod bindings_hooks;
 pub mod compositor;
 pub mod crypto;
 pub(crate) mod css;
@@ -46,6 +51,7 @@ pub mod image_decoder;
 pub(crate) mod layout;
 pub(crate) mod mathml;
 pub(crate) mod namespace;
+pub mod page;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
 pub(crate) use libweb_css_parser::platform;
@@ -64,7 +70,9 @@ pub mod webdriver;
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
 pub use css::custom_property_registration;
-pub use css::declaration_block::{CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock};
+pub use css::declaration_block::{
+    CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock, SharedDeclarationBlock,
+};
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
 pub use css::parser::syntax_parser::is_accepted_position_try_property;

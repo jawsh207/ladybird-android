@@ -94,7 +94,7 @@ public:
             button->setObjectName("LadybirdZoomButton");
             button->setIcon(create_chrome_icon(icon, Theme::panel().body));
             button->setIconSize({ 16, 16 });
-            button->setFixedSize(26, 24);
+            button->setFixedSize(28, 28);
             button->setAccessibleName(name);
             button->setToolTip(name);
             QObject::connect(button, &QPushButton::clicked, this, [this, callback] {
@@ -136,13 +136,13 @@ public:
     Function<void()> on_reset;
 };
 
-Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id)
+Tab::Tab(BrowserWindow* window, Optional<u64> hub_view_id, InitialTabState state)
     : QWidget(window)
     , WebView::SettingsObserver(Application::settings())
     , m_window(window)
 {
     create_tab_shell();
-    initialize(hub_view_id);
+    initialize(hub_view_id, AK::move(state));
 }
 
 Tab::Tab(BrowserWindow* window, DeferredTab deferred_tab)
@@ -166,7 +166,7 @@ void Tab::create_tab_shell()
     create_tab_context_menu();
 }
 
-void Tab::initialize(Optional<u64> hub_view_id)
+void Tab::initialize(Optional<u64> hub_view_id, InitialTabState state)
 {
     auto* tab_layout = static_cast<QBoxLayout*>(layout());
 
@@ -178,9 +178,25 @@ void Tab::initialize(Optional<u64> hub_view_id)
         .owner_view_id = {},
         .id_of_page_host_in_hub = m_window->tab_widget().page_host().id_in_hub(),
         .is_tab = true,
+        .duplicate = state.duplicate,
     };
+    if (state.extension_values)
+        view_initial_state.restore_extension_values_from = state.extension_values->source();
 
     m_view = new WebContentView(this, hub_view_id, AK::move(view_initial_state));
+    if (state.extension_values) {
+        if (m_view->view_id() != 0) {
+            state.extension_values->did_restore();
+        } else {
+            // A failed request leaves the values with the UI until the view opens or the tab closes.
+            m_extension_values_for_retry = AK::move(state.extension_values);
+            auto did_open_view = [this] {
+                m_extension_values_for_retry->did_restore();
+                m_extension_values_for_retry.clear();
+            };
+            QObject::connect(m_view, &WebContentView::view_opened_on_retry, this, did_open_view, Qt::SingleShotConnection);
+        }
+    }
     // The window reports its geometry to its tabs as it is moved and resized, so a tab opened later has to be told
     // where the window stands now.
     m_view->set_window_position({ m_window->x(), m_window->y() });
@@ -203,7 +219,7 @@ void Tab::initialize(Optional<u64> hub_view_id)
     m_page_prompts->on_open = [this] { leave_fullscreen_to_ask_user(); };
 
     // The window's toolbar holds the address field while it shows this tab.
-    m_location_edit = new LocationEdit(this, Application::settings(), make<SuggestionProvider>(m_window->is_private()));
+    m_location_edit = new LocationEdit(this, Application::settings(), make<SuggestionProvider>(*this, m_window->is_private()));
     m_location_edit->hide();
     m_location_edit->installEventFilter(this);
 
@@ -301,6 +317,17 @@ void Tab::initialize(Optional<u64> hub_view_id)
         }
         if (m_window_is_closing)
             return;
+        if (m_window->tab_count() == 1 && m_window->is_deciding_on_downloads()) {
+            Application::the().last_page_closed_during_download_prompt([tab = QPointer { this }] {
+                if (!tab || tab->tab_index() < 0)
+                    return;
+                auto& window = *tab->m_window;
+                if (window.tab_count() == 1)
+                    window.open_new_tab();
+                window.definitely_close_tab(tab->tab_index());
+            });
+            return;
+        }
         if (auto on_decision = AK::move(m_on_close_decision))
             on_decision(*this, CloseDecision::Approved);
         else
@@ -364,13 +391,6 @@ void Tab::initialize(Optional<u64> hub_view_id)
             dismiss_location_bar_notification();
     };
     view().add_navigation_listener(AK::move(search_listener));
-    view().on_load_start = [this] {
-        // The first load can arrive while a close is already asking the initial
-        // document. That check will ask again. A later navigation still cancels it.
-        if (!exchange(m_has_started_first_load, true) && m_checking_initial_document)
-            return;
-        m_window->on_tab_load_start(*this);
-    };
     view().on_load_from_user_input = [this] {
         did_start_user_navigation();
     };
@@ -489,8 +509,8 @@ void Tab::initialize(Optional<u64> hub_view_id)
 
     view().on_fullscreen_window = [this]() {
         // NB: Only the tab on display goes full screen. A request from another tab came after the user moved on. And
-        //     while the browser asks the user something for the page, the address of the page stays in view.
-        if (m_window->current_tab() != this || m_page_dialogs->is_asking_user() || m_page_prompts->is_asking_user()) {
+        //     while the user is asked something, the address of the page stays in view.
+        if (m_window->current_tab() != this || !m_window->fullscreen_mode().may_enter() || m_page_dialogs->is_asking_user() || m_page_prompts->is_asking_user()) {
             view().deny_fullscreen_window();
             return;
         }
@@ -652,15 +672,14 @@ void Tab::ensure_loaded()
     if (is_loaded())
         return;
 
-    // Until initialize() has built the view, url() reads the deferred tab's URL, so the deferred tab stays until then.
+    // The view starts out blank. Keep the destination URL through loaded() so the window can lay out the tab for it.
     auto deferred_url = m_deferred_tab->url;
     auto history = AK::move(m_deferred_tab->history);
     auto discarded_tab_state_id = m_deferred_tab->discarded_tab_state_id;
     auto first_load = AK::move(m_deferred_tab->first_load);
-    initialize({});
+    initialize({}, { .extension_values = AK::move(m_deferred_tab->extension_values) });
     if (m_deferred_tab->allow_scripts_to_close)
         view().allow_scripts_to_close();
-    m_deferred_tab.clear();
     m_favicon_shrunk_until_loaded = true;
     // NB: The view tells that its load started only later. Should no load start by then, the favicon grows back.
     QTimer::singleShot(LOAD_START_WAIT_FOR_SHRUNK_FAVICON_MS, this, [this] {
@@ -676,6 +695,7 @@ void Tab::ensure_loaded()
     if (m_session_tab_id.has_value())
         view().set_session_tab_id(*m_session_tab_id);
     emit loaded();
+    m_deferred_tab.clear();
 
     if (auto* navigation = first_load.get_pointer<Web::HTML::PreparedNavigationDescriptor>()) {
         view().load(AK::move(*navigation));
@@ -694,7 +714,7 @@ void Tab::ensure_loaded()
 
 URL::URL Tab::url() const
 {
-    if (!is_loaded())
+    if (m_deferred_tab.has_value())
         return m_deferred_tab->url;
     return view().deferred_first_load().value_or(view().url());
 }
@@ -705,15 +725,21 @@ bool Tab::is_new_tab_page() const
     if (!URL::is_extension_scheme(configured.scheme()) && url() == configured)
         return true;
 
+    if (is_loaded() && view().extension_document_url().has_value())
+        return is_new_tab_page_url(*view().extension_document_url());
+    return is_new_tab_page_url(url());
+}
+
+bool Tab::is_new_tab_page_url(URL::URL const& url) const
+{
+    auto const& configured = Application::settings().new_tab_page_url();
+    if (!URL::is_extension_scheme(configured.scheme()) && url == configured)
+        return true;
+
     auto page = configured;
     if (auto* hub = HubConnection::the_if_connected(); hub && hub->new_tab_page_override().has_value() && WebView::Settings::allows_new_tab_page_override(m_window->is_private(), configured))
         page = *hub->new_tab_page_override();
-    if (!URL::is_extension_scheme(page.scheme()))
-        return false;
-
-    if (is_loaded() && view().extension_document_url().has_value())
-        return view().extension_document_url()->equals(page, URL::ExcludeFragment::Yes);
-    return url().equals(page, URL::ExcludeFragment::Yes);
+    return URL::is_extension_scheme(page.scheme()) && url.equals(page, URL::ExcludeFragment::Yes);
 }
 
 Optional<SessionTabId> Tab::session_tab_id() const
@@ -1254,6 +1280,7 @@ void Tab::show_zoom_popover(QAction& zoom_level)
             view().reset_zoom();
             m_zoom_popover->close();
         };
+        m_location_edit->follow_zoom_popover(*popover);
         m_zoom_popover = popover;
     }
 
@@ -1505,27 +1532,7 @@ void Tab::request_window_close_preflight(Function<void(bool)> on_complete)
         return;
     }
 
-    if (m_has_started_first_load) {
-        m_page_dialogs->request_close_preflight(AK::move(on_complete));
-        return;
-    }
-
-    // An extension can remove a window as soon as windows.create() resolves, before its
-    // first load starts. If it starts during the check, ask the page again before closing.
-    // Never retry a refusal or a check that a later close request has superseded.
-    m_checking_initial_document = true;
-    m_page_dialogs->request_close_preflight([tab = QPointer { this }, generation = m_close_generation, on_complete = AK::move(on_complete)](bool approved) mutable {
-        if (tab) {
-            if (generation != tab->m_close_generation)
-                return;
-            tab->m_checking_initial_document = false;
-            if (approved && tab->m_has_started_first_load) {
-                tab->request_window_close_preflight(AK::move(on_complete));
-                return;
-            }
-        }
-        on_complete(approved);
-    });
+    m_page_dialogs->request_close_preflight(AK::move(on_complete));
 }
 
 bool Tab::is_window_close_preflight_current() const
@@ -1536,7 +1543,6 @@ bool Tab::is_window_close_preflight_current() const
 void Tab::cancel_window_close_preflight()
 {
     // Dismissing a prompt on behalf of the window must not resume a tab close.
-    m_checking_initial_document = false;
     clear_close_decision_callback();
     if (is_loaded())
         m_page_dialogs->cancel_close_preflight();

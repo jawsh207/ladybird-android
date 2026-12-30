@@ -1,0 +1,5 @@
+- The Ladybird engine as of 30 December 2026: pages load sooner, and back and forward respond faster.
+- The new tab page shows your bookmarks.
+- Canvas games, animations and photo filters run faster.
+- Video and sound files are read in an isolated process, without the app's permissions.
+- The tab counter wears bunny ears around Easter.

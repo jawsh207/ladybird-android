@@ -232,6 +232,34 @@ impl<V> IntrinsicMeasurements<V> {
     }
 }
 
+impl IntrinsicMeasurements<IntrinsicInlineSizeMeasurement> {
+    /// Whether `probe` finds no answer only because nothing asked yet whether a measurement read its block size.
+    fn answer_waits_for_block_size_dependency(&self, probe: &IntrinsicSizeCacheKey) -> bool {
+        let probe = PackedIntrinsicSizeCacheKey::new(probe);
+        self.entries.iter().any(|(key, measurement)| {
+            measurement.depends_on_block_size.is_none()
+                && key.answers(
+                    &probe,
+                    ObservedKeyParts {
+                        other_axis_size: false,
+                        ..measurement.observed_key_parts()
+                    },
+                )
+        })
+    }
+
+    /// Notes for the measurements made in the frame of `probe` whether they read their block size, where that was not
+    /// asked yet.
+    fn settle_block_size_dependency(&mut self, probe: &IntrinsicSizeCacheKey, depends_on_block_size: bool) {
+        let probe = PackedIntrinsicSizeCacheKey::new(probe);
+        for (key, measurement) in &mut self.entries {
+            if (key.flags ^ probe.flags) & PackedIntrinsicSizeCacheKey::TRANSPOSED == 0 {
+                measurement.depends_on_block_size.get_or_insert(depends_on_block_size);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntrinsicSizeCacheKind {
     MinContentInline,
@@ -262,7 +290,8 @@ pub(crate) struct IntrinsicInlineSizeMeasurement {
     pub(crate) first_line_max_content: FirstLineMaxContent,
     pub(crate) depends_on_percentage_block_size: bool,
     pub(crate) depends_on_percentage_inline_basis: bool,
-    pub(crate) depends_on_block_size: bool,
+    /// Whether the measurement read the block size it was made at, or none where nothing asked that yet.
+    pub(crate) depends_on_block_size: Option<bool>,
 }
 
 impl IntrinsicInlineSizeMeasurement {
@@ -270,7 +299,7 @@ impl IntrinsicInlineSizeMeasurement {
         IntrinsicMeasurementDependencies {
             percentage_block_size: self.depends_on_percentage_block_size,
             percentage_inline_basis: self.depends_on_percentage_inline_basis,
-            block_size: self.depends_on_block_size,
+            block_size: self.depends_on_block_size != Some(false),
         }
     }
 }
@@ -278,7 +307,7 @@ impl IntrinsicInlineSizeMeasurement {
 impl IntrinsicMeasurement for IntrinsicInlineSizeMeasurement {
     fn observed_key_parts(&self) -> ObservedKeyParts {
         ObservedKeyParts {
-            other_axis_size: self.depends_on_block_size,
+            other_axis_size: self.depends_on_block_size != Some(false),
             percentage_inline_basis: self.depends_on_percentage_inline_basis,
             percentage_block_bases: self.depends_on_percentage_block_size,
         }
@@ -390,6 +419,33 @@ impl IntrinsicSizeCaches {
         key: IntrinsicSizeCacheKey,
     ) -> Option<IntrinsicInlineSizeMeasurement> {
         self.with_maps(node, |maps| maps.content_inline_sizes.answer(&key))
+    }
+
+    /// As `intrinsic_inline_size_measurement_cache_get`, but asks `may_depend_on_block_size` about `node` where a
+    /// measurement made at another block size answers `key` unless it read that size.
+    // OPTIMIZATION: To answer that takes a walk of the boxes inside `node`, and most boxes are only ever looked up at
+    //               the block size they were measured at.
+    pub(crate) fn intrinsic_inline_size_measurement_cache_get_at_any_block_size(
+        &self,
+        node: NodeSlotId,
+        key: IntrinsicSizeCacheKey,
+        may_depend_on_block_size: impl FnOnce() -> bool,
+    ) -> Option<IntrinsicInlineSizeMeasurement> {
+        let answer = self.intrinsic_inline_size_measurement_cache_get(node, key);
+        if answer.is_some() {
+            return answer;
+        }
+        self.with_maps(node, |maps| {
+            maps.content_inline_sizes
+                .answer_waits_for_block_size_dependency(&key)
+                .then_some(())
+        })?;
+        let depends_on_block_size = may_depend_on_block_size();
+        self.with_maps_mut(node, |maps| {
+            maps.content_inline_sizes
+                .settle_block_size_dependency(&key, depends_on_block_size);
+        });
+        self.intrinsic_inline_size_measurement_cache_get(node, key)
     }
 
     pub(crate) fn intrinsic_inline_size_measurement_cache_put(
@@ -1511,8 +1567,6 @@ pub(crate) struct LayoutNodeArena {
     /// once it is over, or `None` while none runs.
     queued_box_presence: Option<Vec<BoundNode>>,
     pub(crate) suppresses_viewport_scrolling: bool,
-    /// Whether the document is an SVG file decoded as an image, which is fixed for its lifetime.
-    document_is_decoded_svg: bool,
     /// Depth of synchronous layout passes, including their commits, on the stack.
     active_layout_pass_depth: u32,
     /// The viewport the last layout tree build placed, invalid once that box is freed.
@@ -1530,6 +1584,8 @@ pub(crate) struct LayoutNodeArena {
     verifies_reused_layouts: bool,
     /// How many layouts were committed, full and partial.
     layout_commit_count: u64,
+    /// The last font fill when a layout was last committed. A fork keeps it with the rows it copied.
+    font_fill_of_layout: u64,
     /// How many layout passes ended. A partial relayout is one pass, which commits each of its boundaries.
     layout_pass_count: u64,
     /// Per slot, which fragment held the box's committed link when a commit last met it.
@@ -1661,6 +1717,8 @@ pub(crate) struct LayoutNodeArena {
     /// Whether a row has ever been given a style with `content-visibility: auto`.
     may_have_auto_content_visibility: bool,
     may_skip_contents: bool,
+    /// Whether some box may have a vertical writing mode.
+    may_have_vertical_writing_modes: bool,
     /// Whether a row has ever been given a style with a scroll snap type.
     may_have_scroll_snap_areas: bool,
     /// Whether this arena has ever held an SVG mask, clip path, marker or pattern.
@@ -1790,7 +1848,6 @@ impl LayoutNodeArena {
             box_presence_host: None,
             queued_box_presence: None,
             suppresses_viewport_scrolling: false,
-            document_is_decoded_svg: (false),
             active_layout_pass_depth: 0,
             layout_root: (NodeSlotId::INVALID),
             pending_rebuilt_subtree_roots: Vec::new(),
@@ -1798,6 +1855,7 @@ impl LayoutNodeArena {
             forces_parallel_layout: false,
             verifies_reused_layouts: false,
             layout_commit_count: 0,
+            font_fill_of_layout: 0,
             layout_pass_count: 0,
             committed_link_holders: ForkVec::default(),
             pass_level_committed_links: Vec::new(),
@@ -1860,6 +1918,7 @@ impl LayoutNodeArena {
             may_have_blending_or_backdrop_filters: false,
             may_have_auto_content_visibility: false,
             may_skip_contents: false,
+            may_have_vertical_writing_modes: false,
             may_have_scroll_snap_areas: false,
             may_have_svg_resource_boxes: false,
             pending_text_box_trim: CowSet::default(),
@@ -1916,6 +1975,16 @@ impl LayoutNodeArena {
     pub(crate) fn note_layout_commit(&mut self) {
         self.last_proven_geometry = None;
         self.layout_commit_count += 1;
+    }
+
+    /// Notes that the layout being committed used the fonts as the style engine filled them in so far.
+    pub(crate) fn note_font_fill_of_layout(&mut self) {
+        self.font_fill_of_layout = self.with_style_engine(|engine| engine.last_font_fill());
+    }
+
+    /// The last font fill that the committed layout knows. See [`ComputedValuesView::first_available_font_as_of`].
+    pub(crate) fn font_fill_of_layout(&self) -> u64 {
+        self.font_fill_of_layout
     }
 
     pub(crate) fn layout_pass_count(&self) -> u64 {
@@ -4082,14 +4151,6 @@ impl LayoutNodeArena {
         self.style_engine = ArenaStyleEngine(style_engine);
     }
 
-    pub(crate) fn set_document_is_decoded_svg(&mut self, is_decoded_svg: bool) {
-        self.document_is_decoded_svg = is_decoded_svg;
-    }
-
-    pub(crate) fn document_is_decoded_svg(&self) -> bool {
-        self.document_is_decoded_svg
-    }
-
     /// True while a synchronous layout pass, including its commit, is on the stack. Computed
     /// values must never be replaced in that window: the pass caches decoded style and borrows
     /// payload pointers that a replacement would invalidate under it.
@@ -4257,22 +4318,31 @@ impl LayoutNodeArena {
         {
             return;
         }
+        // OPTIMIZATION: Few documents have a box with a vertical writing mode, without which no flow is orthogonal to
+        //               another.
+        if !self.may_have_vertical_writing_modes {
+            return;
+        }
         let frame_of = |node: NodeSlotId| {
             self.style_view(node)
                 .map(|style| super::geometry::Frame::of(style.writing_mode()))
         };
+        let mut has_vertical_writing_modes = false;
         let orthogonal_flows: Vec<NodeSlotId> = (0..self.slot_metadata.len() as u32)
             .filter_map(|index| self.live_slot_at(index))
             .filter(|&node| {
+                let Some(own) = frame_of(node) else {
+                    return false;
+                };
+                has_vertical_writing_modes |= own.is_transposed();
                 let data = self.data(node);
                 let parent = data.parent.get();
                 super::node_facts::kind_is_box(data.kind.get())
                     && !parent.is_invalid()
-                    && frame_of(node)
-                        .zip(frame_of(parent))
-                        .is_some_and(|(own, around)| own.is_orthogonal_to(around))
+                    && frame_of(parent).is_some_and(|around| own.is_orthogonal_to(around))
             })
             .collect();
+        self.may_have_vertical_writing_modes = has_vertical_writing_modes;
         for node in orthogonal_flows {
             self.set_needs_layout_update(node, true);
         }
@@ -4877,18 +4947,54 @@ impl LayoutNodeArena {
         {
             return;
         }
-        let kind = data.kind.get();
         let Some(originating) = self.node_style_node(slot) else {
             return;
         };
         let Some(text) = self.node_style_node(data.first_child.get()) else {
             return;
         };
+        if self.is_floated_letter_on_first_line(slot) {
+            // NB: Refreshing the styles of first lines, which follows, styles this box.
+            self.note_first_letter_parent_style(slot, originating, text);
+            return;
+        }
         let derived = self.derive_first_letter_style_record(originating, text);
         self.note_first_letter_parent_style(slot, originating, text);
-        let Some(derived) = derived else {
+        if let Some(derived) = derived {
+            self.apply_first_letter_style_record(host_calls, slot, originating, derived);
+        }
+    }
+
+    /// Has the box `slot` of a `::first-letter` that no longer inherits from a first line inherit from its parent.
+    pub(super) fn reinherit_first_letter_box_from_parent(&mut self, host_calls: HostCalls<'_>, slot: NodeSlotId) {
+        self.reinherit_first_letter_box(host_calls, slot);
+        if self.first_letter_parent_styles.contains_key(&slot) {
+            return;
+        }
+        // NB: The parent is the originating element, for which the style engine holds the record.
+        let Some(originating) = self.node_style_node(slot) else {
             return;
         };
+        let derived = self.with_style_engine(|engine| {
+            let record =
+                engine.pseudo_published_style_record(originating, pseudo_kind_of(GENERATED_FOR_FIRST_LETTER))?;
+            Some(DerivedStyleRecord::pin(engine, record))
+        });
+        if let Some(derived) = derived {
+            self.apply_first_letter_style_record(host_calls, slot, originating, derived);
+        }
+    }
+
+    /// Has the box `slot` of the `::first-letter` of `originating` hold `derived`, or be built again where that style
+    /// generates another kind of box.
+    pub(super) fn apply_first_letter_style_record(
+        &mut self,
+        host_calls: HostCalls<'_>,
+        slot: NodeSlotId,
+        originating: StyleNodeID,
+        derived: DerivedStyleRecord,
+    ) {
+        let kind = self.data(slot).kind.get();
         if derived.record == self.node_style_record(slot) {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(derived.record));
             return;
@@ -4900,7 +5006,7 @@ impl LayoutNodeArena {
             self.with_style_engine(|engine| engine.unpin_layout_style_record(derived.record));
             self.mark_layout_tree_update(
                 Some(originating),
-                super::tree_update_marks::FfiLayoutTreeUpdateMark::style_change(0),
+                super::tree_update_marks::LayoutTreeUpdateMark::style_change(0),
             );
             return;
         }
@@ -7167,6 +7273,8 @@ impl LayoutNodeArena {
         let has_scroll_snap_area = style.is_some_and(|style| {
             style.misc_interaction().scroll_snap_strictness != crate::css::css_enums::scroll_snap_strictness::NONE
         });
+        let has_vertical_writing_mode =
+            style.is_some_and(|style| super::geometry::Frame::of(style.writing_mode()).is_transposed());
         let auto_axes = style.map(contain_intrinsic_size_auto_axes);
         let remembers_its_size = auto_axes.is_some_and(|(inline, block)| inline || block);
         if style.is_some_and(|style| style.text_box_trim() != crate::css::css_enums::text_box_trim::NONE)
@@ -7177,6 +7285,7 @@ impl LayoutNodeArena {
         self.may_have_blending_or_backdrop_filters |= may_isolate_ancestors;
         self.may_have_auto_content_visibility |= has_auto_content_visibility;
         self.may_skip_contents |= may_skip_contents;
+        self.may_have_vertical_writing_modes |= has_vertical_writing_mode;
         self.may_have_scroll_snap_areas |= has_scroll_snap_area;
         if remembers_its_size != self.rows_remembering_their_size.contains(&slot) {
             if remembers_its_size {
@@ -7321,17 +7430,23 @@ impl LayoutNodeArena {
 
     /// Whether `slot` is in the contents of a box that skips them, or that did as it was last laid out.
     pub(crate) fn is_in_skipped_contents(&self, slot: NodeSlotId) -> bool {
-        self.boxes_skipping_contents_around(slot).next().is_some() || self.awaits_layout_in_shown_contents(slot)
+        self.boxes_skipping_contents_around(slot).next().is_some()
+            || self.auto_box_awaiting_layout_of_contents(slot).is_some()
     }
 
-    /// Whether `slot` is a box in the contents of an element with content-visibility: auto that shows them from the next
-    /// layout on.
-    fn awaits_layout_in_shown_contents(&self, slot: NodeSlotId) -> bool {
+    pub(crate) fn outermost_box_skipping_contents_around(&self, slot: NodeSlotId) -> Option<NodeSlotId> {
+        let outermost = self.boxes_skipping_contents_around(slot).last();
+        self.auto_box_awaiting_layout_of_contents(outermost.unwrap_or(slot))
+            .or(outermost)
+    }
+
+    /// The box with content-visibility: auto around `slot` whose contents show from the next layout on.
+    fn auto_box_awaiting_layout_of_contents(&self, slot: NodeSlotId) -> Option<NodeSlotId> {
         if !self.may_skip_contents
             || !self.slot_is_live(slot)
             || !super::node_facts::kind_is_box(self.data(slot).kind.get())
         {
-            return false;
+            return None;
         }
         let rows = self.paintable_rows();
         let nearest_laid_out = core::iter::successors(Some(slot), |&slot| {
@@ -7339,7 +7454,7 @@ impl LayoutNodeArena {
             (!parent.is_invalid()).then_some(parent)
         })
         .find(|&slot| rows.paintable_row_is_populated(slot));
-        nearest_laid_out.is_some_and(|row| {
+        nearest_laid_out.filter(|&row| {
             row != slot
                 && self
                     .style_view(row)
@@ -8197,18 +8312,6 @@ impl<'a> crate::painting::paint_read::PaintRow<'a> for &'a NodeData {
 #[derive(Clone, Copy)]
 pub(crate) struct NodeAllocation {
     pub(crate) slot: NodeSlotId,
-}
-
-/// Whether an element whose installed style is `style` has an innermost `list-item` counter of its own that counts
-/// forward, as the counters a layout tree build resolves for it from that style have: appending a last list item to
-/// such an element leaves the items before it as they are numbered.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_resets_forward_list_item_counter(
-    style: &crate::css::computed_value_views::StyleRecordGroups,
-) -> bool {
-    super::counters::style_resets_forward_list_item_counter(
-        crate::css::computed_value_views::ComputedValuesView::of_record_groups(style),
-    )
 }
 
 #[unsafe(no_mangle)]
@@ -9989,7 +10092,7 @@ mod tests {
             first_line_max_content: super::FirstLineMaxContent::without_floats(CssPixels::from_raw(192)),
             depends_on_percentage_block_size: false,
             depends_on_percentage_inline_basis: false,
-            depends_on_block_size: false,
+            depends_on_block_size: Some(false),
         };
         scratch
             .intrinsic_size_caches
@@ -10186,7 +10289,7 @@ mod tests {
             first_line_max_content: super::FirstLineMaxContent::without_floats(CssPixels::from_raw(size)),
             depends_on_percentage_block_size: dependencies.percentage_block_size,
             depends_on_percentage_inline_basis: dependencies.percentage_inline_basis,
-            depends_on_block_size: dependencies.block_size,
+            depends_on_block_size: Some(dependencies.block_size),
         }
     }
 

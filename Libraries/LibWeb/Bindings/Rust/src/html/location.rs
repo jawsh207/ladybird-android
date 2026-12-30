@@ -16,14 +16,14 @@ use libjs_rust::api::{
     ForeignCellSlot, Gc, JS_HOST_CLASS_NOT_CACHEABLE_ACROSS_REALMS, JS_HOST_CLASS_NOT_CACHEABLE_FOR_PROPERTY_ABSENCE,
     JSHostObjectHooks, Object, Realm, RecordedCell, Trace, Vm, utf16_formatted,
 };
-use liburl_rust::url::{ExcludeFragment, UrlInput};
+use liburl_rust::url::{ExcludeFragment, UrlInput, UrlPart};
 use liburl_rust::{RustUrl, State, Url, basic_parse_with_state_override};
 use libweb_rust::dom::bindings::{self as dom_bindings, HookException};
 
 use crate::bindings::conversions::UsvString;
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
 use crate::bindings::dom_event_target::{DomEventTarget, WindowOrRemoteWindow};
-use crate::bindings::dom_node::{dom_exception, hook_exception};
+use crate::bindings::dom_node::hook_exception;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
@@ -81,9 +81,7 @@ impl Wrappable for Location {
         }
     }
 
-    fn initialize_wrapper(vm: &Vm, wrapper: Gc<Object>) {
-        initialize_location_object(vm, wrapper);
-    }
+    const INITIALIZE_WRAPPER: Option<fn(&Vm, Gc<Object>)> = Some(initialize_location_object);
 }
 
 impl Location {
@@ -211,7 +209,9 @@ impl Location {
         }
 
         // 2. Return this's url, serialized.
-        Ok(UsvString::from_utf8(self.url().serialize(ExcludeFragment::No)))
+        Ok(UsvString::from_ascii(
+            self.url().serialize(ExcludeFragment::No).as_bytes(),
+        ))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-href
@@ -240,7 +240,7 @@ impl Location {
         }
 
         // 2. Return the serialization of this's url's origin.
-        Ok(UsvString::from_utf8(&self.url().origin().serialize()))
+        Ok(UsvString::from_ascii(self.url().serialize_origin().as_bytes()))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-protocol
@@ -252,7 +252,7 @@ impl Location {
         }
 
         // 2. Return this's url's scheme, followed by ":".
-        Ok(UsvString::from_utf8(&format!("{}:", self.url().scheme())))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Protocol)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-protocol
@@ -271,17 +271,17 @@ impl Location {
 
         // 4. Let possibleFailure be the result of basic URL parsing the given value, followed by ":", with copyURL as url
         //    and scheme start state as state override.
-        let mut input = value.to_utf16().into_owned();
-        input.push(u16::from(b':'));
-        let succeeded =
-            basic_parse_with_state_override(UrlInput::Utf16(&input), &mut copy_url, State::SchemeStart, None);
+        let succeeded = copy_url.set_protocol(value.units());
 
         // 5. If possibleFailure is failure, then throw a "SyntaxError" DOMException.
         if !succeeded {
-            return Err(Exception::syntax_error(utf16_formatted(
-                "Failed to set protocol. '{}' is an invalid protocol",
-                &[value.as_utf16_string()],
-            )));
+            return Err(Exception::Dom(
+                "SyntaxError",
+                utf16_formatted(
+                    "Failed to set protocol. '{}' is an invalid protocol",
+                    &[value.as_utf16_string()],
+                ),
+            ));
         }
 
         // 6. If copyURL's scheme is not an HTTP(S) scheme, then terminate these steps.
@@ -302,20 +302,10 @@ impl Location {
         }
 
         // 2. Let url be this's url.
-        let url = self.url();
-
         // 3. If url's host is null, return the empty string.
-        let Some(host) = url.serialized_host() else {
-            return Ok(UsvString::from_utf8(""));
-        };
-
         // 4. If url's port is null, return url's host, serialized.
-        let Some(port) = url.port() else {
-            return Ok(UsvString::from_utf8(host));
-        };
-
         // 5. Return url's host, serialized, followed by ":" and url's port, serialized.
-        Ok(UsvString::from_utf8(&format!("{host}:{port}")))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Host)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-host
@@ -353,13 +343,8 @@ impl Location {
         }
 
         // 2. If this's url's host is null, return the empty string.
-        let url = self.url();
-        let Some(host) = url.serialized_host() else {
-            return Ok(UsvString::from_utf8(""));
-        };
-
         // 3. Return this's url's host, serialized.
-        Ok(UsvString::from_utf8(host))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Hostname)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-hostname
@@ -397,12 +382,8 @@ impl Location {
         }
 
         // 2. If this's url's port is null, return the empty string.
-        let Some(port) = self.url().port() else {
-            return Ok(UsvString::from_utf8(""));
-        };
-
         // 3. Return this's url's port, serialized.
-        Ok(UsvString::from_utf8(&port.to_string()))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Port)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-port
@@ -446,7 +427,7 @@ impl Location {
         }
 
         // 2. Return the result of URL path serializing this Location object's url.
-        Ok(UsvString::from_utf8(self.url().serialize_path()))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Pathname)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-pathname
@@ -469,10 +450,8 @@ impl Location {
         }
 
         // 5. Set copyURL's path to the empty list.
-        copy_url.set_path([]);
-
         // 6. Basic URL parse the given value, with copyURL as url and path start state as state override.
-        basic_parse_with_state_override(value.units(), &mut copy_url, State::PathStart, None);
+        copy_url.parse_and_set_path(value.units());
 
         // 7. Location-object navigate this to copyURL.
         self.navigate(cx.vm(), &copy_url, NavigationHistoryBehavior::Auto)
@@ -487,13 +466,8 @@ impl Location {
         }
 
         // 2. If this's url's query is either null or the empty string, return the empty string.
-        let url = self.url();
-        let Some(query) = url.query().filter(|query| !query.is_empty()) else {
-            return Ok(UsvString::from_utf8(""));
-        };
-
         // 3. Return "?", followed by this's url's query.
-        Ok(UsvString::from_utf8(&format!("?{query}")))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Search)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-search
@@ -517,13 +491,11 @@ impl Location {
         // 5. Otherwise, run these substeps:
         else {
             // 1. Let input be the given value with a single leading "?" removed, if any.
-            let input = value.strip_ascii_prefix(b'?').unwrap_or(value);
+            let input = UrlInput::from(value.units()).without_leading_ascii(b'?');
 
             // 2. Set copyURL's query to the empty string.
-            copy_url.set_query(Some(""));
-
             // 3. Basic URL parse input, with copyURL as url and query state as state override.
-            basic_parse_with_state_override(input.units(), &mut copy_url, State::Query, None);
+            copy_url.parse_and_set_query(input, None);
         }
 
         // 6. Location-object navigate this to copyURL.
@@ -539,13 +511,8 @@ impl Location {
         }
 
         // 2. If this's url's fragment is either null or the empty string, return the empty string.
-        let url = self.url();
-        let Some(fragment) = url.fragment().filter(|fragment| !fragment.is_empty()) else {
-            return Ok(UsvString::from_utf8(""));
-        };
-
         // 3. Return "#", followed by this's url's fragment.
-        Ok(UsvString::from_utf8(&["#", fragment].concat()))
+        Ok(UsvString::from_ascii(self.url().part(UrlPart::Hash)))
     }
 
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-location-hash
@@ -560,22 +527,21 @@ impl Location {
         throw_if_not_same_origin_domain_with_entry_settings_object(cx.vm(), &relevant_document)?;
 
         // 3. Let copyURL be a copy of this's url.
-        let mut copy_url = Url::clone(&self.url());
+        let current_url = self.url();
+        let mut copy_url = Url::clone(&current_url);
 
         // 4. Let thisURLFragment be copyURL's fragment if it is non-null; otherwise the empty string.
-        let this_url_fragment = copy_url.fragment().unwrap_or_default().to_string();
+        let this_url_fragment = current_url.fragment().unwrap_or_default();
 
         // 5. Let input be the given value with a single leading "#" removed, if any.
-        let input = value.strip_ascii_prefix(b'#').unwrap_or(value);
+        let input = UrlInput::from(value.units()).without_leading_ascii(b'#');
 
         // 6. Set copyURL's fragment to the empty string.
-        copy_url.set_fragment(Some(""));
-
         // 7. Basic URL parse input, with copyURL as url and fragment state as state override.
-        basic_parse_with_state_override(input.units(), &mut copy_url, State::Fragment, None);
+        copy_url.parse_and_set_fragment(input);
 
         // 8. If copyURL's fragment is thisURLFragment, then return.
-        if copy_url.fragment() == Some(this_url_fragment.as_str()) {
+        if copy_url.fragment() == Some(this_url_fragment) {
             return Ok(());
         }
 
@@ -689,14 +655,17 @@ fn throw_if_not_same_origin_domain_with_entry_settings_object(vm: &Vm, document:
     {
         return Ok(());
     }
-    Err(dom_exception(
+    Err(Exception::dom(
         "SecurityError",
         "Location's relevant document is not same origin-domain with the entry settings object's origin",
     ))
 }
 
 fn invalid_url_error(url: &UsvString) -> Exception {
-    Exception::syntax_error(utf16_formatted("Invalid URL '{}'", &[url.as_utf16_string()]))
+    Exception::Dom(
+        "SyntaxError",
+        utf16_formatted("Invalid URL '{}'", &[url.as_utf16_string()]),
+    )
 }
 
 #[unsafe(no_mangle)]

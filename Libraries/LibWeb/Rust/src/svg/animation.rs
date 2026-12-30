@@ -7,7 +7,6 @@
 //! The animation elements of SVG, the timelines of SVG document fragments, and the time events of the animations.
 //! https://svgwg.org/specs/animations/
 
-use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -54,7 +53,7 @@ use crate::css::style_value_arc::StyleValueArc;
 use crate::css::transform_functions::transform_function;
 use crate::dom::bindings::{main_thread_and_node as bindings_main_thread_and_node, node};
 use crate::dom::element::as_element;
-use crate::dom::hooks::{self, FormStep, IsSubtreeRoot};
+use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -66,6 +65,7 @@ use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::strings::{BorrowedString, units_equal_ascii};
 use crate::dom::svg_geometry_element::equivalent_path_vertices;
 use crate::dom::svg_graphics_element::{outermost_svg_element, owner_svg_element};
+use crate::html::fragment_scrolling::is_completely_loaded;
 use crate::html::hyperlink::xlink_href_value;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute, attribute_in_no_namespace, in_quirks_mode};
@@ -126,9 +126,9 @@ unsafe impl Trace for SmilField {
         match self.0.get().map(|smil| &**smil) {
             Some(Smil::AnimationElement(state)) => {
                 if let Some((animation, _)) = &*state.animation.borrow() {
-                    // SAFETY: The host cells of the animation of an animation element are elements.
                     animation.for_each_host_cell(|cell, _| {
-                        visitor.visit(unsafe { NodeRef::from_cell_unchecked(cell.cast()) });
+                        // SAFETY: The record of the animation names live cells.
+                        unsafe { visitor.visit_foreign_cell(cell) };
                     });
                 }
             }
@@ -329,7 +329,7 @@ fn begin_time_container_once_loaded(
     // AD-HOC: The timeline of an SVG document fragment should begin when the load event for its outermost svg element
     //         is triggered. Begin it once the document has completely loaded instead, which comes after that event,
     //         or right away for a fragment that is inserted after that.
-    if hooks::form_step(main_thread, document, FormStep::IsCompletelyLoaded, None) {
+    if is_completely_loaded(document) {
         time_container.begin(document);
         return;
     }
@@ -2218,13 +2218,7 @@ pub(crate) fn begin_timelines_once_loaded(document: NodeRef) {
 
 /// Takes the motion paths of the animateMotion elements of `document` from the elements their mpath children refer to,
 /// as their references changed since the animations were last updated.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_update_referenced_motion_paths(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    update_animation_references(&mut main_thread, document);
-}
-
-fn update_animation_references(main_thread: &mut MainThread<'_>, document: NodeRef) {
+pub(crate) fn update_animation_references(main_thread: &mut MainThread<'_>, document: NodeRef) {
     let Some(Smil::Document(state)) = smil(document) else {
         return;
     };

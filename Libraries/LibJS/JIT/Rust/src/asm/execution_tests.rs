@@ -625,24 +625,54 @@ fn compares_and_branches() {
 fn byte_tests_in_memory() {
     type Test = extern "sysv64" fn(*const u8) -> u64;
     for condition in [Condition::Zero, Condition::NonZero] {
-        let code = assemble(|masm| {
-            let taken = masm.new_label();
-            masm.branch_test8_memory(condition, &Address::new(RDI, 1), taken);
-            masm.move_imm32(RAX, 0);
-            masm.ret();
-            masm.bind(taken);
-            masm.move_imm32(RAX, 1);
-            masm.ret();
-        });
-        // SAFETY: The code implements `Test` and reads the second byte of the array.
-        let test: Test = unsafe { code.function() };
-        for byte in [0, 1, 0x80, 0xff] {
-            let mut bytes = [0xff; 9];
-            bytes[1] = byte;
-            assert_eq!(
-                test(bytes.as_ptr()),
-                u64::from((byte == 0) == (condition == Condition::Zero))
-            );
+        for mask in [0, 1, 0x18, 0x80, u8::MAX] {
+            let code = assemble(|masm| {
+                let taken = masm.new_label();
+                masm.branch_test8_memory(condition, &Address::new(RDI, 1), mask, taken);
+                masm.move_imm32(RAX, 0);
+                masm.ret();
+                masm.bind(taken);
+                masm.move_imm32(RAX, 1);
+                masm.ret();
+            });
+            // SAFETY: The code implements `Test` and reads the second byte of the array.
+            let test: Test = unsafe { code.function() };
+            for byte in 0..=u8::MAX {
+                let mut bytes = [0xff; 9];
+                bytes[1] = byte;
+                assert_eq!(
+                    test(bytes.as_ptr()),
+                    u64::from((byte & mask == 0) == (condition == Condition::Zero))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn byte_compares_in_memory() {
+    type Compare = extern "sysv64" fn(*const u8) -> u64;
+    for condition in ALL_CONDITIONS {
+        for imm in [0, 1, 0x7f, 0x80, 0xff] {
+            let code = assemble(|masm| {
+                let taken = masm.new_label();
+                masm.branch8_memory_imm(condition, &Address::new(RDI, 0), imm, taken);
+                masm.move_imm32(RAX, 0);
+                masm.ret();
+                masm.bind(taken);
+                masm.move_imm32(RAX, 1);
+                masm.ret();
+            });
+            // SAFETY: The code implements `Compare` and reads one byte.
+            let compare: Compare = unsafe { code.function() };
+            for byte in 0..=u8::MAX {
+                let expected = evaluate_comparison(condition, Width::W32, byte.into(), imm.into());
+                assert_eq!(
+                    compare(&raw const byte),
+                    u64::from(expected),
+                    "{condition:?} {byte:#x} {imm:#x}"
+                );
+            }
         }
     }
 }
@@ -841,6 +871,7 @@ fn bit_tests_and_select() {
         0x8000_0000,
         0xffff_ffff,
         0x1_0000_0000,
+        !(1 << 63),
         1 << 63,
         0xffff_0000_0000_0000,
         u64::MAX,
@@ -1806,6 +1837,50 @@ fn jumps_pass_their_indices() {
             let mut passed = 0u32;
             function(index as u64, &raw mut passed as u64);
             assert_eq!(passed, FIRST_INDEX + index as u32, "{index} of {count}");
+        }
+    }
+}
+
+#[test]
+fn jumps_through_tables() {
+    const LENGTH: usize = 7;
+    const OTHERWISE: u64 = 100;
+    for value_register in [RAX, RCX, RDI] {
+        for first in [0, 1, -3, 1000, i32::MIN, i32::MAX - (LENGTH as i32 - 1)] {
+            let code = assemble(|masm| {
+                masm.move64(value_register, RDI);
+                let labels: [_; LENGTH] = core::array::from_fn(|_| masm.new_label());
+                let otherwise = masm.new_label();
+                // NB: The table has a hole, and two values with the same target.
+                let targets = [
+                    labels[0], labels[1], otherwise, labels[3], labels[1], labels[5], labels[6],
+                ];
+                masm.jump_through_table(value_register, first, &targets, otherwise);
+                for (index, label) in labels.iter().enumerate() {
+                    masm.bind(*label);
+                    masm.move_imm64(RAX, index as u64);
+                    masm.ret();
+                }
+                masm.bind(otherwise);
+                masm.move_imm64(RAX, OTHERWISE);
+                masm.ret();
+            });
+            // SAFETY: The code implements `Binary`.
+            let function: Binary = unsafe { code.function() };
+            let expected = [0, 1, OTHERWISE, 3, 1, 5, 6];
+            let around = (-2..LENGTH as i32 + 2).map(|offset| first.wrapping_add(offset));
+            for value in around.chain([0, -1, i32::MIN, i32::MAX]) {
+                let index = i64::from(value) - i64::from(first);
+                let expected = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| expected.get(index).copied())
+                    .unwrap_or(OTHERWISE);
+                // NB: Only the low half of the register holds the value.
+                for high in [0, 0xffff_ffff_0000_0000] {
+                    let actual = function(high | u64::from(value as u32), 0);
+                    assert_eq!(actual, expected, "{value} from {first} in {value_register:?}");
+                }
+            }
         }
     }
 }

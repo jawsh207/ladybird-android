@@ -17,6 +17,8 @@ use serde_json::{Map, Value};
 use crate::system_description::{Architecture, InstallMethod, SystemDescription, version_number_from};
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
+const MAXIMUM_ARTIFACT_SIZE: u64 = 1024 * 1024 * 1024;
+const DOWNLOADS_URL: &str = "https://download.ladybird.org/";
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,11 +39,23 @@ pub enum UpdateCheckResultKind {
     Failed,
 }
 
+/// A file of a release that Ladybird can download and install as an update.
+#[derive(Clone, Debug)]
+pub struct ReleaseArtifact {
+    pub name: String,
+    pub url: Url,
+    pub size: u64,
+    pub sha256: String,
+    /// The file that proves who made an AppImage. Other kinds of artifacts hold their signature themselves.
+    pub attestation: Option<Url>,
+}
+
 #[derive(Clone, Debug)]
 pub struct AvailableUpdate {
     pub version: String,
     pub release_notes: Option<Url>,
     pub install_method: InstallMethod,
+    pub artifact: Option<ReleaseArtifact>,
 }
 
 fn parse_version(version: &str) -> Option<Vec<u64>> {
@@ -101,51 +115,95 @@ fn runs_on_macos_version(download: &Map<String, Value>, macos_version: Option<&s
     }
 }
 
+fn architecture_name(system: &SystemDescription) -> Option<&'static str> {
+    system.install_method.traits().architecture_name(system.architecture)
+}
+
+fn downloads_of(release: &Map<String, Value>) -> impl Iterator<Item = &Map<String, Value>> {
+    let downloads = release.get("downloads").and_then(Value::as_array);
+    downloads.into_iter().flatten().filter_map(Value::as_object)
+}
+
+fn name_ends_with(download: &Map<String, Value>, extension: &str) -> bool {
+    string_member(download, "name").is_some_and(|name| name.ends_with(extension))
+}
+
+/// Whether a system without a package repository can use a download of a release.
+fn is_download_for_system(download: &Map<String, Value>, system: &SystemDescription) -> bool {
+    let is_for = |platform: &str| {
+        let architecture = architecture_name(system);
+        architecture.is_some()
+            && string_member(download, "platform") == Some(platform)
+            && string_member(download, "architecture") == architecture
+    };
+    match system.install_method {
+        InstallMethod::AppImage => is_for("Linux") && name_ends_with(download, ".AppImage"),
+        InstallMethod::AppBundle => is_for("macOS") && runs_on_macos_version(download, system.macos_version.as_deref()),
+        InstallMethod::Manual if !cfg!(windows) => string_member(download, "platform") == Some("source"),
+        InstallMethod::Installer | InstallMethod::Manual => is_for("Windows"),
+        InstallMethod::Deb | InstallMethod::Flatpak | InstallMethod::Pacman | InstallMethod::Rpm => false,
+    }
+}
+
+fn parse_download_url(download: &Map<String, Value>, key: &str) -> Option<Url> {
+    basic_parse(string_member(download, key)?, BasicParseOptions::new())
+        .filter(|url| url.serialize(ExcludeFragment::No).starts_with(DOWNLOADS_URL))
+}
+
+fn parse_artifact(download: &Map<String, Value>, install_method: InstallMethod) -> Option<ReleaseArtifact> {
+    let name = string_member(download, "name")?;
+    let url = parse_download_url(download, "url")?;
+    let attestation = match install_method {
+        InstallMethod::AppImage => Some(parse_download_url(download, "attestation_bundle")?),
+        _ => None,
+    };
+    let size = download.get("size")?.as_u64()?;
+    let sha256 = string_member(download, "sha256")?;
+
+    // The name ends up in a file name.
+    let is_allowed_in_name = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~+".contains(&byte);
+    let is_valid = !name.is_empty()
+        && name.bytes().all(is_allowed_in_name)
+        && (1..=MAXIMUM_ARTIFACT_SIZE).contains(&size)
+        && sha256.len() == 64
+        && sha256.bytes().all(|byte| byte.is_ascii_hexdigit());
+    is_valid.then(|| ReleaseArtifact {
+        name: name.to_owned(),
+        url,
+        size,
+        sha256: sha256.to_owned(),
+        attestation,
+    })
+}
+
+/// The artifact of a release is its first download of the right kind for the system. If that download fails a check,
+/// the release has no artifact, and the UI sends the user to the downloads page.
+fn artifact_for_system(release: &Map<String, Value>, system: &SystemDescription) -> Option<ReleaseArtifact> {
+    let extension = match system.install_method {
+        InstallMethod::AppBundle => ".dmg",
+        InstallMethod::Installer => ".exe",
+        _ => "",
+    };
+    downloads_of(release)
+        .find(|download| is_download_for_system(download, system) && name_ends_with(download, extension))
+        .and_then(|download| parse_artifact(download, system.install_method))
+}
+
 fn release_installs_on(release: &Map<String, Value>, system: &SystemDescription) -> bool {
     let install_method = system.install_method.traits();
-    let has_download = |matches: &dyn Fn(&Map<String, Value>) -> bool| {
-        release
-            .get("downloads")
-            .and_then(Value::as_array)
-            .is_some_and(|downloads| downloads.iter().filter_map(Value::as_object).any(matches))
-    };
-    if system.install_method == InstallMethod::Source {
-        return has_download(&|download| string_member(download, "platform") == Some("source"));
-    }
-
-    // releases.json names architectures the way that each kind of package does.
-    let architecture = match system.architecture {
-        Architecture::X86_64 => install_method.x86_64_name,
-        Architecture::AArch64 => install_method.aarch64_name,
-        Architecture::Other => None,
-    };
-    let Some(architecture) = architecture else {
-        return false;
-    };
-    let is_download_for = |download: &Map<String, Value>, platform: &str| {
-        string_member(download, "platform") == Some(platform)
-            && string_member(download, "architecture") == Some(architecture)
-    };
     let repository = install_method
         .repository
         .and_then(|repository| release.get("repositories")?.as_object()?.get(repository)?.as_object());
+    let repository_and_architecture = repository.zip(architecture_name(system));
 
     match system.install_method {
-        InstallMethod::AppImage => has_download(&|download| {
-            is_download_for(download, "Linux")
-                && string_member(download, "name").is_some_and(|name| name.ends_with(".AppImage"))
-        }),
-        InstallMethod::Deb | InstallMethod::Pacman | InstallMethod::Rpm => {
-            repository.is_some_and(|repository| repository_installs_on(repository, system, architecture))
+        InstallMethod::AppBundle | InstallMethod::AppImage | InstallMethod::Installer | InstallMethod::Manual => {
+            downloads_of(release).any(|download| is_download_for_system(download, system))
         }
-        InstallMethod::Flatpak => {
-            repository.is_some_and(|repository| contains_string(repository.get("architectures"), architecture))
-        }
-        InstallMethod::MacOSApp => has_download(&|download| {
-            is_download_for(download, "macOS") && runs_on_macos_version(download, system.macos_version.as_deref())
-        }),
-        InstallMethod::Windows => has_download(&|download| is_download_for(download, "Windows")),
-        InstallMethod::Source => unreachable!("handled above"),
+        InstallMethod::Deb | InstallMethod::Pacman | InstallMethod::Rpm => repository_and_architecture
+            .is_some_and(|(repository, architecture)| repository_installs_on(repository, system, architecture)),
+        InstallMethod::Flatpak => repository_and_architecture
+            .is_some_and(|(repository, architecture)| contains_string(repository.get("architectures"), architecture)),
     }
 }
 
@@ -192,6 +250,7 @@ pub fn newest_release_for_system(
                     version: version.to_owned(),
                     release_notes,
                     install_method: system.install_method,
+                    artifact: artifact_for_system(release, system),
                 },
             ));
         }

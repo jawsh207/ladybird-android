@@ -68,7 +68,6 @@ enum class WindowActivity : u8 {
 WindowActivity window_activity(QWidget const&);
 
 QColor chrome_tab_strip_background(QPalette const&);
-QColor chrome_sidebar_background(QPalette const&);
 QColor chrome_background(QPalette const&);
 QColor chrome_surface(QPalette const&);
 QColor chrome_surface_recessed(QPalette const&);
@@ -84,8 +83,11 @@ QColor chrome_muted_text(QPalette const&);
 // The amber dot that tells of waiting crash reports.
 QColor crash_reports_dot_color(QPalette const&);
 QFont chrome_title_font();
+QFont address_field_font();
 
 QString style_sheet_color(QColor const&);
+QString panel_button_style_sheet(QString const& selector, QString const& primary = {}, int horizontal_padding = 15);
+QString panel_field_style_sheet(QString const& selector);
 
 // The colors of selected text in the fields the selectors match, for a field on a panel.
 QString panel_text_selection_style_sheet(QStringList const& selectors, QColor const& text);

@@ -19,15 +19,12 @@ set(SOURCES
     CookieStore/CookieStore.cpp
     Crypto/Crypto.cpp
     Crypto/CryptoKey.cpp
-    CSS/ComputedStyleWorkingSet.cpp
+    CSS/ColorResolutionStyle.cpp
     CSS/ComputedValues.cpp
     CSS/RustDeclarationBlock.cpp
-    CSS/CountersSet.cpp
     CSS/CSS.cpp
     CSS/CSSStyleProperties.cpp
     CSS/CustomPropertyData.cpp
-    CSS/Display.cpp
-    CSS/EasingFunction.cpp
     CSS/Fetch.cpp
     CSS/FontLoading.cpp
     CSS/Invalidation/AttributeInvalidator.cpp
@@ -36,8 +33,6 @@ set(SOURCES
     CSS/Invalidation/FormControlInvalidator.cpp
     CSS/Invalidation/LinkInvalidator.cpp
     CSS/Invalidation/MediaQueryInvalidator.cpp
-    CSS/Invalidation/PseudoClassInvalidator.cpp
-    CSS/Length.cpp
     CSS/MediaList.cpp
     CSS/Parser/ErrorReporter.cpp
     CSS/Parser/Helpers.cpp
@@ -45,26 +40,19 @@ set(SOURCES
     CSS/Parser/RustValueParsing.cpp
     CSS/Parser/RustSyntaxParsing.cpp
     CSS/Screen.cpp
-    CSS/Selector.cpp
-    CSS/Serialize.cpp
-    CSS/Sizing.cpp
     CSS/StyleComputer.cpp
     CSS/StyleEngineBridge.cpp
     CSS/StyleEngineInput.cpp
     CSS/StyleInvalidation.cpp
-    CSS/StyleProperty.cpp
     CSS/Zoom.cpp
     CSS/StyleScope.cpp
     CSS/StyleSheetIdentifier.cpp
     CSS/StyleSheetImport.cpp
     CSS/StyleSheetState.cpp
-    CSS/StyleValues/ColorStyleValue.cpp
     CSS/StyleValues/CursorStyleValue.cpp
-    CSS/StyleValues/LengthStyleValue.cpp
-    CSS/StyleValues/StyleValue.cpp
+    CSS/StyleValues/RustStyleValueHandle.cpp
     CSS/Supports.cpp
     CSS/URL.cpp
-    CSS/UpdateStyle.cpp
     DOM/AbortController.cpp
     DOM/AbstractElement.cpp
     DOM/AbstractRange.cpp
@@ -86,13 +74,10 @@ set(SOURCES
     DOM/ElementObjects.cpp
     DOM/Event.cpp
     DOM/EventTarget.cpp
-    DOM/MutationType.cpp
     DOM/NamedNodeMap.cpp
     DOM/Node.cpp
     DOM/NodeBindingsExports.cpp
-    DOM/NodeClassSteps.cpp
     DOM/NodeIdentity.cpp
-    DOM/NodeList.cpp
     DOM/NodeObjects.cpp
     DOM/Position.cpp
     DOM/QualifiedName.cpp
@@ -142,11 +127,8 @@ set(SOURCES
     HTML/Canvas/PredefinedColorSpace.cpp
     HTML/Canvas/SerializeBitmap.cpp
     HTML/CheckUnloadingCanceledState.cpp
-    HTML/CommandEvent.cpp
     HTML/CORSSettingAttribute.cpp
     HTML/CrossOrigin/AbstractOperations.cpp
-    HTML/CustomElements/CustomElementDefinition.cpp
-    HTML/CustomElements/CustomElementAlgorithms.cpp
     HTML/CustomElements/CustomElementName.cpp
     HTML/CustomElements/CustomElementRegistry.cpp
     HTML/DecodedImageData.cpp
@@ -166,7 +148,6 @@ set(SOURCES
     HTML/Favicon.cpp
     HTML/FormAssociatedTextControlElement.cpp
     HTML/FormControlInfrastructure.cpp
-    HTML/FormDataEvent.cpp
     HTML/GlobalScopeBindingsExports.cpp
     HTML/History.cpp
     HTML/HistoryExecutor.cpp
@@ -183,7 +164,6 @@ set(SOURCES
     HTML/MediaStatistics.cpp
     HTML/HTMLObjectElement.cpp
     HTML/HTMLScriptElement.cpp
-    HTML/HTMLTextAreaElement.cpp
     HTML/HTMLTrackElement.cpp
     HTML/HTMLVideoElement.cpp
     HTML/ImageBitmap.cpp
@@ -243,13 +223,10 @@ set(SOURCES
     HTML/Storage.cpp
     HTML/StructuredSerialize.cpp
     HTML/StructuredSerializeRustIntegration.cpp
-    HTML/SubmitEvent.cpp
     HTML/TextTrack.cpp
     HTML/TextTrackList.cpp
     HTML/TimeRanges.cpp
-    HTML/ToggleEvent.cpp
     HTML/TrackEvent.cpp
-    HTML/UserNavigationInvolvement.cpp
     HTML/VideoTrackList.cpp
     HTML/VisibilityStateEntry.cpp
     HTML/Window.cpp
@@ -416,14 +393,13 @@ set(GENERATED_SOURCES
     ../../Services/WebRTCClient/ReceivedAudioReaderEndpoint.h
     ../../Services/WebRTCClient/ReceivedAudioWriterEndpoint.h
     CSS/DescriptorID.cpp
-    CSS/Enums.cpp
+    CSS/Enums.h
     CSS/GeneratedCSSNumericFactoryMethods.idl
-    CSS/Keyword.cpp
+    CSS/Keyword.h
     CSS/PropertyID.cpp
     CSS/PseudoClass.h
     CSS/PseudoElement.cpp
     CSS/TransformFunctions.h
-    CSS/Units.cpp
     HTML/MediaControlsDOM.cpp
     PictureInPicture/PictureInPicturePlayerDOM.cpp
     WebExtensions/ExtensionAPISurfaceScriptSource.cpp

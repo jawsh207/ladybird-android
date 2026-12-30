@@ -5,22 +5,17 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use std::ffi::c_void;
-use std::ptr::NonNull;
-
-use ak::Utf16String;
 use libjs_rust::api::Trace;
 use libweb_webaudio::rendering::render_nodes::create_passthrough_render_node;
 
 use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
 };
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
+use crate::bindings::WebIdlResult;
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
-use crate::bindings::{Exception, WebIdlResult};
 
 // https://webaudio.github.io/web-audio-api/#DynamicsCompressorNode
 #[derive(Trace)]
@@ -47,25 +42,7 @@ pub(crate) struct DynamicsCompressorNode {
     reduction: f32, // [[internal reduction]]
 }
 
-inherits!(DynamicsCompressorNode, AudioNode, node);
-
-impl Wrappable for DynamicsCompressorNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for DynamicsCompressorNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(DynamicsCompressorNode, AudioNode);
 
 pub(crate) struct DynamicsCompressorOptions {
     pub parent: AudioNodeOptions,
@@ -157,9 +134,8 @@ impl DynamicsCompressorNode {
         // Default options for channel count and interpretation
         // https://webaudio.github.io/web-audio-api/#DynamicsCompressorNode
         let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
             channel_count_mode: ChannelCountMode::ClampedMax,
-            channel_interpretation: ChannelInterpretation::Speakers,
+            ..Default::default()
         };
 
         // FIXME: Set tail-time to yes
@@ -196,39 +172,5 @@ impl DynamicsCompressorNode {
 
     pub(crate) fn reduction(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<f32> {
         Ok(self.reduction)
-    }
-
-    // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcount
-    pub(crate) fn set_channel_count_override(
-        &self,
-        _: &BrandedCallContext<'_>,
-        channel_count: u32,
-    ) -> WebIdlResult<()> {
-        if channel_count > 2 {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"DynamicsCompressorNode does not support channel count greater than 2"),
-            ));
-        }
-
-        self.node.set_channel_count_impl(channel_count)
-    }
-
-    // https://webaudio.github.io/web-audio-api/#dom-audionode-channelcountmode
-    pub(crate) fn set_channel_count_mode_override(
-        &self,
-        _: &BrandedCallContext<'_>,
-        mode: ChannelCountMode,
-    ) -> WebIdlResult<()> {
-        if mode == ChannelCountMode::Max {
-            // Return a NotSupportedError if 'max' is used
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"DynamicsCompressorNode does not support 'max' as channelCountMode."),
-            ));
-        }
-
-        // If the mode is valid, call the base class implementation
-        self.node.set_channel_count_mode_impl(mode)
     }
 }

@@ -123,7 +123,7 @@ static u16 events_of(FFI::FfiPlacementEvent const& event)
 
 // Which window each tab is in, where, and which window has the focus, as the Hub derives it from the reports of the UI's
 // windows and the lifetime of views. See window_model.rs.
-static FFI::WindowModel& window_model()
+FFI::WindowModel& window_model()
 {
     static FFI::WindowModel* model = FFI::web_extensions_window_model_create();
     return *model;
@@ -523,7 +523,7 @@ static void placement_did_change(Vector<FFI::FfiPlacementEvent> events, DeliverE
         using Kind = FFI::FfiPlacementEventKind;
         if (s_an_extension_is_loaded && first_is_one_of(event.kind, Kind::WindowCreated, Kind::WindowRemoved, Kind::TabCreated, Kind::TabRemoved)) {
             for (auto const& extension : Application::extension_registry().extensions())
-                extension->update_side_panel_registration(event);
+                extension->did_change_placement(event);
         }
         if (event.kind == FFI::FfiPlacementEventKind::TabDetached)
             Application::the().close_extension_sidebar_for_tab(event.other_id, event.tab_id);
@@ -1368,8 +1368,8 @@ void reset_test_ui_for_testing(ViewImplementation const& view)
 // NB: The tab was where extensions last heard it was, which the window model keeps for it.
 void view_will_close(ViewImplementation const& view)
 {
-    // NB: Only a tab has grants, and the views that close as the extensions unload are none.
-    if (is_tab(view) && tab_states().contains(view.view_id())) {
+    // A duplicate may already have session values even if it closes before the UI reports it.
+    if (is_tab(view) && Application::has_extension_registry()) {
         for (auto const& extension : Application::extension_registry().extensions())
             extension->tab_did_change(view.view_id(), {});
     }
@@ -1601,6 +1601,7 @@ private:
 
     void start()
     {
+        m_view->end_extension_discard();
         auto& traversable = m_view->traversable();
         // NB: A tab that shows a dialog, or whose pages are asked whether they may unload by a check that can prompt,
         //     stays open, as the user decides about it already. Only a page that reported a beforeunload handler can
@@ -2147,16 +2148,14 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
             view->allow_scripts_to_close();
         if (action.opener_tab_id.has_value())
             FFI::web_extensions_window_model_set_opener(&window_model(), view->view_id(), *action.opener_tab_id);
-        if (action.muted == true) {
-            // Duplicating a muted tab keeps the reason it was muted, even if another extension duplicates it.
-            auto muted_by = function_name == "duplicate"sv ? view_of_tab(action.tab_id)->last_mute_extension_id().value_or(String {}) : extension.id();
-            view->set_page_mute_state(Web::HTML::MuteState::Muted, muted_by);
-        }
         bool restored_history = false;
         if (function_name == "duplicate"sv) {
+            view->copy_tab_state_from(action.tab_id, false);
             auto& source = *view_of_tab(action.tab_id);
             if (!source.deferred_first_load().has_value())
-                restored_history = !view->restore_session_history_from_snapshot(source.session_history_snapshot()).is_error();
+                restored_history = view->copy_session_history_from(source);
+        } else if (action.muted == true) {
+            view->set_page_mute_state(Web::HTML::MuteState::Muted, extension.id());
         }
         if (action.discarded_title.has_value()) {
             view->defer_first_load(*action.url, *action.discarded_title);
@@ -2503,7 +2502,7 @@ static void handle_request(WebContentPage& page, Extension const& extension, Can
         if (action.kind == ExtensionTabsAction::Kind::Connect)
             ExtensionPorts::connect_to_tab(extension, { page, document_id, {} }, message_sender.serialized(), call->reply, view->traversable(), action);
         else
-            page.send_extension_message_to_content_scripts(extension, document_id, message_sender.serialized(), move(call->reply), view->traversable(), action);
+            page.send_extension_message_to_tab(extension, document_id, message_sender.serialized(), move(call->reply), view->traversable(), action);
         return;
     }
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs/executeScript

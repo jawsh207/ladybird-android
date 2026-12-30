@@ -19,6 +19,12 @@
 #include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/PixelUnits.h>
 
+namespace Web::Layout::RustFFI {
+
+struct FfiNaturalSize;
+
+}
+
 namespace Web::HTML {
 
 // https://html.spec.whatwg.org/multipage/images.html#img-req-data
@@ -40,8 +46,6 @@ public:
     Optional<Gfx::DecodedImageFrame> current_frame(Gfx::IntSize, CSS::PreferredColorScheme) const;
     Optional<Gfx::DecodedImageFrame> vector_frame(Gfx::IntSize, CSS::PreferredColorScheme) const;
 
-    void restart_animation();
-
     // The intrinsic width, height and aspect ratio of the image.
     CSS::SizeWithAspectRatio natural_size() const;
 
@@ -55,14 +59,6 @@ public:
     // renderings apart.
     SVG::SVGSVGElement& svg_root_element() const;
     DOM::Document& svg_document() const;
-    // Has the image's document keep a rendering of the image for `key`, laid out at the key's CSS size and recorded at
-    // css × raster_scale resolution, and answers the document's host, which keeps it, or none where the image has
-    // nothing to show. Where it classifies for force dark, the host also learns how force dark treats the rendering.
-    enum class ClassifiesForForceDark : u8 {
-        No,
-        Yes,
-    };
-    Layout::RustFFI::DocumentHost const* render_at_scale(Painting::VectorImageKey const&, ClassifiesForForceDark = ClassifiesForForceDark::No) const;
     // Tells the image that its document asked for a frame, so that what it rendered is out of date.
     void did_request_frame();
 
@@ -81,25 +77,13 @@ struct ShownImage {
     CSS::SizeWithAspectRatio natural_size;
 };
 WEB_API Optional<ShownImage> shown_image_of(DOM::Element const&);
+CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const&);
 // The color scheme in which the element draws an SVG image, in its box or anywhere else.
 WEB_API CSS::PreferredColorScheme vector_image_color_scheme_of(DOM::Element const&);
 // As vector_image_color_scheme_of(), for whatever draws the image outside of a rendering update, e.g. a script: brings the
 // style of an element that shows an SVG image up to date first.
 CSS::PreferredColorScheme up_to_date_vector_image_color_scheme_of(DOM::Element const&);
-// The image an image box shows: that of the generated content it owns once it is handed it, else its element's, which
-// a box that owns an image it has yet to be handed may not have.
-WEB_API Optional<ShownImage> shown_image_of_box(Layout::Node const&);
 // Only the image data, whose natural size can take a style update of the document of an SVG image to find.
 WEB_API GC::Ptr<DecodedImageData> shown_image_data_of(DOM::Element const&);
-
-// Registers an element as a client of the image data it shows, which it remembers in `registered`, and unregisters it
-// from what it remembers there. Defined in Bindings/Rust/src/html/decoded_image_data.rs.
-extern "C" void web_rust_image_client_register(DOM::Element const*, size_t* registered, DecodedImageData*);
-extern "C" void web_rust_image_client_unregister(DOM::Element const*, size_t* registered);
-
-// https://w3c.github.io/paint-timing/#process-an-image-that-finished-loading
-// The request's natural size is that of the image data where that is not null, or else the one given. Defined in
-// Bindings/Rust/src/paint_timing/paint_timing.rs.
-extern "C" void web_rust_paint_timing_process_an_image_that_finished_loading(DOM::Element const&, FlatPtr url, DecodedImageData const*, bool has_natural_size, double natural_width, double natural_height);
 
 }

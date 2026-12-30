@@ -29,9 +29,9 @@
 #include <LibWeb/HTML/AttributeNames.h>
 #include <LibWeb/HTML/EventLoop/Task.h>
 #include <LibWeb/HTML/TagNames.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/ReferrerPolicy/ReferrerPolicy.h>
 #include <LibWebCommon/WebIDL/Types.h>
 
@@ -88,7 +88,6 @@ class WEB_API AK_COMPACT_EMPTY_BASES Element
 
 public:
     Utf16FlyString const& qualified_name() const { return m_element_core.qualified_name.as_string(); }
-    QualifiedName::Impl const* qualified_name_identity() const { return m_element_core.qualified_name.identity(); }
     Utf16FlyString const& html_uppercased_qualified_name() const;
 
     Utf16FlyString const& local_name() const { return m_element_core.qualified_name.local_name(); }
@@ -122,7 +121,6 @@ public:
 
     void append_attribute(QualifiedName, Utf16String value);
     void remove_attribute(Utf16FlyString const& name);
-    void remove_attribute_ns(Optional<Utf16FlyString> const& namespace_, Utf16FlyString const& name);
 
     size_t attribute_list_size() const;
 
@@ -130,10 +128,6 @@ public:
 
     // The element's attributes in order, borrowed until they next change.
     ReadonlySpan<Attribute> attribute_list() const;
-    // The same, as they were last written: a style attribute whose declarations script changed since is as it was
-    // before, or not there yet. The document knows every connected element that holds such a style attribute.
-    ReadonlySpan<Attribute> attribute_list_as_last_written() const { return m_element_core.data.span(); }
-    void const* attribute_list_memory() const { return m_element_core.data.memory(); }
 
     // A filter over the local names of the attributes and the classes of this element and its descendants: a name whose
     // bit is clear is on none of them. Bits are only ever added, so a name may keep its bit after it is last removed.
@@ -165,13 +159,9 @@ public:
     // Tells the hover of the render clock what link this element is, as its href or style node changed.
     void record_style_environment_change();
 
-    // https://html.spec.whatwg.org/multipage/embedded-content-other.html#dimension-attributes
-    virtual bool supports_dimension_attributes() const;
-
     // https://html.spec.whatwg.org/multipage/rendering.html#presentational-hints
     // Whether the attribute whose qualified name is `name` is a presentational hint for this element.
     bool attribute_is_presentational_hint(Utf16FlyString const& name) const;
-    bool has_presentational_hint_attribute() const;
     // Appends the hints the element's attributes map to, as its class maps them, in order.
     void append_presentational_hints(Vector<CSS::PresentationalHint>&) const;
 
@@ -289,9 +279,6 @@ public:
     // engine reads the environment the element holds.
 
     bool style_uses_attr_css_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION); }
-    // Whether this element's own style read its place among its siblings, which is what makes its
-    // computed values its own rather than a function of what decides for it.
-    bool style_uses_tree_counting_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION); }
     // Whether this element's style resolution called a custom function. Which one is not reported by
     // the substitution machinery, so an `@function` change reaches the elements that called any.
     bool style_uses_custom_function() const { return has_element_style_flag(RustFFI::ELEMENT_STYLE_USES_CUSTOM_FUNCTION); }
@@ -304,8 +291,6 @@ public:
     bool child_style_uses_tree_counting_function() const { return has_element_core_flag(RustFFI::ELEMENT_CHILD_STYLE_USES_TREE_COUNTING_FUNCTION); }
 
     HTML::TaskID queue_an_element_task(HTML::Task::Source, GC::Ref<GC::Function<void()>>, GC::Ptr<GC::Function<void()>> discard_steps = {});
-
-    bool is_void_element() const;
 
     // https://html.spec.whatwg.org/multipage/interaction.html#focusable-area
     bool is_focusable() const;
@@ -328,10 +313,6 @@ public:
     // The name of the role of the element, a static string, if it has one.
     // https://w3c.github.io/core-aam/#roleMappingComputedRole
 
-    GC::Ptr<HTML::CustomElementDefinition> custom_element_definition() const;
-    bool has_custom_element_definition() const { return !!custom_element_definition(); }
-
-    bool is_defined() const;
     bool is_custom() const;
 
     // https://dom.spec.whatwg.org/#concept-element-is-value
@@ -351,7 +332,6 @@ public:
         Rtl,
     };
     Directionality directionality() const;
-    Optional<Directionality> directionality_unless_from_parent() const;
 
     Optional<Utf16FlyString> const& id() const { return m_element_core.data.id(); }
     Optional<Utf16FlyString> name() const;
@@ -373,9 +353,6 @@ public:
     bool matches_visited_pseudo_class() const;
     bool matches_local_link_pseudo_class() const;
 
-    bool list_item_renumber_affects_rendered_content() const;
-    bool after_pseudo_element_style_depends_on_list_item_counter() const;
-
     // https://drafts.csswg.org/css-images-4/#element-not-rendered
     bool not_rendered(Layout::BegunRead const& read) const;
 
@@ -386,7 +363,6 @@ public:
 
     // Whether the element holds a style node whose initial features the style engine has not been told yet.
     bool initial_style_features_pending() const { return has_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING); }
-    void set_initial_style_features_pending(bool value) { set_element_core_flag(RustFFI::ELEMENT_INITIAL_STYLE_FEATURES_PENDING, value); }
 
     // The state the element's class keeps in its core, which libweb_rust reads and writes, see
     // Rust/src/dom/element_core.rs.
@@ -399,17 +375,10 @@ public:
     bool has_element_style_flag(u16 flag) const { return m_element_core.style_flags & flag; }
 
 protected:
-    // Which principal box an element of a class whose box kind is in C++ asks for, before its computed style has a
-    // say, see Rust/src/dom/element_steps.rs, which Rust/src/css/style/element_facts.rs asks.
-    virtual CSS::ElementBoxKind box_kind() const;
-
     explicit Element(VtableProbe);
     explicit Element(RustMadePrefix);
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Element() override;
 
-    void set_class_state(u8 state) { m_element_core.class_state = state; }
-
-    void set_element_core_flag(u8 flag, bool value) { m_element_core.flags = static_cast<u8>(value ? (m_element_core.flags | flag) : (m_element_core.flags & ~flag)); }
     bool has_element_state_flag(u8 flag) const { return m_element_core.state_flags & flag; }
     void set_element_state_flag(u8 flag, bool value) { m_element_core.state_flags = static_cast<u8>(value ? (m_element_core.state_flags | flag) : (m_element_core.state_flags & ~flag)); }
 
@@ -430,8 +399,6 @@ private:
     virtual OwnPtr<Node::RareData> create_rare_data() const override;
     RareData* element_rare_data();
     RareData const* element_rare_data() const;
-
-    void enqueue_an_element_on_the_appropriate_element_queue();
 
     // The state that names the element, whose layout libweb_rust defines (see Rust/src/dom/element_core.rs), which reads
     // it in place.

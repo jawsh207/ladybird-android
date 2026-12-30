@@ -355,6 +355,18 @@ mod system_resolver {
     }
 }
 
+/// Has another thread look a name up that Windows answers by itself. The first lookup of a process loads the system
+/// resolver and connects to its service, which takes some 10 ms, while later ones of a cached name take less than 1 ms.
+#[cfg(windows)]
+pub fn prepare_system_resolver() {
+    // NB: Without the thread, the first lookup of a host prepares it.
+    let _ = std::thread::Builder::new()
+        .name("System resolver".to_owned())
+        .spawn(|| {
+            let _ = resolve_with_system_resolver("localhost", AddressFamily::V4);
+        });
+}
+
 /// Looks a name up with the system resolver, which blocks.
 fn resolve_with_system_resolver(name: &str, family: AddressFamily) -> Result<SystemResolution, String> {
     use system_resolver::{
@@ -530,7 +542,7 @@ impl Resolver {
         options: LookupOptions,
     ) -> Option<Vec<IpAddr>> {
         let mut bytes = [0u8; 16];
-        getrandom::fill(&mut bytes).ok()?;
+        ak::fill_with_random(&mut bytes);
         let name: String = bytes.iter().map(|byte| char::from(b'a' + byte % 26)).collect();
         let resolver = Self::new(server, settings);
         let link_local = libdns_rust::resolver::is_link_local_name(host);
@@ -561,7 +573,8 @@ impl Resolver {
             Box::new(is_ipv6_globally_reachable),
             Box::new(|| {
                 let mut id = [0; 2];
-                getrandom::fill(&mut id).ok().map(|()| u16::from_ne_bytes(id))
+                ak::fill_with_random(&mut id);
+                Some(u16::from_ne_bytes(id))
             }),
         );
         resolver.set_server(settings.server(), Instant::now());
@@ -884,9 +897,13 @@ impl Resolver {
                 return result;
             }
         }
-        let result = easy.set_long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
-        if result != CURLE_OK {
-            return result;
+        // NB: On Windows, our SSL context callback has the connection trust what the system trusts, and asking libcurl
+        //     for the same would only have it parse all those certificates again for every connection.
+        if !cfg!(windows) {
+            let result = easy.set_long(CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+            if result != CURLE_OK {
+                return result;
+            }
         }
         tls::configure_tls_without_certificate_verification(easy)
     }
@@ -959,7 +976,7 @@ impl Resolver {
             // Share the pending connection instead of opening one per query.
             set_long(CURLOPT_PIPEWAIT, 1)?;
         }
-        set_string(CURLOPT_ACCEPT_ENCODING, "")?;
+        set_string(CURLOPT_ACCEPT_ENCODING, curl::accept_encoding())?;
 
         // RFC 8484, 4.1. The HTTP Request.
         // When using the POST method, the DNS query is included as the message body of the HTTP request, and the

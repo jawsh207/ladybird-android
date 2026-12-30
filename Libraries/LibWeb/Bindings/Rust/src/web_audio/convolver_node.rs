@@ -8,11 +8,8 @@
 #![allow(clippy::collapsible_if, reason = "preserve the C++ branch structure")]
 
 use std::cell::Cell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
 use libjs_rust::api::{RecordedCell, Trace};
 use libweb_webaudio::control_message::ControlMessage;
 use libweb_webaudio::rendering::convolver_kernel::{AudioBufferContents, ConvolverDelayLine, ConvolverKernel};
@@ -21,11 +18,10 @@ use libweb_webaudio::rendering::render_nodes::create_convolver_render_node;
 
 use super::audio_buffer::AudioBuffer;
 use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
+    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, inherits_audio_node,
 };
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Ref, Wrappable, allocate, inherits};
+use crate::bindings::interface::{Ref, allocate};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
@@ -42,25 +38,7 @@ pub(crate) struct ConvolverNode {
     normalize: Cell<bool>,
 }
 
-inherits!(ConvolverNode, AudioNode, node);
-
-impl Wrappable for ConvolverNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for ConvolverNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(ConvolverNode, AudioNode);
 
 pub(crate) struct ConvolverOptions {
     pub parent: AudioNodeOptions,
@@ -101,9 +79,8 @@ impl ConvolverNode {
         // 6. If channelInterpretation exists in options, set channelInterpretation on o with the same value.
         // 7. Initialize the AudioNode this, with c and o as argument.
         let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
             channel_count_mode: ChannelCountMode::ClampedMax,
-            channel_interpretation: ChannelInterpretation::Speakers,
+            ..Default::default()
         };
 
         // FIXME: Set tail-time to yes
@@ -129,15 +106,15 @@ impl ConvolverNode {
         if let Some(buffer) = buffer {
             let number_of_channels = buffer.number_of_channels(cx)?;
             if number_of_channels != 1 && number_of_channels != 2 && number_of_channels != 4 {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_ascii(b"ConvolverNode buffer must have 1, 2 or 4 channels"),
+                    "ConvolverNode buffer must have 1, 2 or 4 channels",
                 ));
             }
             if buffer.sample_rate(cx)? != self.node.context_value().sample_rate_value() {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "NotSupportedError",
-                    Utf16String::from_ascii(b"ConvolverNode buffer must have the same sample rate as its context"),
+                    "ConvolverNode buffer must have the same sample rate as its context",
                 ));
             }
         }
@@ -188,41 +165,5 @@ impl ConvolverNode {
     pub(crate) fn set_normalize(&self, _: &BrandedCallContext<'_>, value: bool) -> WebIdlResult<()> {
         self.normalize.set(value);
         Ok(())
-    }
-
-    // https://webaudio.github.io/web-audio-api/#audionode-channelcount-constraints
-    pub(crate) fn set_channel_count_override(
-        &self,
-        _: &BrandedCallContext<'_>,
-        channel_count: u32,
-    ) -> WebIdlResult<()> {
-        // The channel count cannot be greater than two, and a NotSupportedError exception MUST be thrown for any attempt
-        // to change it to a value greater than two.
-        if channel_count > 2 {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"ConvolverNode does not support channel count greater than 2"),
-            ));
-        }
-
-        self.node.set_channel_count_impl(channel_count)
-    }
-
-    // https://webaudio.github.io/web-audio-api/#audionode-channelcountmode-constraints
-    pub(crate) fn set_channel_count_mode_override(
-        &self,
-        _: &BrandedCallContext<'_>,
-        mode: ChannelCountMode,
-    ) -> WebIdlResult<()> {
-        // The channel count mode cannot be set to "max", and a NotSupportedError exception MUST be thrown for any attempt
-        // to set it to "max".
-        if mode == ChannelCountMode::Max {
-            return Err(Exception::Dom(
-                "NotSupportedError",
-                Utf16String::from_ascii(b"ConvolverNode does not support 'max' as channelCountMode."),
-            ));
-        }
-
-        self.node.set_channel_count_mode_impl(mode)
     }
 }

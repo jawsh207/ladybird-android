@@ -96,7 +96,7 @@ pub(crate) fn range_exception(exception: RangeException, argument: u32) -> Excep
         RangeException::PreInsertValidity => unreachable!("a range method that inserts answers a RangeOutcome"),
         RangeException::CloneThrew => unreachable!("the slot of the clone holds the exception"),
     };
-    Exception::Dom(name, Utf16String::from_utf8(&message))
+    Exception::dom(name, &message)
 }
 
 /// The DOMException that libweb_rust's answer `outcome` to a range method that changes the tree says to throw, which is
@@ -534,7 +534,7 @@ fn create_contextual_fragment_from_compliant_input(
     //    namespace.
     let element = match element {
         Some(element) if !is_html_element_of_html_document(&element, cx) => element,
-        _ => create_body_element(node)?,
+        _ => create_body_element(node),
     };
 
     // 7. Return the result of invoking the fragment parsing algorithm steps given element, compliantString,

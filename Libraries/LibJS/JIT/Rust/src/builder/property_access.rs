@@ -92,6 +92,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
     }
 
+    /// Embeds the cell of the NaN-boxed value `bits`, if it is one, for code
+    /// that has the value as a constant, which keeps the cell where it is.
+    pub(super) fn embed_value(&mut self, bits: u64) {
+        let pattern = self.runtime.shifted_is_cell_pattern;
+        if bits & pattern == pattern {
+            let offset = bits & self.runtime.heap_region_offset_mask;
+            self.embed(CellId::from_address(self.runtime.heap_region_base + offset));
+        }
+    }
+
     /// Embeds the environment in `fields`, which the frames of calls of
     /// the function start with, for code that stores it as a constant.
     pub(super) fn embed_frame_fields(&mut self, fields: crate::snapshot::FunctionFrameFields) {
@@ -125,6 +135,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     /// `object`, refined: known to have one of `shapes`, or the code exits.
     pub(super) fn check_shapes(&mut self, object: NodeId, shapes: &[ShapeCheck]) -> NodeId {
+        if let Some(bits) = self.graph.constant_value(object)
+            && let Some(&known) = self.constant_shapes.get(&bits)
+            && shapes
+                .iter()
+                .any(|shape| shape.shape == known && shape.dictionary_generation.is_none())
+        {
+            self.embed(known);
+            self.assume(Dependency::StableShape(known));
+            return object;
+        }
         for shape in shapes {
             self.embed(shape.shape);
         }
@@ -1273,7 +1293,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some((expected, cell)) = entries[0].key else {
             return Ok(None);
         };
-        if entries.iter().any(|entry| entry.key != entries[0].key) || !self.may_speculate(ExitKind::UnexpectedValue) {
+        if entries.iter().any(|entry| entry.key != entries[0].key) {
+            return Ok(None);
+        }
+        // Inlining an exact function fixes its private environment. A
+        // closure check only fixes the shared function data.
+        if self.function.inline.as_ref().is_some_and(|call| call.closure.is_none()) {
+            return Ok((self.function.executable.private_environment == Some(cell)).then_some((entries, None)));
+        }
+        if !self.may_speculate(ExitKind::UnexpectedValue) {
             return Ok(None);
         }
         let environment = self.frame_field(FrameField::PrivateEnvironment)?;

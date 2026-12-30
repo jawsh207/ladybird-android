@@ -5,7 +5,8 @@
  */
 
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/StyleValues/StyleValue.h>
+#include <LibWeb/CSS/Keyword.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -38,7 +39,7 @@ void LocalNavigable::note_whether_page_keeps_overscroll(DOM::Document const& doc
         if (!style)
             return false;
         auto value = style->computed_style_value(CSS::PropertyID::OverscrollBehaviorY);
-        return value && value->to_keyword() != CSS::Keyword::Auto;
+        return value && !(value->tag == CSS::StyleValueFFI::StyleValueData::Tag::Keyword && value->keyword.keyword == to_underlying(CSS::Keyword::Auto));
     };
     m_page_keeps_overscroll = keeps_overscroll(document.document_element()) || keeps_overscroll(document.body());
     report_whether_scrolled_to_top(false);

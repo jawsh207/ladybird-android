@@ -42,6 +42,16 @@ impl<'a, Source: PaintRead> LineStyles<'a, Source> {
     }
 
     pub(crate) fn of_fragment(source: &'a Source, block: NodeSlotId, fragment: &FragmentRecord) -> Self {
+        // https://drafts.csswg.org/css-overflow-4/#block-ellipsis
+        // "The block overflow ellipsis must not be included in either the ::first-letter nor the ::first-line
+        // pseudo-elements."
+        if fragment.is_block_ellipsis {
+            return Self {
+                source,
+                block,
+                first_line_styles: None,
+            };
+        }
         Self::of_line(source, block, fragment.line_index)
     }
 
@@ -116,7 +126,7 @@ pub(crate) fn first_line_background_box<Source: PaintRead + GeometryRead>(
         rect = CssPixelRect::new(left, top, right - left, bottom - top);
     }
     if line.writing_mode == writing_mode::HORIZONTAL_TB {
-        let bounds = content_area_bounds(&entry.style().first_available_font());
+        let bounds = content_area_bounds(&entry.style().first_available_font_as_of(source.last_font_fill()));
         rect.y = line.block_start + line.baseline - bounds.ascent;
         rect.height = bounds.ascent + bounds.descent;
     }

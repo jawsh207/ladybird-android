@@ -223,6 +223,22 @@ pub(crate) fn hyphen_glyph_run(
     )
 }
 
+/// The nearest node that's an ancestor of both `a` and `b`.
+fn nearest_common_ancestor(pass: &LayoutPass, a: Node, b: Node) -> Node {
+    let mut ancestor = pass.parent(b);
+    while !ancestor.is_invalid() {
+        let mut node = a;
+        while !node.is_invalid() && node != ancestor {
+            node = pass.parent(node);
+        }
+        if node == ancestor {
+            return ancestor;
+        }
+        ancestor = pass.parent(ancestor);
+    }
+    pass.parent(b)
+}
+
 /// Whether a line that breaks after a soft hyphen in text of this style ends in a hyphen.
 pub(crate) fn soft_hyphen_hyphenates(style: StyleValues<'_>) -> bool {
     // https://drafts.csswg.org/css-text-3/#valdef-word-break-break-all
@@ -727,6 +743,37 @@ impl Item {
             && !self.carries_inline_box_edges()
             && self.bidi_inline_box_edges.is_none()
             && self.owned_glyph_run.is_none()
+    }
+
+    /// Whether a line may break between this item and the text or atomic inline before it, if they offer a soft wrap
+    /// opportunity there.
+    /// https://drafts.csswg.org/css-text-3/#line-break-details
+    /// For soft wrap opportunities defined by the boundary between two characters, the white-space property on the
+    /// nearest common ancestor of the two characters controls breaking
+    pub(crate) fn wraps_at_boundary_with_preceding_node(
+        &self,
+        context: &inline_formatting_context::InlineFormattingContext<'_>,
+        prepared: &PreparedInlineContent,
+    ) -> bool {
+        // NB: The caret of an empty text node has no characters, so no boundary either.
+        if self.length_in_node == 0 {
+            return false;
+        }
+        if self.offset_in_node != 0 {
+            return true;
+        }
+        prepared.items[..self.prepared_item_index as usize]
+            .iter()
+            .rfind(|item| match item.type_() {
+                // NB: The caret of an empty text node has no characters that a boundary could follow.
+                ItemType::Text => item.length_in_node() != 0,
+                ItemType::Element => true,
+                _ => false,
+            })
+            .is_none_or(|preceding| {
+                let ancestor = nearest_common_ancestor(&context.pass, preceding.node(), self.node);
+                context.style(ancestor).text_wrap_mode() == text_wrap_mode::WRAP
+            })
     }
 
     /// A text item always takes its style from the text node's parent.
@@ -1738,6 +1785,10 @@ impl PreparedInlineContent {
             } else {
                 Vec::new()
             };
+        if atomic_sizing != AtomicInlineSizing::Contributions {
+            let is_atomic_inline = |item: &&PreparedItem| item.type_() == ItemType::Element;
+            context.reserve_atomic_inlines(self.items.iter().filter(is_atomic_inline).count());
+        }
         let (entered_box_model_nodes, empty_inline_boxes, items) = RunItemResolver {
             context,
             prepared: &self,
@@ -2118,7 +2169,7 @@ impl<'pass> InlineContentPreparer<'pass> {
             return true;
         }
         let style = self.style(self.pass.parent(node));
-        let line_break_language = if style.line_break() == line_break::LOOSE {
+        let line_break_language = if text_chunker::LineBreakLanguage::matters_for(style.line_break()) {
             self.pass.arena().text_line_break_language(text_node)
         } else {
             text_chunker::LineBreakLanguage::Other
@@ -2172,20 +2223,8 @@ impl<'pass> InlineContentPreparer<'pass> {
             style.text_wrap_mode() == text_wrap_mode::WRAP && style.word_break() == word_break::BREAK_ALL;
     }
 
-    /// The nearest node that's an ancestor of both `a` and `b`.
     fn nearest_common_ancestor(&self, a: Node, b: Node) -> Node {
-        let mut ancestor = self.pass.parent(b);
-        while !ancestor.is_invalid() {
-            let mut node = a;
-            while !node.is_invalid() && node != ancestor {
-                node = self.pass.parent(node);
-            }
-            if node == ancestor {
-                return ancestor;
-            }
-            ancestor = self.pass.parent(ancestor);
-        }
-        self.pass.parent(b)
+        nearest_common_ancestor(self.pass, a, b)
     }
 
     fn facts(&self, node: Node) -> NodeFacts<'pass> {
@@ -2741,7 +2780,7 @@ impl<'pass> InlineContentPreparer<'pass> {
                 can_break_before = text_chunker::soft_wrap_opportunity_after_atomic_inline(&full_text[chunk.start()..]);
             } else {
                 let style = text_context.style;
-                let line_break_language = if style.line_break() == line_break::LOOSE {
+                let line_break_language = if text_chunker::LineBreakLanguage::matters_for(style.line_break()) {
                     self.pass.arena().text_line_break_language(text_node)
                 } else {
                     text_chunker::LineBreakLanguage::Other
@@ -4184,7 +4223,9 @@ impl InlineLevelIterator {
                     // The word has no trailing whitespace, so only the following space
                     // can hang. There's no need to find the last non-space in the run.
                     let space = next;
-                    let Some(hanging) = hanging_whitespace_at_end_of_sequence(space, space_style) else {
+                    let Some(hanging) =
+                        hanging_whitespace_at_end_of_sequence(context, &self.prepared, space, space_style)
+                    else {
                         return item.inline_extent();
                     };
                     if !item.carries_inline_box_edges() && !space.carries_inline_box_edges() {
@@ -4562,14 +4603,22 @@ fn sequence_length<'item>(
     include_first_whole_item: bool,
 ) -> (usize, SequenceEnd) {
     let mut length = 0;
+    let mut has_content = false;
     for item in items {
         match item.type_ {
             ItemType::ForcedBreak => return (length, SequenceEnd::ForcedBreak),
             ItemType::BlockLevelBox => break,
             // NB: The edges of an inline box that no item took, such as those after white space that was removed at
             //     the end of the block, offer no soft wrap opportunity: They stay on the line with the content
-            //     before them.
-            ItemType::InlineEdge => {
+            //     before them. Neither does an absolutely positioned box, which takes no room on the line.
+            ItemType::InlineEdge | ItemType::AbsolutelyPositionedElement => {
+                length += 1;
+                continue;
+            }
+            // NB: A float offers no opportunity within a word either. One before the word goes beside the line it is on,
+            //     whether or not the word fits there.
+            // FIXME: A float that fits beside the start of the word leaves less room for the rest of it.
+            ItemType::FloatingElement if has_content => {
                 length += 1;
                 continue;
             }
@@ -4584,7 +4633,7 @@ fn sequence_length<'item>(
                 if item.is_whitespace(context, prepared) {
                     let style = item.text_style(context);
                     if style.text_wrap_mode() == text_wrap_mode::WRAP {
-                        let hanging = hanging_whitespace_at_end_of_sequence(item, style);
+                        let hanging = hanging_whitespace_at_end_of_sequence(context, prepared, item, style);
                         return (length, SequenceEnd::Whitespace(hanging));
                     }
                 } else if stop_at_overflow_breakable_text
@@ -4605,6 +4654,7 @@ fn sequence_length<'item>(
             return (length, SequenceEnd::SoftWrapInText);
         }
         length += 1;
+        has_content = true;
     }
     (length, SequenceEnd::Other)
 }
@@ -4656,8 +4706,19 @@ fn first_breakable_segment(
 }
 
 /// How much of the white space's advance hangs. White space that hangs
-/// and carries no box edges can be left out of the measurement altogether.
-fn hanging_whitespace_at_end_of_sequence(item: &Item, style: StyleValues<'_>) -> Option<CssPixels> {
+/// and carries no box edges can be left out of the measurement altogether,
+/// and so can white space that a line can break before.
+fn hanging_whitespace_at_end_of_sequence(
+    context: &inline_formatting_context::InlineFormattingContext<'_>,
+    prepared: &PreparedInlineContent,
+    item: &Item,
+    style: StyleValues<'_>,
+) -> Option<CssPixels> {
+    if inline_formatting_context::breaks_before_preserved_spaces(style)
+        && item.wraps_at_boundary_with_preceding_node(context, prepared)
+    {
+        return None;
+    }
     let hangs = item.is_collapsible_whitespace || style.white_space_collapse() != white_space_collapse::BREAK_SPACES;
     (!hangs || item.carries_inline_box_edges()).then_some(if hangs { item.inline_size } else { CssPixels::default() })
 }
@@ -4673,6 +4734,13 @@ fn sequence_inline_extent<'item>(
 ) -> CssPixels {
     let mut last_content = None::<(usize, CssPixels)>;
     for (index, item) in items.clone().enumerate() {
+        // NB: White space at the end of a line hangs or is removed no matter which boxes out of flow come after it.
+        if matches!(
+            item.type_,
+            ItemType::AbsolutelyPositionedElement | ItemType::FloatingElement
+        ) {
+            continue;
+        }
         let whitespace = item.trailing_whitespace;
         if whitespace.length_in_code_units == 0 {
             last_content = Some((index, CssPixels::default()));

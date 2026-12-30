@@ -257,7 +257,7 @@ fn runtime_layout() -> RuntimeLayout {
         primitive_string_deferred_kind_inline: DeferredKind::Inline as u8,
         primitive_string_inline_storage: offset(offset_of!(InlineString, characters)),
         utf16_short_string_flag: ak::SHORT_STRING_FLAG as u8,
-        utf16_short_string_byte_count_shift: ak::SHORT_STRING_BYTE_COUNT_SHIFT as u8,
+        utf16_short_string_length_shift: ak::SHORT_STRING_LENGTH_SHIFT as u8,
         utf16_static_string_tag: ak::STATIC_STRING_TAG as u8,
         // NB: Filled in by runtime_info().
         utf16_static_string_data: 0,
@@ -498,7 +498,9 @@ pub fn runtime_info(
         jit_exit: jit_function_address!(super::entry_exit::libjs_jit_exit),
         to_boolean: addresses.to_boolean,
         strictly_equals: addresses.strictly_equals,
+        string_order: jit_function_address!(super::calls::libjs_jit_string_order),
         primitive_to_string: jit_function_address!(super::calls::libjs_jit_primitive_to_string),
+        short_string_cache_miss: jit_function_address!(super::intrinsics::libjs_jit_short_string_cache_miss),
         helper_calls: HelperCallAddresses(super::helper_calls::address),
         big_int_operations: BigIntOperationAddresses(super::big_int_operations::address),
         float64_functions: Float64FunctionAddresses(super::calls::float64_function_address),

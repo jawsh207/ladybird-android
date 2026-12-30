@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::cmp::Ordering;
 use libgc_api::Trace;
 
 use crate::gc::class::{Class, GcCell, cast_ref, define_cell};
+use crate::gc::defer_gc::DeferGc;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -20,8 +20,8 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::object::{
-    CacheableSetPropertyMetadata, IndexedStorageKind, MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS,
-    Object, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object,
+    CacheableSetPropertyMetadata, IndexedStorageKind, MayInterfereWithIndexedPropertyAccess, NewElements,
+    ORDINARY_OBJECT_METHODS, Object, ObjectMethods, PropertyLookupPhase, SetResult, allocate_object,
 };
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
@@ -77,14 +77,6 @@ define_cell!(Array, Object, extends: [Object], methods: ARRAY_OBJECT_METHODS);
 
 // NB: The sweep frees dead arrays by their allocated bits alone, without reading them, see Object.
 const _: () = assert!(!core::mem::needs_drop::<Array>());
-
-impl core::ops::Deref for Array {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Object {
     pub fn is_array_exotic_object(&self) -> bool {
@@ -169,6 +161,29 @@ impl Array {
         Ok(array)
     }
 
+    /// ArrayCreate(0) and a CreateDataProperty for each of the elements that `make_elements` returns, with collections
+    /// deferred from before it runs until the array is in the heap.
+    // OPTIMIZATION: The properties are consecutive default data properties, so the array is made with its storage.
+    #[inline]
+    pub(crate) fn create_with_elements(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        make_elements: impl FnOnce(&DeferGc<'_>) -> NewElements,
+    ) -> Gc<Array> {
+        allocate_object(vm, |defer_gc| {
+            let array = match realm.intrinsics().new_array_shape_if_created() {
+                Some(shape) => Self::from_base(Object::new_with_shape(
+                    Self::CLASS,
+                    shape,
+                    MayInterfereWithIndexedPropertyAccess::No,
+                )),
+                None => Self::new_with_class(vm, Self::CLASS, realm, realm.intrinsics().array_prototype(vm)),
+            };
+            array.base.set_elements_before_allocation(make_elements(defer_gc));
+            array
+        })
+    }
+
     /// ArrayCreate(0) for an array that gets the named properties of `shape`, a shape of %Array.prototype% objects,
     /// right away, all of them undefined.
     /// OPTIMIZATION: The array has room for the properties in its cell, so they need no storage of their own.
@@ -197,25 +212,38 @@ impl Array {
     // 7.3.18 CreateArrayFromList ( elements ), https://tc39.es/ecma262/#sec-createarrayfromlist
     pub fn create_from(vm: &Vm, realm: Gc<Realm>, elements: &[Value]) -> Gc<Array> {
         // 1. Let array be ! ArrayCreate(0).
-        let array = Self::create(vm, realm, 0, None).must();
-
         // 2. Let n be 0.
         // 3. For each element e of elements, do
         // a. Perform ! CreateDataPropertyOrThrow(array, ! ToString(𝔽(n)), e).
         // b. Set n to n + 1.
-        // OPTIMIZATION: These are consecutive default data properties, so initialize the packed
-        //               indexed storage in one allocation instead of defining them individually.
-        array.set_indexed_property_elements(elements);
-
         // 4. Return array.
-        array
+        Self::create_with_elements(vm, realm, |defer_gc| {
+            NewElements::from_values(vm, defer_gc, elements.iter().copied())
+        })
     }
 
     /// CreateArrayFromList for a list that is kept alive while the array is allocated.
     pub fn create_from_list(vm: &Vm, realm: Gc<Realm>, elements: &MarkedVec<'_, Value>) -> Gc<Array> {
-        let array = Self::create(vm, realm, 0, None).must();
-        array.set_indexed_property_elements(&elements.values());
-        array
+        Self::create_from(vm, realm, &elements.values())
+    }
+
+    /// CreateArrayFromList for the `count` elements from index `start` of `source`, which is packed or has none.
+    pub(crate) fn create_from_packed_range(
+        vm: &Vm,
+        realm: Gc<Realm>,
+        source: &Object,
+        start: u32,
+        count: u32,
+    ) -> Gc<Array> {
+        Self::create_with_elements(vm, realm, |defer_gc| {
+            // SAFETY: Only the elements of the new array are written.
+            unsafe {
+                source.with_packed_or_no_elements(|elements| {
+                    let range = start as usize..(start + count) as usize;
+                    NewElements::packed(vm, defer_gc, &[&elements[range]])
+                })
+            }
+        })
     }
 
     pub fn length_is_writable(&self) -> bool {
@@ -683,10 +711,13 @@ pub(crate) fn sort_items_with_comparator<'vm>(
 pub(crate) fn copy_packed_array_abstract_operation(vm: &Vm) -> ThrowCompletionOr<Value> {
     let realm = vm.current_realm().expect("a builtin runs in a realm");
     let array = vm.argument(0).as_object();
-    let copy = Array::create(vm, realm, 0, None).must();
-    // SAFETY: Only the elements of the copy are written.
-    unsafe { array.with_indexed_packed_elements_from(0, |elements| copy.set_indexed_property_elements(elements)) };
-    Ok(Value::from_object(copy))
+    Ok(Value::from_object(Array::create_from_packed_range(
+        vm,
+        realm,
+        &array,
+        0,
+        array.indexed_array_like_size(),
+    )))
 }
 
 /// Sorts `items` in place, stable, by the code units of their strings.
@@ -694,34 +725,25 @@ fn sort_items_by_string(vm: &Vm, items: &MarkedVec<'_, Value>) -> ThrowCompletio
     if items.len() < 2 {
         return Ok(());
     }
-    // OPTIMIZATION: Each comparison would convert both of its elements. The sequence of comparisons is up to the
-    //               implementation, so convert each element once.
+    if items.values().iter().all(|value| value.is_string()) {
+        items
+            .values_mut()
+            .sort_by(|x, y| x.as_string().compare_code_units(&y.as_string()));
+        return Ok(());
+    }
+    // OPTIMIZATION: Convert each element once. Keep the sort key with
+    //               the item to avoid a separate permutation and copy.
     let strings = MarkedVec::with_capacity(vm, items.len());
     for index in 0..items.len() {
         let item = items.get(index).expect("the index is in bounds");
-        strings.push(Value::from_string(item.to_primitive_string(vm)?));
+        strings.push((item.to_primitive_string(vm)?, item));
     }
-    let strings = strings.values();
-    let mut order: Vec<usize> = (0..strings.len()).collect();
-    order.sort_by(|&x, &y| compare_strings(strings[x], strings[y]));
-    let unsorted = MarkedVec::new(vm);
-    unsorted.extend_from_slice(&items.values());
-    let unsorted = unsorted.values();
-    for (item, index) in items.values_mut().iter_mut().zip(order) {
-        *item = unsorted[index];
+    let mut strings = strings.values_mut();
+    strings.sort_by(|(x, _), (y, _)| x.compare_code_units(y));
+    for (item, &(_, value)) in items.values_mut().iter_mut().zip(strings.iter()) {
+        *item = value;
     }
     Ok(())
-}
-
-/// The order of two strings by their code units, as IsLessThan has it.
-pub(crate) fn compare_strings(x: Value, y: Value) -> Ordering {
-    let (x, y) = (x.as_string(), y.as_string());
-    let (x, y) = (x.utf16_string_view(), y.utf16_string_view());
-    let common_length = x.length_in_code_units().min(y.length_in_code_units());
-    (0..common_length)
-        .map(|index| x.code_unit_at(index).cmp(&y.code_unit_at(index)))
-        .find(|order| order.is_ne())
-        .unwrap_or_else(|| x.length_in_code_units().cmp(&y.length_in_code_units()))
 }
 
 // The class tables point at code that uses the heap, so this links only against LibGC.

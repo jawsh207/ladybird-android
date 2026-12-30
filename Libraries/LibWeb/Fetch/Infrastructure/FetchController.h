@@ -79,7 +79,7 @@ public:
     //     fallback error in.
     void abort(HTML::EnvironmentSettingsObject&);
     // Step 1 of aborting the controller, for the Rust bindings.
-    void set_state_to_aborted();
+    bool set_state_to_aborted();
     Optional<HTML::IPCSerializationRecord> const& serialized_abort_reason() const { return m_serialized_abort_reason; }
     // A new, empty serialized abort reason, for the Rust bindings to set.
     HTML::IPCSerializationRecord& reset_serialized_abort_reason();
@@ -89,6 +89,7 @@ public:
     [[nodiscard]] NonnullRefPtr<FetchParams> create_fetch_params(NonnullRefPtr<Request>, GC::Ref<FetchAlgorithms const>, NonnullRefPtr<FetchTimingInfo>, NonnullRefPtr<LoaderConfigSnapshot const>);
 
     [[nodiscard]] GC::Ref<FetchAlgorithms const> algorithms() const;
+    void set_algorithms(GC::Ref<FetchAlgorithms const> algorithms) { m_algorithms = algorithms; }
 
     // The request the controller's fetch params were created with.
     [[nodiscard]] NonnullRefPtr<Request> request() const;
@@ -149,6 +150,10 @@ public:
     void stop_fetch();
     void stop_request();
     void set_stop_steps(GC::Ref<GC::Function<void()>> stop_steps) { m_stop_steps = stop_steps; }
+
+    // The entry of Bindings/Rust/src/html/shared_responses.rs that shares the response of the fetch, which has to know if
+    // the fetch is stopped, aborted or terminated.
+    void set_shared_response(GC::Ref<GC::Cell> shared_response) { m_shared_response = shared_response; }
 
     void set_handle_fetch_cancel_steps(GC::Ptr<GC::Function<void(Optional<HTML::IPCSerializationRecord> const&)>> steps) { m_handle_fetch_cancel_steps = steps; }
 
@@ -226,6 +231,7 @@ private:
 
     // AD-HOC: Run when the fetch is stopped, for whatever was waiting on its response.
     GC::Ptr<GC::Function<void()>> m_stop_steps;
+    GC::Ptr<GC::Cell> m_shared_response;
     GC::Ptr<GC::Function<void(Optional<HTML::IPCSerializationRecord> const&)>> m_handle_fetch_cancel_steps;
 };
 

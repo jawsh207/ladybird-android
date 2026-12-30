@@ -22,9 +22,11 @@ use libhttp_rust::header::get_decode_and_split_link_header_value;
 use libhttp_rust::header_list::HeaderListView;
 use libhttp_rust::link_header::{Link, parse_link_field_value};
 use libjs_rust::api::{Trace, Vm};
+use liburl_rust::origin::Origin;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::bindings::TokenListAttribute;
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::domurl;
 use libweb_rust::html::image::referrer_policy_attribute_state;
 use libweb_rust::html::link::{
@@ -352,14 +354,11 @@ struct DefaultFetch {
     request_url: Url,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_link_element_run_linked_resource_steps(
-    el: &LentCppCell<cpp_class::Element>,
-    steps: &LinkedResourceSteps,
-) {
-    let vm = el.vm();
-    let el = &CppElement::from_lent(el);
-    match *steps {
+pub(crate) fn run_linked_resource_steps(link: &NodeCell, steps: LinkedResourceSteps) {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The link element is live.
+    let el = &unsafe { CppElement::from_raw(core::ptr::from_ref(link).cast_mut().cast()) };
+    match steps {
         LinkedResourceSteps::Default => default_fetch_and_process_the_linked_resource(vm, el),
         LinkedResourceSteps::DnsPrefetch => fetch_and_process_the_linked_dns_prefetch_resource(el),
         LinkedResourceSteps::Preconnect => fetch_and_process_the_linked_preconnect_resource(el),
@@ -701,6 +700,14 @@ impl ProcessResponseConsumeBody for PrefetchFetch {
     }
 }
 
+/// Steps 6 and 7 of https://html.spec.whatwg.org/multipage/links.html#preconnect
+pub(crate) fn preconnect_uses_credentials(crossorigin: CORSSettingAttribute, origin: &Origin, url: &Url) -> bool {
+    // 6. Let useCredentials be true.
+    // 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's origin, then
+    //    set useCredentials to false.
+    !matches!(crossorigin, CORSSettingAttribute::Anonymous) || origin.is_same_origin(&url.origin())
+}
+
 /// https://html.spec.whatwg.org/multipage/links.html#preconnect
 fn preconnect(options: &LinkProcessingOptions) {
     // 1. If options's href is an empty string, return.
@@ -724,9 +731,11 @@ fn preconnect(options: &LinkProcessingOptions) {
     }
 
     // FIXME: 5. Let partitionKey be the result of determining the network partition key given options's environment.
-    // FIXME: 6. Let useCredentials be true.
-    // FIXME: 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's
-    //           origin, then set useCredentials to false.
+
+    // 6. Let useCredentials be true.
+    // 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's origin, then
+    //    set useCredentials to false.
+    let use_credentials = preconnect_uses_credentials(options.crossorigin, &options.environment.origin(), &url);
 
     // 8. The user agent should obtain a connection given partitionKey, url, and useCredentials.
     // FIXME: This should go through Fetch: https://fetch.spec.whatwg.org/#concept-connection-obtain
@@ -739,7 +748,7 @@ fn preconnect(options: &LinkProcessingOptions) {
         Some(document) => document.fallback_base_url(),
         None => options.environment.api_base_url(),
     };
-    resource_loader::preconnect(options.document.as_ref(), &url, &source_url);
+    resource_loader::preconnect(options.document.as_ref(), &url, &source_url, use_credentials);
 }
 
 #[derive(Trace)]

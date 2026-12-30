@@ -59,14 +59,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         );
         self.masm
             .branch32_memory_imm(Condition::NotEqual, &Address::new(object, indexed_size), 0, slow);
-        self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
-            Condition::NonZero,
-            scratch,
-            u32::from(layout.object_flag_has_magical_length),
-            slow,
-        );
+        self.branch_on_object_flags(Condition::NonZero, object, layout.object_flag_has_magical_length, slow);
 
         // The keys are those of a plain receiver of this shape.
         self.emit_load_compressed_cell(current, &Address::new(object, object_shape));
@@ -83,12 +76,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             scratch,
             slow,
         );
-        self.masm
-            .load8(scratch, &Address::new(keys, layout.property_iterator_fast_path as i32));
-        self.masm.branch32_imm(
+        self.masm.branch8_memory_imm(
             Condition::NotEqual,
-            scratch,
-            i32::from(layout.property_iterator_fast_path_plain_named),
+            &Address::new(keys, layout.property_iterator_fast_path as i32),
+            layout.property_iterator_fast_path_plain_named,
             slow,
         );
         for unusual in [
@@ -97,7 +88,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             layout.property_iterator_prototype_chain_needs_enumeration_check,
         ] {
             self.masm
-                .branch_test8_memory(Condition::NonZero, &Address::new(keys, unusual as i32), slow);
+                .branch_test8_memory(Condition::NonZero, &Address::new(keys, unusual as i32), u8::MAX, slow);
         }
 
         // The prototype chain is unchanged, and still has no indexed properties, which do not change shapes.
@@ -151,6 +142,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test8_memory(
             Condition::Zero,
             &Address::new(keys, layout.property_iterator_shape_is_dictionary as i32),
+            u8::MAX,
             not_dictionary,
         );
         self.emit_decompress_cell(temp);
@@ -175,14 +167,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             i32::from(layout.property_iterator_fast_path_packed_indexed),
             no,
         );
-        self.masm.load8(
-            scratch,
-            &Address::new(object, layout.object_indexed_storage_kind as i32),
-        );
-        self.masm.branch32_imm(
+        self.masm.branch8_memory_imm(
             Condition::NotEqual,
-            scratch,
-            i32::from(layout.indexed_storage_kind_packed),
+            &Address::new(object, layout.object_indexed_storage_kind as i32),
+            layout.indexed_storage_kind_packed,
             no,
         );
         self.masm.load32(

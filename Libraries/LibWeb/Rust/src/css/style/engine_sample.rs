@@ -278,6 +278,17 @@ impl RetainedState {
             let group = crate::css::property_metadata::property_style_group_index(entry.property)?;
             let readers = match entry.property {
                 prop::COLOR => longhands.current_color_groups(),
+                // NB: Percentages in letter-spacing and word-spacing are of the font size.
+                prop::FONT_SIZE
+                    if [prop::LETTER_SPACING, prop::WORD_SPACING].iter().any(|&spacing| {
+                        matches!(
+                            longhands.effective_value(Some(overlay), spacing).optional_data(),
+                            Some(StyleValueData::Percentage { .. } | StyleValueData::Calculated { .. })
+                        )
+                    }) =>
+                {
+                    1 << group_index::INHERITED_TEXT
+                }
                 _ => 0,
             };
             Some(groups | 1 << group | readers)
@@ -531,7 +542,11 @@ impl super::StyleEngine {
             {
                 Some(current_key) => {
                     composed.push(anim::SampledAnimationEffect {
-                        accumulated_iterations: timing.accumulated_iterations(effect.keyframe_set.as_deref(), samples),
+                        accumulated_iterations: timing.accumulated_iterations(
+                            effect.description(),
+                            samples,
+                            crate::animations::timing::EndpointInclusiveActiveInterval::No,
+                        ),
                         description: effect.description().clone(),
                         current_key,
                     });

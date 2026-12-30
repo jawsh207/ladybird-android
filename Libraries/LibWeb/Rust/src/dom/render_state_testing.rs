@@ -18,6 +18,7 @@ use crate::css::style::memory_report::{MemoryOwner, MemoryReport};
 use crate::css::style::records_dump::StyleRecordsDump;
 use crate::css::style::scope_sheets::{FfiNonAuthorSheets, FfiScopeSheets, for_each_sheet, non_author_sheets};
 use crate::css::style::style_nodes::node_for_style_node;
+use crate::css::style::style_update::{self, StyleUpdateStatistics};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::dom::cssom_view::{forced_read, host_of, layout_node, viewport_and_page_facts};
@@ -162,6 +163,14 @@ fn with_style_node<R: Default>(
 fn serialize_argb(argb: u32, sink: &mut TextSink) {
     let [a, r, g, b] = argb.to_be_bytes();
     Rgba { r, g, b, a }.serialize_a_srgb_value(sink);
+}
+
+/// The serialization of the theme color of `document`.
+pub fn theme_color(cx: impl OnMainThread, document: &NodeCell) -> ak::Utf16String {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    let mut sink = TextSink::new();
+    crate::html::meta::theme_color(&mut main_thread, document).serialize_a_srgb_value(&mut sink);
+    sink.into_utf16_string()
 }
 
 /// What the lane of the frame `document` presented last does.
@@ -739,6 +748,15 @@ pub fn style_engine_counters(cx: impl OnMainThread, document: &NodeCell) -> Vec<
     with_host(cx, document, |host| {
         engine_calls::counters(host, host.begun_read_of_script_call(forced_read()))
     })
+}
+
+pub fn update_style(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    style_update::update_style(&mut main_thread, document);
+}
+
+pub fn style_update_statistics(cx: impl OnMainThread, document: &NodeCell) -> StyleUpdateStatistics {
+    style_update::statistics(crate::dom::bindings::main_thread_and_node(cx, document).1)
 }
 
 /// Which facts a dump of style records names beside the records.

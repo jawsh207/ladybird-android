@@ -7,13 +7,7 @@
 //! Wheel event routing for a compositor context.
 
 use super::*;
-
-fn wheel_delta_in_css_pixels(event: &MouseEvent) -> FloatPoint {
-    FloatPoint {
-        x: event.wheel_delta_x as f32,
-        y: event.wheel_delta_y as f32,
-    }
-}
+use crate::wheel_gesture_routing::wheel_delta_in_css_pixels;
 
 fn result_of_step_that_finds_nothing_to_scroll(
     admission: WheelStepAdmission,
@@ -919,6 +913,14 @@ impl ContextState {
         let delta = step
             .delta_in_css_pixels
             .scaled(self.async_scroll_tree.device_pixels_per_css_pixel() as f32);
+        if delta.is_zero() {
+            return ContextUpdateResult {
+                accepted: true,
+                routing_decision: Some(InputRoutingDecision::StepWithoutDelta),
+                routed_scroller: self.wheel_gesture_routing.latched_scroller(),
+                ..Default::default()
+            };
+        }
         let outcome = self.perform_wheel_scroll_of_node(
             scroll_node_index,
             delta,

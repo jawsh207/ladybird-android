@@ -45,9 +45,32 @@ pub struct FfiSvgTextCharacterCell {
     /// Where the alignment point of the typographic character is along the block axis: The current text position the
     /// character was placed at, which the dominant baseline of its font is aligned to.
     pub alignment_point_y: f32,
+    /// How far the cell is turned around its alignment point, in radians, as text on a path is.
+    pub rotation: f32,
     /// Whether this code unit is the first, in document order, of the typographic character whose
     /// cell this is. A later code unit of the same character carries the same cell, unmarked.
     pub starts_typographic_character: bool,
+    /// Whether the middle of the cell is off either end of the path its text is on, so that its glyph isn't rendered.
+    pub is_off_path: bool,
+}
+
+impl FfiSvgTextCharacterCell {
+    /// Moves the cell, which is where it would be if the path were the x axis, onto the path that it follows from the
+    /// distance `offset` on: The middle of its advance is on the path, whose direction there it is turned to.
+    fn place_along(&mut self, path: &libgfx_rust::path::MeasuredPath, offset: f32) {
+        let half_advance = self.width / 2.0;
+        let midpoint_distance = offset + self.x + half_advance;
+        self.is_off_path = !path.reaches(midpoint_distance);
+        // NB: A cell off either end of the path is at that end.
+        let Some((midpoint, tangent)) = path.position_and_tangent(midpoint_distance) else {
+            return;
+        };
+        let (shift_off_path, top) = (self.alignment_point_y, self.y - self.alignment_point_y);
+        self.x = midpoint.x - tangent.x * half_advance - tangent.y * shift_off_path;
+        self.alignment_point_y = midpoint.y - tangent.y * half_advance + tangent.x * shift_off_path;
+        self.y = self.alignment_point_y + top;
+        self.rotation = ak::math::atan2(tangent.y, tangent.x);
+    }
 }
 
 /// Appends the cell of each character the edits map the given cells back to: Where an edit turned characters into
@@ -214,7 +237,9 @@ fn append_svg_text_character_cells(
             width: end_x - first.x - spacing_after_each_character,
             height,
             alignment_point_y: 0.0,
+            rotation: 0.0,
             starts_typographic_character: true,
+            is_off_path: false,
         };
         cells.push(cell);
         cells.extend(std::iter::repeat_n(
@@ -236,7 +261,9 @@ fn append_svg_text_character_cells(
             width: 0.0,
             height,
             alignment_point_y: 0.0,
+            rotation: 0.0,
             starts_typographic_character: false,
+            is_off_path: false,
         },
         length_in_code_units - covered,
     ));
@@ -432,6 +459,11 @@ pub(crate) struct RarerSvgAttributeFacts {
     pub text_length_adjusts_glyphs: bool,
     /// The `startOffset` of a `<textPath>`, against the length of the path it follows.
     pub text_path_start_offset: FfiSvgNumberPercentage,
+    /// The path that the `path` attribute of a `<textPath>` describes, which it follows rather than the shape its
+    /// `href` names, unless the attribute describes none.
+    pub text_path_path: Option<std::sync::Arc<libgfx_rust::path::Path>>,
+    /// Whether the `side` of a `<textPath>` is `right`, so that it follows its path backwards.
+    pub text_path_is_on_right_side: bool,
     /// An `<svg>`'s `width` and `height` where they are a `<length>`, which its natural size is
     /// negotiated from.
     pub natural_width: FfiSvgLengthValue,
@@ -569,6 +601,8 @@ static DEFAULT_RARER_SVG_ATTRIBUTE_FACTS: RarerSvgAttributeFacts = RarerSvgAttri
         value: 0.0,
         is_percentage: false,
     },
+    text_path_path: None,
+    text_path_is_on_right_side: false,
     natural_width: FfiSvgLengthValue {
         value: 0.0,
         kind: 0,
@@ -3142,11 +3176,9 @@ impl<'pass> SvgFormattingContext<'pass> {
     }
 
     /// The glyph outlines a <textPath> renders: its whole subtree's text, shaped from the origin
-    /// and then laid along the shape its `href` names. Each run of text is shaped in the style of
+    /// and then laid along the path its `path` describes or the shape its `href` names. Each run of text is shaped in the style of
     /// the element it's in. Also returns the glyph cell of each of its characters.
     /// https://svgwg.org/svg2-draft/text.html#TextPathElement
-    /// FIXME: The character cells are those of the text shaped from the origin; they aren't moved
-    ///        onto the path or rotated along it, so only their advances are meaningful.
     /// Where some of its own text follows a child element, also returns the parts its path paints in.
     fn svg_text_path_box_path(
         &self,
@@ -3157,7 +3189,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         Option<Vec<fragment_tree::SvgTextSegment>>,
     ) {
         let empty = || libgfx_rust::path::Path::new();
-        let Some(shape_path) = self.svg_referenced_shape_path(text_path_box) else {
+        let Some((shape_path, author_path_length)) = self.path_followed_by_text(text_path_box) else {
             self.text_on_path_glyphs.borrow_mut().clear();
             return (empty(), Vec::new(), None);
         };
@@ -3233,6 +3265,7 @@ impl<'pass> SvgFormattingContext<'pass> {
                 shifts.push(shift);
                 cell.x += shift.x;
                 cell.y += shift.y;
+                cell.alignment_point_y = shift_off_path + shift.y;
                 let end = cell.x + cell.width;
                 extent_start = extent_start.min(cell.x).min(end);
                 extent_end = extent_end.max(cell.x).max(end);
@@ -3288,11 +3321,18 @@ impl<'pass> SvgFormattingContext<'pass> {
         }
 
         // https://svgwg.org/svg2-draft/text.html#TextPathElementStartOffsetAttribute
-        let mut start_offset = self
-            .svg_attributes(text_path_box)
-            .rarer()
-            .text_path_start_offset
-            .resolve_relative_to(shape_path.length());
+        let start_offset = self.svg_attributes(text_path_box).rarer().text_path_start_offset;
+        let measured_path = libgfx_rust::path::MeasuredPath::new(&shape_path);
+        let path_length = measured_path.length();
+        let mut start_offset = match author_path_length {
+            // https://svgwg.org/svg2-draft/text.html#TextLayoutPath
+            // "Let offset be the value of the 'textPath' element's 'startOffset' attribute, adjusted due to any
+            // 'pathLength' attribute on the referenced element."
+            Some(author_path_length) if !start_offset.is_percentage && start_offset.value != 0.0 => {
+                start_offset.value / author_path_length * path_length
+            }
+            _ => start_offset.resolve_relative_to(path_length),
+        };
         // FIXME: Take writing mode and text direction into account.
         if extent_start <= extent_end {
             let leading_dx = leading_dx.unwrap_or(0.0);
@@ -3304,6 +3344,13 @@ impl<'pass> SvgFormattingContext<'pass> {
             }
         }
 
+        for cell in character_cells
+            .iter_mut()
+            .chain(cells_of_elements.values_mut().flatten())
+        {
+            cell.place_along(&measured_path, start_offset);
+        }
+
         let start_offset = start_offset + scale_origin * (1.0 - glyph_scale);
 
         let mut text_on_path_glyphs = self.text_on_path_glyphs.borrow_mut();
@@ -3313,7 +3360,7 @@ impl<'pass> SvgFormattingContext<'pass> {
             text_on_path_glyphs.insert(
                 element,
                 (
-                    shape_path.place_glyph_runs_along(&element_runs, start_offset, glyph_scale),
+                    measured_path.place_glyph_runs_along(&element_runs, start_offset, glyph_scale),
                     cells,
                 ),
             );
@@ -3325,7 +3372,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let mut segments = Vec::new();
         let paints_as_one_path = runs.iter().all(|(after_child, _)| after_child.is_invalid());
         for (after_child, own_runs) in runs {
-            let part = shape_path.place_glyph_runs_along(&own_runs, start_offset, glyph_scale);
+            let part = measured_path.place_glyph_runs_along(&own_runs, start_offset, glyph_scale);
             path.append_path(&part);
             if !paints_as_one_path {
                 segments.push(fragment_tree::SvgTextSegment {
@@ -3338,10 +3385,30 @@ impl<'pass> SvgFormattingContext<'pass> {
         (path, character_cells, (!paints_as_one_path).then_some(segments))
     }
 
-    /// The geometry of the shape element an SVG reference names, read from what that element
+    /// The path that the text of a `<textPath>` follows, and the length that the author gives it, if any.
+    /// https://svgwg.org/svg2-draft/text.html#TextLayoutPath
+    fn path_followed_by_text(&self, text_path_box: Node) -> Option<(libgfx_rust::path::Path, Option<f32>)> {
+        let attributes = self.svg_attributes(text_path_box).rarer();
+        // https://svgwg.org/svg2-draft/text.html#TextPathElement
+        // "If the 'path' attribute is specified but the path data results in no valid path segments [...], then the
+        // 'href' attribute must be used instead."
+        let (path, author_path_length) = match &attributes.text_path_path {
+            Some(path) => (path.as_ref().clone(), None),
+            None => self.svg_referenced_shape_path(text_path_box)?,
+        };
+        // "If the 'side' attribute of the 'textPath' element is 'right', then reverse path."
+        let path = if attributes.text_path_is_on_right_side {
+            path.reversed()
+        } else {
+            path
+        };
+        Some((path, author_path_length))
+    }
+
+    /// The geometry of the shape element an SVG reference names, and its `pathLength`, read from what that element
     /// published rather than from a box: a `<textPath>`'s target is normally a `<path>` inside a
     /// `<defs>`, and a `<defs>` builds no box at all.
-    fn svg_referenced_shape_path(&self, referring_box: Node) -> Option<libgfx_rust::path::Path> {
+    fn svg_referenced_shape_path(&self, referring_box: Node) -> Option<(libgfx_rust::path::Path, Option<f32>)> {
         let arena = self.run.pass.arena();
         let referrer = arena.node_style_node(referring_box)?;
         let atom = self.svg_attributes(referring_box).reference_fragment_atom;
@@ -3351,6 +3418,11 @@ impl<'pass> SvgFormattingContext<'pass> {
         if attributes.geometry_kind == SVG_GEOMETRY_KIND_NONE {
             return None;
         }
+        let author_path_length = attributes
+            .rarer()
+            .has_path_length
+            .then_some(attributes.rarer().path_length)
+            .filter(|&length| length >= 0.0);
         let style = arena.style_node_style(shape)?;
         // SAFETY: The record the element published is retained for the pass.
         let style = StyleValues::new(unsafe { style.view() });
@@ -3364,7 +3436,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         // the current 'text' element.
         // NB: Only the element's own transform applies, not those of its ancestors.
         if style.transform().resolved_transforms.length == 0 {
-            return Some(path);
+            return Some((path, author_path_length));
         }
         let [x, y, width, height] = path.bounding_box();
         let reference_box = match used_transform::used_transform_box(*style, true) {
@@ -3400,7 +3472,7 @@ impl<'pass> SvgFormattingContext<'pass> {
         let transform =
             used_transform::transform_about_origin(*style, css_pixel_rect_of(reference_box), |_| None, None)
                 .to_affine();
-        Some(path.copy_transformed(transform.values))
+        Some((path.copy_transformed(transform.values), author_path_length))
     }
 
     fn svg_attributes(&self, node: Node) -> &'pass SvgAttributeFacts {
@@ -4634,15 +4706,13 @@ pub(crate) fn svg_root_natural_size(
 }
 
 /// Overwrites the content size of the document element's `<svg>`, which the layout entry sized as the viewport in
-/// `cells`, with its styled width and height (from <svg width height ...>) where they are lengths. A decoded SVG image
-/// keeps the size of the viewport it is drawn into.
+/// `cells`, with its styled width and height (from <svg width height ...>) where they are lengths.
 pub(crate) fn size_document_element_svg_from_its_width_and_height(
     pass: &LayoutPass<'_>,
     svg: Node,
     cells: &mut used_values::RootInputCells,
 ) {
-    if !node_facts::has_flag(pass.node_data(svg), NodeFlag::IsDocumentElement) || pass.arena().document_is_decoded_svg()
-    {
+    if !node_facts::has_flag(pass.node_data(svg), NodeFlag::IsDocumentElement) {
         return;
     }
     // NOTE: If a height had not been provided by the svg element, it was set to the height of the container

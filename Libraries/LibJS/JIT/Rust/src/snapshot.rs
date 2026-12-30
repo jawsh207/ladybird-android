@@ -118,15 +118,18 @@ pub struct ExecutableSnapshot {
     /// `FunctionFrameFields`), if known, for code that pushes frames of it.
     /// For index 0, those of the compiled function.
     pub function_fields: Option<FunctionFrameFields>,
-    /// The `[[Environment]]` of `function`, which stays the same for the
-    /// function's lifetime. Inlining candidates need no function
-    /// environment, so it is the lexical and variable environment of their
-    /// frames.
-    pub environment: Option<CellId>,
+    /// The `[[PrivateEnvironment]]` of an ECMAScript inlining candidate.
+    /// Like `function_fields.environment`, it is fixed for that function,
+    /// but other closures of the same executable can have a different one.
+    pub private_environment: Option<CellId>,
     /// Object values of captured bindings at compile time. Each load must
     /// check the value before using it as a constant, since bindings and
     /// the environments of other closures sharing the executable may differ.
     pub captured_bindings: List<(EnvironmentCoordinate, GlobalValueSnapshot)>,
+    /// The captured bindings that keep the value they had at compile time,
+    /// in all frames of the executable. None of them is in
+    /// `captured_bindings`.
+    pub final_bindings: List<FinalBindingSnapshot>,
     /// What the imports that the `GetImport` instructions read give, as far as it is known.
     pub imports: List<ImportSnapshot>,
     /// What the exports give that `GetById` instructions read from imported module namespace objects.
@@ -265,6 +268,22 @@ pub enum ModuleBindingSnapshot {
     },
 }
 
+/// A captured binding that keeps its value while the dependencies
+/// `OnlyClosure(shared_data)` and `CapturedBindingUnassigned { environment,
+/// index }` hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalBindingSnapshot {
+    pub coordinate: EnvironmentCoordinate,
+    pub value: GlobalValueSnapshot,
+    /// The shared data of the function whose frames find the binding at
+    /// `coordinate`.
+    pub shared_data: CellId,
+    /// The environment the binding is in.
+    pub environment: CellId,
+    /// Whether the binding can never be assigned.
+    pub is_immutable: bool,
+}
+
 /// The value of a global variable when the snapshot was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalValueSnapshot {
@@ -273,6 +292,11 @@ pub struct GlobalValueSnapshot {
     /// The value's cell, for values that are cells, which code that folds
     /// the value embeds.
     pub cell: Option<CellId>,
+    /// Whether the value is an object of the class of plain objects, whose only own string-keyed properties are those
+    /// of its shape. The class of an object never changes.
+    pub is_plain_object: bool,
+    /// The object's shape, if the code may depend on it staying stable.
+    pub stable_shape: Option<CellId>,
     /// Which intrinsic the value is, if it is one the compiler knows.
     pub intrinsic: Option<Intrinsic>,
     /// The snapshot executable of the value, if it is a function whose
@@ -345,6 +369,9 @@ pub struct ShapeSnapshot {
     /// only allocate an object itself if they fit a size class
     /// (`ObjectAllocationInfo::size_class_for()`).
     pub property_count: u32,
+    /// How many of them objects of this shape end up with where they get
+    /// more, as far as the runtime knows.
+    pub property_count_after_additions: u32,
 }
 
 /// The function object an inlining candidate executable belongs to. Code that
@@ -605,15 +632,17 @@ pub struct ForwardedCallSnapshot {
     /// The index in `Snapshot::executables` of `target`'s executable, if it
     /// is an inlining candidate.
     pub inline_executable: Option<u32>,
-    /// For bound functions that are inlining candidates: the bound `this`, as
-    /// a NaN-boxed value, and where the bound arguments start in
-    /// `FeedbackSnapshot::bound_arguments`, and how many there are.
+    /// For bound functions that are inlining candidates or have a
+    /// `native_call`: the bound `this`, as a NaN-boxed value, and where the
+    /// bound arguments start in `FeedbackSnapshot::bound_arguments`, and how
+    /// many there are.
     pub bound_this: u64,
     pub bound_arguments_start: u32,
     pub bound_argument_count: u32,
     /// `target`, if it is a raw native function, for calls forwarded through
-    /// `Function.prototype.call` and callbacks, which JIT code can make
-    /// directly if it has an `entry` (see `Op::CallNative`).
+    /// `Function.prototype.call`, functions bound to no arguments, and
+    /// callbacks, which JIT code can make directly if it has an `entry` (see
+    /// `Op::CallNative`).
     pub native_call: Option<NativeCallTarget>,
     /// For callbacks: `target`, if JIT code can call it directly.
     pub direct_call: OptionalRow<DirectCallTarget>,
@@ -782,6 +811,8 @@ pub enum PropertyCacheKind {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PropertyCacheSnapshot {
     pub kind: PropertyCacheKind,
+    /// Whether the cache is megamorphic and has the property for primitives.
+    pub megamorphic_for_primitives: bool,
     /// The non-empty entries.
     pub entries: List<PropertyCacheEntrySnapshot>,
     /// The method the cache only ever found for strings or for numbers, if it did (see `PrimitiveMethodSnapshot`).
@@ -1129,17 +1160,18 @@ intrinsics! {
     ObjectCreate: helper(
         Value; [Value, OptionalValue] => Value, reads(SHAPES), writes(SHAPES), facts(extra_arguments_are_observable)
     );
-    /// `Object.assign` with at most one source.
-    // NB: The helper declines, before it copies anything, where the
-    //     target does not take all properties of the source in one
-    //     go (see `ObjectCreate`). Copying changes the shape of the
-    //     target without a transition, and keeps a copy plan, with
-    //     the shapes it makes, on the shape of the source.
+    /// `Object.assign`.
+    // NB: The helper declines where the target does not take all
+    //     properties of a source in one go. The builtin then copies
+    //     the sources before that one again, which nothing can
+    //     observe: no code ran since. Copying changes the shape of
+    //     the target without a transition, and keeps a copy plan,
+    //     with the shapes it makes, on the shape of the source.
     ObjectAssign: helper(
-        Value; [Value, OptionalValue] => Value,
+        Value; [Value, Values] => Value,
         reads(NAMED | ELEMENT_COUNTS),
         writes(NAMED),
-        facts(extra_arguments_are_observable, declines_for_whole_kinds),
+        facts(declines_for_whole_kinds),
     );
     /// `Object.getOwnPropertyNames`.
     // NB: Like `ObjectKeys`, whose shape the helper reads the keys
@@ -1933,9 +1965,13 @@ pub struct RuntimeInfo {
     pub to_boolean: u64,
     /// `u64 asm_helper_strictly_equals(u64 encoded_lhs, u64 encoded_rhs)`, returning 0 or 1.
     pub strictly_equals: u64,
+    /// `i32 libjs_jit_string_order(PrimitiveString*, PrimitiveString*)`, returning -1, 0 or 1.
+    pub string_order: u64,
     /// `u64 libjs_jit_primitive_to_string(VM*, u64 primitive)`:
     /// `String(primitive)`, or the empty value on overflow.
     pub primitive_to_string: u64,
+    /// Build a string from a short ASCII storage word after a cache miss.
+    pub short_string_cache_miss: u64,
     /// The runtime helpers of the intrinsics JIT code calls through them
     /// (see `Intrinsic::helper_call()`).
     pub helper_calls: HelperCallAddresses,
@@ -2601,7 +2637,8 @@ pub struct RuntimeOffsets {
     pub ecmascript_function_flag_has_rare_data: u32,
 }
 
-/// How much one compile job inlines, in bytecode instructions of the callees.
+/// How much one compile job inlines, in bytecode instructions of the callees,
+/// where `bytecode::InliningCost` counts them for the maximum and the budget.
 /// The default inlines nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InliningLimits {
@@ -2769,6 +2806,7 @@ rows! {
     proxy_gets: ProxyGetSnapshot,
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
+    final_bindings: FinalBindingSnapshot,
     imports: ImportSnapshot,
     namespace_exports: NamespaceExportSnapshot,
     object_shape_caches: Option<ShapeSnapshot>,
@@ -3124,12 +3162,10 @@ pub struct RuntimeLayout {
     /// the cell, at `primitive_string_inline_storage`.
     pub primitive_string_deferred_kind_inline: u8,
     pub primitive_string_inline_storage: u32,
-    /// Short `Utf16String`s keep their ASCII bytes in the storage word: its
-    /// lowest byte holds `utf16_short_string_flag` and the byte count,
-    /// shifted left by `utf16_short_string_byte_count_shift`, and the bytes
-    /// follow. Other storage words point at a `Utf16StringData`.
+    /// Short `Utf16String`s store a tag with their code unit count and
+    /// width, followed by aligned Latin-1 or UTF-16 code units.
     pub utf16_short_string_flag: u8,
-    pub utf16_short_string_byte_count_shift: u8,
+    pub utf16_short_string_length_shift: u8,
     /// The lowest byte of the storage word of a static `Utf16String`, which
     /// has the short string flag too. Its data is in the table of static
     /// strings, at `utf16_static_string_data + (word >> 8) * 8`, with the

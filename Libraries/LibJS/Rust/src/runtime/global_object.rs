@@ -5,7 +5,6 @@
  */
 
 use core::fmt::Write;
-use core::ops::Deref;
 use liballocator::Vector;
 
 use ak::Utf16String;
@@ -25,13 +24,11 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, NativeIntrinsicAccessor};
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::{Realm, SharedArrayBufferBinding};
 use crate::runtime::string_conversions::parse_first_number_f64;
-use crate::runtime::value_conversions::is_js_whitespace;
-use crate::utf16::Utf16View;
+use crate::utf16::{TrimMode, Utf16View};
 
 /// The global object of a realm, which SetDefaultGlobalBindings gives the properties of clause 19. Hosts that need
 /// more extend it.
@@ -42,14 +39,6 @@ pub struct GlobalObject {
 }
 
 define_cell!(GlobalObject, Object, extends: [Object]);
-
-impl Deref for GlobalObject {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl GlobalObject {
     /// The global object of `realm`, for `class`, which is GlobalObject or a class that extends it.
@@ -294,11 +283,8 @@ fn js_nan() -> Value {
 /// TrimString(string, start), for a string that is already a String: the string without its leading white space.
 // FIXME: Use the TrimString of the String builtins once they exist.
 fn trim_string_start(string: Utf16View<'_>) -> Utf16View<'_> {
-    let length = string.length_in_code_units();
-    let start = (0..length)
-        .find(|index| !is_js_whitespace(string.code_unit_at(*index)))
-        .unwrap_or(length);
-    string.substring_view(start, length - start)
+    let range = string.trim_js_whitespace_range(TrimMode::Left);
+    string.substring_view(range.start, range.len())
 }
 
 /// The Record CodePointAt ( string, position ) returns.
@@ -636,7 +622,7 @@ impl GlobalObject {
         // 2. Let preserveEscapeSet be ";/?:@&=+$,#".
         // 3. Return ? Decode(uriString, preserveEscapeSet).
         let decoded = decode(vm, Utf16View::of_string(&uri_string), ";/?:@&=+$,#")?;
-        Ok(Value::from_string(PrimitiveString::create(vm, decoded)))
+        Ok(Value::from_utf16_string(vm, decoded))
     }
 
     // 19.2.6.2 decodeURIComponent ( encodedURIComponent ), https://tc39.es/ecma262/#sec-decodeuricomponent-encodeduricomponent
@@ -649,7 +635,7 @@ impl GlobalObject {
         // 2. Let preserveEscapeSet be the empty String.
         // 3. Return ? Decode(componentString, preserveEscapeSet).
         let decoded = decode(vm, Utf16View::of_string(&uri_string), "")?;
-        Ok(Value::from_string(PrimitiveString::create(vm, decoded)))
+        Ok(Value::from_utf16_string(vm, decoded))
     }
 
     // 19.2.6.3 encodeURI ( uri ), https://tc39.es/ecma262/#sec-encodeuri-uri
@@ -666,7 +652,7 @@ impl GlobalObject {
             Utf16View::of_string(&uri_string),
             ";/?:@&=+$,abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!~*'()#",
         )?;
-        Ok(Value::from_string(PrimitiveString::create(vm, encoded)))
+        Ok(Value::from_utf16_string(vm, encoded))
     }
 
     // 19.2.6.4 encodeURIComponent ( uriComponent ), https://tc39.es/ecma262/#sec-encodeuricomponent-uricomponent
@@ -683,7 +669,7 @@ impl GlobalObject {
             Utf16View::of_string(&uri_string),
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.!~*'()",
         )?;
-        Ok(Value::from_string(PrimitiveString::create(vm, encoded)))
+        Ok(Value::from_utf16_string(vm, encoded))
     }
 
     // B.2.1.1 escape ( string ), https://tc39.es/ecma262/#sec-escape-string
@@ -745,10 +731,7 @@ impl GlobalObject {
         }
 
         // 7. Return R.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            Utf16String::from_utf16(&escaped),
-        )))
+        Ok(Value::from_utf16_string(vm, Utf16String::from_utf16(&escaped)))
     }
 
     // B.2.1.2 unescape ( string ), https://tc39.es/ecma262/#sec-unescape-string
@@ -818,10 +801,7 @@ impl GlobalObject {
         }
 
         // 6. Return R.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            Utf16String::from_utf16(&unescaped),
-        )))
+        Ok(Value::from_utf16_string(vm, Utf16String::from_utf16(&unescaped)))
     }
 }
 

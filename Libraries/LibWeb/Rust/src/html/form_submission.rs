@@ -15,10 +15,11 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 
 use ak::Utf16String;
 
+use crate::bindings_hooks::bindings_hooks;
+use crate::dom::dispatch::fire_formdata_event;
 use crate::dom::element::as_element;
 use crate::dom::element_core::FORM_CONSTRUCTING_ENTRY_LIST;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
@@ -31,7 +32,6 @@ use crate::dom::hooks;
 use crate::dom::hooks::DIRECTIONALITY_LTR;
 use crate::dom::hooks::FormNavigation;
 use crate::dom::hooks::FormPostResource;
-use crate::dom::hooks::FormStep;
 use crate::dom::hooks::REQUEST_CONTENT_TYPE_MULTIPART_FORM_DATA;
 use crate::dom::hooks::REQUEST_CONTENT_TYPE_TEXT_PLAIN;
 use crate::dom::hooks::REQUEST_CONTENT_TYPE_URLENCODED;
@@ -59,6 +59,7 @@ use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_controls::is_submit_button;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
+use crate::html::fragment_scrolling::is_completely_loaded;
 use crate::html::hyperlink::{get_an_elements_noopener, get_an_elements_target, link_types_include};
 use crate::html::navigable::{ActivateTab, LocalNavigableRef, NavigableRef, UserNavigationInvolvement};
 use crate::html::navigable_container::node_navigable;
@@ -121,7 +122,7 @@ pub trait EntryList {
     fn into_raw(self: Box<Self>) -> NonNull<c_void>;
 }
 
-/// What the Rust bindings do for form submission, which register it with [`register_entry_list_ops`].
+/// What the Rust bindings do for form submission.
 pub struct EntryListOps {
     /// A new empty entry list, for the construction of an entry list for the form.
     pub create: fn(form: &NodeCell) -> Box<dyn EntryList>,
@@ -132,17 +133,8 @@ pub struct EntryListOps {
     pub get_an_encoding: fn(label: &Utf16String, output: bool) -> Option<Utf16String>,
 }
 
-static OPS: OnceLock<EntryListOps> = OnceLock::new();
-
 fn ops() -> &'static EntryListOps {
-    OPS.get()
-        .expect("the bindings register the entry list operations before any form exists")
-}
-
-/// Registers what the Rust bindings do for form submission, which each agent does as it starts, before any form exists
-/// in it. All of them register the same operations, of which the first stay.
-pub fn register_entry_list_ops(ops: EntryListOps) {
-    OPS.get_or_init(|| ops);
+    &bindings_hooks().form_submission
 }
 
 /// The type attribute state of `element`, if it is an input element.
@@ -216,7 +208,7 @@ pub(crate) fn construct_entry_list(
 
     // 7. Fire an event named formdata at form using FormDataEvent, with the formData attribute initialized to form data
     //    and the bubbles attribute initialized to true.
-    hooks::fire_formdata_event(main_thread, form, form_data);
+    fire_formdata_event(main_thread, form, form_data);
 
     // 8. Set form's constructing entry list to false.
     set_flag(form, FORM_CONSTRUCTING_ENTRY_LIST, false);
@@ -532,8 +524,7 @@ pub(crate) fn submit_entry_list(
     // 25. If form document equals targetNavigable's active document, and form document has not yet completely loaded,
     //     then set historyHandling to "replace".
     let active_document = target_navigable.as_local().and_then(LocalNavigableRef::active_document);
-    let replace = active_document == Some(form_document)
-        && !hooks::form_step(main_thread, form_document, FormStep::IsCompletelyLoaded, None);
+    let replace = active_document == Some(form_document) && !is_completely_loaded(form_document);
 
     let submission = Submission {
         form,

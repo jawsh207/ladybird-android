@@ -5,7 +5,6 @@
  */
 
 use core::cell::{Cell, RefCell};
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -18,16 +17,14 @@ use crate::layout::object::Object;
 use crate::layout::value::Value;
 use crate::runtime::array::Array;
 use crate::runtime::common_property_names::NAMES;
-use crate::runtime::completion::{Must, ThrowCompletionOr};
+use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
-use crate::runtime::intl::abstract_operations::StringOrBoolean;
+use crate::runtime::intl::abstract_operations::{StringOrBoolean, create_array_of_parts};
 use crate::runtime::intl::intl_object::{IntlObject, ResolutionOptionDescriptor};
 use crate::runtime::intl::mathematical_value::{MathematicalValue, MathematicalValueSymbol, bigint_to_base_10};
 use crate::runtime::intl::number_format_function::NumberFormatFunction;
 use crate::runtime::object::MayInterfereWithIndexedPropertyAccess;
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::value::PreferredType;
 use crate::runtime::value_conversions::{
@@ -93,14 +90,6 @@ define_cell!(
     finalize: finalize,
     external_memory_size: external_memory_size
 );
-
-impl Deref for NumberFormatBase {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Finalize for NumberFormatBase {
     fn finalize(&self) {
@@ -389,14 +378,6 @@ pub struct NumberFormat {
 
 define_cell!(NumberFormat, Object, extends: [NumberFormatBase, Object]);
 
-impl Deref for NumberFormat {
-    type Target = NumberFormatBase;
-
-    fn deref(&self) -> &NumberFormatBase {
-        &self.base
-    }
-}
-
 impl NumberFormat {
     pub fn new(vm: &Vm, realm: Gc<Realm>, prototype: Gc<Object>) -> NumberFormat {
         NumberFormat {
@@ -515,9 +496,9 @@ impl NumberFormat {
 
     pub fn use_grouping_to_value(&self, vm: &Vm) -> Value {
         match self.use_grouping.get() {
-            Grouping::Always | Grouping::Auto | Grouping::Min2 => Value::from_string(
-                PrimitiveString::create_from_utf8(vm, unicode::grouping_to_string(self.use_grouping.get())),
-            ),
+            Grouping::Always | Grouping::Auto | Grouping::Min2 => {
+                Value::from_utf8(vm, unicode::grouping_to_string(self.use_grouping.get()))
+            }
             Grouping::False => Value::from_bool(false),
         }
     }
@@ -621,39 +602,19 @@ pub fn format_numeric_to_parts(vm: &Vm, number_format: Gc<NumberFormat>, number:
     let parts = partition_number_pattern(&number_format, number);
 
     // 2. Let result be ! ArrayCreate(0).
-    let result = Array::create(vm, realm, 0, None).must();
-
     // 3. Let n be 0.
     // 4. For each Record { [[Type]], [[Value]] } part in parts, do
-    for (n, part) in parts.into_iter().enumerate() {
+    let result = create_array_of_parts(vm, realm, parts, |part, create| {
         // a. Let O be OrdinaryObjectCreate(%Object.prototype%).
-        let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
         // b. Perform ! CreateDataPropertyOrThrow(O, "type", part.[[Type]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.type_,
-                Value::from_string(PrimitiveString::create(vm, part.type_)),
-            )
-            .must();
+        create(&NAMES.type_, part.type_);
 
         // c. Perform ! CreateDataPropertyOrThrow(O, "value", part.[[Value]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.value,
-                Value::from_string(PrimitiveString::create(vm, part.value)),
-            )
-            .must();
+        create(&NAMES.value, part.value);
 
         // d. Perform ! CreateDataPropertyOrThrow(result, ! ToString(n), O).
-        result
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
-            .must();
-
         // e. Increment n by 1.
-    }
+    });
 
     // 5. Return result.
     result
@@ -801,48 +762,22 @@ pub fn format_numeric_range_to_parts(
     let parts = partition_number_range_pattern(vm, &number_format, start, end)?;
 
     // 2. Let result be ! ArrayCreate(0).
-    let result = Array::create(vm, realm, 0, None).must();
-
     // 3. Let n be 0.
     // 4. For each Record { [[Type]], [[Value]] } part in parts, do
-    for (n, part) in parts.into_iter().enumerate() {
+    let result = create_array_of_parts(vm, realm, parts, |part, create| {
         // a. Let O be OrdinaryObjectCreate(%Object.prototype%).
-        let object = Object::create(vm, realm, Some(realm.object_prototype()));
-
         // b. Perform ! CreateDataPropertyOrThrow(O, "type", part.[[Type]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.type_,
-                Value::from_string(PrimitiveString::create(vm, part.type_)),
-            )
-            .must();
+        create(&NAMES.type_, part.type_);
 
         // c. Perform ! CreateDataPropertyOrThrow(O, "value", part.[[Value]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.value,
-                Value::from_string(PrimitiveString::create(vm, part.value)),
-            )
-            .must();
+        create(&NAMES.value, part.value);
 
         // d. Perform ! CreateDataPropertyOrThrow(O, "source", part.[[Source]]).
-        object
-            .create_data_property_or_throw(
-                vm,
-                &NAMES.source,
-                Value::from_string(PrimitiveString::create(vm, part.source)),
-            )
-            .must();
+        create(&NAMES.source, part.source);
 
         // e. Perform ! CreateDataPropertyOrThrow(result, ! ToString(n), O).
-        result
-            .create_data_property_or_throw(vm, &PropertyKey::from_number(n as u64), Value::from_object(object))
-            .must();
-
         // f. Increment n by 1.
-    }
+    });
 
     // 5. Return result.
     Ok(result)

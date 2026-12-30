@@ -11,11 +11,10 @@ use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::service_worker_global_scope_from_global_object;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::realm_data::realm_data;
@@ -80,12 +79,6 @@ impl Wrappable for ServiceWorkerRegistration {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for ServiceWorkerRegistration {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -178,10 +171,7 @@ impl ServiceWorkerRegistration {
             return Ok(StoredPromise::create_rejected_with_exception(
                 vm,
                 self.realm,
-                Exception::Dom(
-                    "InvalidStateError",
-                    Utf16String::from_utf8("The registration has no service worker to update"),
-                ),
+                Exception::dom("InvalidStateError", "The registration has no service worker to update"),
             )
             .load(cx));
         };
@@ -195,9 +185,9 @@ impl ServiceWorkerRegistration {
             return Ok(StoredPromise::create_rejected_with_exception(
                 vm,
                 self.realm,
-                Exception::Dom(
+                Exception::dom(
                     "InvalidStateError",
-                    Utf16String::from_utf8("An installing service worker cannot update its registration"),
+                    "An installing service worker cannot update its registration",
                 ),
             )
             .load(cx));

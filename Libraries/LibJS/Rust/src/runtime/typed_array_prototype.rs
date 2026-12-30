@@ -5,13 +5,11 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
 #[cfg(feature = "jit")]
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 #[cfg(feature = "jit")]
 use crate::bytecode::property_access::cached_property_slot;
-use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -20,7 +18,7 @@ use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 #[cfg(feature = "jit")]
 use crate::runtime::abstract_operations::cached_species_getter_is_builtin;
-use crate::runtime::abstract_operations::{checked_js_string_length_sum, species_constructor};
+use crate::runtime::abstract_operations::{checked_js_string_length_sum, clamp_relative_index, species_constructor};
 use crate::runtime::array::{Array, sort_items_with_comparator};
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Order, clone_array_buffer, numeric_to_raw_bytes};
 use crate::runtime::array_iterator::ArrayIterator;
@@ -33,10 +31,7 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::parse_builtin_file;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{
-    MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, ShouldThrowExceptions,
-    define_object_class,
-};
+use crate::runtime::object::{PropertyKind, ShouldThrowExceptions, define_prototype};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::{PropertyKey, StringMayBeNumber};
@@ -53,17 +48,7 @@ use crate::runtime::value::{is_strictly_equal, same_value, same_value_zero};
 use crate::runtime::value_conversions::MAX_ARRAY_LIKE_INDEX;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
-/// %TypedArray.prototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct TypedArrayPrototype {
-    base: Object,
-}
-
-define_object_class!(TypedArrayPrototype, extends: [Object], methods: {
-    initialize: TypedArrayPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(TypedArrayPrototype);
 
 fn typed_array_from_this(vm: &Vm) -> ThrowCompletionOr<Gc<TypedArrayBase>> {
     let this_value = vm.this_value();
@@ -163,18 +148,6 @@ fn typed_array_species_create(
 
     // 6. Return result.
     Ok(result)
-}
-
-/// The index that a relative index (an integer or an infinity) counts to in a list of `length` elements, as the steps of
-/// fill() and subarray() find their start and end.
-pub(crate) fn clamped_relative_index(relative_index: f64, length: usize) -> usize {
-    if relative_index == f64::NEG_INFINITY {
-        0
-    } else if relative_index < 0.0 {
-        (length as f64 + relative_index).max(0.0) as usize
-    } else {
-        relative_index.min(length as f64) as usize
-    }
 }
 
 /// The steps of %TypedArray%.prototype.fill after it converted its arguments, for a `value` of the content type of the
@@ -754,7 +727,7 @@ fn subarray_arguments(
     // 7. If relativeBegin = -∞, let beginIndex be 0.
     // 8. Else if relativeBegin < 0, let beginIndex be max(srcLength + relativeBegin, 0).
     // 9. Else, let beginIndex be min(relativeBegin, srcLength).
-    let begin_index = clamped_relative_index(relative_begin, source_length);
+    let begin_index = clamp_relative_index(relative_begin, source_length as f64) as usize;
 
     // 12. Let elementSize be TypedArrayElementSize(O).
     let element_size = typed_array.element_size();
@@ -782,7 +755,7 @@ fn subarray_arguments(
     // 11. If relativeEnd = -∞, let endIndex be 0.
     // 12. Else if relativeEnd < 0, let endIndex be max(srcLength + relativeEnd, 0).
     // 13. Else, let endIndex be min(relativeEnd, srcLength).
-    let end_index = clamped_relative_index(relative_end, source_length);
+    let end_index = clamp_relative_index(relative_end, source_length as f64) as usize;
 
     // e. Let newLength be max(endIndex - beginIndex, 0).
     // f. Let argumentsList be « buffer, 𝔽(beginByteOffset), 𝔽(newLength) ».
@@ -963,18 +936,6 @@ pub(crate) fn typed_array_species_create_abstract_operation(vm: &Vm) -> ThrowCom
 }
 
 impl TypedArrayPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<TypedArrayPrototype> {
-        realm.create_prototype_object(vm, |_| TypedArrayPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -1136,33 +1097,17 @@ impl TypedArrayPrototype {
         let relative_target = target.to_integer_or_infinity(vm)?;
 
         // 5. If relativeTarget = -∞, let targetIndex be 0.
-        let target_index = if relative_target == f64::NEG_INFINITY {
-            0.0
-        }
         // 6. Else if relativeTarget < 0, let targetIndex be max(len + relativeTarget, 0).
-        else if relative_target < 0.0 {
-            (length + relative_target).max(0.0)
-        }
         // 7. Else, let targetIndex be min(relativeTarget, len).
-        else {
-            relative_target.min(length)
-        };
+        let target_index = clamp_relative_index(relative_target, length);
 
         // 8. Let relativeStart be ? ToIntegerOrInfinity(start).
         let relative_start = start.to_integer_or_infinity(vm)?;
 
         // 9. If relativeStart = -∞, let startIndex be 0.
-        let start_index = if relative_start == f64::NEG_INFINITY {
-            0.0
-        }
         // 10. Else if relativeStart < 0, let startIndex be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            (length + relative_start).max(0.0)
-        }
         // 11. Else, let startIndex be min(relativeStart, len).
-        else {
-            relative_start.min(length)
-        };
+        let start_index = clamp_relative_index(relative_start, length);
 
         // 12. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
         let relative_end = if end.is_undefined() {
@@ -1172,17 +1117,9 @@ impl TypedArrayPrototype {
         };
 
         // 13. If relativeEnd = -∞, let endIndex be 0.
-        let end_index = if relative_end == f64::NEG_INFINITY {
-            0.0
-        }
         // 14. Else if relativeEnd < 0, let endIndex be max(len + relativeEnd, 0).
-        else if relative_end < 0.0 {
-            (length + relative_end).max(0.0)
-        }
         // 15. Else, let endIndex be min(relativeEnd, len).
-        else {
-            relative_end.min(length)
-        };
+        let end_index = clamp_relative_index(relative_end, length);
 
         // 16. Let count be min(endIndex - startIndex, len - targetIndex).
         let mut count = (end_index - start_index).min(length - target_index);
@@ -1336,7 +1273,7 @@ impl TypedArrayPrototype {
         // 7. If relativeStart = -∞, let k be 0.
         // 8. Else if relativeStart < 0, let k be max(len + relativeStart, 0).
         // 9. Else, let k be min(relativeStart, len).
-        let k = clamped_relative_index(relative_start, length);
+        let k = clamp_relative_index(relative_start, length as f64) as usize;
 
         // 10. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
         let relative_end = if end.is_undefined() {
@@ -1348,7 +1285,7 @@ impl TypedArrayPrototype {
         // 11. If relativeEnd = -∞, let final be 0.
         // 12. Else if relativeEnd < 0, let final be max(len + relativeEnd, 0).
         // 13. Else, let final be min(relativeEnd, len).
-        let final_ = clamped_relative_index(relative_end, length);
+        let final_ = clamp_relative_index(relative_end, length as f64) as usize;
 
         if !fill_typed_array(vm, &typed_array, value, k, final_) {
             return vm.throw_completion(ErrorKind::TypeError, ErrorType::BufferOutOfBounds, &[&"TypedArray"]);
@@ -1583,10 +1520,7 @@ impl TypedArrayPrototype {
         }
 
         // 9. Return R.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 23.2.3.19 %TypedArray%.prototype.keys ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.keys
@@ -1809,17 +1743,9 @@ impl TypedArrayPrototype {
         let relative_start = start.to_integer_or_infinity(vm)?;
 
         // 5. If relativeStart = -∞, let k be 0.
-        let mut k: usize = if relative_start == f64::NEG_INFINITY {
-            0
-        }
         // 6. Else if relativeStart < 0, let k be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            (length as f64 + relative_start).max(0.0) as usize
-        }
         // 7. Else, let k be min(relativeStart, len).
-        else {
-            relative_start.min(length as f64) as usize
-        };
+        let mut k = clamp_relative_index(relative_start, length as f64) as usize;
 
         // 8. If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
         let relative_end = if end.is_undefined() {
@@ -1829,17 +1755,9 @@ impl TypedArrayPrototype {
         };
 
         // 9. If relativeEnd is -∞, let final be 0.
-        let mut final_: usize = if relative_end == f64::NEG_INFINITY {
-            0
-        }
         // 10. Else if relativeEnd < 0, let final be max(len + relativeEnd, 0).
-        else if relative_end < 0.0 {
-            (length as f64 + relative_end).max(0.0) as usize
-        }
         // 11. Else, let final be min(relativeEnd, len).
-        else {
-            relative_end.min(length as f64) as usize
-        };
+        let mut final_ = clamp_relative_index(relative_end, length as f64) as usize;
 
         // 12. Let count be max(final - k, 0).
         let mut count = final_.saturating_sub(k);
@@ -2128,10 +2046,7 @@ impl TypedArrayPrototype {
         }
 
         // 7. Return R.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 23.2.3.32 %TypedArray%.prototype.toReversed ( ), https://tc39.es/ecma262/#sec-%typedarray%.prototype.toreversed

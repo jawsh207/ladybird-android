@@ -92,7 +92,7 @@ pub(crate) struct CanvasPattern {
     #[gc(untraced)]
     repetition: Canvas2DPatternRepetition,
     #[gc(untraced)]
-    transform: Cell<Option<AffineTransform>>,
+    transform: Cell<AffineTransform>,
     /// Whether the pattern is marked as not origin-clean, as its image was.
     #[gc(untraced)]
     not_origin_clean: Cell<bool>,
@@ -107,7 +107,7 @@ impl CanvasPattern {
         allocate(vm, |_| Self {
             image,
             repetition,
-            transform: Cell::new(None),
+            transform: Cell::new(AffineTransform::identity()),
             not_origin_clean: Cell::new(false),
         })
     }
@@ -135,9 +135,7 @@ impl CanvasPattern {
             parse_repetition(repetition)
         };
         let Some(repetition) = repetition else {
-            return Err(Exception::syntax_error(Utf16String::from_ascii(
-                b"Repetition value is not valid",
-            )));
+            return Err(Exception::dom("SyntaxError", "Repetition value is not valid"));
         };
 
         // 6. Let pattern be a new CanvasPattern object with the image image and the repetition behavior given by
@@ -172,8 +170,8 @@ impl CanvasPattern {
         self.repetition
     }
 
-    /// The transformation matrix of the pattern, which it has once setTransform() gave it one.
-    pub(crate) fn transform(&self) -> Option<AffineTransform> {
+    /// The transformation matrix of the pattern.
+    pub(crate) fn transform(&self) -> AffineTransform {
         self.transform.get()
     }
 
@@ -189,7 +187,7 @@ impl CanvasPattern {
         }
 
         // 3. Reset the pattern's transformation matrix to matrix.
-        self.transform.set(Some(matrix.to_affine_transform()));
+        self.transform.set(matrix.to_affine_transform());
 
         Ok(())
     }

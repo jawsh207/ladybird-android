@@ -28,7 +28,7 @@ use super::dom_matrix::DOMMatrix;
 use super::dom_point::DOMPoint;
 use super::dom_point_read_only::{DOMPointInit, DOMPointReadOnly};
 use super::matrix::{ColumnMajor, Matrix4, to_radians};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, allocate, realm_is_window};
+use crate::bindings::interface::{Ref, Wrappable, allocate, realm_is_window};
 use crate::bindings::structured_data::{Serializable, SerializationReader, SerializationWriter};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
@@ -61,7 +61,7 @@ impl Deref for AnyDOMMatrixReadOnly {
     fn deref(&self) -> &DOMMatrixReadOnly {
         match self {
             Self::DOMMatrixReadOnly(matrix) => matrix,
-            Self::DOMMatrix(matrix) => matrix.parent(),
+            Self::DOMMatrix(matrix) => matrix,
         }
     }
 }
@@ -127,9 +127,7 @@ impl DOMMatrixReadOnly {
             Some(DOMStringOrUnrestrictedDoubleSequence::DOMString(init)) => {
                 // 1. If current global object is not a Window object, then throw a TypeError exception.
                 if !realm_is_window(cx.realm()) {
-                    return Err(Exception::TypeError(Utf16String::from_ascii(
-                        b"This can only be used in a Window context",
-                    )));
+                    return Err(Exception::type_error("This can only be used in a Window context"));
                 }
 
                 // 2. Parse init into an abstract matrix, and let matrix and 2dTransform be the result. If the result
@@ -270,11 +268,8 @@ impl DOMMatrixReadOnly {
         //    with a sequence of numbers taking the values from array32 in the provided order.
         // -> Otherwise
         //    Throw a TypeError exception.
-        Self::from_sequence(&typed_array_elements(array)).ok_or_else(|| {
-            Exception::TypeError(Utf16String::from_ascii(
-                b"Sequence must contain exactly 6 or 16 elements",
-            ))
-        })
+        Self::from_sequence(&typed_array_elements(array))
+            .ok_or_else(|| Exception::type_error("Sequence must contain exactly 6 or 16 elements"))
     }
 
     pub(crate) fn matrix(&self) -> Matrix4 {
@@ -445,7 +440,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a translateSelf() transformation on result with the arguments tx, ty, tz.
-        result.parent().translate_self_steps(tx, ty, tz);
+        result.translate_self_steps(tx, ty, tz);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -471,9 +466,7 @@ impl DOMMatrixReadOnly {
 
         // 3. Perform a scaleSelf() transformation on result with the arguments scaleX, scaleY, scaleZ, originX,
         //    originY, originZ.
-        result
-            .parent()
-            .scale_self_steps(scale_x, Some(scale_y), scale_z, origin_x, origin_y, origin_z);
+        result.scale_self_steps(scale_x, Some(scale_y), scale_z, origin_x, origin_y, origin_z);
 
         // 4. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -490,9 +483,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a scaleSelf() transformation on result with the arguments scaleX, scaleY, 1, 0, 0, 0.
-        result
-            .parent()
-            .scale_self_steps(scale_x, Some(scale_y), 1.0, 0.0, 0.0, 0.0);
+        result.scale_self_steps(scale_x, Some(scale_y), 1.0, 0.0, 0.0, 0.0);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -511,7 +502,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a scale3dSelf() transformation on result with the arguments scale, originX, originY, originZ.
-        result.parent().scale3d_self_steps(scale, origin_x, origin_y, origin_z);
+        result.scale3d_self_steps(scale, origin_x, origin_y, origin_z);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -529,7 +520,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a rotateSelf() transformation on result with the arguments rotX, rotY, rotZ.
-        result.parent().rotate_self_steps(rot_x, rot_y, rot_z);
+        result.rotate_self_steps(rot_x, rot_y, rot_z);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -546,7 +537,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a rotateFromVectorSelf() transformation on result with the arguments x, y.
-        result.parent().rotate_from_vector_self_steps(x, y);
+        result.rotate_from_vector_self_steps(x, y);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -565,7 +556,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a rotateAxisAngleSelf() transformation on result with the arguments x, y, z, angle.
-        result.parent().rotate_axis_angle_self_steps(x, y, z, angle);
+        result.rotate_axis_angle_self_steps(x, y, z, angle);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -577,7 +568,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a skewXSelf() transformation on result with the argument sx.
-        result.parent().skew_x_self_steps(sx);
+        result.skew_x_self_steps(sx);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -589,7 +580,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a skewYSelf() transformation on result with the argument sy.
-        result.parent().skew_y_self_steps(sy);
+        result.skew_y_self_steps(sy);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -602,7 +593,7 @@ impl DOMMatrixReadOnly {
 
         // 2. Perform a multiplySelf() transformation on result with the argument other.
         let other_object = DOMMatrix::from_dictionary(&other)?;
-        result.parent().multiply_self_steps(other_object.parent());
+        result.multiply_self_steps(&other_object);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -614,8 +605,8 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Post-multiply result with new DOMMatrix([-1, 0, 0, 1, 0, 0]).
-        let matrix = result.parent().matrix().scaled(-1.0, 1.0, 1.0);
-        result.parent().set_matrix(matrix);
+        let matrix = result.matrix().scaled(-1.0, 1.0, 1.0);
+        result.set_matrix(matrix);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -627,8 +618,8 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Post-multiply result with new DOMMatrix([1, 0, 0, -1, 0, 0]).
-        let matrix = result.parent().matrix().scaled(1.0, -1.0, 1.0);
-        result.parent().set_matrix(matrix);
+        let matrix = result.matrix().scaled(1.0, -1.0, 1.0);
+        result.set_matrix(matrix);
 
         // 3. Return result.
         Ok(allocate(cx.vm(), |_| result))
@@ -640,7 +631,7 @@ impl DOMMatrixReadOnly {
         let result = self.copy();
 
         // 2. Perform a invertSelf() transformation on result.
-        result.parent().invert_self_steps();
+        result.invert_self_steps();
 
         // 3. Return result.
         // The current matrix is not modified.
@@ -710,12 +701,8 @@ impl DOMMatrixReadOnly {
 
     /// https://drafts.fxtf.org/geometry/#dommatrixreadonly-stringification-behavior
     pub(crate) fn to_string(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Utf16String> {
-        self.stringify().ok_or_else(|| {
-            Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_ascii(b"Cannot stringify non-finite matrix values"),
-            )
-        })
+        self.stringify()
+            .ok_or_else(|| Exception::dom("InvalidStateError", "Cannot stringify non-finite matrix values"))
     }
 
     /// The stringification behavior, which has no string for a matrix with a non-finite element.
@@ -1020,9 +1007,7 @@ pub(crate) fn parse_transform_list(transform_list: &Utf16String) -> WebIdlResult
         web_dom_matrix_parse_transform_list(transform_list.raw_identity(), &mut elements, &mut is_2d_transform)
     };
     if !parsed {
-        return Err(Exception::syntax_error(Utf16String::from_ascii(
-            b"Failed to parse CSS transform string.",
-        )));
+        return Err(Exception::dom("SyntaxError", "Failed to parse CSS transform string."));
     }
     Ok((Matrix4::from_column_major(elements), is_2d_transform))
 }

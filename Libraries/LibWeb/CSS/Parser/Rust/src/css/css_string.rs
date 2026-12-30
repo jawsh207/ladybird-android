@@ -8,6 +8,7 @@
 
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::retained_fly_string::RetainedUtf16FlyString;
+use crate::css::style_value::retained_list;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Reference count of a static string that lives for the lifetime of the process.
@@ -161,18 +162,6 @@ impl CssString {
         }
     }
 
-    /// Copy an owned AK string into Rust, then release the host reference.
-    ///
-    /// # Safety
-    /// `raw` must be zero or one leaked AK::Utf16FlyString reference.
-    pub(crate) unsafe fn from_leaked_raw(raw: usize) -> Self {
-        let string = unsafe { Self::from_borrowed_raw(raw) };
-        if raw != 0 {
-            unsafe { ak::release_utf16_string_with(raw, crate::css::ffi_stats::release_utf16_fly_string) };
-        }
-        string
-    }
-
     /// Intern a name for a consumer outside the parsed graph.
     pub fn to_fly_string(&self) -> RetainedUtf16FlyString {
         if self.raw.is_null() {
@@ -260,6 +249,12 @@ impl PartialEq for CssString {
 
 impl Eq for CssString {}
 
+impl std::hash::Hash for CssString {
+    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        self.units().hash(hasher);
+    }
+}
+
 impl std::fmt::Debug for CssString {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.units().fmt(formatter)
@@ -278,65 +273,7 @@ pub struct CssStringList {
     length: usize,
 }
 
-// SAFETY: This handle owns its boxed slice and only exposes shared access to its strings.
-unsafe impl Send for CssStringList where CssString: Send {}
-unsafe impl Sync for CssStringList where CssString: Sync {}
-
-impl CssStringList {
-    /// Creates a list over static strings.
-    ///
-    /// # Safety
-    /// A non-empty returned list must never be dropped, as it would free `strings` (e.g. it must
-    /// live inside a static that holds it for the lifetime of the process).
-    pub const unsafe fn from_static(strings: &'static [CssString]) -> Self {
-        Self {
-            pointer: if strings.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                strings.as_ptr().cast_mut()
-            },
-            length: strings.len(),
-        }
-    }
-
-    pub fn from_strings(strings: Vec<CssString>) -> Self {
-        let strings = strings.into_boxed_slice();
-        let length = strings.len();
-        Self {
-            pointer: Box::into_raw(strings).cast(),
-            length,
-        }
-    }
-
-    pub fn as_slice(&self) -> &[CssString] {
-        if self.length == 0 {
-            return &[];
-        }
-        unsafe { ak::slice_from_raw_parts(self.pointer, self.length) }
-    }
-}
-
-impl Clone for CssStringList {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self::from_strings(self.as_slice().to_vec())
-    }
-}
-
-impl Drop for CssStringList {
-    fn drop(&mut self) {
-        if !self.pointer.is_null() {
-            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.pointer, self.length)) });
-        }
-    }
-}
-
-impl PartialEq for CssStringList {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
+retained_list!(CssStringList, CssString);
 
 #[repr(C)]
 pub struct CssStringView {

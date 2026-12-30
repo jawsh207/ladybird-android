@@ -536,7 +536,7 @@ impl Op<'_> {
             Op::CheckIdentityComparable => OpInfo::check(ExitKind::BadType, I::TAGGED_2),
             Op::CheckObject => OpInfo::check(ExitKind::NotObject, I::TAGGED).never_empty(),
             Op::CheckObjectOrNull => OpInfo::check(ExitKind::BadType, I::TAGGED).never_empty(),
-            Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadCallTarget, I::TAGGED),
+            Op::CheckClosure { .. } => OpInfo::check(ExitKind::BadClosure, I::TAGGED),
             Op::LoadFunctionEnvironment { .. } => OpInfo::pure(I::POINTER),
             Op::CheckValue { kind, .. } => OpInfo::check(*kind, I::TAGGED),
             Op::EmptyToUndefined | Op::Typeof => OpInfo::pure(I::TAGGED).never_empty(),
@@ -610,7 +610,7 @@ impl Op<'_> {
             Op::Jump { .. } | Op::Unreachable => OpInfo::control(I::NONE),
             Op::Branch { condition, .. } => OpInfo::control(I::Exactly(condition.input_reprs())),
             Op::BranchTruthy { .. } | Op::Return => OpInfo::control(I::TAGGED),
-            Op::BranchOnPc { .. } => OpInfo::control(I::INT32),
+            Op::BranchOnPc { .. } | Op::Int32Switch { .. } => OpInfo::control(I::INT32),
             Op::ShapeSwitch { .. } => OpInfo::control(I::OBJECT)
                 .with_properties(P::reading(Locations::SHAPES))
                 .exiting(ExitKind::BadShape),
@@ -690,6 +690,7 @@ impl Op<'_> {
             Op::StringLength => OpInfo::pure(I::POINTER),
             Op::LoadStringCodeUnit => OpInfo::pure(I::POINTER_INT32),
             Op::SingleCharacterString => OpInfo::pure(I::INT32),
+            Op::StringOrder => OpInfo::pure(I::POINTER_2),
             Op::StringsEqual { .. } | Op::StringEqualsValue { .. } => OpInfo::pure(I::TAGGED_2),
             // NB: Where these result in the empty value, they do so until the
             //     slow path ran.
@@ -792,6 +793,14 @@ impl Op<'_> {
         self.info().properties()
     }
 
+    /// Whether this op clobbers the caller-saved registers. Lowering
+    /// asks this of every node without needing its other effects.
+    #[inline]
+    pub fn is_call(&self) -> bool {
+        let info = self.info();
+        matches!(info.inputs, Inputs::HelperCall(_)) || info.fixed_properties.is_call
+    }
+
     /// Why this node exits to the interpreter, if it can exit eagerly.
     pub fn exit_kind(&self) -> Option<ExitKind> {
         self.info().exit_kind
@@ -809,6 +818,23 @@ impl Op<'_> {
     #[inline]
     pub fn refined_input(&self) -> Option<usize> {
         self.info().refined_input
+    }
+
+    /// Whether input 0 is known to be an object after this check or refinement.
+    pub fn checks_object(&self) -> bool {
+        matches!(
+            self,
+            Op::CheckObject
+                | Op::CheckElements { .. }
+                | Op::CheckTypedArray
+                | Op::CheckAppendableArray
+                | Op::CheckArray
+                | Op::CheckDate
+                | Op::Refine {
+                    condition: BranchCondition::Object | BranchCondition::ElementsKind(_),
+                    holds: true,
+                }
+        )
     }
 
     pub fn is_control(&self) -> bool {
@@ -862,7 +888,9 @@ impl BranchCondition {
             | BranchCondition::Date
             | BranchCondition::Builtin(_)
             | BranchCondition::Accessor { .. } => &[Repr::Tagged],
-            BranchCondition::IndexInBounds | BranchCondition::Int32(_) => &[Repr::Int32, Repr::Int32],
+            BranchCondition::IndexInBounds | BranchCondition::Int32(_) | BranchCondition::Int32Test { .. } => {
+                &[Repr::Int32, Repr::Int32]
+            }
             BranchCondition::IndexInBothBounds => &[Repr::Int32, Repr::Int32, Repr::Int32],
             BranchCondition::MagicalLength
             | BranchCondition::Extensible

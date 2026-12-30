@@ -160,7 +160,7 @@ impl NodeRef {
     ///
     /// `member` must be a field of a live cell that keeps the node it names alive.
     #[inline(always)]
-    pub(crate) unsafe fn from_member(member: &NodeMember) -> Option<NodeRef> {
+    pub unsafe fn from_member(member: &NodeMember) -> Option<NodeRef> {
         // SAFETY: Guaranteed by the caller.
         member.get().map(|pointer| unsafe { Self::decode(pointer) })
     }
@@ -517,7 +517,7 @@ impl NodeRef {
     }
 
     /// Whether the style engine tracks the node, which it does for every connected node of a document whose tree it
-    /// tracks, as DOM::Node::is_tracked_by_style_engine() says.
+    /// tracks.
     #[inline(always)]
     pub(crate) fn is_tracked_by_style_engine(self) -> bool {
         self.is_connected() && self.document_core().style_engine_host().is_some()

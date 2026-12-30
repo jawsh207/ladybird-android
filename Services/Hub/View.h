@@ -7,6 +7,7 @@
 #pragma once
 
 #include <Hub/HubClientEndpoint.h>
+#include <Hub/HubServerEndpoint.h>
 #include <LibIPC/ReplyScope.h>
 #include <LibWebView/ViewImplementation.h>
 
@@ -32,6 +33,8 @@ public:
         bool websites_prefer_dark { false };
         // The view of a tab can open others and ask the user about things, unlike that of a Picture-in-Picture window.
         bool is_tab { true };
+        Optional<u64> restore_extension_values_from {};
+        Optional<TabToDuplicate> duplicate {};
         bool scales_frames_to_fit { false };
         bool is_extension_popup { false };
         Optional<u64> extension_sidebar_window {};

@@ -25,6 +25,7 @@
 #include <AK/Utf8View.h>
 #include <LibGC/Heap.h>
 #include <LibWeb/CSS/CSSStyleProperties.h>
+#include <LibWeb/CSS/FontComputer.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/Parser/SyntaxParsing.h>
 #include <LibWeb/CSS/PropertyNameAndID.h>
@@ -34,14 +35,9 @@
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
 #include <LibWeb/CSS/StyleSheetState.h>
-#include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/KeywordStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
-#include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/ComputedValuesRustFFI.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/DOM/ShadowRoot.h>
@@ -50,9 +46,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/HTMLBRElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLSlotElement.h>
-#include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/Layout/LayoutRustBridge.h>
@@ -60,7 +54,6 @@
 #include <LibWeb/MathML/MathMLElement.h>
 #include <LibWeb/Namespace.h>
 #include <LibWeb/Page/Page.h>
-#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/SVG/SVGUseElement.h>
 #include <LibWeb/StyleValueRustFFI.h>
 #include <LibWeb/ValueParserRustFFI.h>
@@ -214,63 +207,8 @@ StyleEngineFFI::FfiTransitionStepFacts StyleEngineFFI::web_css_transition_step_f
     auto const& event_loop = HTML::main_thread_event_loop();
     return {
         .transition_generation = document.transition_generation(),
-        .has_last_animation_frame_timestamp = document.last_animation_frame_timestamp().has_value(),
-        .needs_animated_style_update = document.needs_animated_style_update(),
         .is_in_rendering_update = event_loop.running_rendering_task() || event_loop.has_rendering_update_in_flight_of(document),
     };
-}
-
-void StyleEngineFFI::web_css_request_frame_for_started_transitions(DOM::Node const* document_node, bool needed_animated_style_update)
-{
-    auto& document = const_cast<DOM::Document&>(as<DOM::Document>(*document_node));
-    set_rendering_pending(document, RenderingPendingReason::NeedsRenderingUpdate, 1);
-    document.page().client().request_frame();
-    if (!needed_animated_style_update)
-        document.clear_needs_animated_style_update();
-}
-
-static Optional<double> collect_dimension_attribute(Vector<PresentationalHint>& properties, DOM::Element const& element, Utf16FlyString const& attribute_name, CSS::PropertyID property_id)
-{
-    auto attribute = element.attribute(attribute_name);
-    if (!attribute.has_value())
-        return {};
-
-    double unclamped_value = 0;
-    bool has_asterisk_suffix = false;
-    auto parsed_value = HTML::parse_dimension_value(*attribute, unclamped_value, has_asterisk_suffix);
-    if (!parsed_value)
-        return {};
-
-    // INTEROP: Chromium and WebKit ignore a relative length like "2*" as a pixel size on img.
-    //          WebKit still uses the numeric part to compute the aspect ratio, as does Firefox.
-    if (!has_asterisk_suffix || !is<HTML::HTMLImageElement>(element))
-        properties.append({ property_id, RustStyleValueHandle::retained(parsed_value->rust_style_value_data()) });
-    // NB: The ratio uses the parsed number, rather than the clamped layout dimension. Values beyond the numeric
-    //     representation's range cannot form a finite ratio hint, but keep their ordinary dimension mapping.
-    if (!parsed_value->is_length() || !__builtin_isfinite(unclamped_value))
-        return {};
-    return unclamped_value;
-}
-
-// https://html.spec.whatwg.org/multipage/rendering.html#map-to-the-aspect-ratio-property-(using-dimension-rules)
-static void collect_aspect_ratio_from_dimension_values(Vector<PresentationalHint>& properties, Optional<double> width, Optional<double> height)
-{
-    // if element has both attributes w and h, and parsing those attributes' values using the rules for parsing
-    // dimension values doesn't generate an error or return a percentage for either,
-    if (!width.has_value() || !height.has_value())
-        return;
-
-    // then the user agent is expected to use the parsed dimensions as a presentational hint for the 'aspect-ratio'
-    // property of the form auto w / h.
-    auto aspect_ratio = CSS::StyleValueList::create(
-        CSS::StyleValueVector {
-            CSS::KeywordStyleValue::create(CSS::Keyword::Auto),
-            StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_create_ratio(
-                StyleValueFFI::rust_style_value_retain(CSS::NumberStyleValue::create(*width)->rust_style_value_data()),
-                StyleValueFFI::rust_style_value_retain(CSS::NumberStyleValue::create(*height)->rust_style_value_data()))),
-        },
-        CSS::StyleValueList::Separator::Space);
-    properties.append({ CSS::PropertyID::AspectRatio, RustStyleValueHandle::retained(aspect_ratio->rust_style_value_data()) });
 }
 
 JsonValue StyleComputer::collect_devtools_applied_style_rules(Layout::BegunRead const& read, DOM::AbstractElement abstract_element, bool include_inherited, bool include_user_agent_styles)
@@ -278,7 +216,7 @@ JsonValue StyleComputer::collect_devtools_applied_style_rules(Layout::BegunRead 
     // Asking for the rules that match is an observation boundary. A read of the style of a detached document can arrive
     // while mutation facts are still staged, which the committed arrangement does not know.
     if (style_engine().has_pending_transaction(read))
-        style_engine().flush();
+        StyleEngineFFI::rust_css_flush_style_engine(&document());
     return WebDriver::build_json_value([&](WebDriver::JSONBuilder& builder) {
         web_css_collect_devtools_applied_style_rules(&abstract_element.element(), abstract_element.pseudo_element().has_value(),
             abstract_element.inline_style_declarations(), include_inherited, include_user_agent_styles, builder);
@@ -293,19 +231,6 @@ Vector<PresentationalHint> StyleComputer::collect_presentational_hint_properties
 
     auto& element = abstract_element.element();
     element.append_presentational_hints(properties);
-    if (element.supports_dimension_attributes()) {
-        auto const& dimension_source = is<HTML::HTMLImageElement>(element)
-            ? as<DOM::Element>(*DOM::RustFFI::rust_html_image_dimension_attribute_source(&element))
-            : element;
-        auto width = collect_dimension_attribute(properties, dimension_source, HTML::AttributeNames::width, CSS::PropertyID::Width);
-        auto height = collect_dimension_attribute(properties, dimension_source, HTML::AttributeNames::height, CSS::PropertyID::Height);
-
-        // The width and height attributes map to the aspect-ratio property (using dimension rules) on img and video
-        // elements, and input elements with a type attribute in the Image Button state.
-        // NB: An input element only supports dimension attributes in the Image Button state.
-        if (is<HTML::HTMLImageElement>(element) || is<HTML::HTMLVideoElement>(element) || is<HTML::HTMLInputElement>(element))
-            collect_aspect_ratio_from_dimension_values(properties, width, height);
-    }
     if (properties.size() > 1) {
         if (properties.size() <= 16) {
             for (size_t i = properties.size(); i > 0; --i) {
@@ -351,7 +276,7 @@ StyleRecordID StyleComputer::intern_document_style(Layout::BegunRead const& read
     if (auto record = ComputedValuesFFI::rust_intern_document_style(m_style_engine.host(), &read, &input, document().style_node_id().value()))
         return StyleRecordID { record };
     // The engine resolves the document style's font, so a document never styled gives it its fonts first.
-    m_style_engine.publish_font_faces(document());
+    web_css_font_computer_publish(document().font_computer());
     return StyleRecordID { ComputedValuesFFI::rust_intern_document_style(m_style_engine.host(), &read, &input, document().style_node_id().value()) };
 }
 

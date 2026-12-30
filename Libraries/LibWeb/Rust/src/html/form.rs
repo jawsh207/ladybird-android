@@ -14,12 +14,12 @@
 use crate::dom::dispatch::{EVENT_INIT_BUBBLES, EVENT_INIT_CANCELABLE, INVALID, RESET, fire_an_event};
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::time::Instant;
 
 use libgc_api::Trace;
 use libgc_api::WeakImpl;
+use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use crate::css::state_invalidation::invalidate_after_default_state_change;
 use crate::dom::attributes::set_an_attribute_value;
@@ -27,6 +27,8 @@ use crate::dom::collection;
 use crate::dom::collection::CollectionCell;
 use crate::dom::collection::CollectionFilter;
 use crate::dom::collection::cached_collection;
+use crate::dom::dispatch;
+use crate::dom::dispatch::fire_submit_event;
 use crate::dom::document::serialized_document_url;
 use crate::dom::element::as_element;
 use crate::dom::element_core::FORM_CONSTRUCTING_ENTRY_LIST;
@@ -53,10 +55,9 @@ use crate::dom::element_objects::payload_class;
 use crate::dom::element_steps;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
-use crate::dom::hooks::FormStep;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::TokenListAttribute;
 use crate::dom::node_class::NodeClassId;
+use crate::dom::node_object_hooks;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rooted_nodes::RootedNodes;
@@ -65,7 +66,7 @@ use crate::dom::slots::NodeListField;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal;
-use crate::dom::trace::WrappableMember;
+use crate::dom::trace::{InterfaceObjectMember, InterfaceObjectRef};
 use crate::html::constraint_validation::is_candidate_for_constraint_validation;
 use crate::html::constraint_validation::satisfies_its_constraints;
 use crate::html::dialog;
@@ -85,6 +86,7 @@ use crate::html::navigable::UserNavigationInvolvement;
 use crate::html::option::first_ancestor_of_class;
 use crate::html::presentational_hints::attribute_in_no_namespace;
 use crate::html::presentational_hints::has_attribute;
+use crate::html::reflected_token_lists::TokenListAttribute;
 use crate::html::select;
 use crate::html::text_control;
 use crate::stage::MainThread;
@@ -157,7 +159,7 @@ impl PastNamesField {
 #[repr(C)]
 pub struct FormCore {
     /// The DOMTokenList of the relList IDL attribute, from the first time it is read.
-    rel_list: WrappableMember,
+    rel_list: InterfaceObjectMember,
     /// Whether default_button_for_style was set yet.
     #[gc(untraced = "a flag holds no cells")]
     default_button_for_style_initialized: Cell<bool>,
@@ -178,7 +180,7 @@ impl RustPayload for FormCore {
     #[inline(always)]
     fn new() -> Self {
         Self {
-            rel_list: WrappableMember::null(),
+            rel_list: InterfaceObjectMember::null(),
             default_button_for_style_initialized: Cell::new(false),
             past_names: PastNamesField(Cell::new(core::ptr::null_mut())),
             default_button_for_style: Cell::new(None),
@@ -309,7 +311,7 @@ pub(crate) fn removing_steps(
 
 /// The attribute change steps of form elements.
 pub(crate) fn attribute_change_steps(
-    main_thread: &mut MainThread<'_>,
+    _: &mut MainThread<'_>,
     form: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -319,7 +321,7 @@ pub(crate) fn attribute_change_steps(
         && name.local_name().raw_identity() == ak::fly_string_raw!("rel")
         && let Some(list) = form_core(form).rel_list.get()
     {
-        hooks::dom_token_list_attribute_changed(main_thread, list);
+        (node_object_hooks::hooks().dom_token_list_attribute_changed)(list);
     }
 }
 
@@ -333,7 +335,7 @@ pub(crate) fn implicitly_submit_form(main_thread: &mut MainThread<'_>, form: Nod
         if element_steps::activation_behavior_of(main_thread, default_button).is_some()
             && !is_disabled_form_control(main_thread, default_button)
         {
-            hooks::fire_a_synthetic_pointer_event(
+            dispatch::fire_a_synthetic_pointer_event(
                 main_thread,
                 default_button,
                 ak::fly_string_raw!("click"),
@@ -542,7 +544,11 @@ pub(crate) fn submit_form(
     let form_document = form.document();
 
     // 4. If form document's active sandboxing flag set has its sandboxed forms browsing context flag set, then return.
-    if hooks::form_step(main_thread, form_document, FormStep::IsSandboxedForms, None) {
+    if form_document
+        .document_core()
+        .active_sandboxing_flag_set()
+        .contains(SandboxingFlagSet::SANDBOXED_FORMS)
+    {
         return;
     }
 
@@ -591,7 +597,7 @@ pub(crate) fn submit_form(
         }
 
         // NB: This comes before the submit event, as its listeners can clear the fields, or submit the form on their own.
-        hooks::form_step(main_thread, form, FormStep::WillSubmit, None);
+        hooks::will_submit_form(main_thread, form);
 
         // 5. Let submitterButton be null if submitter is form. Otherwise, let submitterButton be submitter.
         let submitter_button = (submitter != form).then_some(submitter);
@@ -599,7 +605,7 @@ pub(crate) fn submit_form(
         // 6. Let shouldContinue be the result of firing an event named submit at form using SubmitEvent, with the
         //    submitter attribute initialized to submitterButton, the bubbles attribute initialized to true, and the
         //    cancelable attribute initialized to true.
-        let should_continue = hooks::form_step(main_thread, form, FormStep::FireSubmitEvent, submitter_button);
+        let should_continue = fire_submit_event(main_thread, form, submitter_button);
 
         // 7. Set form's firing submission events to false.
         set_flag(form, FORM_FIRING_SUBMISSION_EVENTS, false);
@@ -615,7 +621,7 @@ pub(crate) fn submit_form(
             return;
         }
     } else {
-        hooks::form_step(main_thread, form, FormStep::WillSubmit, None);
+        hooks::will_submit_form(main_thread, form);
     }
 
     // 6. Let encoding be the result of picking an encoding for the form.
@@ -856,7 +862,7 @@ fn interactively_validate_constraints(main_thread: &mut MainThread<'_>, form: No
             //      agents may report a script error.
             for index in 0..unhandled_invalid_controls.len() {
                 let control = unhandled_invalid_controls.get(index);
-                if hooks::form_step(main_thread, control, FormStep::ShowValidationMessage, None) {
+                if hooks::show_validation_message(main_thread, control) {
                     break;
                 }
             }
@@ -885,12 +891,12 @@ pub(crate) fn report_validity(main_thread: &mut MainThread<'_>, form: NodeRef) -
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-form-rellist
-pub(crate) fn rel_list(main_thread: &mut MainThread<'_>, form: NodeRef) -> NonNull<c_void> {
+pub(crate) fn rel_list(form: NodeRef) -> InterfaceObjectRef {
     // The relList IDL attribute must reflect the rel content attribute.
     if let Some(list) = form_core(form).rel_list.get() {
         return list;
     }
-    let list = hooks::create_dom_token_list(main_thread, form, TokenListAttribute::Rel);
+    let list = (node_object_hooks::hooks().create_dom_token_list)(form.cell(), TokenListAttribute::Rel);
     form_core(form).rel_list.set(list);
     list
 }

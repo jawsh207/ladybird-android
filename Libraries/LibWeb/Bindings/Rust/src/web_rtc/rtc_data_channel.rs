@@ -21,7 +21,7 @@ use libwebrtcclient_rust::webrtc_client_server::messages;
 
 use super::agent::{self, utf16_string_from_helper};
 use crate::bindings::conversions::{BufferSource, UsvString};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, with_temporary_execution_context, wrap};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::world::with_call_context;
@@ -108,12 +108,6 @@ impl Wrappable for RTCDataChannel {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for RTCDataChannel {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -262,10 +256,7 @@ impl RTCDataChannel {
 
         // 3. If channel.[[ReadyState]] is not "open", throw an InvalidStateError.
         if self.ready_state.get() != RTCDataChannelState::Open {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("RTCDataChannel is not open"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "RTCDataChannel is not open"));
         }
 
         // FIXME: 5. If the byte size of data exceeds the value of maxMessageSize on channel's associated

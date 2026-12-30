@@ -19,10 +19,10 @@ use crate::layout::object::{IndexedStorageKind, Object};
 use crate::layout::value::Value;
 use crate::layout_forward::RawNativeFunctionPointer;
 use crate::runtime::abstract_operations::{
-    call_function_object, checked_js_string_length_sum, construct, get_function_realm, length_of_array_like,
-    max_js_string_length,
+    call_function_object, checked_js_string_length_sum, clamp_relative_index, construct, get_function_realm,
+    length_of_array_like, max_js_string_length,
 };
-use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, compare_strings, sort_indexed_properties};
+use crate::runtime::array::{ARRAY_OBJECT_METHODS, Array, Holes, sort_indexed_properties};
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::common_property_names::NAMES;
 use crate::runtime::completion::{Must, ThrowCompletionOr};
@@ -31,7 +31,7 @@ use crate::runtime::error_types::{AkDouble, ErrorType};
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::native_javascript_backed_function::NativeJavaScriptBackedFunction;
-use crate::runtime::object::{PropertyKind, ShouldThrowExceptions, define_object_class};
+use crate::runtime::object::{NewElements, PropertyKind, ShouldThrowExceptions, define_object_class};
 use crate::runtime::object_prototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
@@ -440,19 +440,11 @@ impl ArrayPrototype {
 
         let relative_target = vm.argument(0).to_integer_or_infinity(vm)?;
 
-        let mut to = if relative_target < 0.0 {
-            max(length + relative_target, 0.0)
-        } else {
-            min(relative_target, length)
-        };
+        let mut to = clamp_relative_index(relative_target, length);
 
         let relative_start = vm.argument(1).to_integer_or_infinity(vm)?;
 
-        let mut from = if relative_start < 0.0 {
-            max(length + relative_start, 0.0)
-        } else {
-            min(relative_start, length)
-        };
+        let mut from = clamp_relative_index(relative_start, length);
 
         let relative_end = if vm.argument(2).is_undefined() {
             length
@@ -460,11 +452,7 @@ impl ArrayPrototype {
             vm.argument(2).to_integer_or_infinity(vm)?
         };
 
-        let final_ = if relative_end < 0.0 {
-            max(length + relative_end, 0.0)
-        } else {
-            min(relative_end, length)
-        };
+        let final_ = clamp_relative_index(relative_end, length);
 
         let count = min(final_ - from, length - to);
 
@@ -519,35 +507,22 @@ impl ArrayPrototype {
 
         let length = length_of_array_like(vm, &this_object)?;
 
-        let mut relative_start = 0.0;
-        let mut relative_end = length as f64;
-
-        if vm.argument_count() >= 2 {
-            relative_start = vm.argument(1).to_integer_or_infinity(vm)?;
-            if relative_start == f64::NEG_INFINITY {
-                relative_start = 0.0;
-            }
-        }
+        let relative_start = if vm.argument_count() >= 2 {
+            vm.argument(1).to_integer_or_infinity(vm)?
+        } else {
+            0.0
+        };
 
         // If end is undefined, let relativeEnd be len; else let relativeEnd be ? ToIntegerOrInfinity(end).
-        if vm.argument_count() >= 3 && !vm.argument(2).is_undefined() {
-            relative_end = vm.argument(2).to_integer_or_infinity(vm)?;
-            if relative_end == f64::NEG_INFINITY {
-                relative_end = 0.0;
-            }
-        }
-
-        let from = if relative_start < 0.0 {
-            max(length as f64 + relative_start, 0.0)
+        let relative_end = if vm.argument(2).is_undefined() {
+            length as f64
         } else {
-            min(relative_start, length as f64)
-        } as u64;
+            vm.argument(2).to_integer_or_infinity(vm)?
+        };
 
-        let to = if relative_end < 0.0 {
-            max(length as f64 + relative_end, 0.0)
-        } else {
-            min(relative_end, length as f64)
-        } as u64;
+        let from = clamp_relative_index(relative_start, length as f64) as u64;
+
+        let to = clamp_relative_index(relative_end, length as f64) as u64;
 
         // OPTIMIZATION: A whole-array fill can allocate its final storage once and dirty the cards of
         //               existing storage in one go. Check after coercing the bounds, which can run JavaScript.
@@ -721,7 +696,7 @@ impl ArrayPrototype {
         // FWIW: engine262, a "100% spec compliant" ECMA-262 impl, aborts with "too much recursion".
         // Same applies to Array.prototype.toLocaleString().
         let Some(_unsee_object_guard) = see_object_unless_seen(this_object) else {
-            return Ok(Value::from_string(PrimitiveString::create(vm, Utf16String::default())));
+            return Ok(Value::from_utf16_string(vm, Utf16String::default()));
         };
 
         // 2. Let length be ? LengthOfArrayLike(obj).
@@ -737,7 +712,7 @@ impl ArrayPrototype {
         let separator = separator.as_ref().map_or(Utf16View::Ascii(b","), Utf16View::of_string);
 
         if let Some(result) = join_elements_without_running_code(vm, this_object, length, separator) {
-            return Ok(Value::from_string(PrimitiveString::create(vm, result)));
+            return Ok(Value::from_utf16_string(vm, result));
         }
 
         // 5. Let result be the empty String.
@@ -792,10 +767,7 @@ impl ArrayPrototype {
         }
 
         // 8. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 23.1.3.19 Array.prototype.keys ( ), https://tc39.es/ecma262/#sec-array.prototype.keys
@@ -1023,7 +995,7 @@ impl ArrayPrototype {
 
         let relative_start = vm.argument(0).to_integer_or_infinity(vm)?;
 
-        let actual_start = slice_index(relative_start, initial_length as f64);
+        let actual_start = clamp_relative_index(relative_start, initial_length as f64);
 
         let relative_end = if vm.argument(1).is_undefined() {
             initial_length as f64
@@ -1031,7 +1003,7 @@ impl ArrayPrototype {
             vm.argument(1).to_integer_or_infinity(vm)?
         };
 
-        let final_ = slice_index(relative_end, initial_length as f64);
+        let final_ = clamp_relative_index(relative_end, initial_length as f64);
 
         let count = max(final_ - actual_start, 0.0);
 
@@ -1159,17 +1131,9 @@ impl ArrayPrototype {
         let relative_start = vm.argument(0).to_integer_or_infinity(vm)?;
 
         // 4. If relativeStart = -∞, let actualStart be 0.
-        let actual_start = if relative_start == f64::NEG_INFINITY {
-            0
-        }
         // 5. Else if relativeStart < 0, let actualStart be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            max(initial_length as i64 as f64 + relative_start, 0.0) as u64
-        }
         // 6. Else, let actualStart be min(relativeStart, len).
-        else {
-            min(relative_start, initial_length as f64) as u64
-        };
+        let actual_start = clamp_relative_index(relative_start, initial_length as f64) as u64;
 
         // 7. Let itemCount be the number of elements in items.
         let item_count: u64 = if vm.argument_count() >= 2 {
@@ -1404,7 +1368,7 @@ impl ArrayPrototype {
         let this_object = vm.this_value().to_object(vm)?;
 
         let Some(_unsee_object_guard) = see_object_unless_seen(this_object) else {
-            return Ok(Value::from_string(PrimitiveString::create(vm, Utf16String::default())));
+            return Ok(Value::from_utf16_string(vm, Utf16String::default()));
         };
 
         // 2. Let len be ? ToLength(? Get(array, "length")).
@@ -1454,10 +1418,7 @@ impl ArrayPrototype {
         }
 
         // 7. Return R.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 23.1.3.33 Array.prototype.toReversed ( ), https://tc39.es/ecma262/#sec-array.prototype.toreversed
@@ -1560,17 +1521,9 @@ impl ArrayPrototype {
         let relative_start = start.to_integer_or_infinity(vm)?;
 
         // 4. If relativeStart is -∞, let actualStart be 0.
-        let actual_start = if relative_start == f64::NEG_INFINITY {
-            0
-        }
         // 5. Else if relativeStart < 0, let actualStart be max(len + relativeStart, 0).
-        else if relative_start < 0.0 {
-            max(length as f64 + relative_start, 0.0) as u64
-        }
         // 6. Else, let actualStart be min(relativeStart, len).
-        else {
-            min(relative_start, length as f64) as u64
-        };
+        let actual_start = clamp_relative_index(relative_start, length as f64) as u64;
 
         // Sanity check
         assert!(actual_start <= length);
@@ -1927,17 +1880,6 @@ fn array_species_create_result(vm: &Vm, original_array: &Object, length: u64) ->
     construct(vm, constructor.as_function(), &[number(length)], None).map(ArraySpeciesResult::Constructed)
 }
 
-/// The index where Array.prototype.slice starts or ends, for a relative start or end and the length of the array.
-fn slice_index(relative: f64, length: f64) -> f64 {
-    if relative == f64::NEG_INFINITY {
-        0.0
-    } else if relative < 0.0 {
-        max(length + relative, 0.0)
-    } else {
-        min(relative, length)
-    }
-}
-
 /// OPTIMIZATION: Array.prototype.slice(start, end) of a simple packed array of the initial array shape, whose
 ///               ArraySpeciesCreate the realm already knows is ArrayCreate, for int32 values of start and end: the new
 ///               array with the elements of the slice, which the steps of the builtin make without running code or
@@ -1966,12 +1908,12 @@ pub(crate) fn try_slice_packed_array(
     if length > i32::MAX as u32 {
         return None;
     }
-    let start = slice_index(f64::from(start), f64::from(length)) as u32;
-    let end = slice_index(f64::from(end), f64::from(length)) as u32;
+    let start = clamp_relative_index(f64::from(start), f64::from(length)) as u32;
+    let end = clamp_relative_index(f64::from(end), f64::from(length)) as u32;
     let count = end.saturating_sub(start);
-    let result = Array::create(vm, realm, u64::from(count), None).ok()?;
-    result.set_packed_slice(&array, start, count);
-    Some(Value::from_object(result))
+    Some(Value::from_object(Array::create_from_packed_range(
+        vm, realm, &array, start, count,
+    )))
 }
 
 fn can_use_packed_array_fast_path(array: &Array) -> bool {
@@ -2027,8 +1969,8 @@ pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Op
     let packed = |array: &Gc<Array>| array.shape() == shape && is_simple_packed_or_empty_array(array);
     let left = receiver.as_object().downcast::<Array>().filter(packed)?;
     let right = argument.as_object().downcast::<Array>().filter(packed)?;
-    let total_length = left
-        .indexed_array_like_size()
+    // NB: The builtin makes the arrays that are too long.
+    left.indexed_array_like_size()
         .checked_add(right.indexed_array_like_size())?;
     if !realm_watchpoints::array_species_is_unchanged(vm, realm)
         || !realm_watchpoints::array_prototypes_have_no_is_concat_spreadable(vm, realm)
@@ -2036,13 +1978,12 @@ pub(crate) fn try_concat_arrays(vm: &Vm, receiver: Value, argument: Value) -> Op
         return None;
     }
 
-    let result = Array::create(vm, realm, 0, None).must();
-    result.reserve_packed_elements(total_length);
-    for source in [left, right] {
-        if source.indexed_storage_kind() == IndexedStorageKind::Packed {
-            result.indexed_append_packed_elements_of(&source);
-        }
-    }
+    // SAFETY: Only the elements of the new array are written.
+    let result = Array::create_with_elements(vm, realm, |defer_gc| unsafe {
+        left.with_packed_or_no_elements(|left| {
+            right.with_packed_or_no_elements(|right| NewElements::packed(vm, defer_gc, &[left, right]))
+        })
+    });
     Some(Value::from_object(result))
 }
 
@@ -2225,7 +2166,7 @@ fn join_elements_without_running_code(
                     builder.append(separator);
                 }
             }
-            (builder.len() as u64 <= max_length).then(|| builder.to_utf16_string())
+            (builder.len() as u64 <= max_length).then(|| builder.into_utf16_string())
         })
     }
 }
@@ -2247,7 +2188,7 @@ pub(crate) fn try_join_array(vm: &Vm, object: Gc<Object>, separator: Value) -> O
         return None;
     }
     let result = join_elements_without_running_code(vm, object, length, separator)?;
-    Some(Value::from_string(PrimitiveString::create(vm, result)))
+    Some(Value::from_utf16_string(vm, result))
 }
 
 /// What ToPrimitive of `object` gives, if it is an array that the special property cache knows to have the builtin
@@ -2295,7 +2236,12 @@ fn sort_packed_strings(object: Gc<Object>, length: u64) -> Option<Value> {
     // SAFETY: Comparing strings runs no code and collects no garbage, see above.
     unsafe {
         array.change_indexed_packed_elements(|elements| {
-            elements.sort_by(|x, y| compare_strings(*x, *y));
+            // The tag of every element was checked above, and sorting
+            // only rearranges those elements.
+            elements.sort_by(|x, y| {
+                x.cell::<PrimitiveString>()
+                    .compare_code_units(&y.cell::<PrimitiveString>())
+            });
         });
     }
     Some(Value::from_object(object))

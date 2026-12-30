@@ -620,54 +620,36 @@ impl Path {
         Self::from_geometry(geometry)
     }
 
-    /// The outlines of the given glyphs, laid along the first subpath of this path that has length, as SVG lays out
-    /// text on a path: Each glyph is centered on the point at the distance of the middle of its advance (its x position
-    /// plus the offset, plus half its advance), turned to the direction of the path there, and moved off the path, at
-    /// a right angle to it, by as much as its baseline is shifted. A glyph whose middle is off either end isn't drawn.
-    /// The x positions and the glyphs are scaled along the path by `x_scale` first.
-    /// https://svgwg.org/svg2-draft/text.html#TextLayoutPath
-    pub fn place_glyph_runs_along(&self, runs: &[GlyphRun], offset: f32, x_scale: f32) -> Path {
-        let mut geometry = PathGeometry::new();
-        let Some(contour) = measure::ContourMeasure::contours_of(&self.geometry).next() else {
-            return Self::from_geometry(geometry);
-        };
-        let path_length = contour.length();
-        for run in runs {
-            if run.font.is_invisible() {
-                continue;
-            }
-            let ascent = run.font.facts().metrics.ascent;
-            let mut glyphs = Vec::with_capacity(run.glyphs.len());
-            let mut transforms = Vec::with_capacity(run.glyphs.len());
-            for placed in run.glyphs.placed() {
-                let half_advance = placed.glyph.advance * x_scale / 2.0;
-                let midpoint_distance = offset + placed.x * x_scale + half_advance;
-                // "Glyphs whose midpoint-on-the-path are off the path are not rendered."
-                if !(0.0..=path_length).contains(&midpoint_distance) {
-                    continue;
+    /// The path drawn backwards: Its last subpath comes first, and each subpath starts at its end.
+    pub fn reversed(&self) -> Path {
+        let mut subpaths = Vec::new();
+        for element in self.geometry.elements() {
+            match element.drawn_segment() {
+                Some(segment) => {
+                    if subpaths.is_empty() {
+                        subpaths.push(Vec::new());
+                    }
+                    subpaths.last_mut().expect("a segment is in a subpath").push(segment);
                 }
-                // AD-HOC: The spec turns each glyph to the line through the start and the end of its advance on the
-                //         path. Like other engines, this turns it to the direction of the path at its midpoint.
-                let (midpoint, tangent) = contour.position_and_tangent(midpoint_distance);
-                // A glyph's y is the top of its em box, an ascent above its baseline.
-                let baseline_shift = placed.y + ascent;
-                let normal = (-tangent.y, tangent.x);
-                transforms.push(AffineTransform {
-                    values: [
-                        tangent.x * x_scale,
-                        tangent.y * x_scale,
-                        normal.0,
-                        normal.1,
-                        midpoint.x - tangent.x * half_advance + normal.0 * baseline_shift,
-                        midpoint.y - tangent.y * half_advance + normal.1 * baseline_shift,
-                    ],
-                });
-                glyphs.push(placed.glyph);
+                None => subpaths.push(Vec::new()),
             }
-            append_glyph_outlines(&mut geometry, &run.font, &glyphs, &transforms);
         }
-        geometry.update_state_from_contours();
-        Self::from_geometry(geometry)
+        let mut reversed = Self::new();
+        for subpath in subpaths.iter().rev() {
+            let Some(last) = subpath.last() else {
+                continue;
+            };
+            reversed.move_to(last.end());
+            for segment in subpath.iter().rev() {
+                match *segment {
+                    Segment::Line([start, _]) => reversed.line_to(start),
+                    Segment::Quad([start, control, _]) => reversed.quadratic_bezier_curve_to(control, start),
+                    Segment::Conic([start, control, _], weight) => reversed.conic_to(control, start, weight),
+                    Segment::Cubic([start, c1, c2, _]) => reversed.cubic_bezier_curve_to(c2, c1, start),
+                }
+            }
+        }
+        reversed
     }
 
     /// The verbs of the contours of the path, each of which takes as many of the points as it stores.
@@ -687,6 +669,102 @@ impl Path {
     /// The contours of the path, as C++ reads them, valid until the path changes or is dropped.
     pub fn geometry_data(&self) -> ffi::PathGeometryData {
         ffi::PathGeometryData::of(&self.geometry)
+    }
+}
+
+/// A path that is measured once, to find the points at many distances along it.
+pub struct MeasuredPath {
+    /// The contours that have length, each with the distance along the path that it starts at.
+    contours: Vec<(f32, measure::ContourMeasure)>,
+    length: f32,
+    start: Option<FloatPoint>,
+}
+
+impl MeasuredPath {
+    pub fn new(path: &Path) -> Self {
+        let mut length = 0.0;
+        let contours = measure::ContourMeasure::contours_of(&path.geometry)
+            .map(|contour| {
+                let start = length;
+                length += contour.length();
+                (start, contour)
+            })
+            .collect();
+        Self {
+            contours,
+            length,
+            start: path.geometry.points().first().copied(),
+        }
+    }
+
+    pub fn length(&self) -> f32 {
+        self.length
+    }
+
+    /// Whether the distance is on the path, rather than off either end of it. Nothing is on a path without length.
+    pub fn reaches(&self, distance: f32) -> bool {
+        !self.contours.is_empty() && (0.0..=self.length).contains(&distance)
+    }
+
+    /// The point at the distance along the path, clamped to its ends, and the unit tangent of the path there. A path
+    /// without length is only its start point, where it has no tangent.
+    pub fn position_and_tangent(&self, distance: f32) -> Option<(FloatPoint, FloatPoint)> {
+        // NB: The end of a contour is on that contour, rather than at the start of the next.
+        let index = self
+            .contours
+            .partition_point(|(start, contour)| start + contour.length() < distance);
+        match self.contours.get(index).or(self.contours.last()) {
+            Some((start, contour)) => Some(contour.position_and_tangent(distance - start)),
+            None => self.start.map(|start| (start, FloatPoint::default())),
+        }
+    }
+
+    /// The outlines of the given glyphs, laid along this path, as SVG lays out text on a path: Each glyph is centered on
+    /// the point at the distance of the middle of its advance (its x position plus the offset, plus half its advance),
+    /// turned to the direction of the path there, and moved off the path, at a right angle to it, by as much as its
+    /// baseline is shifted. A glyph whose middle is off either end isn't drawn. The x positions and the glyphs are scaled
+    /// along the path by `x_scale` first.
+    /// https://svgwg.org/svg2-draft/text.html#TextLayoutPath
+    pub fn place_glyph_runs_along(&self, runs: &[GlyphRun], offset: f32, x_scale: f32) -> Path {
+        let mut geometry = PathGeometry::new();
+        for run in runs {
+            if run.font.is_invisible() {
+                continue;
+            }
+            let ascent = run.font.facts().metrics.ascent;
+            let mut glyphs = Vec::with_capacity(run.glyphs.len());
+            let mut transforms = Vec::with_capacity(run.glyphs.len());
+            for placed in run.glyphs.placed() {
+                let half_advance = placed.glyph.advance * x_scale / 2.0;
+                let midpoint_distance = offset + placed.x * x_scale + half_advance;
+                // "Glyphs whose midpoint-on-the-path are off the path are not rendered."
+                if !self.reaches(midpoint_distance) {
+                    continue;
+                }
+                // AD-HOC: The spec turns each glyph to the line through the start and the end of its advance on the
+                //         path. Like other engines, this turns it to the direction of the path at its midpoint.
+                let Some((midpoint, tangent)) = self.position_and_tangent(midpoint_distance) else {
+                    continue;
+                };
+                // A glyph's y is the top of its em box, an ascent above its baseline.
+                let baseline_shift = placed.y + ascent;
+                let normal = (-tangent.y, tangent.x);
+                transforms.push(AffineTransform {
+                    values: [
+                        tangent.x * x_scale,
+                        tangent.y * x_scale,
+                        normal.0,
+                        normal.1,
+                        midpoint.x - tangent.x * half_advance + normal.0 * baseline_shift,
+                        midpoint.y - tangent.y * half_advance + normal.1 * baseline_shift,
+                    ],
+                });
+                glyphs.push(placed.glyph);
+            }
+            append_glyph_outlines(&mut geometry, &run.font, &glyphs, &transforms);
+        }
+        geometry.update_state_from_contours();
+        Path::from_geometry(geometry)
     }
 }
 
@@ -734,6 +812,27 @@ mod tests {
         ] {
             assert_approximately(actual, expected, 0.000_000_5);
         }
+    }
+
+    #[test]
+    fn a_reversed_path_starts_with_the_end_of_its_last_subpath() {
+        let mut path = Path::new();
+        path.move_to(point(0.0, 0.0));
+        path.cubic_bezier_curve_to(point(1.0, 0.0), point(2.0, 1.0), point(2.0, 2.0));
+        path.move_to(point(10.0, 0.0));
+        path.line_to(point(20.0, 0.0));
+        path.line_to(point(20.0, 5.0));
+        path.close();
+
+        let mut expected = Path::new();
+        expected.move_to(point(10.0, 0.0));
+        expected.line_to(point(20.0, 5.0));
+        expected.line_to(point(20.0, 0.0));
+        expected.line_to(point(10.0, 0.0));
+        expected.move_to(point(2.0, 2.0));
+        expected.cubic_bezier_curve_to(point(2.0, 1.0), point(1.0, 0.0), point(0.0, 0.0));
+        assert_eq!(path.reversed(), expected);
+        assert!(Path::new().reversed().is_empty());
     }
 
     #[test]

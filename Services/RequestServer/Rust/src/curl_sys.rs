@@ -92,7 +92,10 @@ typed_numbers! {
 }
 
 pub const CURLVERSION_NOW: c_int = 11;
+pub const CURL_VERSION_LIBZ: c_int = 1 << 3;
 pub const CURL_VERSION_HTTPS_PROXY: c_int = 1 << 21;
+pub const CURL_VERSION_BROTLI: c_int = 1 << 23;
+pub const CURL_VERSION_ZSTD: c_int = 1 << 26;
 
 pub const CURL_GLOBAL_DEFAULT: c_long = 3;
 
@@ -186,6 +189,12 @@ pub const CURLINFO_STARTTRANSFER_TIME_T: OffsetInfo = OffsetInfo(0x60_0036);
 pub const CURLINFO_APPCONNECT_TIME_T: OffsetInfo = OffsetInfo(0x60_0038);
 pub const CURLINFO_QUEUE_TIME_T: OffsetInfo = OffsetInfo(0x60_0041);
 pub const CURLINFO_POSTTRANSFER_TIME_T: OffsetInfo = OffsetInfo(0x60_0043);
+
+/// Makes a transfer connect and then leave its connection to the transfers after it.
+///
+/// NB: This comes from reuse-preconnected-connections.patch, so a curl without that patch refuses it. The number is far
+///     from curl's own values, so that a later curl does not take it for something else.
+pub const CURL_CONNECT_ONLY_REUSABLE: c_long = 0x4c42;
 
 pub const CURL_HTTP_VERSION_1_0: c_long = 1;
 pub const CURL_HTTP_VERSION_1_1: c_long = 2;

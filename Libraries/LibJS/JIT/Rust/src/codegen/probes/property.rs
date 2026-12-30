@@ -380,15 +380,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// Branches to `miss` unless the object `object` has no other properties
     /// than those of its shape, for the names `GetMissingProperty` entries
-    /// can be for. Clobbers the scratch register.
+    /// can be for.
     pub(in crate::codegen) fn branch_unless_cacheable_for_property_absence(&mut self, object: Gpr, miss: Label) {
-        let scratch = self.pinned.scratch;
-        self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::NonZero,
-            scratch,
-            u32::from(self.runtime.layout.object_flag_has_properties_beyond_shape),
+            object,
+            self.runtime.layout.object_flag_has_properties_beyond_shape,
             miss,
         );
     }
@@ -467,16 +464,18 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         });
 
         let base = self.input(node, 0);
-        self.extract_tag(scratch, base);
-        let snapshot = &self.snapshot.executables[executable as usize];
-        let prototypes = [
-            (value::STRING_TAG, snapshot.string_prototype),
-            (value::INT32_TAG, snapshot.number_prototype),
-            (value::BOOLEAN_TAG, snapshot.boolean_prototype),
-        ];
         let (is_object, have_object) = (self.masm.new_label(), self.masm.new_label());
-        self.branch_on_extracted_tag(Condition::Equal, scratch, value::OBJECT_TAG, is_object);
-        self.emit_primitive_prototype(object, prototypes, have_object, fail);
+        if self.graph.known_input_tag(node, 0) != Some(value::OBJECT_TAG) {
+            self.extract_tag(scratch, base);
+            let snapshot = &self.snapshot.executables[executable as usize];
+            let prototypes = [
+                (value::STRING_TAG, snapshot.string_prototype),
+                (value::INT32_TAG, snapshot.number_prototype),
+                (value::BOOLEAN_TAG, snapshot.boolean_prototype),
+            ];
+            self.branch_on_extracted_tag(Condition::Equal, scratch, value::OBJECT_TAG, is_object);
+            self.emit_primitive_prototype(object, prototypes, have_object, fail);
+        }
         self.masm.bind(is_object);
         self.emit_unbox_cell(object, base);
         self.masm.bind(have_object);
@@ -683,6 +682,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test8_memory(
             Condition::Zero,
             &Address::new(entry, layout.property_lookup_cache_entry_writes_data_property as i32),
+            u8::MAX,
             no_data_write,
         );
         // NB: The address uses the scratch register, so the tag check must not.
@@ -775,10 +775,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let flags = layout.object_flag_may_interfere
             | layout.object_flag_requires_slow_add_own_property
             | layout.object_flag_has_magical_length;
-        self.masm
-            .load16(scratch, &Address::new(object, offsets.object_flags as i32));
-        self.masm
-            .branch_test32(Condition::NonZero, scratch, u32::from(flags), miss);
+        self.branch_on_object_flags(Condition::NonZero, object, flags, miss);
         let valid_chain = self.masm.new_label();
         self.masm.load64(
             shape,

@@ -7,7 +7,7 @@
 //! Date objects and the time value math of the spec.
 
 use core::cell::{Cell, RefCell};
-use core::ops::{Deref, Range};
+use core::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,14 +54,6 @@ pub struct Date {
 }
 
 define_cell!(Date, Object, extends: [Object]);
-
-impl Deref for Date {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 impl Date {
     pub fn new(vm: &Vm, realm: Gc<Realm>, date_value: f64, prototype: Gc<Object>) -> Date {
@@ -568,6 +560,8 @@ pub fn system_time_zone_identifier() -> Utf16String {
         return Utf16String::from_utf16(identifier);
     }
 
+    let generation = SYSTEM_TIME_ZONE_GENERATION.load(Ordering::Acquire);
+
     // 1. If the implementation only supports the UTC time zone, return "UTC".
 
     // 2. Let systemTimeZoneString be the String representing the host environment's current time zone, either a primary
@@ -585,17 +579,21 @@ pub fn system_time_zone_identifier() -> Utf16String {
     }
 
     // 3. Return systemTimeZoneString.
-    *CACHED_SYSTEM_TIME_ZONE_IDENTIFIER
+    let mut cached_identifier = CACHED_SYSTEM_TIME_ZONE_IDENTIFIER
         .lock()
-        .expect("the time zone cache is never poisoned") =
-        Some(Utf16View::of_string(&system_time_zone_string).code_units().collect());
+        .expect("the time zone cache is never poisoned");
+    // Another thread can have cleared the cache since the lookup above, which makes this time zone an outdated one.
+    if SYSTEM_TIME_ZONE_GENERATION.load(Ordering::Acquire) == generation {
+        *cached_identifier = Some(Utf16View::of_string(&system_time_zone_string).code_units().collect());
+    }
     system_time_zone_string
 }
 
 pub fn clear_system_time_zone_cache() {
-    *CACHED_SYSTEM_TIME_ZONE_IDENTIFIER
+    let mut cached_identifier = CACHED_SYSTEM_TIME_ZONE_IDENTIFIER
         .lock()
-        .expect("the time zone cache is never poisoned") = None;
+        .expect("the time zone cache is never poisoned");
+    *cached_identifier = None;
     SYSTEM_TIME_ZONE_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 

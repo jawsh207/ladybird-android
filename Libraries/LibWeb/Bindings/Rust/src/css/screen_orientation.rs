@@ -10,11 +10,10 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
 use libjs_rust::api::{Gc, Realm, Trace, Vm};
 
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext};
 use crate::bindings::{Exception, WebIdlResult};
@@ -64,12 +63,6 @@ impl Wrappable for ScreenOrientation {
     }
 }
 
-impl GetTheParent for ScreenOrientation {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
 impl ScreenOrientation {
     pub(crate) fn create(vm: &Vm, realm: Gc<Realm>, window: CppCell) -> Ref<Self> {
         let object = allocate(vm, |_| ScreenOrientation {
@@ -87,9 +80,9 @@ impl ScreenOrientation {
         _: &mut BrandedCallContext<'w>,
         _: OrientationLockType,
     ) -> WebIdlResult<world::Promise<'w>> {
-        Err(Exception::Dom(
+        Err(Exception::dom(
             "NotSupportedError",
-            Utf16String::from_utf8("FIXME: ScreenOrientation::lock() is not implemented"),
+            "FIXME: ScreenOrientation::lock() is not implemented",
         ))
     }
 

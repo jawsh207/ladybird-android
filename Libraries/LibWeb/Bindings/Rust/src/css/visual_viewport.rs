@@ -16,7 +16,7 @@ use libweb_rust::dom::bindings::{EventTargetCell, OnMainThread};
 use libweb_rust::dom::visual_viewport::DocumentVisualViewport;
 
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate, cell_from_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::document::CppDocument;
@@ -36,12 +36,6 @@ impl Wrappable for VisualViewport {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for VisualViewport {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

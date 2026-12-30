@@ -11,6 +11,7 @@ use crate::painting::record::paint::text_emphasis::EmphasisMarkRun;
 use crate::painting::record::trace::Observer;
 
 use crate::css::computed_value_views::ComputedValuesView;
+use crate::css::css_enums::keyword;
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::svg_paint::svg_paint_color;
 use crate::layout::node_data::{NodeFlag, NodeSlotId};
@@ -24,6 +25,7 @@ use crate::painting::record::PaintRecorder;
 use crate::painting::record::inputs::CaretTarget;
 use crate::painting::selection::{HighlightPseudoElement, SearchTextHighlights, SelectionRange};
 use crate::painting::space::Space;
+use crate::painting::style_queries::system_color;
 use crate::painting::text_fragment::{self, SelectionOffsets};
 use libgfx_rust::path::Path;
 use libgfx_rust::{
@@ -327,10 +329,11 @@ fn highlight_style<O: Observer>(
         HighlightLayer::TextFragmentIndication => Arc::new(SelectionStyleAnswer {
             facts: crate::painting::host::FfiSelectionStyleFacts {
                 colors_authored: true,
-                background_color: recorder.inputs.mark_color,
-                text_color: crate::painting::display_list::commands::OptionalColor::some(
-                    recorder.inputs.mark_text_color,
-                ),
+                background_color: system_color(keyword::MARK, false),
+                text_color: crate::painting::display_list::commands::OptionalColor::some(system_color(
+                    keyword::MARKTEXT,
+                    false,
+                )),
                 ..Default::default()
             },
             shadows: Vec::new(),
@@ -1402,7 +1405,6 @@ fn paint_text_fragment<O: Observer>(
         recorder.recorder.draw_rect(
             fragment_absolute_device_rect,
             Color::from_rgb(0, 255, 0),
-            false,
             ForceDarkRole::None,
         );
         let one = crate::css::css_pixels::CssPixels::from_integer(1);
@@ -1421,7 +1423,6 @@ fn paint_text_fragment<O: Observer>(
             Color::from_rgb(255, 0, 0),
             1,
             libgfx_rust::LineStyle::Solid,
-            Color::TRANSPARENT,
             ForceDarkRole::None,
         );
     }
@@ -1624,6 +1625,17 @@ fn span_decoration_box(
     decoration_box
 }
 
+pub(super) fn caret_is_in<O: Observer>(
+    recorder: &PaintRecorder<'_, O>,
+    block: NodeSlotId,
+    owner: Option<NodeSlotId>,
+) -> bool {
+    recorder
+        .inputs
+        .caret
+        .is_some_and(|caret| caret.target == CaretTarget::InBlock { block, owner })
+}
+
 // Paints the caret when it sits in a fragment owned by `owner`; the block itself
 // (owner == None) also handles blank lines and empty editable elements.
 pub(crate) fn paint_cursor<O: Observer>(
@@ -1634,7 +1646,7 @@ pub(crate) fn paint_cursor<O: Observer>(
     let Some(caret) = recorder.inputs.caret else {
         return;
     };
-    if caret.target != (CaretTarget::InBlock { block, owner }) || !recorder.window_is_focused() {
+    if !caret_is_in(recorder, block, owner) || !recorder.window_is_focused() {
         return;
     }
     let color = caret.color;

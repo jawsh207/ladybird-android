@@ -628,6 +628,7 @@ impl CustomPropertyRegistry {
             is_substituted_value: false,
             contains_attr_tainted_values: false,
             is_ua_style_sheet: false,
+            is_content_blocker: false,
             value_contexts: ak::Span::default(),
             declared_namespaces: None,
             document_url: ak::Span::new(&self.document_url),
@@ -668,6 +669,7 @@ pub(crate) struct RegisteredValueReads {
     pub(crate) container_unit_mask: u8,
     pub(crate) root_font: crate::css::style_compute::RootFontReads,
     pub(crate) font_metrics: bool,
+    pub(crate) ideographic_advance: bool,
     pub(crate) color_scheme: bool,
 }
 
@@ -678,6 +680,7 @@ impl std::ops::BitOrAssign for RegisteredValueReads {
         self.container_unit_mask |= other.container_unit_mask;
         self.root_font = self.root_font.max(other.root_font);
         self.font_metrics |= other.font_metrics;
+        self.ideographic_advance |= other.ideographic_advance;
         self.color_scheme |= other.color_scheme;
     }
 }
@@ -876,6 +879,7 @@ impl CustomPropertyRegistry {
             container_unit_mask: dependencies.container_relative_length_unit_mask,
             root_font: dependencies.root_font_reads,
             font_metrics: dependencies.font_metric_relative_length,
+            ideographic_advance: dependencies.ideographic_advance_relative_length,
             color_scheme: dependencies.color_scheme_dependent,
         };
         Ok((attr_tainted(computed, contains_attr_tainted_values), reads))
@@ -5048,11 +5052,11 @@ pub extern "C" fn rust_custom_property_store_get(
     store: &CustomPropertyStore,
     name_raw: usize,
     important: &mut bool,
-) -> *const c_void {
+) -> *const StyleValueData {
     match store.get(name_raw) {
         Some(entry) => {
             *important = entry.important;
-            entry.value.pointer().cast()
+            entry.value.pointer()
         }
         None => std::ptr::null(),
     }
@@ -5067,14 +5071,14 @@ pub extern "C" fn rust_custom_property_store_get(
 pub unsafe extern "C" fn rust_custom_property_store_for_each_entry(
     store: &CustomPropertyStore,
     context: *mut c_void,
-    callback: unsafe extern "C" fn(*mut c_void, usize, bool, *const c_void),
+    callback: unsafe extern "C" fn(*mut c_void, usize, bool, *const StyleValueData),
 ) {
     let mut seen = crate::fast_hash::FastSet::default();
     let mut current = Some(store);
     while let Some(store) = current {
         for (name_raw, entry) in store.own_values.iter() {
             if seen.insert(name_raw) {
-                unsafe { callback(context, name_raw, entry.important, entry.value.pointer().cast()) };
+                unsafe { callback(context, name_raw, entry.important, entry.value.pointer()) };
             }
         }
         current = store.parent.as_deref();

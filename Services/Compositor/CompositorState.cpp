@@ -68,9 +68,7 @@ CompositorState::CompositorState(RefPtr<Gfx::SkiaBackendContext> skia_backend_co
 {
 #ifdef USE_DIRECTX
     if (m_skia_backend_context) {
-        auto fence = Direct3DCompletionFence::create(m_skia_backend_context->direct3d_context(), [this] {
-            check_gpu_completions();
-        });
+        auto fence = Direct3DCompletionFence::create(m_skia_backend_context->direct3d_context(), [this] { check_gpu_completions(); }, [this] { m_skia_backend_context->exit_if_gpu_was_lost(); });
         if (fence.is_error())
             dbgln("Compositor: Polling for finished GPU work, as there is no fence to tell of it: {}", fence.error());
         else
@@ -135,7 +133,7 @@ static Compositing::RustFFI::CanvasAtStart canvas_at_start_of(RustFFI::TargetSta
     matrix[1, 1] = state.scale_y;
     matrix[0, 3] = state.translate_x;
     matrix[1, 3] = state.translate_y;
-    return { .matrix = matrix, .clip_bounds = state.device_clip, .allows_lcd_text = false };
+    return { .matrix = matrix, .clip_bounds = state.device_clip, .shown_rect = state.shown_rect, .allows_lcd_text = false };
 }
 
 Compositing::RustFFI::FfiRasterPainter CompositorState::begin_painting(Web::CompositorContextId context_id, Gfx::PaintingSurface& surface, RustFFI::TargetState const& target_state, RustFFI::PaintingResources resources, bool allows_lcd_text, float gain_map_headroom)
@@ -215,7 +213,7 @@ public:
 
     Rasterization(Gfx::PaintingSurface& surface, DrawnResources const& resources)
         : painter_resources(surface.skia_backend_context(), resources, raster_cache)
-        , painter(surface, { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface.rect(), .allows_lcd_text = false }, painter_resources, {})
+        , painter(surface, { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface.rect(), .shown_rect = surface.rect(), .allows_lcd_text = false }, painter_resources, {})
     {
     }
 
@@ -267,8 +265,10 @@ static void flush_surface_for_presentation([[maybe_unused]] Gfx::PaintingSurface
 void CompositorState::finish_gpu_work()
 {
 #ifdef USE_DIRECTX
-    if (auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context(); skia_backend_context && skia_backend_context->sk_context())
-        skia_backend_context->sk_context()->flushAndSubmit(GrSyncCpu::kYes);
+    if (auto skia_backend_context = Gfx::SkiaBackendContext::the_main_thread_context(); skia_backend_context && skia_backend_context->sk_context()) {
+        skia_backend_context->sk_context()->flush();
+        skia_backend_context->submit(GrSyncCpu::kYes);
+    }
 #endif
 }
 
@@ -515,11 +515,7 @@ RustFFI::FfiCompositorCoreHost CompositorState::core_host(CompositorState& state
             (*timer)->stop();
             // NB: The timer may be the one whose callback is running.
             Core::deferred_invoke([timer = timer.release_value()] { }); },
-        .shape_overlay_label = [](bool has_font_family, ReadonlyBytes font_family, float font_size_in_points, double device_pixel_ratio, ReadonlyBytes text, void* receiver, void (*receive)(void*, RustFFI::FfiOverlayLabel const*)) {
-            Optional<StringView> font_family_view;
-            if (has_font_family)
-                font_family_view = StringView { font_family };
-            Compositor::shape_overlay_label(font_family_view, font_size_in_points, device_pixel_ratio, StringView { text }, receiver, receive); },
+        .shape_overlay_label = [](Gfx::FFI::FontFacts const* font, double device_pixel_ratio, ReadonlyBytes text, void* receiver, void (*receive)(void*, RustFFI::FfiOverlayLabel const*)) { Compositor::shape_overlay_label(*font, device_pixel_ratio, StringView { text }, receiver, receive); },
     };
 }
 

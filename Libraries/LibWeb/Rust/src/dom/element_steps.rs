@@ -21,16 +21,16 @@ use super::clone::CloneError;
 use super::clone::Cloning;
 use super::element;
 use super::element::Element;
+use super::element_kind_facts::HTML_ELEMENT_IS_FORM_ASSOCIATED;
+use super::element_kind_facts::ladybird_html_element_categories;
 use super::element_objects::PayloadClass;
 use super::event::EventRef;
 use super::hooks;
 use super::hooks::IsSubtreeRoot;
 use super::node;
-use super::node::NodeCell;
 use super::node_class::NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
 use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_class::NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
-use super::node_class::NODE_CLASS_HAS_BOX_KIND;
 use super::node_class::NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
 use super::node_class::NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
 use super::node_class::NODE_CLASS_HAS_INSERTION_STEPS;
@@ -40,7 +40,6 @@ use super::node_class::NODE_CLASS_HAS_POST_CONNECTION_STEPS;
 use super::node_class::NODE_CLASS_HAS_REMOVING_STEPS;
 use super::node_class::NODE_CLASS_ID_COUNT;
 use super::node_class::NodeClassId;
-use super::node_class::SHELL_FORWARDED_STEPS;
 use super::node_ref::NodeRef;
 use super::qualified_name::QualifiedNameImpl;
 use super::rooted_nodes::RootedNodes;
@@ -89,6 +88,7 @@ use crate::html::marquee;
 use crate::html::media;
 use crate::html::meta;
 use crate::html::navigable_container;
+use crate::html::navigable_container::container_of_node_navigable;
 use crate::html::object;
 use crate::html::option;
 use crate::html::output;
@@ -710,10 +710,11 @@ const LISTED_CLASSES: &[(NodeClassId, ElementSteps)] = &[
     ),
     (
         NodeClassId::HTMLVideoElement,
-        ElementSteps::box_kind(ElementBoxKind::Video)
+        html::VIDEO
+            .with_box_kind(BoxKindStep::Is(ElementBoxKind::Video))
             .with_payload(&html_video_element::PAYLOAD)
             .with_creation_steps(media::creation_steps)
-            .with_finalizer(media::finalize)
+            .with_finalizer(html_video_element::finalize)
             .with_removing_steps(media::removing_steps)
             .with_adopting_steps(html_video_element::adopting_steps)
             .with_children_changed_steps(media::children_changed_steps)
@@ -1147,16 +1148,12 @@ const ELEMENT_STEPS_BY_CLASS: [ElementSteps; NODE_CLASS_ID_COUNT] = {
     table
 };
 
-/// The NODE_CLASS_HAS_* bits of the steps that Rust runs for each class, by class id, which NodeClassId::steps() tells
-/// along with those of its C++ class.
-pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
+/// The NODE_CLASS_HAS_* bits of the steps of each class, by class id, which NodeClassId::steps() tells.
+pub(super) static CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
     let mut bits = [0; NODE_CLASS_ID_COUNT];
     let mut index = 0;
     while index < NODE_CLASS_ID_COUNT {
         let steps = &ELEMENT_STEPS_BY_CLASS[index];
-        if steps.box_kind.is_some() {
-            bits[index] |= NODE_CLASS_HAS_BOX_KIND;
-        }
         if steps.activation_behavior.is_some() {
             bits[index] |= NODE_CLASS_HAS_ACTIVATION_BEHAVIOR;
         }
@@ -1175,6 +1172,9 @@ pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
         if steps.children_changed_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS;
         }
+        if steps.adopting_steps.is_some() {
+            bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
+        }
         if steps.attribute_change_steps.is_some() {
             bits[index] |= NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS;
             if !steps.attribute_change_steps_need_parent {
@@ -1191,28 +1191,16 @@ pub(super) const RUST_CLASS_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
                 | NODE_CLASS_HAS_CHILDREN_CHANGED_STEPS
                 | NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
                 | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS
-                | NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS;
+                | NODE_CLASS_HAS_ID_OR_CLASS_CHANGE_STEPS
+                | NODE_CLASS_HAS_ADOPTING_STEPS;
         }
-        index += 1;
-    }
-    bits
-};
-
-/// The NODE_CLASS_HAS_* bits of the steps that Rust has for each class whose C++ class forwards to them, by class id.
-/// The C++ class of each class with such steps forwards to them from its override of adopted_from(), after those of its
-/// base class, so they run where the steps of a C++ class run. The classes whose steps C++ has bits for are thus those
-/// that have them in either language.
-// OPTIMIZATION: Only the classes with such steps override the virtual function, so the nodes of others run no code.
-const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
-    let mut bits = [0; NODE_CLASS_ID_COUNT];
-    let mut index = 0;
-    while index < NODE_CLASS_ID_COUNT {
-        let steps = &ELEMENT_STEPS_BY_CLASS[index];
-        if steps.adopting_steps.is_some() {
-            bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
-        }
-        if NodeClassId::from_index(index).is_a(NodeClassId::SVGElement) {
-            bits[index] |= NODE_CLASS_HAS_ADOPTING_STEPS;
+        // NB: Every form-associated element runs these, see html/html_element.rs.
+        if ladybird_html_element_categories[index] & HTML_ELEMENT_IS_FORM_ASSOCIATED != 0 {
+            bits[index] |= NODE_CLASS_HAS_INSERTION_STEPS
+                | NODE_CLASS_HAS_REMOVING_STEPS
+                | NODE_CLASS_HAS_MOVING_STEPS
+                | NODE_CLASS_HAS_ATTRIBUTE_CHANGE_STEPS
+                | NODE_CLASS_HAS_PARENTLESS_ATTRIBUTE_CHANGE_STEPS;
         }
         index += 1;
     }
@@ -1222,27 +1210,6 @@ const RUST_FORWARDED_STEPS: [u16; NODE_CLASS_ID_COUNT] = {
 #[inline(always)]
 pub(crate) fn element_steps(class: NodeClassId) -> &'static ElementSteps {
     &ELEMENT_STEPS[class.index()]
-}
-
-/// Checks, as C++ registers its hooks, that no class has a step both in Rust and in C++, whose C++ code nothing would
-/// run, and that the C++ class of each class with forwarded steps in Rust forwards to them, and to no others.
-pub(super) fn verify_class_steps() {
-    for index in 0..NODE_CLASS_ID_COUNT {
-        let class = NodeClassId::from_index(index);
-        let cxx_steps = class.cxx_steps();
-        assert!(
-            cxx_steps & RUST_CLASS_STEPS[index] == 0,
-            "a class has a step both in Rust and in C++"
-        );
-        assert!(
-            cxx_steps & RUST_FORWARDED_STEPS[index] == RUST_FORWARDED_STEPS[index],
-            "the C++ class of a class does not forward to its steps in Rust"
-        );
-        assert!(
-            SHELL_FORWARDED_STEPS[index] & !RUST_FORWARDED_STEPS[index] == 0,
-            "the shell of a class forwards to steps that Rust does not have"
-        );
-    }
 }
 
 /// The class of the elements of the class `class`, whose payload Rust defines, if it does.
@@ -1361,7 +1328,7 @@ pub(super) fn run_attribute_change_steps(
 }
 
 /// Runs the steps that Rust has for the class of `element`, if any, once the computed properties of `element` changed.
-pub(super) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn run_class_computed_properties_change_steps(main_thread: &mut MainThread<'_>, element: NodeRef) {
     if let Some(computed_properties_change_steps) = element_steps(element.class_id()).computed_properties_change_steps {
         computed_properties_change_steps(main_thread, element);
     }
@@ -1422,6 +1389,7 @@ pub(super) fn run_moving_steps(
     subtree_root: NodeRef,
 ) {
     node::moving_steps(main_thread, node);
+    element::queue_content_blocker_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1455,6 +1423,7 @@ pub(super) fn run_children_changed_steps(
     removed_child: Option<NodeRef>,
     old_previous_sibling: Option<NodeRef>,
 ) {
+    element::queue_content_blocker_removals_if_observed(node);
     if !node.is_element() {
         return;
     }
@@ -1467,17 +1436,14 @@ pub(super) fn run_children_changed_steps(
     }
 }
 
-/// Runs the adopting steps that Rust has for the class of `node`, with `old_document`, for the override of
-/// DOM::Node::adopted_from() in its C++ class, after those of its base class.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_run_class_adopting_steps(node: EntryNode<'_>, old_document: &NodeCell) {
-    let (mut main_thread, node) = node.enter();
-    let old_document = NodeRef::from_cell(old_document, &main_thread);
+/// Runs the adopting steps of the class of `node`, with `old_document`.
+/// https://dom.spec.whatwg.org/#concept-node-adopt-ext
+pub(super) fn run_adopting_steps(main_thread: &mut MainThread<'_>, node: NodeRef, old_document: NodeRef) {
     if node.class_id().is_a(NodeClassId::SVGElement) {
-        svg::svg_element::adopting_steps(&mut main_thread, node, old_document);
+        svg::svg_element::adopting_steps(main_thread, node, old_document);
     }
     if let Some(adopting_steps) = element_steps(node.class_id()).adopting_steps {
-        adopting_steps(&mut main_thread, node, old_document);
+        adopting_steps(main_thread, node, old_document);
     }
 }
 
@@ -1564,7 +1530,7 @@ fn presentational_hints_for_cxx(
                 }
                 HintValue::NavigableContainerPixelLength(attribute) => {
                     let container =
-                        *navigable_container.get_or_insert_with(|| hooks::navigable_container(main_thread, element));
+                        *navigable_container.get_or_insert_with(|| container_of_node_navigable(element.document()));
                     html::pixel_length_value(container?.read(main_thread).as_element()?, attribute)?
                 }
             };
@@ -1599,13 +1565,6 @@ pub(crate) fn attribute_is_presentational_hint(main_thread: &MainThread<'_>, ele
         })
 }
 
-/// Whether any attribute of `element` is a presentational hint for it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_has_presentational_hint_attribute(element: EntryNode<'_>) -> bool {
-    let (main_thread, element) = element.enter();
-    has_presentational_hint_attribute(&main_thread, element)
-}
-
 pub(crate) fn has_presentational_hint_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     let Some(is_presentational_hint) = element_steps(element.class_id()).is_presentational_hint else {
         return false;
@@ -1629,17 +1588,17 @@ pub(crate) fn has_presentational_hint_attribute(main_thread: &MainThread<'_>, el
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_dom_element_append_presentational_hints(element: EntryNode<'_>, hints: *mut c_void) {
     let (mut main_thread, element) = element.enter();
-    let Some(presentational_hints) = element_steps(element.class_id()).presentational_hints else {
-        return;
-    };
     let mut collected = PresentationalHints::default();
-    presentational_hints(
-        element
-            .read(&main_thread)
-            .as_element()
-            .expect("only an element has presentational hints"),
-        &mut collected,
-    );
+    if let Some(presentational_hints) = element_steps(element.class_id()).presentational_hints {
+        presentational_hints(
+            element
+                .read(&main_thread)
+                .as_element()
+                .expect("only an element has presentational hints"),
+            &mut collected,
+        );
+    }
+    html::append_dimension_attribute_hints(&main_thread, element, &mut collected);
     if collected.0.is_empty() {
         return;
     }
@@ -1678,9 +1637,6 @@ pub(crate) fn element_box_kind(main_thread: &mut MainThread<'_>, element: NodeRe
                 .as_element()
                 .expect("only an element asks for a box"),
         ),
-        None if class.steps() & NODE_CLASS_HAS_BOX_KIND != 0 => {
-            ElementBoxKind::from_raw(hooks::box_kind(main_thread, element))
-        }
         None => ElementBoxKind::FromDisplay,
     }
 }

@@ -113,7 +113,7 @@ private:
     virtual void view_clear_backing_stores(u64) override;
 
     virtual void view_state_changed(u64, Hub::ViewState) override;
-    virtual void view_load_start(u64) override;
+    virtual void view_navigation_load_start(u64, URL::URL) override;
     virtual void view_load_finish(u64, URL::URL) override;
     virtual void view_title_change(u64, Utf16String) override;
     virtual void view_url_change(u64, URL::URL) override;
@@ -161,7 +161,10 @@ private:
     virtual void window_request(WebView::WindowRequest, IPC::Reply<Optional<String>, Optional<u64>>) override;
     virtual void extension_idle_time(IPC::Reply<u64>) override;
     virtual void extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>>) override;
+    virtual void extension_add_history_visit(WebView::ExtensionHistoryVisit, IPC::Reply<bool>) override;
+    virtual void extension_remove_history_entry(URL::URL, IPC::Reply<bool>) override;
     virtual void extension_bookmarks_read(IPC::Reply<String>) override;
+    virtual void extension_bookmarks_edit(String, IPC::Reply<String>) override;
     virtual void extension_read_closed_tabs(IPC::Reply<String>) override;
     virtual void extension_restore_closed_tab(Optional<u64>, IPC::Reply<Optional<String>, u64>) override;
 

@@ -10,6 +10,20 @@ probe tab: undefined
 probe bookmark: undefined
 update missing: error: Cannot find menu item with id missing
 getTargetElement: null
+unknown context: TypeError
+numeric id: TypeError
+invalid callback: TypeError
+extra callback: TypeError
+update ID: TypeError
+unknown update key: TypeError
+extra update argument: TypeError
+extra argument before callback: TypeError
+invalid icons: TypeError
+bad icon size: TypeError
+symbol icon size: TypeError
+missing icon path: TypeError
+array: TypeError
+omitted callback: undefined
 without host access: Everywhere
 link: Open %s
 onShown page: true, link: https://a.example/, IDs: link
@@ -92,6 +106,8 @@ text of a link with z-index 1: PASS
 text of a slotted link: PASS
 text of a link in a shadow tree: PASS
 text beside the shadow tree of a link: PASS
+text of a link in a shadow tree that the selection ends in: PASS
+text after a selection that ends in a shadow tree: PASS
 without host access: Everywhere
 link of a frame of another site: Open %s, In a frame
 click Open %s: ""

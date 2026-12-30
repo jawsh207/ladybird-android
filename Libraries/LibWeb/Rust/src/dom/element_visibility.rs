@@ -11,12 +11,12 @@ use libcompositing_rust::node_slot_id::NodeSlotId;
 
 use crate::css::css_enums::{content_visibility, visibility};
 use crate::css::style::bridge::ElementBoxKind;
-use crate::css::style::computed_style_read::{
-    container_query_style_awaits_layout, update_style_stopping_at_display_none,
-};
+use crate::css::style::computed_style_read::update_style_stopping_at_display_none;
 use crate::css::style::element_facts::box_kind_for_layout;
 use crate::css::style::pipeline::Record;
 use crate::css::style::scope_sheets::layout_node_arena_host;
+use crate::css::style::style_update::container_query_style_awaits_layout;
+use crate::dom::abstract_element::AbstractElement;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::box_description::dom_node_of_row;
 use crate::dom::cssom_view::{
@@ -33,7 +33,7 @@ use crate::dom::element_core::{
     ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED,
 };
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks::{self, FocusStep};
+use crate::dom::flat_tree::FlatRange;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DocumentCell;
@@ -43,6 +43,7 @@ use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
 use crate::dom::top_layer::{top_layer_element, top_layer_len};
 use crate::html::event_loop::task::{TaskSource, queue_an_element_task_with_discard_steps};
 use crate::html::focus::focused_area;
+use crate::html::navigable_container::container_of_node_navigable;
 use crate::html::offset_parent::flat_tree_parent_element;
 use crate::layout::is_in_skipped_contents;
 use crate::layout::node_data::NodeFlag;
@@ -90,7 +91,7 @@ pub(crate) fn update_style_for_rendering(main_thread: &mut MainThread<'_>, eleme
     }
     let has_style = update_style_stopping_at_display_none(main_thread, element);
     // NB: The display that a size container query decides is only known once layout is up to date.
-    if container_query_style_awaits_layout(main_thread, element) {
+    if container_query_style_awaits_layout(main_thread, AbstractElement::of_element(element)) {
         update_layout(
             main_thread,
             element.document(),
@@ -107,8 +108,8 @@ fn can_generate_boxes_in_flat_tree(main_thread: &mut MainThread<'_>, element: No
     while let Some(parent) = flat_tree_parent(node) {
         if parent.is_document() {
             // NB: A child navigable can have its own layout even when its container is not being rendered.
-            let (_, container) = hooks::focus_step(main_thread, parent, FocusStep::ParentNavigableContainer);
-            return container.is_none_or(|container| is_being_rendered(main_thread, container));
+            return container_of_node_navigable(parent)
+                .is_none_or(|container| is_being_rendered(main_thread, container));
         }
         node = parent;
         let box_kind = box_kind_for_layout(main_thread, parent);
@@ -331,8 +332,10 @@ impl ElementsWithRelevantContents {
         }
 
         // Either the element or its contents are selected, where selection is described in the selection API.
-        if let Some((start, end)) = selection_object_of(document).and_then(|selection| selection.points(main_thread)) {
-            for node in nodes_touched_by_range(start, end) {
+        if let Some((start, end)) =
+            selection_object_of(document).and_then(|selection| selection.composed_points(main_thread))
+        {
+            for node in nodes_touched_by_selection(main_thread, start, end) {
                 elements.insert_around(node);
             }
         }
@@ -479,9 +482,26 @@ pub(crate) fn update_relevance_to_the_user_around(
 
 /// Does [`update_relevance_to_the_user_around`] for what the selection of `document` selects.
 pub(crate) fn update_relevance_to_the_user_of_selection(main_thread: &MainThread<'_>, document: NodeRef) {
-    if let Some((start, end)) = selection_object_of(document).and_then(|selection| selection.points(main_thread)) {
-        update_relevance_to_the_user_around(main_thread, document, nodes_touched_by_range(start, end));
+    if let Some((start, end)) =
+        selection_object_of(document).and_then(|selection| selection.composed_points(main_thread))
+    {
+        let nodes = core::iter::once_with(|| nodes_touched_by_selection(main_thread, start, end)).flatten();
+        update_relevance_to_the_user_around(main_thread, document, nodes);
     }
+}
+
+/// The nodes a selection from `start` to `end` touches in the flat tree: its boundary point nodes and the nodes it
+/// includes.
+pub(crate) fn nodes_touched_by_selection(
+    main_thread: &MainThread<'_>,
+    start: (NodeRef, u32),
+    end: (NodeRef, u32),
+) -> Vec<NodeRef> {
+    let mut nodes = vec![start.0, end.0];
+    if let Some(range) = FlatRange::between(main_thread, start, end) {
+        nodes.extend(range.nodes());
+    }
+    nodes
 }
 
 /// The nodes a range from `start` to `end` touches: its boundary point nodes and the nodes it includes.

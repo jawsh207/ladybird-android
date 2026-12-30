@@ -26,7 +26,6 @@ use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{
     MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, PropertyKind, define_object_class,
 };
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::prototype_object::typed_this_object;
@@ -119,14 +118,7 @@ impl MapPrototype {
         define_native_function(&names.set, SET_FUNCTION, 2);
         define_native_function(&names.values, VALUES_FUNCTION, 0);
 
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.size,
-            SIZE_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_native_getters(vm, realm, &[(&names.size, SIZE_GETTER)]);
 
         object.define_direct_property(
             vm,
@@ -134,12 +126,7 @@ impl MapPrototype {
             Value::from_object(entries_function),
             attr,
         );
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(vm, names.Map.as_string())),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "Map");
     }
 
     // 24.1.3.1 Map.prototype.clear ( ), https://tc39.es/ecma262/#sec-map.prototype.clear

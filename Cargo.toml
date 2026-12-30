@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "AK/Rust",
+    "AK/Rust/FFI",
     "Libraries/LibAllocator",
     "Libraries/LibAllocator/Derive",
     "Libraries/LibAllocator/FFI",
@@ -58,6 +59,7 @@ members = [
     "Libraries/RustObjectiveC",
     "Meta/AllocationReplay",
     "Meta/Fuzzers/MatroskaReader",
+    "Meta/Fuzzers/WOFF",
     "Meta/Fuzzers/WasmParser",
     "Meta/RustBuildSupport",
     "Meta/RustTestLinks",
@@ -71,6 +73,7 @@ members = [
     "Services/VideoDecoderServer/Rust",
     "Services/WebRTCClient",
     "Tests/LibGC/RustAPI",
+    "Tests/LibGfx/Rust",
     "Tests/LibJS/Rust",
     "Tests/LibWasm/Callback",
     "Tests/LibWasm/Rust",

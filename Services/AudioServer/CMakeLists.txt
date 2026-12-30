@@ -59,7 +59,7 @@ elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "WASAPI")
         RecordStreamWasapi.cpp
     )
     target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)
-    target_link_libraries(audioserverservice PRIVATE ole32 avrt winmm)
+    target_link_libraries(audioserverservice PRIVATE ole32 avrt mmdevapi winmm)
 elseif (LADYBIRD_AUDIO_BACKEND STREQUAL "AAUDIO")
     target_sources(audioserverservice PRIVATE PlaybackStreamAAudio.cpp RecordStreamAAudio.cpp)
     target_compile_definitions(audioserverservice PRIVATE AUDIOSERVER_PLAYBACK_BACKEND=1 AUDIOSERVER_CAPTURE_BACKEND=1 AUDIOSERVER_DEVICE_WATCH=1)

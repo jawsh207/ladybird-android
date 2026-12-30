@@ -13,6 +13,7 @@ use crate::css::style::host_atoms;
 use crate::css::style_value::StyleValueData;
 use crate::css::value_codes::{VALUE_TYPE_LENGTH_PERCENTAGE, VALUE_TYPE_NUMBER};
 use crate::dom::element::Element;
+use crate::dom::layout_invalidation::{LayoutUpdateReason, set_needs_layout_update};
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::qualified_name::QualifiedNameImpl;
@@ -27,8 +28,9 @@ use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 use crate::svg::attribute_parser::parse_svg_number_percentage;
 use crate::svg::paint_servers::referenced_id;
-use crate::svg::referrers::web_svg_request_layout_update;
+use crate::svg::path_parser::parse_utf16_path;
 use crate::svg::svg_length_value::{LengthValue, parse_css_length_value};
+use std::sync::Arc;
 
 /// A parsed `<number>`, `<length>` or `<percentage>` as layout reads it, or none for any other value, like one with a
 /// math function.
@@ -172,8 +174,8 @@ fn reference_fragment_atom(main_thread: &mut MainThread<'_>, host: &DocumentHost
     unsafe { host_atoms::intern(host, id.raw_identity()) }.0
 }
 
-/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’ of a `<textPath>`, and the
-/// element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
+/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’, ‘path’ and ‘side’ of a
+/// `<textPath>`, and the element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
 pub(crate) fn write_text_facts(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
@@ -209,12 +211,20 @@ pub(crate) fn write_text_facts(
                     is_percentage,
                 }
             });
+        // https://svgwg.org/svg2-draft/text.html#TextPathElementPathAttribute
+        facts.rarer_mut().text_path_path = attribute_in_no_namespace(view, ak::fly_string_raw!("path"))
+            .and_then(|value| parse_utf16_path(&code_units(value.units()), true))
+            .filter(|path| !path.is_empty())
+            .map(|path| Arc::new(path.to_gfx_path()));
+        // https://svgwg.org/svg2-draft/text.html#TextPathElementSideAttribute
+        facts.rarer_mut().text_path_is_on_right_side = attribute_in_no_namespace(view, ak::fly_string_raw!("side"))
+            .is_some_and(|value| units_equal_ascii(value.units(), "right"));
     }
 }
 
 /// The attribute change steps of an SVG text content element.
 pub(crate) fn attribute_change_steps(
-    _: &mut MainThread<'_>,
+    main_thread: &mut MainThread<'_>,
     element: NodeRef,
     name: &QualifiedNameImpl,
     _old_value: Option<BorrowedString>,
@@ -228,10 +238,13 @@ pub(crate) fn attribute_change_steps(
         ak::fly_string_raw!("x") | ak::fly_string_raw!("y") | ak::fly_string_raw!("dx") | ak::fly_string_raw!("dy") => {
             element.class_id().is_a(NodeClassId::SVGTextPositioningElement)
         }
+        ak::fly_string_raw!("href")
+        | ak::fly_string_raw!("path")
+        | ak::fly_string_raw!("side")
+        | ak::fly_string_raw!("startOffset") => element.class_id() == NodeClassId::SVGTextPathElement,
         _ => false,
     };
     if affects_layout {
-        // SAFETY: The element is live.
-        unsafe { web_svg_request_layout_update(element) };
+        set_needs_layout_update(main_thread, element, LayoutUpdateReason::StyleChange);
     }
 }

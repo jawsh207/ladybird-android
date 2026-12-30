@@ -7,12 +7,12 @@
 //! Answers from the catalog and the matches of the font service, which opens each font that this process uses.
 
 use super::catalog::{FaceId, FontCatalog, FontCatalogFace};
-use super::font_data::FontData;
 use super::font_files::load_face;
 use super::ipc_types::{BrokeredFont, BrokeredFontFile, BrokeredFontSource};
 use super::matcher::{PlatformFontName, open_platform_font, system_ui_typeface};
 use super::path_font_provider::PathFontProvider;
 use crate::face::FfiFaceStyle;
+use crate::font_data::FontData;
 use crate::font_database::{FallbackQuery, FamilyFace, SystemFontProvider};
 use crate::typeface::{FfiSystemFontIdentifier, SystemUiFontKind, Typeface};
 use ak::Utf16FlyString;
@@ -160,7 +160,7 @@ impl<Server: FontServer> SharedFontProvider<Server> {
             format,
             file,
         } = font;
-        let data = FontData::of_file(file)?;
+        let data = FontData::of_brokered_file(file)?;
         load_face(&data, ttc_index, format, Some(self.identifier_of(face_id))).ok()
     }
 }
@@ -240,7 +240,7 @@ mod tests {
     use super::*;
     use crate::font_database::FontDatabase;
     use crate::system_fonts::catalog::{FontCatalogBuilder, FontFileFormat};
-    use crate::system_fonts::font_files::open_file;
+    use crate::system_fonts::font_data::open_file;
     use crate::system_fonts::test_support::font_path;
     use crate::system_fonts::to_utf8;
     use libipc_rust::wire;

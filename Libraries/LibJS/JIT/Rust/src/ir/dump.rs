@@ -137,6 +137,8 @@ impl fmt::Display for ConditionText {
                 return write_shapes(f, core::slice::from_ref(&shape));
             }
             BranchCondition::NonNegativeInt32 => "NonNegativeInt32",
+            BranchCondition::Int32Test { zero: true } => "Int32TestZero",
+            BranchCondition::Int32Test { zero: false } => "Int32TestNonZero",
             BranchCondition::Int32(comparison) => return write!(f, "Int32{comparison:?}"),
             BranchCondition::Float64(comparison) => return write!(f, "Float64{comparison:?}"),
             BranchCondition::TaggedEquals { equal: true } => "TaggedEquals",
@@ -243,6 +245,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
         Op::Int32Compare { comparison } => inputs.after(f, format_args!("Int32{comparison:?}")),
         Op::StrictlyEquals { equal: true } => inputs.after(f, format_args!("StrictlyEquals")),
         Op::StrictlyEquals { equal: false } => inputs.after(f, format_args!("StrictlyInequals")),
+        Op::StringOrder => inputs.after(f, format_args!("StringOrder")),
         Op::StringsEqual { equal: true } => inputs.after(f, format_args!("StringsEqual")),
         Op::StringsEqual { equal: false } => inputs.after(f, format_args!("StringsNotEqual")),
         Op::StringEqualsValue { equal: true, .. } => inputs.after(f, format_args!("StringEqualsValue")),
@@ -410,6 +413,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
                 write!(f, " -> {}", BlockName(*block))
             })?;
             f.write_str("]")
+        }
+        Op::Int32Switch { cases, targets } => {
+            inputs.after(f, format_args!("Int32Switch"))?;
+            f.write_str(" [")?;
+            write_joined(f, cases.iter().zip(*targets), |f, (case, block)| {
+                write!(f, "{case} -> {}", BlockName(*block))
+            })?;
+            write!(f, "], {}", BlockName(targets[cases.len()]))
         }
         Op::CallSlowPath {
             opcode,

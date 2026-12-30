@@ -6,9 +6,8 @@
 
 use crate::layout::svg_formatting_context::FfiSvgNumberPercentage;
 use crate::layout::used_values;
-use crate::painting::display_list::commands::{OptionalAffineTransform, OptionalColor};
-use crate::stage::MainThread;
-use libgfx_rust::{Color, IntRect, InterpolationColorSpace};
+use crate::painting::display_list::commands::OptionalColor;
+use libgfx_rust::{AffineTransform, Color, IntRect, InterpolationColorSpace};
 use std::ffi::c_void;
 
 #[derive(Clone, Copy, Debug)]
@@ -34,11 +33,9 @@ pub struct FfiRecordingInputs {
     pub canvas_fill_rect: used_values::OptionalIntRect,
     pub canvas_color: Color,
     pub opaque_canvas: bool,
-    pub bitmap_rect: IntRect,
     pub background_color: Color,
     pub publishes_recording: bool,
     pub window_is_focused: bool,
-    pub outline_auto_color: Color,
     pub selection_background_from_palette: Color,
     pub selection_background_light: Color,
     pub selection_background_dark: Color,
@@ -66,41 +63,8 @@ pub struct FfiRecordingInputs {
     pub dims_page_for_find_in_page: bool,
     pub find_in_page_dim_opacity: f32,
     pub find_in_page_current_match_scale: f32,
-    pub mark_color: Color,
-    pub mark_text_color: Color,
     /// What the compositor clears the surface with below the recording, for a top-level traversable.
     pub surface_clear_color: OptionalColor,
-    pub has_async_scrolling_metadata: bool,
-    pub async_scrolling_metadata: FfiAsyncScrollingMetadata,
-}
-
-/// What a recording's display list is stamped with for async scrolling, as the host knows it where the recording begins:
-/// `Compositing::AsyncScrollingMetadata` but for the keyboard scroll state, which each frame sets.
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiAsyncScrollingMetadata {
-    pub document_id: i64,
-    pub viewport_keeps_horizontal_scrolls: bool,
-    pub viewport_keeps_vertical_scrolls: bool,
-    pub device_pixels_per_css_pixel: f64,
-}
-
-impl FfiAsyncScrollingMetadata {
-    fn to_metadata(
-        self,
-        inputs: &FfiRecordingInputs,
-    ) -> libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata {
-        libcompositing_rust::ipc_types::Compositing_AsyncScrollingMetadata {
-            document_id: Some(crate::painting::display_list::commands::UniqueNodeId(self.document_id)),
-            viewport_rect: inputs.device_viewport_rect,
-            wheel_event_listener_state_generation: inputs.wheel_event_listener_state_generation,
-            has_blocking_wheel_event_listeners: inputs.has_blocking_wheel_event_region_covering_viewport,
-            has_blocking_wheel_event_region_covering_viewport: inputs.has_blocking_wheel_event_region_covering_viewport,
-            viewport_keeps_horizontal_scrolls: self.viewport_keeps_horizontal_scrolls,
-            viewport_keeps_vertical_scrolls: self.viewport_keeps_vertical_scrolls,
-            device_pixels_per_css_pixel: self.device_pixels_per_css_pixel,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,10 +123,7 @@ impl FfiRecordingInputs {
                 background_color: self.background_color,
             },
             wheel_event_listener_state_generation: self.wheel_event_listener_state_generation,
-            device_viewport_size: libgfx_rust::IntSize {
-                width: self.device_viewport_rect.width,
-                height: self.device_viewport_rect.height,
-            },
+            device_viewport_rect: self.device_viewport_rect,
             css_viewport_rect: self.css_viewport_rect.into(),
             should_show_line_box_borders: self.should_show_line_box_borders,
             force_dark_enabled: self.force_dark_enabled,
@@ -178,14 +139,10 @@ impl FfiRecordingInputs {
             notes_record_origins: self.notes_record_origins,
             canvas_fill_rect: self.canvas_fill_rect.has_value.then_some(self.canvas_fill_rect.value),
             opaque_canvas: self.opaque_canvas,
-            bitmap_rect: self.bitmap_rect,
             publishes_recording: self.publishes_recording,
             surface_clear_color: self.surface_clear_color.get(),
-            async_scrolling_metadata: self
-                .has_async_scrolling_metadata
-                .then(|| self.async_scrolling_metadata.to_metadata(self)),
+            document_id: document_facts.document_id,
             window_is_focused: self.window_is_focused,
-            outline_auto_color: self.outline_auto_color,
             selection_background_from_palette: self.selection_background_from_palette,
             selection_background_light: self.selection_background_light,
             selection_background_dark: self.selection_background_dark,
@@ -233,8 +190,6 @@ impl FfiRecordingInputs {
             dims_page_for_find_in_page: self.dims_page_for_find_in_page,
             find_in_page_dim_opacity: self.find_in_page_dim_opacity,
             find_in_page_current_match_scale: self.find_in_page_current_match_scale,
-            mark_color: self.mark_color,
-            mark_text_color: self.mark_text_color,
         })
     }
 }
@@ -290,7 +245,7 @@ pub struct FfiFlexOverlayInput {
     pub color: Color,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct FfiNaturalSize {
     pub width: used_values::OptionalCssPixels,
@@ -328,7 +283,8 @@ pub struct FfiVideoPaintFacts {
     pub video_src_width: i32,
     pub video_src_height: i32,
     pub video_sink_handle: u64,
-    pub poster_frame: *const c_void,
+    /// The video element whose poster frame is shown, or null.
+    pub poster_video: *const c_void,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -355,7 +311,7 @@ pub struct FfiSvgGradientDescription {
     pub units_are_object_bounding_box: bool,
     pub spread_method: FfiSvgGradientSpreadMethod,
     pub color_space: InterpolationColorSpace,
-    pub gradient_transform: OptionalAffineTransform,
+    pub gradient_transform: AffineTransform,
     pub x1: FfiSvgNumberPercentage,
     pub y1: FfiSvgNumberPercentage,
     pub x2: FfiSvgNumberPercentage,
@@ -379,7 +335,7 @@ pub struct FfiSvgPatternDescription {
     pub y: FfiSvgNumberPercentage,
     pub width: FfiSvgNumberPercentage,
     pub height: FfiSvgNumberPercentage,
-    pub pattern_transform_attribute: OptionalAffineTransform,
+    pub pattern_transform_attribute: Option<AffineTransform>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -408,21 +364,6 @@ pub enum FfiLayerImageList {
     MaskBorderSource,
 }
 
-#[derive(Clone, Copy, Debug)]
-#[repr(C)]
-pub struct FfiVectorImageRenderRequest {
-    pub owner: crate::layout::node_data::NodeSlotId,
-    pub is_replaced_content: bool,
-    /// For an image of a background, mask or border image layer, the C++ HTML::DecodedImageData of the image, or null.
-    pub layer_image_data: *mut core::ffi::c_void,
-    pub css_width: crate::css::css_pixels::CssPixels,
-    pub css_height: crate::css::css_pixels::CssPixels,
-    pub raster_scale: f32,
-    pub color_scheme: u8,
-    /// Whether a force-dark page draws the image, which the host then classifies for force dark.
-    pub classifies_for_force_dark: bool,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct FfiFormControlPaintFacts {
@@ -447,6 +388,8 @@ pub struct FfiCanvasPaintFacts {
 pub struct FfiNavigableContainerPaintFacts {
     pub has_composited_context: bool,
     pub composited_context_id: u64,
+    /// The natural size of the document the container shows, if it has one.
+    pub natural_size: FfiNaturalSize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -489,33 +432,4 @@ pub struct FfiSnapAreaGeometry {
 pub struct FfiSnapAreaIdentity {
     pub node_id: i64,
     pub pseudo_element_type: u8,
-}
-
-/// How a recording that is published has the host render its SVG images. The fields are private: the callback is
-/// reached only through the method below, which takes the main thread token.
-///
-/// NB: The callback is typed as a safe function because the table only comes from the host through an export whose
-///     safety contract keeps it callable, and the private fields let nothing else call it.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct FfiRecordingPublishCallbacks {
-    context: *mut c_void,
-    render_vector_image:
-        extern "C" fn(*mut c_void, *const FfiVectorImageRenderRequest) -> *const crate::render_state::DocumentHost,
-}
-
-impl FfiRecordingPublishCallbacks {
-    /// Has the host render the SVG image `request` names, and answers the host of the image's document, which keeps
-    /// the image's display list for the request, or none where the image has nothing to show.
-    pub(crate) fn render_vector_image<'a>(
-        &self,
-        _: &'a MainThread,
-        request: &FfiVectorImageRenderRequest,
-    ) -> Option<&'a crate::render_state::DocumentHost> {
-        // The C++ host renders the image synchronously and reads the request only for the duration of the call. The
-        // image's document, and its host, outlive the recording that draws it.
-        let host = (self.render_vector_image)(self.context, request);
-        // SAFETY: The host answers a live document host or null.
-        unsafe { host.as_ref() }
-    }
 }

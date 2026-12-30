@@ -32,7 +32,20 @@ class WEBVIEW_API SessionHistoryTraversalQueue
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    SessionHistoryTraversalQueue() = default;
+    // Steps don't hold the queue while they load documents. Others run then, but for those that wait for them.
+    enum class WaitFor : u8 {
+        Nothing,
+        // For steps that count from the position that a traversal is to reach.
+        RunningTraversal,
+        // For what script asks for, in the order that it does, and for what needs the history to be settled.
+        AllLoads,
+    };
+
+    // The callback tells whether there is something to wait for.
+    explicit SessionHistoryTraversalQueue(Function<bool(WaitFor)> has_to_wait_for = {})
+        : m_has_to_wait_for(move(has_to_wait_for))
+    {
+    }
 
     struct Item {
         // Present for synchronous navigation steps, empty for plain algorithm steps.
@@ -41,10 +54,11 @@ public:
         u64 sequence_number { 0 };
         // The entry synchronous navigation steps finalize.
         RefPtr<CanonicalSessionHistoryEntry> target_entry;
+        WaitFor wait_for { WaitFor::Nothing };
     };
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-append-session-history-traversal-steps
-    void append_session_history_traversal_steps(SessionHistoryTraversalSteps);
+    void append_session_history_traversal_steps(SessionHistoryTraversalSteps, WaitFor = WaitFor::Nothing);
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#tn-append-session-history-sync-nav-steps
     void append_session_history_synchronous_navigation_steps(Web::HTML::CrossProcessId target_navigable, RefPtr<CanonicalSessionHistoryEntry> target_entry, SessionHistoryTraversalSteps);
@@ -54,6 +68,9 @@ public:
     Optional<Item> take_first_synchronous_navigation_steps_not_targeting(HashTable<Web::HTML::CrossProcessId> const& excluded_navigables);
     Optional<Item> take_first_synchronous_navigation_steps_not_targeting(HashTable<Web::HTML::CrossProcessId> const& excluded_navigables, u64 maximum_sequence_number);
 
+    // Takes the synchronous navigation steps of a navigable that end with those that finalize the given entry, if any do.
+    Vector<Item> take_synchronous_navigation_steps_through(Web::HTML::CrossProcessId target_navigable, Web::HTML::SessionHistoryEntryIdentity const& last_target_entry);
+
     u64 last_enqueued_sequence_number() const { return m_last_enqueued_sequence_number; }
 
     bool current_item_is_synchronous_navigation_steps() const { return m_current_item_is_synchronous_navigation_steps; }
@@ -61,12 +78,14 @@ public:
     bool is_empty() const { return m_algorithm_set.is_empty(); }
     bool is_running_steps() const { return m_running_steps && !m_running_steps->is_resolved() && !m_running_steps->is_rejected(); }
 
+    void schedule_processing();
+
 private:
     void process_queue();
-    void schedule_processing();
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-traversal-parallel-queue-algorithm-set
     Vector<Item> m_algorithm_set;
+    Function<bool(WaitFor)> m_has_to_wait_for;
     u64 m_last_enqueued_sequence_number { 0 };
 
     bool m_processing_scheduled { false };

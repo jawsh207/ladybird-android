@@ -15,7 +15,7 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, MarkedVec, Object, Realm, RecordedCell, Trace, Value, Vm, utf16_formatted};
 
 use crate::bindings::environment_settings_object::relevant_settings_object;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::BrandedCallContext;
@@ -58,12 +58,6 @@ impl Wrappable for Performance {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for Performance {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -257,10 +251,13 @@ impl Performance {
                     });
 
                 return start_time.ok_or_else(|| {
-                    Exception::syntax_error(utf16_formatted(
-                        "No PerformanceMark object with name '{}' found in the performance timeline",
-                        &[mark_string],
-                    ))
+                    Exception::Dom(
+                        "SyntaxError",
+                        utf16_formatted(
+                            "No PerformanceMark object with name '{}' found in the performance timeline",
+                            &[mark_string],
+                        ),
+                    )
                 });
             }
             // 3. Otherwise, if mark is a DOMHighResTimeStamp:

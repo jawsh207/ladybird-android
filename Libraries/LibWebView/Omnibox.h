@@ -31,6 +31,10 @@ public:
 
     virtual void query(AutocompleteQueryID, String, size_t max_suggestions) = 0;
     virtual void cancel() = 0;
+    // Extension keywords do not navigate or contribute to autocomplete rankings.
+    virtual bool accept_extension_input(String const&, Optional<u64>, u64) { return false; }
+    virtual void delete_extension_suggestion(u64) { }
+    virtual bool extension_input_needs_refresh() const { return false; }
     virtual void record_engagement(OmniboxEngagement) { }
 };
 
@@ -97,6 +101,7 @@ public:
     bool select_next_suggestion();
     bool select_previous_suggestion();
     // The index is that of a row in the popup.
+    bool delete_selected_suggestion();
     void suggestion_clicked(size_t popup_row_index);
     void navigate_directly_to_query(String text);
 
@@ -140,6 +145,7 @@ public:
         enum class Kind {
             Search,
             Page,
+            Extension,
         };
 
         Kind kind { Kind::Search };
@@ -156,6 +162,7 @@ public:
     // Another row is selected, in the suggestions and, while the popup shows them, in the popup.
     Function<void()> on_selection_change;
     Function<void(String)> on_commit;
+    Function<void()> on_extension_input_accepted;
 
 private:
     enum class TextProvenance {
@@ -198,6 +205,7 @@ private:
     Optional<size_t> suggestion_index_for_return() const;
     void commit_suggestion(AutocompleteSuggestion, bool record_engagement, bool was_explicit);
     void commit_suggestion_text(String, OmniboxDestinationKind);
+    bool accept_extension_input(String const&, Optional<u64> = {}, u64 suggestion_id = 0);
     void commit_verbatim(String);
     void adopt_display_text_as_query();
     void apply_completion(String suggestion_text, String completion_text);
@@ -240,6 +248,12 @@ private:
     // equals the query; the other provenances layer borrowed text over it and restore it on the way out.
     String m_query;
     String m_display_text;
+    // The extension that claimed unchanged typed text, retained when Escape closes its popup.
+    struct ClaimedExtensionInput {
+        String text;
+        u64 load_serial;
+    };
+    Optional<ClaimedExtensionInput> m_claimed_extension_input;
 
     // Completions only ever append at the end, so they are skipped while the caret is elsewhere; a late
     // delivery must not rewrite the text under a caret the user has moved.

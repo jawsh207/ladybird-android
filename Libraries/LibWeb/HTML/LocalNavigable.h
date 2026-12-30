@@ -16,7 +16,6 @@
 #include <AK/Tuple.h>
 #include <AK/Utf16String.h>
 #include <AK/Utf16View.h>
-#include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCore/Forward.h>
 #include <LibCore/StatsLog.h>
 #include <LibGC/RootVector.h>
@@ -538,7 +537,6 @@ void web_navigable_scrolling_tear_down(GC::ForeignCell&, ScrollingTeardown);
 void web_navigable_scrolling_take_unsent_scroll_requests(GC::ForeignCell&, u8 const** bytes, size_t* size);
 void web_navigable_scrolling_give_back_unsent_scroll_requests(GC::ForeignCell&, u8 const*, size_t);
 // Performs a scroll of the element, or of the viewport for none.
-// The default action of a key that scrolls, a DOM::RustFFI::KeyScroll, from the scroll target.
 double web_navigable_scrolling_viewport_page_step(DOM::Document&);
 // Moves `mouse` to where the pointer of the selection the auto scroll scrolls for goes.
 // Runs a tick of the auto scroll and the middle button scroll, and answers whether to extend the selection to

@@ -5,9 +5,7 @@
  */
 
 use ak::Utf16String;
-use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -17,67 +15,27 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
+use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::realm::Realm;
 use crate::runtime::symbol::{Kind, Symbol};
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct SymbolConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    SymbolConstructor,
-    initialize: SymbolConstructor::initialize,
-    call: SymbolConstructor::call,
-    construct: SymbolConstructor::construct
-);
+define_constructor!(SymbolConstructor, Symbol);
 
 impl SymbolConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<SymbolConstructor> {
-        realm.create_object(vm, |_| SymbolConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Symbol.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 20.4.2.9 Symbol.prototype, https://tc39.es/ecma262/#sec-symbol.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().symbol_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().symbol_prototype(vm));
 
-        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.for_,
-            raw_native!(SymbolConstructor::for_),
-            1,
-            attributes,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.keyFor,
-            raw_native!(SymbolConstructor::key_for),
-            1,
-            attributes,
-            None,
+            &[
+                (&names.for_, raw_native!(SymbolConstructor::for_), 1),
+                (&names.keyFor, raw_native!(SymbolConstructor::key_for), 1),
+            ],
         );
 
         let symbols = vm.well_known_symbols();
@@ -103,12 +61,7 @@ impl SymbolConstructor {
             object.define_direct_property(vm, name, Value::from_symbol(symbol), PropertyAttributes::new(0));
         }
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 0);
     }
 
     // 20.4.1.1 Symbol ( [ description ] ), https://tc39.es/ecma262/#sec-symbol-description
@@ -173,8 +126,9 @@ impl SymbolConstructor {
         }
 
         // 2. Return KeyForSymbol(sym).
-        Ok(argument.as_symbol().key().map_or(Value::UNDEFINED, |key| {
-            Value::from_string(PrimitiveString::create(vm, key))
-        }))
+        Ok(argument
+            .as_symbol()
+            .key()
+            .map_or(Value::UNDEFINED, |key| Value::from_utf16_string(vm, key)))
     }
 }

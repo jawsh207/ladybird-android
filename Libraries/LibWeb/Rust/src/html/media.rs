@@ -20,7 +20,6 @@ use std::rc::Rc;
 
 use ak::Utf16StringUnits;
 use ak::time::{Duration, MonotonicTime};
-use libgc_api::ForeignCellRoot;
 use libgc_api::Trace;
 use libgc_api::Visitor;
 use libgc_api::WeakImpl;
@@ -49,17 +48,20 @@ use crate::dom::hooks::MediaStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
+use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::node_ref::RawNodeRef;
+use crate::dom::promise::{self, PromiseMember, PromiseRef, PromiseRoots};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::dom::strings::units_equal_ascii;
-use crate::dom::trace::InterfaceObjectRef;
-use crate::dom::trace::WrappableMember;
 use crate::dom::trace::fields_without_cells;
+use crate::dom::trace::{InterfaceObjectMember, InterfaceObjectRef, WrappableMember};
 use crate::html::event_loop::task::TaskRetention;
+use crate::html::event_loop::task::TaskSource;
 use crate::html::event_loop::task::queue_a_media_element_task;
+use crate::html::event_loop::task::queue_a_task_without_a_document;
 use crate::html::html_video_element;
 use crate::html::link::code_points;
 use crate::html::media_data::FailureSteps;
@@ -86,12 +88,12 @@ use crate::stage::OnMainThread;
 crate::stage::main_thread_ffi_entries!(without_host);
 
 // NB: C++ sees these as GC::Members of the object they hold, see build.rs.
-type MediaErrorMember = WrappableMember;
-type AudioTrackListMember = WrappableMember;
-type VideoTrackListMember = WrappableMember;
-type TextTrackListMember = WrappableMember;
-type MediaProviderMember = WrappableMember;
-type MediaSourceMember = WrappableMember;
+type MediaErrorMember = InterfaceObjectMember;
+type AudioTrackListMember = InterfaceObjectMember;
+type VideoTrackListMember = InterfaceObjectMember;
+type TextTrackListMember = InterfaceObjectMember;
+type MediaProviderMember = InterfaceObjectMember;
+type MediaSourceMember = InterfaceObjectMember;
 type DocumentObserverMember = WrappableMember;
 
 fields_without_cells!(PlaybackManagerField, MediaProviderKind, MediaPresentationField);
@@ -198,12 +200,12 @@ impl RustPayload for MediaCore {
             network_state: Cell::new(NETWORK_EMPTY),
             ready_state: Cell::new(HAVE_NOTHING),
             error_code: Cell::new(MEDIA_ERROR_NONE),
-            error: WrappableMember::null(),
-            audio_tracks: WrappableMember::null(),
-            video_tracks: WrappableMember::null(),
-            text_tracks: WrappableMember::null(),
-            assigned_media_provider_object: WrappableMember::null(),
-            attached_media_source: WrappableMember::null(),
+            error: InterfaceObjectMember::null(),
+            audio_tracks: InterfaceObjectMember::null(),
+            video_tracks: InterfaceObjectMember::null(),
+            text_tracks: InterfaceObjectMember::null(),
+            assigned_media_provider_object: InterfaceObjectMember::null(),
+            attached_media_source: InterfaceObjectMember::null(),
             assigned_media_provider_object_kind: Cell::new(MediaProviderKind::None),
             state: MediaElementStateField(Cell::new(core::ptr::null_mut())),
             document_observer: WrappableMember::null(),
@@ -243,16 +245,16 @@ pub(crate) struct MediaElementState {
     /// https://html.spec.whatwg.org/multipage/media.html#delaying-the-load-event-flag
     delaying_the_load_event: RefCell<Option<DocumentLoadEventDelayer>>,
     /// https://html.spec.whatwg.org/multipage/media.html#list-of-pending-play-promises
-    pending_play_promises: RefCell<Vec<WrappableMember>>,
+    pending_play_promises: RefCell<Vec<PromiseMember>>,
     // NB: Play promises that a kept task took, until it runs. The element holds them rather than the task, so that a
     //     promise reaction that refers to the element can't keep it alive through a task that never runs.
-    play_promises_held_for_kept_tasks: RefCell<HashMap<u64, Vec<WrappableMember>>>,
+    play_promises_held_for_kept_tasks: RefCell<HashMap<u64, Vec<PromiseMember>>>,
     next_held_play_promises_id: Cell<u64>,
     pub(super) remote_fetch_data: RefCell<Option<Rc<RemoteFetchData>>>,
     pub(super) current_fetch_generation: Cell<u32>,
     /// The steps that a failure of the resource fetch algorithm returns to, until one has.
     pub(super) failure_steps: Cell<Option<FailureSteps>>,
-    pub(crate) selected_video_track: WrappableMember,
+    pub(crate) selected_video_track: InterfaceObjectMember,
     pub(super) media_stream_playback: RefCell<Option<Rc<dyn MediaStreamPlayback>>>,
 }
 
@@ -663,25 +665,28 @@ pub(crate) fn removing_steps(
     _: NodeRef,
 ) {
     // When a media element is removed from a Document, the user agent must run the following steps:
+    // AD-HOC: This also covers an element whose old parent wasn't in a document, which the spec leaves out.
+    //         See https://github.com/whatwg/html/issues/4928
 
     // 1. Await a stable state, allowing the task that removed the media element from the Document to continue. The
     //    synchronous section consists of all the remaining steps of this algorithm. (Steps in the synchronous section
     //    are marked with ⌛.)
-    step(main_thread, element, MediaStep::AwaitStableStateAfterRemoval);
-}
+    // AD-HOC: By the spec, a stable state is the next microtask. But pages also put the element back from a later one,
+    //         and expect it to go on playing. So, the synchronous section waits for a task instead.
+    queue_a_task_without_a_document(
+        main_thread,
+        element,
+        TaskSource::DOMManipulation,
+        |main_thread, element| {
+            // 2. ⌛ If the media element is in a document, return.
+            if element.is_connected() {
+                return;
+            }
 
-/// The synchronous section of [`removing_steps`].
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_media_removing_steps_in_stable_state(element: EntryNode<'_>) {
-    let (mut main_thread, element) = element.enter();
-
-    // 2. ⌛ If the media element is in a document, return.
-    if element.root().is_document() {
-        return;
-    }
-
-    // 3. ⌛ Run the internal pause steps for the media element.
-    pause_element(&mut main_thread, element);
+            // 3. ⌛ Run the internal pause steps for the media element.
+            pause_element(main_thread, element);
+        },
+    );
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-algorithm
@@ -1151,35 +1156,24 @@ fn has_ended_playback(
     current_position == earliest_possible_position && !media_core(&element).direction_of_playback_is_forwards()
 }
 
-pub(super) fn roots_of(promises: Vec<WrappableMember>) -> Vec<ForeignCellRoot> {
-    promises
-        .iter()
-        .filter_map(WrappableMember::get)
-        // SAFETY: The element kept the promise alive until here, and the call is made on the main thread.
-        .map(|promise| unsafe { ForeignCellRoot::new(promise) })
-        .collect()
-}
-
-pub(crate) fn append_pending_play_promise(element: NodeRef, promise: NonNull<c_void>) {
-    let member = WrappableMember::null();
-    member.set(promise);
+pub(crate) fn append_pending_play_promise(element: NodeRef, promise: PromiseRef) {
     media_core(&element)
         .state
         .ensure()
         .pending_play_promises
         .borrow_mut()
-        .push(member);
+        .push(promise.into());
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#take-pending-play-promises
-pub(crate) fn take_pending_play_promises(element: NodeRef) -> Vec<ForeignCellRoot> {
+pub(crate) fn take_pending_play_promises(element: NodeRef) -> PromiseRoots {
     // 1. Let promises be an empty list of promises.
     // 2. Copy element's list of pending play promises to promises.
     // 3. Clear element's list of pending play promises.
     let promises = media_core(&element).state.ensure().pending_play_promises.take();
 
     // 4. Return promises.
-    roots_of(promises)
+    PromiseRoots::new(&promises)
 }
 
 fn hold_pending_play_promises_for_kept_task(element: NodeRef) -> u64 {
@@ -1194,24 +1188,24 @@ fn hold_pending_play_promises_for_kept_task(element: NodeRef) -> u64 {
     id
 }
 
-fn take_play_promises_held_for_kept_task(element: NodeRef, id: u64) -> Vec<ForeignCellRoot> {
+fn take_play_promises_held_for_kept_task(element: NodeRef, id: u64) -> PromiseRoots {
     let promises = media_core(&element)
         .state
         .ensure()
         .play_promises_held_for_kept_tasks
         .borrow_mut()
         .remove(&id);
-    roots_of(promises.unwrap_or_default())
+    PromiseRoots::new(&promises.unwrap_or_default())
 }
 
 /// https://html.spec.whatwg.org/multipage/media.html#resolve-pending-play-promises
-fn resolve_pending_play_promises(main_thread: &mut MainThread<'_>, element: NodeRef, promises: &[ForeignCellRoot]) {
+fn resolve_pending_play_promises(main_thread: &mut MainThread<'_>, element: NodeRef, promises: &PromiseRoots) {
     // AD-HOC: An execution context is required for Promise resolving hooks.
-    hooks::with_temporary_execution_context(main_thread, element, |main_thread| {
+    with_temporary_execution_context(main_thread, element, |_| {
         // To resolve pending play promises for a media element given promises (a list of promises), the user agent must
         // resolve each promise in promises with undefined.
-        for promise in promises {
-            hooks::resolve_promise(main_thread, promise.cell().as_ptr());
+        for promise in promises.promises() {
+            (promise::hooks().resolve)(promise);
         }
     });
 }
@@ -1220,16 +1214,15 @@ fn resolve_pending_play_promises(main_thread: &mut MainThread<'_>, element: Node
 pub(crate) fn reject_pending_play_promises(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    promises: &[ForeignCellRoot],
+    promises: &PromiseRoots,
     error: &str,
     message: &str,
 ) {
     // AD-HOC: An execution context is required for Promise rejection hooks.
-    hooks::with_temporary_execution_context(main_thread, element, |main_thread| {
+    with_temporary_execution_context(main_thread, element, |_| {
         // To reject pending play promises for a media element given promises (a list of promises) and error (an
         // exception name), the user agent must reject each promise in promises with error.
-        let promises: Vec<_> = promises.iter().map(|promise| promise.cell().as_ptr()).collect();
-        hooks::reject_promises(main_thread, &promises, error, message);
+        (promise::hooks().reject)(&promises.promises(), error, message);
     });
 }
 
@@ -2302,9 +2295,7 @@ fn select_resource_in_stable_state(main_thread: &mut MainThread<'_>, element: No
                     let core = media_core(&element);
                     core.state.ensure().failure_steps.set(Some(FailureSteps::MediaProvider));
                     let kind = core.assigned_media_provider_object_kind.get();
-                    // SAFETY: The element keeps the object, which is of an interface that the Rust bindings implement.
-                    let object = unsafe { core.assigned_media_provider_object.interface_object() };
-                    let Some(object) = object else {
+                    let Some(object) = core.assigned_media_provider_object.get() else {
                         return;
                     };
                     load_local_resource(main_thread, element, kind, object);
@@ -2448,8 +2439,7 @@ pub(super) fn end_source_selection(element: NodeRef) {
 /// https://w3c.github.io/media-source/#mediasource-detach
 pub(super) fn detach_attached_media_source(main_thread: &mut MainThread<'_>, element: NodeRef) {
     let core = media_core(&element);
-    // SAFETY: The element keeps the MediaSource, which the Rust bindings implement.
-    let Some(media_source) = (unsafe { core.attached_media_source.interface_object() }) else {
+    let Some(media_source) = core.attached_media_source.get() else {
         return;
     };
     (ops().media_source_detach_from_media_element)(media_source);
@@ -3128,7 +3118,7 @@ pub(crate) fn set_src_object(
     // On setting, it must set the element's assigned media provider object to the new value,
     let core = media_core(&element);
     match object {
-        Some(object) => core.assigned_media_provider_object.set(object.cell()),
+        Some(object) => core.assigned_media_provider_object.set(object),
         None => core.assigned_media_provider_object.clear(),
     }
     core.assigned_media_provider_object_kind.set(kind);

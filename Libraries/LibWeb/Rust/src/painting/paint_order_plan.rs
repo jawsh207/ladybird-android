@@ -457,10 +457,17 @@ impl PaintOrderInputs {
     }
 
     pub(crate) fn gather(arena: &impl PaintRead, row: NodeSlotId) -> Self {
-        arena.with_committed_fragment_link(row, |link| Self::gather_with_link(arena, row, link))
+        arena.with_committed_fragment_link(row, |link| Self::gather_with_link(arena, row, link, false))
     }
 
-    pub(crate) fn gather_with_link(arena: &impl PaintRead, row: NodeSlotId, link: Option<&FragmentLink>) -> Self {
+    /// Gathers the inputs of `row` with its fragment held by `link`. `is_known_atomic_inline` says that the caller
+    /// knows its containing block to show it as an atomic inline, which is looked up otherwise.
+    pub(crate) fn gather_with_link(
+        arena: &impl PaintRead,
+        row: NodeSlotId,
+        link: Option<&FragmentLink>,
+        is_known_atomic_inline: bool,
+    ) -> Self {
         let node = arena.node(row);
         let display = node_facts::node_display(node.and_then(PaintRow::style));
         let kind = node.map(|node| node.kind());
@@ -482,7 +489,8 @@ impl PaintOrderInputs {
         };
         let atomic_inline_content = !fragmented_inline
             && display.is_inline_outside()
-            && is_an_atomic_inline_fragment_of(arena, row, containing_block);
+            && (is_known_atomic_inline || is_an_atomic_inline_fragment_of(arena, row, containing_block));
+        debug_assert!(!is_known_atomic_inline || is_an_atomic_inline_fragment_of(arena, row, containing_block));
         use PaintOrderFlag::*;
         let decisions = [
             (EstablishesContext, paintable.establishes_stacking_context()),
@@ -601,6 +609,12 @@ impl PlanLeavesOut for LeavesOutNothing {
 }
 
 const FEWEST_PAINT_CHILDREN_WORTH_KEEPING_FOR_LATER_PHASES: usize = 32;
+
+/// NB: This is not generic over `order_of`, so that the many kinds of PaintOrderBuilder share one sort.
+fn sort_items_by_order(items: &mut [PaintOrderItem], order_of: &dyn Fn(&PaintOrderItem) -> i32) {
+    // A stable sort preserves document order for items in the same ordinal group.
+    items.sort_by_key(order_of);
+}
 
 struct PaintOrderBuilder<'a, R: PaintRead, LeavesOut: PlanLeavesOut> {
     layout_arena: &'a R,
@@ -1021,11 +1035,15 @@ impl<R: PaintRead, LeavesOut: PlanLeavesOut> PaintOrderBuilder<'_, R, LeavesOut>
         }
         let display = style_queries::display(self.layout_arena, paintable);
         if display.is_flex_inside() || display.is_grid_inside() {
-            // A stable sort preserves document order for items in the same ordinal group.
-            self.items[begin..].sort_by_key(|item| match item {
-                PaintOrderItem::Scope(scope) => paint_order::order_for_painting(self.layout_arena, scope.owner),
+            let layout_arena = self.layout_arena;
+            let order_of = |item: &PaintOrderItem| match item {
+                PaintOrderItem::Scope(scope) => paint_order::order_for_painting(layout_arena, scope.owner),
                 PaintOrderItem::Producer(_) => unreachable!("only descendant scopes were appended"),
-            });
+            };
+            let items = &mut self.items[begin..];
+            if !items.is_sorted_by_key(order_of) {
+                sort_items_by_order(items, &order_of);
+            }
         }
     }
 

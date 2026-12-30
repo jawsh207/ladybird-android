@@ -22,6 +22,7 @@
 #include <LibCore/EventLoop.h>
 #include <LibCore/Process.h>
 #include <LibCore/StatsLog.h>
+#include <LibCore/System.h>
 #include <LibDevTools/IndexedDBSerialization.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
@@ -32,11 +33,13 @@
 #include <LibGfx/Font/FontDatabase.h>
 #include <LibGfx/Palette.h>
 #include <LibIPC/Transport.h>
+#include <LibRequests/RequestClient.h>
 #include <LibUnicode/TimeZone.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
 #include <LibWeb/CSS/Parser/ErrorReporter.h>
+#include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetState.h>
@@ -58,6 +61,7 @@
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
+#include <LibWeb/HTML/Autofill.h>
 #include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
@@ -94,6 +98,7 @@
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/EventNames.h>
 #include <LibWeb/UIEvents/InputTypes.h>
@@ -176,8 +181,25 @@ void ConnectionFromClient::did_destroy_compositor_context(Web::CompositorContext
     async_did_destroy_compositor_context(context_id);
 }
 
+static void finish_websockets_of_this_thread()
+{
+    if (Web::ResourceLoader::is_initialized())
+        Web::ResourceLoader::the().finish_websockets();
+}
+
+// Has the WebSockets of the main thread and of the workers close, and hand over what they still have to send.
+static void finish_websockets_of_all_threads()
+{
+    auto deadline = MonotonicTime::now() + Web::ResourceLoader::WEBSOCKET_FINISHING_TIME_LIMIT;
+    WebWorker::post_to_worker_threads(finish_websockets_of_this_thread);
+    finish_websockets_of_this_thread();
+    while (Requests::RequestClient::count_with_unfinished_websockets() > 0 && MonotonicTime::now() < deadline)
+        (void)Core::System::sleep_ms(5);
+}
+
 void ConnectionFromClient::die()
 {
+    finish_websockets_of_all_threads();
     // Immediate termination skips atexit handlers.
     AK::AllocationTrace::finish();
     Core::Process::terminate_immediately(0);
@@ -1448,9 +1470,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
             Web::Layout::ForcedReadScope read { *doc };
             if (doc->layout_node(read)) {
                 VERIFY(doc->has_committed_viewport_box());
-                StringBuilder builder;
-                Web::Painting::dump_stacking_context_tree(read, builder, *doc);
-                dbgln("{}", builder.string_view());
+                dbgln("{}", Web::Painting::dump_stacking_context_tree(read, *doc));
             }
         }
         return;
@@ -1478,11 +1498,11 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
             dbgln("+ {}", title);
             for (size_t i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
                 auto property_id = static_cast<Web::CSS::PropertyID>(i);
-                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal));
+                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal));
             }
             if (custom_property_data) {
                 custom_property_data->for_each_property([](Utf16FlyString const& name, Web::CSS::StyleProperty const& property) {
-                    dbgln("|  {} = {}", name, property.value->to_string(Web::CSS::SerializationMode::Normal));
+                    dbgln("|  {} = {}", name, property.value.to_utf16_string(Web::CSS::SerializationMode::Normal));
                 });
             }
             dbgln("---");
@@ -1821,13 +1841,13 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
             auto value = computed_values->computed_style_value(property_id);
             serialized.set(
                 Web::CSS::string_from_property_id(property_id).to_utf16_string().to_utf8_but_should_be_ported_to_utf16(),
-                value->to_string(Web::CSS::SerializationMode::Normal));
+                value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
         }
 
         // FIXME: Custom properties are not included in ComputedValues, so add them manually.
         if (auto custom_property_data = element.custom_property_data(pseudo_element)) {
             custom_property_data->for_each_property([&](Utf16FlyString const& name, Web::CSS::StyleProperty const& value) {
-                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value->to_string(Web::CSS::SerializationMode::Normal));
+                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
             });
         }
 
@@ -1862,7 +1882,7 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
         serialized.set("border-left-width"sv, box_model.border.left.to_double());
 
         auto serialize_property = [&](Web::CSS::PropertyID property_id) {
-            return computed_values->computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal);
+            return computed_values->computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8();
         };
         serialized.set("box-sizing"sv, serialize_property(Web::CSS::PropertyID::BoxSizing));
         serialized.set("display"sv, serialize_property(Web::CSS::PropertyID::Display));
@@ -1877,14 +1897,13 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
     auto serialize_used_fonts = [&]() {
         JsonArray serialized;
 
-        auto const& font_list = computed_values->font_list();
-        for (size_t index = 0; auto const* font = font_list.font_at(index); ++index) {
+        computed_values->for_each_font([&](auto const& font) {
             JsonObject font_object;
-            font_object.set("name"sv, MUST(font->family().view().to_utf8()));
-            font_object.set("size"sv, font->point_size());
-            font_object.set("weight"sv, font->weight());
+            font_object.set("name"sv, MUST(font.family->view().to_utf8()));
+            font_object.set("size"sv, font.point_size);
+            font_object.set("weight"sv, font.weight);
             serialized.must_append(move(font_object));
-        }
+        });
 
         return serialized;
     };
@@ -2325,7 +2344,7 @@ void ConnectionFromClient::perform_accessibility_press(Web::PageId page_id, Web:
 
     Web::HTML::Window::run_activation_notification_steps(document, Web::HTML::Window::NotifyPageClient::No);
     reply(document.id());
-    Web::UIEvents::fire_a_synthetic_pointer_event(*element, Web::UIEvents::EventNames::click, false);
+    Web::UIEvents::fire_a_click_event(*element);
     page->schedule_accessibility_tree_update(PageClient::AccessibilityUpdateDelay::Minimum);
 }
 
@@ -3039,7 +3058,7 @@ static void append_stacking_context_tree(Web::Page& page, StringBuilder& builder
         return;
     }
 
-    Web::Painting::dump_stacking_context_tree(read, builder, *document);
+    builder.append(Web::Painting::dump_stacking_context_tree(read, *document).to_utf8());
 }
 
 static void append_display_list(Web::Page& page, StringBuilder& builder)
@@ -3623,6 +3642,25 @@ void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::Autopla
     Web::HTML::AutoplaySettings::the().set_policy(policy, site_policies);
 }
 
+void ConnectionFromClient::render_svg_icon(Web::PageId page_id, Core::AnonymousBuffer data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme, IPC::Reply<Optional<Gfx::ShareableBitmap>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !data.is_valid()) {
+        reply({});
+        return;
+    }
+    m_page_host->ensure_compositor_host();
+    page->set_preferred_color_scheme(color_scheme);
+    Web::SVG::render_svg_icon(page->page(), data.bytes(), size, color_scheme)
+        ->when_resolved([reply = move(reply)](RefPtr<Gfx::Bitmap const> const& bitmap) {
+            auto result = bitmap ? bitmap->to_shareable_bitmap() : Gfx::ShareableBitmap {};
+            if (result.is_valid())
+                reply(result);
+            else
+                reply({});
+        });
+}
+
 void ConnectionFromClient::set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme)
 {
     if (auto page = this->page(page_id); page.has_value())
@@ -4028,10 +4066,11 @@ void ConnectionFromClient::toggle_media_controls_state(Web::PageId page_id)
         page->page().toggle_media_controls_state();
 }
 
-void ConnectionFromClient::system_time_zone_changed()
+void ConnectionFromClient::set_system_time_zone(Utf16String time_zone)
 {
+    if (auto result = Unicode::set_current_time_zone(time_zone); result.is_error())
+        dbgln("Failed to set the system time zone to {}: {}", time_zone, result.error());
     Web::Bindings::clear_javascript_system_time_zone_cache();
-    Unicode::clear_system_time_zone_cache();
 }
 
 void ConnectionFromClient::set_system_font_family(String family)

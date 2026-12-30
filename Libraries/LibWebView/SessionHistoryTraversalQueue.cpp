@@ -10,9 +10,9 @@
 
 namespace WebView {
 
-void SessionHistoryTraversalQueue::append_session_history_traversal_steps(SessionHistoryTraversalSteps steps)
+void SessionHistoryTraversalQueue::append_session_history_traversal_steps(SessionHistoryTraversalSteps steps, WaitFor wait_for)
 {
-    m_algorithm_set.append({ {}, move(steps), ++m_last_enqueued_sequence_number, {} });
+    m_algorithm_set.append({ {}, move(steps), ++m_last_enqueued_sequence_number, {}, wait_for });
     schedule_processing();
 }
 
@@ -47,6 +47,25 @@ Optional<SessionHistoryTraversalQueue::Item> SessionHistoryTraversalQueue::take_
     return m_algorithm_set.take(*index);
 }
 
+Vector<SessionHistoryTraversalQueue::Item> SessionHistoryTraversalQueue::take_synchronous_navigation_steps_through(Web::HTML::CrossProcessId target_navigable, Web::HTML::SessionHistoryEntryIdentity const& last_target_entry)
+{
+    auto last = m_algorithm_set.find_first_index_if([&](auto const& item) {
+        return item.target_navigable == target_navigable && item.target_entry && item.target_entry->identity() == last_target_entry;
+    });
+    if (!last.has_value())
+        return {};
+    auto last_sequence_number = m_algorithm_set[*last].sequence_number;
+
+    Vector<Item> taken;
+    m_algorithm_set.remove_all_matching([&](Item& item) {
+        if (item.target_navigable != target_navigable || item.sequence_number > last_sequence_number)
+            return false;
+        taken.append(move(item));
+        return true;
+    });
+    return taken;
+}
+
 void SessionHistoryTraversalQueue::process_queue()
 {
     for (;;) {
@@ -59,10 +78,13 @@ void SessionHistoryTraversalQueue::process_queue()
         }
 
         m_current_item_is_synchronous_navigation_steps = false;
-        if (m_algorithm_set.is_empty())
+        auto index = m_algorithm_set.find_first_index_if([&](auto const& item) {
+            return item.wait_for == WaitFor::Nothing || !m_has_to_wait_for || !m_has_to_wait_for(item.wait_for);
+        });
+        if (!index.has_value())
             return;
 
-        auto item = m_algorithm_set.take_first();
+        auto item = m_algorithm_set.take(*index);
         m_current_item_is_synchronous_navigation_steps = item.target_navigable.has_value();
         m_running_steps = Core::Promise<Empty>::construct();
         item.steps(*m_running_steps);

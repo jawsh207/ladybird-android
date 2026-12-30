@@ -16,17 +16,18 @@ use super::used_values::{FfiCssPixelPoint, FfiCssPixelSize};
 use crate::css::css_pixels::{CssPixelPoint, CssPixelRect, CssPixels};
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
+use crate::dom::flat_tree::Document;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::is_before;
-use crate::dom::range::{RelativeBoundaryPointPosition, position_of_boundary_point_in_flat_tree};
 use crate::html::focus::is_inert;
+use crate::painting::chrome_geometry::{PhysicalAxes, is_chrome_mirrored, physical_resize_axes};
 use crate::painting::ffi::FfiBoxModelMetrics;
 use crate::painting::host::FfiCaretPaintKind;
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintSource};
-use crate::painting::space::PageRect;
+use crate::painting::space::{PageRect, PlacedContext};
 use crate::painting::text_fragment::{CaretMatch, caret_match, for_each_unelided_fragment_of_nodes};
-use crate::painting::viewport_mapping::{FfiViewportMapping, ResolvedViewportMapping, ViewportSpace};
+use crate::painting::viewport_mapping::{FfiViewportMapping, ResolvedViewportMapping, ViewportMapping, ViewportSpace};
 use crate::render_state::{DocumentHost, ScriptForcedRead};
 use crate::stage::MainThread;
 use core::cmp::Ordering;
@@ -367,6 +368,21 @@ pub extern "C" fn layout_script_caret(
     });
 }
 
+/// Where the viewport of the document that the navigable container in `slot` shows lies, which has `natural_size`.
+#[unsafe(no_mangle)]
+pub extern "C" fn layout_script_content_navigable_rect(
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    natural_size: &crate::painting::host::FfiNaturalSize,
+    out: &mut FfiCssPixelRect,
+) {
+    *out = read_rows(host, |arena| {
+        crate::painting::paintable_geometry::content_navigable_rect_or_default(arena, slot, natural_size)
+            .on_page()
+            .into()
+    });
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_script_paintable_absolute_rect(
     host: &DocumentHost,
@@ -542,63 +558,60 @@ pub(crate) fn auto_scroll_step(
     })
 }
 
-/// The width and height that resizing the element whose box is in `slot` by its resizer sets in its style, as the
-/// pointer moves by `delta` from where it was pressed, given the size of the border box as the resize started, or none
-/// where the box has no committed box or does not resize.
 /// https://drafts.csswg.org/css-ui#resize
 pub(crate) fn resized_size(
     host: &DocumentHost,
     slot: NodeSlotId,
     initial_border_box_size: FfiCssPixelSize,
-    delta: CssPixelPoint,
-) -> Option<FfiCssPixelSize> {
-    use crate::css::css_enums::{box_sizing, resize, writing_mode};
+    mapping: &ViewportMapping<'_>,
+    origin: CssPixelPoint,
+    position: CssPixelPoint,
+) -> Option<(FfiCssPixelSize, PhysicalAxes, CssPixelPoint)> {
+    use crate::css::css_enums::box_sizing;
+    use crate::painting::hit_test::to_css_point;
+    use crate::painting::visual_context::ClipBehavior;
 
     read_rows(host, |rows| {
         if !rows.paintable_row_is_populated(slot) {
             return None;
         }
         let style = rows.node_style_if_live(slot)?;
-        let resize = style.box_values().resize;
-        if resize == resize::NONE {
+        let axes = physical_resize_axes(rows, slot);
+        if !axes.horizontal && !axes.vertical {
             return None;
         }
 
-        let horizontal_writing_mode = style.writing_mode() == writing_mode::HORIZONTAL_TB;
-        let resize_x = resize == resize::BOTH
-            || resize == resize::HORIZONTAL
-            || (resize == resize::INLINE && horizontal_writing_mode)
-            || (resize == resize::BLOCK && !horizontal_writing_mode);
-        let resize_y = resize == resize::BOTH
-            || resize == resize::VERTICAL
-            || (resize == resize::INLINE && !horizontal_writing_mode)
-            || (resize == resize::BLOCK && horizontal_writing_mode);
-
-        let zero = CssPixels::from_raw(0);
-        let mut dx = if resize_x { delta.x } else { zero };
-        let dy = if resize_y { delta.y } else { zero };
-        if crate::painting::chrome_geometry::is_chrome_mirrored(rows, slot) {
-            dx = -dx;
-        }
+        let context = PlacedContext::of_box(rows, slot);
+        let local_point = |point| {
+            mapping
+                .point_to_page(context, point, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
+                .map(to_css_point)
+        };
+        let start = local_point(origin)?;
+        let end = local_point(position)?;
+        let delta = CssPixelPoint::new(end.x - start.x, end.y - start.y);
+        let dx = if is_chrome_mirrored(rows, slot) {
+            -delta.x
+        } else {
+            delta.x
+        };
         // NB: The element stays at least as large as its resizer is without zoom, as ChromeMetrics sizes it.
         let zoom_invariant_resize_gripper_size = CssPixels::from_integer(12);
         let mut width = zoom_invariant_resize_gripper_size.max(initial_border_box_size.width + dx);
-        let mut height = zoom_invariant_resize_gripper_size.max(initial_border_box_size.height + dy);
+        let mut height = zoom_invariant_resize_gripper_size.max(initial_border_box_size.height + delta.y);
 
         if let Some(containing_block) = rows.node_containing_block_if_live(slot)
             && rows.paintable_row_is_populated(containing_block)
         {
             let reference_basis =
                 crate::painting::paintable_geometry::page_first_fragment_padding_box_rect(rows, containing_block);
-            let (clamped_width, clamped_height) = crate::css::computed_values::clamp_size(
-                style.sizing(),
-                reference_basis.width().to_double(),
-                reference_basis.height().to_double(),
-                width.to_double(),
-                height.to_double(),
-            );
-            width = CssPixels::nearest_value_for(clamped_width);
-            height = CssPixels::nearest_value_for(clamped_height);
+            let sizing = style.sizing();
+            if sizing.min_width.is_length_percentage() {
+                width = width.max(sizing.min_width.to_px(reference_basis.width()));
+            }
+            if sizing.min_height.is_length_percentage() {
+                height = height.max(sizing.min_height.to_px(reference_basis.height()));
+            }
         }
         if style.box_sizing() == box_sizing::CONTENT_BOX {
             let (_, padding, _) = crate::painting::paintable_geometry::unbroken_box_model(rows, slot);
@@ -606,7 +619,7 @@ pub(crate) fn resized_size(
             height -= padding.top + padding.bottom + style.border_top_width() + style.border_bottom_width();
         }
 
-        Some(FfiCssPixelSize { width, height })
+        Some((FfiCssPixelSize { width, height }, axes, delta))
     })
 }
 
@@ -737,14 +750,9 @@ pub(crate) fn find_matching_text(
     let mut search = crate::layout::text_queries::TextSearch::new(query, case_sensitive);
     let mut compare = |identity, offset: usize| {
         let (search_start, search_start_offset) = search_start.expect("a search start is compared to");
-        let position = text_node(identity).and_then(|text| {
-            position_of_boundary_point_in_flat_tree(text, offset as u32, search_start, search_start_offset)
-        });
-        match position {
-            Some(RelativeBoundaryPointPosition::Before) => Ordering::Less,
-            Some(RelativeBoundaryPointPosition::Equal) => Ordering::Equal,
-            Some(RelativeBoundaryPointPosition::After) | None => Ordering::Greater,
-        }
+        text_node(identity)
+            .and_then(|text| Document::Rendered.compare((text, offset as u32), (search_start, search_start_offset)))
+            .unwrap_or(Ordering::Greater)
     };
     let mut start_position_at = |candidate: &crate::layout::text_queries::TextMatchCandidate, offset| {
         read_arena(host, |arena| {

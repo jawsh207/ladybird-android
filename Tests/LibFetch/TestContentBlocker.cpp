@@ -332,6 +332,86 @@ TEST_CASE(generic_cosmetic_selector_lists_match_later_selectors)
     EXPECT(style_sheet_without_class_or_id_hints.contains(".class-keyed-arm, div.sponsor { display: none !important; }"sv));
 }
 
+TEST_CASE(quote_text_filter_arguments)
+{
+    auto& blocker = make_blocker({
+        R"(example.com#?#.card:has(p:has-text(/[)/]\d+/i)):not(:has-text( Ad )))"_string,
+        R"css(example.com##[title=":has-text(x)"]:has-text("a)b"))css"_string,
+        "example.com#?#.except:has-text(Ad)"_string,
+        "example.com#@?# .except:has-text(Ad) "_string,
+        "##.generic:has-text(Ad)"_string,
+        "##.generic:HAS-TEXT(Ad)"_string,
+        "~example.org##.negative:has-text(Ad)"_string,
+        "example.com#?#.action:has(p:has-text(Ad)):style(color: red)"_string,
+        "example.com#?#.action:has-text(Ad):remove()"_string,
+        "example.com#?#.words:has-text(:style(test))"_string,
+        R"(example.com#?#.\31:has-text(Ad))"_string,
+        R"(example.com#?#.\31  :has-text(Ad))"_string,
+        R"(example.com#?#.\31  > :has-text(Ad))"_string,
+        R"(example.com#?#.\\31 :has-text(Ad))"_string,
+        "example.com#?#.plain:has-text(Ad).tag\u00a0"_string,
+        "example.com#?#.escaped:has-text(Ad).tag\\\u00a0"_string,
+        "sub.example.com#@?#.words:has-text(:style(test))"_string,
+        "example.com#?#.invalid:has-text(Ad"_string,
+        "example.com##.next"_string,
+    });
+    Vector<Utf16FlyString> classes = { "generic"_utf16_fly_string };
+    auto sheet = blocker.cosmetic_style_sheet_for_url(url("https://example.com/"sv), classes, {});
+    EXPECT(sheet.contains(R"css(.card:has(p:has-text("/[)/]\\d+/i")):not(:has-text(" Ad ")))css"sv));
+    EXPECT(sheet.contains(R"css([title=":has-text(x)"]:has-text("\"a)b\""))css"sv));
+    EXPECT(!sheet.contains(".except"sv));
+    EXPECT(!sheet.contains(".generic"sv));
+    EXPECT(!sheet.contains(".invalid"sv));
+    EXPECT(!sheet.contains(".negative"sv));
+    EXPECT(!sheet.contains(".action"sv));
+    EXPECT(sheet.contains(R"css(.words:has-text("\3a style(test)"))css"sv));
+    EXPECT(sheet.contains(R"css(.\31:has-text("Ad"))css"sv));
+    EXPECT(sheet.contains(R"css(.\31  :has-text("Ad"))css"sv));
+    EXPECT(sheet.contains(R"css(.\31  > :has-text("Ad"))css"sv));
+    EXPECT(sheet.contains(R"css(.\\31 :has-text("Ad"))css"sv));
+    EXPECT(sheet.contains(R"css(.plain:has-text("Ad").tag\a0)css"sv));
+    EXPECT(sheet.contains(R"css(.escaped:has-text("Ad").tag\a0)css"sv));
+    EXPECT(!blocker.cosmetic_style_sheet_for_url(url("https://sub.example.com/"sv), {}, {}).contains(".words"sv));
+    EXPECT(blocker.cosmetic_style_sheet_for_url(url("https://example.org/"sv), {}, {}).is_empty());
+    EXPECT(sheet.contains(".next"sv));
+}
+
+TEST_CASE(remove_class_rules)
+{
+    auto& blocker = make_blocker({
+        "example.com##+js(rc, lock|pin, body, complete stay)"_string,
+        "news.example.com#@#+js(rc, lock|pin, body, complete stay)"_string,
+        "example.com##+js(unknown, other)"_string,
+        "example.com##+js(remove-class, , body)"_string,
+    });
+    EXPECT(blocker.has_cosmetic_rules());
+    auto rules = blocker.removal_rules_for_url(url("https://example.com/"sv));
+    EXPECT_EQ(rules.size(), 1u);
+    if (rules.size() == 1) {
+        EXPECT_EQ(rules[0].names.size(), 2u);
+        EXPECT_EQ(rules[0].selector, "body"_utf16);
+        EXPECT(rules[0].complete);
+        EXPECT(rules[0].stay);
+    }
+    EXPECT(blocker.removal_rules_for_url(url("https://news.example.com/"sv)).is_empty());
+    EXPECT(blocker.removal_rules_for_url(url("https://example.org/"sv)).is_empty());
+}
+
+TEST_CASE(remove_attr_rules_keep_security_attributes)
+{
+    auto& blocker = make_blocker({
+        "example.com##+js(ra, sandbox|Integrity|onclick, iframe)"_string,
+        "example.com##+js(ra, sandbox, iframe, stay)"_string,
+        "example.com##iframe:remove-attr(sandbox)"_string,
+    });
+    auto rules = blocker.removal_rules_for_url(url("https://example.com/"sv));
+    EXPECT_EQ(rules.size(), 1u);
+    if (rules.size() == 1) {
+        EXPECT_EQ(rules[0].names.size(), 1u);
+        EXPECT_EQ(rules[0].names[0], "onclick"_utf16_fly_string);
+    }
+}
+
 TEST_CASE(cosmetic_rule_detection)
 {
     auto& blocker_without_cosmetics = make_blocker({ "||example.com/ad^"_string });

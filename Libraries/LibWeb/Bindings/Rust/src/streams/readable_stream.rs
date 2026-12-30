@@ -578,9 +578,9 @@ impl Transferable for ReadableStream {
         with_temporary_execution_context_and_callbacks(cx.realm(), || {
             // 1. If ! IsReadableStreamLocked(value) is true, throw a "DataCloneError" DOMException.
             if is_readable_stream_locked(this) {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "DataCloneError",
-                    ak::Utf16String::from_ascii(b"Cannot transfer locked ReadableStream"),
+                    "Cannot transfer locked ReadableStream",
                 ));
             }
 
@@ -1434,8 +1434,8 @@ pub(crate) fn readable_stream_fulfill_read_request(vm: &Vm, stream: Ref<Readable
         read_request.close_steps(vm);
     }
     // 7. Otherwise, perform readRequest’s chunk steps, given chunk.
-    else {
-        read_request.chunk_steps(vm, chunk);
+    else if let Some(next_request) = read_request.chunk_steps(vm, chunk) {
+        readable_stream_default_reader_read(vm, reader, next_request);
     }
 }
 

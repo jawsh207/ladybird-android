@@ -9,9 +9,9 @@ use crate::css::css_enums::{
     background_box, display_inside, display_outside, keyword, keyword_from_ascii_case_insensitive,
     keyword_to_background_box, keyword_to_cross_origin_modifier_value, keyword_to_cursor_predefined,
     keyword_to_display_inside, keyword_to_display_outside, keyword_to_referrer_policy_modifier_value,
-    keyword_to_symbols_type, keyword_to_text_box_trim, keyword_to_text_decoration_line,
-    keyword_to_text_underline_position_horizontal, keyword_to_text_underline_position_vertical, repetition,
-    symbols_type, text_underline_position_horizontal, text_underline_position_vertical,
+    keyword_to_symbols_type, keyword_to_text_box_trim, keyword_to_text_underline_position_horizontal,
+    keyword_to_text_underline_position_vertical, repetition, symbols_type, text_underline_position_horizontal,
+    text_underline_position_vertical,
 };
 use crate::css::css_pixels::CssPixels;
 use crate::css::css_string::{CssString, CssStringList};
@@ -162,6 +162,7 @@ pub struct ParseContext<'a> {
     pub is_substituted_value: bool,
     pub contains_attr_tainted_values: bool,
     pub is_ua_style_sheet: bool,
+    pub is_content_blocker: bool,
     pub value_contexts: ak::Span<'a, FfiValueParsingContext<'a>>,
     pub declared_namespaces: Option<&'a crate::css::rule::NativeNamespaceContext>,
     pub document_url: ak::Span<'a, u8>,
@@ -187,6 +188,7 @@ impl Default for ParseContext<'_> {
             is_substituted_value: false,
             contains_attr_tainted_values: false,
             is_ua_style_sheet: false,
+            is_content_blocker: false,
             value_contexts: ak::Span::default(),
             declared_namespaces: None,
             document_url: ak::Span::default(),
@@ -365,6 +367,8 @@ fn clamp_to_single_precision_range(value: f64) -> f64 {
     value.clamp(f32::MIN as f64, f32::MAX as f64)
 }
 
+// https://drafts.csswg.org/css-values-4/#css-round-to-the-nearest-integer
+// Round toward +inf when the fractional portion is exactly 0.5.
 pub(crate) fn round_to_nearest_integer(value: f64) -> i32 {
     if value.is_nan() {
         return 0;
@@ -567,6 +571,27 @@ pub(crate) fn parse_percentage_value(value: &ComponentValue, accepted_range: Num
         .then_some(StyleValueData::Percentage { value })
 }
 
+/// Parses a value of a numeric type that is not a function.
+#[inline]
+fn parse_numeric_literal(
+    context: &ParseContext,
+    property: u16,
+    value: &ComponentValue,
+    value_type: u8,
+    range: NumericRange,
+) -> Option<StyleValueData> {
+    match value_type {
+        VALUE_TYPE_INTEGER => parse_integer_value(value, range),
+        VALUE_TYPE_NUMBER => parse_number_value(value, range),
+        VALUE_TYPE_PERCENTAGE => parse_percentage_value(value, range),
+        VALUE_TYPE_ANGLE => parse_angle_value(context, value, range),
+        VALUE_TYPE_LENGTH => parse_length_value(context, property, value, range),
+        _ => parse_dimension_value(value, value_type, range),
+    }
+}
+
+/// Parses a value of a numeric type, or a function that computes one.
+#[inline(always)]
 pub(crate) fn parse_numeric_component(
     context: &ParseContext,
     property: u16,
@@ -574,22 +599,54 @@ pub(crate) fn parse_numeric_component(
     value_type: u8,
     range: NumericRange,
 ) -> Option<StyleValueData> {
-    if matches!(value_type, VALUE_TYPE_INTEGER | VALUE_TYPE_NUMBER)
-        && let Some(value) = parse_tree_counting_value(context, value, u8::from(value_type == VALUE_TYPE_INTEGER))
-    {
-        return Some(value);
+    let Some((name, arguments)) = value.function() else {
+        return parse_numeric_literal(context, property, value, value_type, range);
+    };
+    if math_function_from_name(name).is_some() {
+        return parse_calculated_numeric_value_with_ranges(context, property, value_type, None, range, name, arguments);
     }
-    if let Some((name, values)) = value.function()
+    if matches!(value_type, VALUE_TYPE_INTEGER | VALUE_TYPE_NUMBER) {
+        return parse_tree_counting_value(context, value, u8::from(value_type == VALUE_TYPE_INTEGER));
+    }
+    None
+}
+
+/// Parses the next token like parse_numeric_component(), and discards it if it is valid.
+pub(crate) fn parse_numeric_from_stream(
+    context: &ParseContext,
+    property: u16,
+    tokens: &mut TokenStream<'_>,
+    value_type: u8,
+    range: NumericRange,
+) -> Option<StyleValueData> {
+    tokens.discard_whitespace();
+    let parsed = parse_numeric_component(context, property, tokens.next_token(), value_type, range)?;
+    tokens.discard_a_token();
+    Some(parsed)
+}
+
+/// Parses the next token as a percentage or as the numeric type that percentages resolve to, and discards it if it is
+/// valid.
+pub(crate) fn parse_numeric_or_percentage_from_stream(
+    context: &ParseContext,
+    property: u16,
+    tokens: &mut TokenStream<'_>,
+    value_type: u8,
+    range: NumericRange,
+    percentage_range: NumericRange,
+) -> Option<StyleValueData> {
+    tokens.discard_whitespace();
+    let value = tokens.next_token();
+    let parsed = if let Some((name, values)) = value.function()
         && math_function_from_name(name).is_some()
     {
-        return parse_calculated_numeric_value_with_ranges(context, property, value_type, None, range, name, values);
+        parse_calculated_numeric_value_with_ranges(context, property, value_type, Some(value_type), range, name, values)
+    } else {
+        parse_numeric_literal(context, property, value, value_type, range)
     }
-    match value_type {
-        VALUE_TYPE_INTEGER => parse_integer_value(value, range),
-        VALUE_TYPE_NUMBER => parse_number_value(value, range),
-        VALUE_TYPE_PERCENTAGE => parse_percentage_value(value, range),
-        _ => None,
-    }
+    .or_else(|| parse_numeric_component(context, property, value, VALUE_TYPE_PERCENTAGE, percentage_range))?;
+    tokens.discard_a_token();
+    Some(parsed)
 }
 
 pub(crate) fn parse_non_negative_number_or_percentage(
@@ -617,6 +674,8 @@ pub(crate) fn parse_number_percentage_value(
         .or_else(|| parse_percentage_value(value, accepted_percentage_range))
 }
 
+// NB: Always inlined, because most callers pass a constant type, which leaves one arm of the match.
+#[inline(always)]
 fn parse_dimension_value(
     value: &ComponentValue,
     value_type: u8,
@@ -674,97 +733,14 @@ pub(crate) fn parse_angle_value(
     })
 }
 
+#[inline]
 pub(crate) fn parse_angle_from_stream(
     context: &ParseContext,
     property: u16,
     tokens: &mut TokenStream<'_>,
     accepted_range: NumericRange,
 ) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_ANGLE,
-            None,
-            accepted_range,
-            name,
-            values,
-        )
-    } else {
-        parse_angle_value(context, value, accepted_range)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
-}
-
-pub(crate) fn parse_angle_percentage_from_stream(
-    context: &ParseContext,
-    property: u16,
-    tokens: &mut TokenStream<'_>,
-    accepted_angle_range: NumericRange,
-    accepted_percentage_range: NumericRange,
-) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_ANGLE,
-            Some(VALUE_TYPE_ANGLE),
-            accepted_angle_range,
-            name,
-            values,
-        )
-        .or_else(|| {
-            parse_calculated_numeric_value_with_ranges(
-                context,
-                property,
-                VALUE_TYPE_PERCENTAGE,
-                None,
-                accepted_percentage_range,
-                name,
-                values,
-            )
-        })
-    } else {
-        parse_angle_percentage_value(context, value, accepted_angle_range, accepted_percentage_range)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
-}
-
-fn parse_angle_percentage_value(
-    context: &ParseContext,
-    value: &ComponentValue,
-    accepted_angle_range: NumericRange,
-    accepted_percentage_range: NumericRange,
-) -> Option<StyleValueData> {
-    parse_angle_value(context, value, accepted_angle_range)
-        .or_else(|| parse_percentage_value(value, accepted_percentage_range))
-}
-
-pub(crate) fn parse_flex_value(value: &ComponentValue, accepted_range: NumericRange) -> Option<StyleValueData> {
-    parse_dimension_value(value, VALUE_TYPE_FLEX, accepted_range)
-}
-
-fn parse_frequency_value(value: &ComponentValue, accepted_range: NumericRange) -> Option<StyleValueData> {
-    parse_dimension_value(value, VALUE_TYPE_FREQUENCY, accepted_range)
-}
-
-fn parse_frequency_percentage_value(
-    value: &ComponentValue,
-    accepted_frequency_range: NumericRange,
-    accepted_percentage_range: NumericRange,
-) -> Option<StyleValueData> {
-    parse_frequency_value(value, accepted_frequency_range)
-        .or_else(|| parse_percentage_value(value, accepted_percentage_range))
+    parse_numeric_from_stream(context, property, tokens, VALUE_TYPE_ANGLE, accepted_range)
 }
 
 // INTEROP: In -webkit-perspective and the perspective() function of -webkit-transform,
@@ -831,33 +807,17 @@ pub(crate) fn parse_length_percentage_value(
         .or_else(|| parse_percentage_value(value, accepted_percentage_range))
 }
 
+#[inline]
 pub(crate) fn parse_length_from_stream(
     context: &ParseContext,
     property: u16,
     tokens: &mut TokenStream<'_>,
     accepted_range: NumericRange,
 ) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_LENGTH,
-            None,
-            accepted_range,
-            name,
-            values,
-        )
-    } else {
-        parse_length_value(context, property, value, accepted_range)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
+    parse_numeric_from_stream(context, property, tokens, VALUE_TYPE_LENGTH, accepted_range)
 }
 
+#[inline]
 pub(crate) fn parse_length_percentage_from_stream(
     context: &ParseContext,
     property: u16,
@@ -865,143 +825,34 @@ pub(crate) fn parse_length_percentage_from_stream(
     accepted_length_range: NumericRange,
     accepted_percentage_range: NumericRange,
 ) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_LENGTH,
-            Some(VALUE_TYPE_LENGTH),
-            accepted_length_range,
-            name,
-            values,
-        )
-        .or_else(|| {
-            parse_calculated_numeric_value_with_ranges(
-                context,
-                property,
-                VALUE_TYPE_PERCENTAGE,
-                None,
-                accepted_percentage_range,
-                name,
-                values,
-            )
-        })
-    } else {
-        parse_length_percentage_value(
-            context,
-            property,
-            value,
-            accepted_length_range,
-            accepted_percentage_range,
-        )
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
+    parse_numeric_or_percentage_from_stream(
+        context,
+        property,
+        tokens,
+        VALUE_TYPE_LENGTH,
+        accepted_length_range,
+        accepted_percentage_range,
+    )
 }
 
+#[inline]
 pub(crate) fn parse_number_from_stream(
     context: &ParseContext,
     property: u16,
     tokens: &mut TokenStream<'_>,
     accepted_range: NumericRange,
 ) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some(value) = parse_tree_counting_value(context, value, 0) {
-        Some(value)
-    } else if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_NUMBER,
-            None,
-            accepted_range,
-            name,
-            values,
-        )
-    } else {
-        parse_number_value(value, accepted_range)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
+    parse_numeric_from_stream(context, property, tokens, VALUE_TYPE_NUMBER, accepted_range)
 }
 
+#[inline]
 pub(crate) fn parse_integer_from_stream(
     context: &ParseContext,
     property: u16,
     tokens: &mut TokenStream<'_>,
     accepted_range: NumericRange,
 ) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some(value) = parse_tree_counting_value(context, value, 1) {
-        Some(value)
-    } else if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_INTEGER,
-            None,
-            accepted_range,
-            name,
-            values,
-        )
-    } else {
-        parse_integer_value(value, accepted_range)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
-}
-
-pub(crate) fn parse_resolution_value(value: &ComponentValue, accepted_range: NumericRange) -> Option<StyleValueData> {
-    parse_dimension_value(value, VALUE_TYPE_RESOLUTION, accepted_range)
-}
-
-pub(crate) fn parse_resolution_from_stream(
-    context: &ParseContext,
-    property: u16,
-    tokens: &mut TokenStream<'_>,
-    accepted_range: NumericRange,
-) -> Option<StyleValueData> {
-    tokens.discard_whitespace();
-    let value = tokens.next_token();
-    let parsed = if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        parse_calculated_numeric_value_with_ranges(
-            context,
-            property,
-            VALUE_TYPE_RESOLUTION,
-            None,
-            accepted_range,
-            name,
-            values,
-        )
-    } else {
-        parse_resolution_value(value, accepted_range)
-    }?;
-    tokens.discard_a_token();
-    Some(parsed)
-}
-
-fn parse_time_value(value: &ComponentValue, accepted_range: NumericRange) -> Option<StyleValueData> {
-    parse_dimension_value(value, VALUE_TYPE_TIME, accepted_range)
-}
-
-fn parse_time_percentage_value(
-    value: &ComponentValue,
-    accepted_time_range: NumericRange,
-    accepted_percentage_range: NumericRange,
-) -> Option<StyleValueData> {
-    parse_time_value(value, accepted_time_range).or_else(|| parse_percentage_value(value, accepted_percentage_range))
+    parse_numeric_from_stream(context, property, tokens, VALUE_TYPE_INTEGER, accepted_range)
 }
 
 fn parse_ratio_value(values: &[&ComponentValue]) -> Option<StyleValueData> {
@@ -1125,72 +976,29 @@ fn parse_single_numeric_value_type(
     value_type: u8,
     value: &ComponentValue,
 ) -> Option<StyleValueData> {
-    if matches!(value_type, VALUE_TYPE_NUMBER | VALUE_TYPE_INTEGER)
-        && let Some(value) = parse_tree_counting_value(context, value, u8::from(value_type == VALUE_TYPE_INTEGER))
-    {
-        return Some(value);
+    let Some((name, arguments)) = value.function() else {
+        if value_type == VALUE_TYPE_OPACITY_VALUE {
+            return parse_opacity_value(value);
+        }
+        let parsed = parse_numeric_literal(
+            context,
+            property,
+            value,
+            value_type,
+            accepted_range(property, value_type),
+        );
+        if parsed.is_none() && property_percentages_resolve_to(property) == Some(value_type) {
+            return parse_percentage_value(value, accepted_range(property, VALUE_TYPE_PERCENTAGE));
+        }
+        return parsed;
+    };
+    if math_function_from_name(name).is_some() {
+        return parse_calculated_numeric_value(context, property, value_type, name, arguments);
     }
-    if let Some((name, values)) = value.function()
-        && math_function_from_name(name).is_some()
-    {
-        return parse_calculated_numeric_value(context, property, value_type, name, values);
+    if matches!(value_type, VALUE_TYPE_INTEGER | VALUE_TYPE_NUMBER) {
+        return parse_tree_counting_value(context, value, u8::from(value_type == VALUE_TYPE_INTEGER));
     }
-    match value_type {
-        VALUE_TYPE_OPACITY_VALUE => parse_opacity_value(value),
-        VALUE_TYPE_INTEGER => parse_integer_value(value, accepted_range(property, VALUE_TYPE_INTEGER)),
-        VALUE_TYPE_NUMBER => parse_number_value(value, accepted_range(property, VALUE_TYPE_NUMBER)),
-        VALUE_TYPE_ANGLE => {
-            if property_percentages_resolve_to(property) == Some(VALUE_TYPE_ANGLE) {
-                parse_angle_percentage_value(
-                    context,
-                    value,
-                    accepted_range(property, VALUE_TYPE_ANGLE),
-                    accepted_range(property, VALUE_TYPE_PERCENTAGE),
-                )
-            } else {
-                parse_angle_value(context, value, accepted_range(property, VALUE_TYPE_ANGLE))
-            }
-        }
-        VALUE_TYPE_FLEX => parse_flex_value(value, accepted_range(property, VALUE_TYPE_FLEX)),
-        VALUE_TYPE_FREQUENCY => {
-            if property_percentages_resolve_to(property) == Some(VALUE_TYPE_FREQUENCY) {
-                parse_frequency_percentage_value(
-                    value,
-                    accepted_range(property, VALUE_TYPE_FREQUENCY),
-                    accepted_range(property, VALUE_TYPE_PERCENTAGE),
-                )
-            } else {
-                parse_frequency_value(value, accepted_range(property, VALUE_TYPE_FREQUENCY))
-            }
-        }
-        VALUE_TYPE_LENGTH => {
-            if property_percentages_resolve_to(property) == Some(VALUE_TYPE_LENGTH) {
-                parse_length_percentage_value(
-                    context,
-                    property,
-                    value,
-                    accepted_range(property, VALUE_TYPE_LENGTH),
-                    accepted_range(property, VALUE_TYPE_PERCENTAGE),
-                )
-            } else {
-                parse_length_value(context, property, value, accepted_range(property, VALUE_TYPE_LENGTH))
-            }
-        }
-        VALUE_TYPE_RESOLUTION => parse_resolution_value(value, accepted_range(property, VALUE_TYPE_RESOLUTION)),
-        VALUE_TYPE_TIME => {
-            if property_percentages_resolve_to(property) == Some(VALUE_TYPE_TIME) {
-                parse_time_percentage_value(
-                    value,
-                    accepted_range(property, VALUE_TYPE_TIME),
-                    accepted_range(property, VALUE_TYPE_PERCENTAGE),
-                )
-            } else {
-                parse_time_value(value, accepted_range(property, VALUE_TYPE_TIME))
-            }
-        }
-        VALUE_TYPE_PERCENTAGE => parse_percentage_value(value, accepted_range(property, VALUE_TYPE_PERCENTAGE)),
-        _ => None,
-    }
+    None
 }
 
 pub(crate) fn parse_syntax_numeric_value(
@@ -1229,24 +1037,16 @@ pub(crate) fn parse_syntax_numeric_value(
             values,
         );
     }
-    match syntax_type {
-        SyntaxType::Angle => parse_angle_value(context, value, NumericRange::INFINITE),
-        SyntaxType::Frequency => parse_frequency_value(value, NumericRange::INFINITE),
-        SyntaxType::Integer => parse_integer_value(value, NumericRange::INFINITE),
-        SyntaxType::Length => parse_length_value(context, property_id::CUSTOM, value, NumericRange::INFINITE),
-        SyntaxType::LengthPercentage => parse_length_percentage_value(
+    if syntax_type == SyntaxType::LengthPercentage {
+        return parse_length_percentage_value(
             context,
             property_id::CUSTOM,
             value,
             NumericRange::INFINITE,
             NumericRange::INFINITE,
-        ),
-        SyntaxType::Number => parse_number_value(value, NumericRange::INFINITE),
-        SyntaxType::Percentage => parse_percentage_value(value, NumericRange::INFINITE),
-        SyntaxType::Resolution => parse_resolution_value(value, NumericRange::INFINITE),
-        SyntaxType::Time => parse_time_value(value, NumericRange::INFINITE),
-        _ => None,
+        );
     }
+    parse_numeric_literal(context, property_id::CUSTOM, value, value_type, NumericRange::INFINITE)
 }
 
 pub(crate) fn parse_tree_counting_value(
@@ -1589,194 +1389,126 @@ fn keyword_value_list(keywords: Vec<u16>) -> StyleValueData {
     )
 }
 
+/// Parses a value that is either one of some keywords, or a combination of others in any order.
 fn parse_keyword_combination_property(property: u16, values: &[ComponentValue]) -> ParseOutcome {
-    let Some(mut keywords) = keyword_sequence(values) else {
+    let Some(keywords) = keyword_sequence(values) else {
         return ParseOutcome::Invalid;
     };
-    if keywords.is_empty() {
-        return ParseOutcome::Invalid;
-    }
 
-    let parsed = match property {
-        property_id::CONTAIN => {
-            if keywords.len() == 1 && matches!(keywords[0], keyword::NONE | keyword::STRICT | keyword::CONTENT) {
-                StyleValueData::Keyword { keyword: keywords[0] }
-            } else {
-                let order = [
-                    keyword::SIZE,
-                    keyword::INLINE_SIZE,
-                    keyword::LAYOUT,
-                    keyword::STYLE,
-                    keyword::PAINT,
-                ];
-                let size_count = keywords
-                    .iter()
-                    .filter(|&&value| matches!(value, keyword::SIZE | keyword::INLINE_SIZE))
-                    .count();
-                if size_count > 1 || keywords.iter().any(|value| !order.contains(value)) {
-                    return ParseOutcome::Invalid;
-                }
-                let original_length = keywords.len();
-                keywords.sort_by_key(|value| order.iter().position(|candidate| candidate == value));
-                keywords.dedup();
-                if keywords.len() != original_length {
-                    return ParseOutcome::Invalid;
-                }
-                keyword_value_list(keywords)
-            }
-        }
-        property_id::CONTAINER_TYPE => {
-            if keywords == [keyword::NORMAL] {
-                StyleValueData::Keyword {
-                    keyword: keyword::NORMAL,
-                }
-            } else {
-                let order = [keyword::SIZE, keyword::INLINE_SIZE, keyword::SCROLL_STATE];
-                let size_count = keywords
-                    .iter()
-                    .filter(|&&value| matches!(value, keyword::SIZE | keyword::INLINE_SIZE))
-                    .count();
-                if size_count > 1 || keywords.iter().any(|value| !order.contains(value)) {
-                    return ParseOutcome::Invalid;
-                }
-                let original_length = keywords.len();
-                keywords.sort_by_key(|value| order.iter().position(|candidate| candidate == value));
-                keywords.dedup();
-                if keywords.len() != original_length {
-                    return ParseOutcome::Invalid;
-                }
-                keyword_value_list(keywords)
-            }
-        }
-        property_id::POSITION_VISIBILITY => {
-            if keywords == [keyword::ALWAYS] {
-                StyleValueData::Keyword {
-                    keyword: keyword::ALWAYS,
-                }
-            } else {
-                let order = [keyword::ANCHORS_VALID, keyword::ANCHORS_VISIBLE, keyword::NO_OVERFLOW];
-                if keywords.iter().any(|value| !order.contains(value)) {
-                    return ParseOutcome::Invalid;
-                }
-                let original_length = keywords.len();
-                keywords.sort_by_key(|value| order.iter().position(|candidate| candidate == value));
-                keywords.dedup();
-                if keywords.len() != original_length {
-                    return ParseOutcome::Invalid;
-                }
-                keyword_value_list(keywords)
-            }
-        }
-        property_id::TOUCH_ACTION => {
-            if keywords.len() == 1 && matches!(keywords[0], keyword::AUTO | keyword::NONE | keyword::MANIPULATION) {
-                StyleValueData::Keyword { keyword: keywords[0] }
-            } else {
-                let horizontal = [keyword::PAN_X, keyword::PAN_LEFT, keyword::PAN_RIGHT];
-                let vertical = [keyword::PAN_Y, keyword::PAN_UP, keyword::PAN_DOWN];
-                let horizontal_count = keywords.iter().filter(|value| horizontal.contains(value)).count();
-                let vertical_count = keywords.iter().filter(|value| vertical.contains(value)).count();
-                let pinch_count = keywords.iter().filter(|&&value| value == keyword::PINCH_ZOOM).count();
-                if horizontal_count > 1
-                    || vertical_count > 1
-                    || pinch_count > 1
-                    || keywords.iter().any(|value| {
-                        !horizontal.contains(value) && !vertical.contains(value) && *value != keyword::PINCH_ZOOM
-                    })
-                {
-                    return ParseOutcome::Invalid;
-                }
-                keywords.sort_by_key(|value| {
-                    if horizontal.contains(value) {
-                        0
-                    } else if vertical.contains(value) {
-                        1
-                    } else {
-                        2
-                    }
-                });
-                keyword_value_list(keywords)
-            }
-        }
+    // The keywords that make a value on their own, those that combine, in canonical order, and the groups of these that
+    // a value has at most one of.
+    let (alone, combining, exclusive): (&[u16], &[u16], &[&[u16]]) = match property {
+        property_id::CONTAIN => (
+            &[keyword::NONE, keyword::STRICT, keyword::CONTENT],
+            &[
+                keyword::SIZE,
+                keyword::INLINE_SIZE,
+                keyword::LAYOUT,
+                keyword::STYLE,
+                keyword::PAINT,
+            ],
+            &[&[keyword::SIZE, keyword::INLINE_SIZE]],
+        ),
+        property_id::CONTAINER_TYPE => (
+            &[keyword::NORMAL],
+            &[keyword::SIZE, keyword::INLINE_SIZE, keyword::SCROLL_STATE],
+            &[&[keyword::SIZE, keyword::INLINE_SIZE]],
+        ),
+        property_id::POSITION_VISIBILITY => (
+            &[keyword::ALWAYS],
+            &[keyword::ANCHORS_VALID, keyword::ANCHORS_VISIBLE, keyword::NO_OVERFLOW],
+            &[],
+        ),
+        property_id::TOUCH_ACTION => (
+            &[keyword::AUTO, keyword::NONE, keyword::MANIPULATION],
+            &[
+                keyword::PAN_X,
+                keyword::PAN_LEFT,
+                keyword::PAN_RIGHT,
+                keyword::PAN_Y,
+                keyword::PAN_UP,
+                keyword::PAN_DOWN,
+                keyword::PINCH_ZOOM,
+            ],
+            &[
+                &[keyword::PAN_X, keyword::PAN_LEFT, keyword::PAN_RIGHT],
+                &[keyword::PAN_Y, keyword::PAN_UP, keyword::PAN_DOWN],
+            ],
+        ),
         // https://drafts.csswg.org/css-text-4/#text-autospace-property
         // normal | <autospace> | auto
         // <autospace> = no-autospace | [ ideograph-alpha || ideograph-numeric || punctuation ] || [ insert | replace ]
         property_id::TEXT_AUTOSPACE => {
-            if keywords.len() == 1 && matches!(keywords[0], keyword::NORMAL | keyword::AUTO | keyword::NO_AUTOSPACE) {
-                StyleValueData::Keyword { keyword: keywords[0] }
-            } else {
-                let order = [
+            // NB: The spacing classes form one operand of the outer ||, so a mode can only come before or after
+            //     all of them.
+            if keywords.len() > 2
+                && keywords[1..keywords.len() - 1]
+                    .iter()
+                    .any(|value| matches!(*value, keyword::INSERT | keyword::REPLACE))
+            {
+                return ParseOutcome::Invalid;
+            }
+            (
+                &[
+                    keyword::NORMAL,
+                    keyword::AUTO,
+                    keyword::NO_AUTOSPACE,
                     keyword::IDEOGRAPH_ALPHA,
                     keyword::IDEOGRAPH_NUMERIC,
                     keyword::PUNCTUATION,
                     keyword::INSERT,
                     keyword::REPLACE,
-                ];
-                let is_mode = |value: &u16| matches!(*value, keyword::INSERT | keyword::REPLACE);
-                // NB: The spacing classes form one operand of the outer ||, so a mode can only come before or after
-                //     all of them.
-                let mode_splits_classes = keywords.len() > 2 && keywords[1..keywords.len() - 1].iter().any(is_mode);
-                if keywords.iter().any(|value| !order.contains(value))
-                    || keywords.iter().filter(|value| is_mode(value)).count() > 1
-                    || mode_splits_classes
-                {
-                    return ParseOutcome::Invalid;
-                }
-                let original_length = keywords.len();
-                keywords.sort_by_key(|value| order.iter().position(|candidate| candidate == value));
-                keywords.dedup();
-                if keywords.len() != original_length {
-                    return ParseOutcome::Invalid;
-                }
-                if keywords.len() == 1 {
-                    StyleValueData::Keyword { keyword: keywords[0] }
-                } else {
-                    keyword_value_list(keywords)
-                }
-            }
+                ],
+                &[
+                    keyword::IDEOGRAPH_ALPHA,
+                    keyword::IDEOGRAPH_NUMERIC,
+                    keyword::PUNCTUATION,
+                    keyword::INSERT,
+                    keyword::REPLACE,
+                ],
+                &[&[keyword::INSERT, keyword::REPLACE]],
+            )
         }
-        property_id::WHITE_SPACE_TRIM => {
-            if keywords == [keyword::NONE] {
-                StyleValueData::Keyword { keyword: keyword::NONE }
-            } else {
-                let order = [keyword::DISCARD_BEFORE, keyword::DISCARD_AFTER, keyword::DISCARD_INNER];
-                if keywords.iter().any(|value| !order.contains(value)) {
-                    return ParseOutcome::Invalid;
-                }
-                let original_length = keywords.len();
-                keywords.sort_by_key(|value| order.iter().position(|candidate| candidate == value));
-                keywords.dedup();
-                if keywords.len() != original_length {
-                    return ParseOutcome::Invalid;
-                }
-                keyword_value_list(keywords)
-            }
-        }
+        property_id::WHITE_SPACE_TRIM => (
+            &[keyword::NONE],
+            &[keyword::DISCARD_BEFORE, keyword::DISCARD_AFTER, keyword::DISCARD_INNER],
+            &[],
+        ),
         property_id::TEXT_DECORATION_LINE => {
-            if keywords == [keyword::NONE] {
-                StyleValueData::Keyword { keyword: keyword::NONE }
-            } else {
-                if keywords
-                    .iter()
-                    .any(|&value| value == keyword::NONE || keyword_to_text_decoration_line(value).is_none())
-                    || (keywords.len() > 1
-                        && keywords
-                            .iter()
-                            .any(|&value| matches!(value, keyword::SPELLING_ERROR | keyword::GRAMMAR_ERROR)))
-                {
-                    return ParseOutcome::Invalid;
-                }
-                let original_length = keywords.len();
-                keywords.sort_by_key(|&value| keyword_to_text_decoration_line(value));
-                keywords.dedup();
-                if keywords.len() != original_length {
-                    return ParseOutcome::Invalid;
-                }
-                keyword_value_list(keywords)
-            }
+            let lines = &[
+                keyword::UNDERLINE,
+                keyword::OVERLINE,
+                keyword::LINE_THROUGH,
+                keyword::BLINK,
+                keyword::SPELLING_ERROR,
+                keyword::GRAMMAR_ERROR,
+            ];
+            // NB: spelling-error and grammar-error combine with nothing.
+            let combining = if keywords.len() == 1 { &lines[..] } else { &lines[..4] };
+            (&[keyword::NONE], combining, &[])
         }
         _ => return ParseOutcome::NotHandled,
     };
-    ParseOutcome::Parsed(shared_style_value(parsed))
+    if let [keyword] = keywords[..]
+        && alone.contains(&keyword)
+    {
+        return ParseOutcome::Parsed(shared_style_value(StyleValueData::Keyword { keyword }));
+    }
+    let in_canonical_order: Vec<u16> = combining
+        .iter()
+        .copied()
+        .filter(|keyword| keywords.contains(keyword))
+        .collect();
+    // NB: The lengths differ where a keyword is repeated or does not combine.
+    if keywords.is_empty()
+        || in_canonical_order.len() != keywords.len()
+        || exclusive
+            .iter()
+            .any(|group| group.iter().filter(|keyword| keywords.contains(keyword)).count() > 1)
+    {
+        return ParseOutcome::Invalid;
+    }
+    ParseOutcome::Parsed(shared_style_value(keyword_value_list(in_canonical_order)))
 }
 
 fn parse_paint_order_property(values: &[ComponentValue]) -> ParseOutcome {
@@ -1936,26 +1668,18 @@ fn parse_contain_intrinsic_size_property(
     };
     let size = if parse_specific_keyword(size_value, &[keyword::NONE]).is_some() {
         StyleValueData::Keyword { keyword: keyword::NONE }
-    } else if let Some((name, arguments)) = size_value.function()
-        && math_function_from_name(name).is_some()
-    {
+    } else {
         // The grammar is a plain <length>, not <length-percentage>, so a calc() with percentages stays invalid.
-        let Some(length) = parse_calculated_numeric_value_with_ranges(
+        let Some(length) = parse_numeric_component(
             context,
             property,
+            size_value,
             VALUE_TYPE_LENGTH,
-            None,
             NumericRange::NON_NEGATIVE,
-            name,
-            arguments,
         ) else {
             return ParseOutcome::Invalid;
         };
         length
-    } else if let Some(length) = parse_length_value(context, property, size_value, NumericRange::NON_NEGATIVE) {
-        length
-    } else {
-        return ParseOutcome::Invalid;
     };
     if !has_auto {
         return ParseOutcome::Parsed(shared_style_value(size));
@@ -3069,21 +2793,7 @@ fn parse_transform_origin_property(context: &ParseContext, property: u16, values
     }
     let z = if significant.len() == 3 {
         let value = significant[2];
-        let parsed = if let Some((name, arguments)) = value.function()
-            && math_function_from_name(name).is_some()
-        {
-            parse_calculated_numeric_value_with_ranges(
-                context,
-                property,
-                VALUE_TYPE_LENGTH,
-                None,
-                NumericRange::INFINITE,
-                name,
-                arguments,
-            )
-        } else {
-            parse_length_value(context, property, value, NumericRange::INFINITE)
-        };
+        let parsed = parse_numeric_component(context, property, value, VALUE_TYPE_LENGTH, NumericRange::INFINITE);
         let Some(parsed) = parsed else {
             return ParseOutcome::Invalid;
         };
@@ -3262,7 +2972,7 @@ fn parse_color_scheme_property(_context: &ParseContext, values: &[ComponentValue
     {
         return ParseOutcome::Parsed(shared_style_value(StyleValueData::ColorScheme(StyleValueBox::new(
             ColorSchemePayload {
-                schemes: CssStringList::from_strings(Vec::new()),
+                schemes: CssStringList::from_vec(Vec::new()),
                 scheme_codes: RetainedByteList::from_vec(Vec::new()),
                 only: false,
             },
@@ -3301,7 +3011,7 @@ fn parse_color_scheme_property(_context: &ParseContext, values: &[ComponentValue
     }
     ParseOutcome::Parsed(shared_style_value(StyleValueData::ColorScheme(StyleValueBox::new(
         ColorSchemePayload {
-            schemes: CssStringList::from_strings(schemes),
+            schemes: CssStringList::from_vec(schemes),
             scheme_codes: RetainedByteList::from_vec(scheme_codes),
             only,
         },
@@ -3410,7 +3120,7 @@ fn parse_counter_style(_context: &ParseContext, value: &ComponentValue) -> Optio
             is_symbols: false,
             name: normalized_counter_style_name(identifier),
             symbols_type: symbols_type::SYMBOLIC,
-            symbols: CssStringList::from_strings(Vec::new()),
+            symbols: CssStringList::from_vec(Vec::new()),
         })));
     }
 
@@ -3447,7 +3157,7 @@ fn parse_counter_style(_context: &ParseContext, value: &ComponentValue) -> Optio
         is_symbols: true,
         name: CssString::none(),
         symbols_type: symbol_type,
-        symbols: CssStringList::from_strings(symbols),
+        symbols: CssStringList::from_vec(symbols),
     })))
 }
 
@@ -3493,7 +3203,7 @@ fn parse_counter_function(context: &ParseContext, value: &ComponentValue) -> Opt
             is_symbols: false,
             name: CssString::from_utf16(&"decimal".encode_utf16().collect::<Vec<_>>()),
             symbols_type: symbols_type::SYMBOLIC,
-            symbols: CssStringList::from_strings(Vec::new()),
+            symbols: CssStringList::from_vec(Vec::new()),
         }))
     };
     Some(StyleValueData::Counter(StyleValueBox::new(CounterPayload {
@@ -4391,6 +4101,7 @@ pub(crate) fn parse_initial_value(property: u16) -> Option<StyleValueArc> {
         is_substituted_value: false,
         contains_attr_tainted_values: false,
         is_ua_style_sheet: false,
+        is_content_blocker: false,
         value_contexts: ak::Span::new(std::slice::from_ref(&property_context)),
         declared_namespaces: None,
         document_url: ak::Span::default(),
@@ -7140,7 +6851,7 @@ pub fn parse_attribute_as_css_value(
 
 /// A single property outside any rule. Relative URLs stay relative here. The
 /// declaration's resource context resolves them when computing its style.
-pub(crate) fn parse_standalone_property_value(
+pub fn parse_standalone_property_value(
     in_quirks_mode: bool,
     is_svg_presentation_attribute: bool,
     property_id: u16,
@@ -7313,17 +7024,10 @@ pub fn parse_an_intersection_observer_margin(
 /// percentages serialize as the numeric value followed by "%".
 pub fn serialize_intersection_observer_margins(margins: &[IntersectionObserverMargin; 4]) -> ak::Utf16String {
     let mut sink = crate::css::serialize::TextSink::new();
-    for (index, margin) in margins.iter().enumerate() {
-        if index != 0 {
-            sink.push_ascii(" ");
-        }
-        crate::css::serialize::serialize_a_number(
-            &mut sink,
-            margin.value,
-            crate::css::serialize::SerializationMode::Normal,
-        );
+    sink.push_separated(margins.iter(), " ", |sink, margin| {
+        crate::css::serialize::serialize_a_number(sink, margin.value, crate::css::serialize::SerializationMode::Normal);
         sink.push_ascii(if margin.is_percentage { "%" } else { "px" });
-    }
+    });
     sink.into_utf16_string()
 }
 
@@ -7345,35 +7049,18 @@ fn parse_css_primitive_values(
         })
         .map_or(property_id::WIDTH, |value_context| value_context.value);
     let parsed = match value_type {
-        VALUE_TYPE_ANGLE => parse_angle_from_stream(context, property, &mut stream, range),
-        VALUE_TYPE_INTEGER => parse_integer_from_stream(context, property, &mut stream, range),
-        VALUE_TYPE_LENGTH => parse_length_from_stream(context, property, &mut stream, range),
+        VALUE_TYPE_ANGLE
+        | VALUE_TYPE_FLEX
+        | VALUE_TYPE_FREQUENCY
+        | VALUE_TYPE_INTEGER
+        | VALUE_TYPE_LENGTH
+        | VALUE_TYPE_NUMBER
+        | VALUE_TYPE_PERCENTAGE
+        | VALUE_TYPE_RESOLUTION
+        | VALUE_TYPE_TIME => parse_numeric_from_stream(context, property, &mut stream, value_type, range),
         VALUE_TYPE_LENGTH_PERCENTAGE => {
             parse_length_percentage_from_stream(context, property, &mut stream, range, range)
         }
-        VALUE_TYPE_NUMBER => parse_number_from_stream(context, property, &mut stream, range),
-        VALUE_TYPE_PERCENTAGE => {
-            stream.discard_whitespace();
-            let value = stream.next_token();
-            let parsed = if let Some((name, arguments)) = value.function()
-                && math_function_from_name(name).is_some()
-            {
-                parse_calculated_numeric_value_with_ranges(
-                    context,
-                    property,
-                    VALUE_TYPE_PERCENTAGE,
-                    None,
-                    range,
-                    name,
-                    arguments,
-                )
-            } else {
-                parse_percentage_value(value, range)
-            }?;
-            stream.discard_a_token();
-            Some(parsed)
-        }
-        VALUE_TYPE_RESOLUTION => parse_resolution_from_stream(context, property, &mut stream, range),
         VALUE_TYPE_COLOR => crate::css::parser::color_parser::parse_color_value(context, property, &mut stream, false),
         VALUE_TYPE_STRING => {
             stream.discard_whitespace();
@@ -7399,24 +7086,6 @@ fn parse_css_primitive_values(
             } else {
                 parse_ratio_value_with_context(context, property, &[first])
             }?;
-            Some(parsed)
-        }
-        VALUE_TYPE_FLEX | VALUE_TYPE_FREQUENCY | VALUE_TYPE_TIME => {
-            stream.discard_whitespace();
-            let value = stream.next_token();
-            let parsed = if let Some((name, arguments)) = value.function()
-                && math_function_from_name(name).is_some()
-            {
-                parse_calculated_numeric_value_with_ranges(context, property, value_type, None, range, name, arguments)
-            } else {
-                match value_type {
-                    VALUE_TYPE_FLEX => parse_flex_value(value, range),
-                    VALUE_TYPE_FREQUENCY => parse_frequency_value(value, range),
-                    VALUE_TYPE_TIME => parse_time_value(value, range),
-                    _ => unreachable!(),
-                }
-            }?;
-            stream.discard_a_token();
             Some(parsed)
         }
         _ => None,
@@ -8567,11 +8236,18 @@ mod tests {
     fn parses_dimension_units_and_checks_canonical_ranges() {
         let exact = |value| NumericRange { min: value, max: value };
         assert!(parse_angle_value(&context(), &component("0.5turn"), exact(180.0)).is_some());
-        assert!(parse_flex_value(&component("2fr"), exact(2.0)).is_some());
-        assert!(parse_frequency_value(&component("0.5kHz"), exact(500.0)).is_some());
-        assert!(parse_time_value(&component("1000ms"), exact(1.0)).is_some());
-        assert!(parse_resolution_value(&component("96dpi"), NumericRange { min: 0.99, max: 1.01 },).is_some());
-        assert!(parse_resolution_value(&component("-1dppx"), NumericRange::INFINITE).is_none());
+        assert!(parse_dimension_value(&component("2fr"), VALUE_TYPE_FLEX, exact(2.0)).is_some());
+        assert!(parse_dimension_value(&component("0.5kHz"), VALUE_TYPE_FREQUENCY, exact(500.0)).is_some());
+        assert!(parse_dimension_value(&component("1000ms"), VALUE_TYPE_TIME, exact(1.0)).is_some());
+        assert!(
+            parse_dimension_value(
+                &component("96dpi"),
+                VALUE_TYPE_RESOLUTION,
+                NumericRange { min: 0.99, max: 1.01 },
+            )
+            .is_some()
+        );
+        assert!(parse_dimension_value(&component("-1dppx"), VALUE_TYPE_RESOLUTION, NumericRange::INFINITE).is_none());
     }
 
     #[test]

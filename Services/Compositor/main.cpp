@@ -22,7 +22,6 @@
 #include <LibCore/ResourceImplementationFile.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
-#include <LibGfx/Font/Font.h>
 #include <LibGfx/GpuDeviceIdentity.h>
 #include <LibMain/Main.h>
 #include <LibPlatformFeatures/ProcessFeatures.h>
@@ -121,6 +120,9 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     if (enable_test_mode)
         Compositor::use_test_font_rendering();
+#if defined(AK_OS_WINDOWS)
+    Compositor::load_windows_text_settings();
+#endif
 
     Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(resource_root));
     if (force_fontconfig)

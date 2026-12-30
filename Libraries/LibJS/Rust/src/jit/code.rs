@@ -781,6 +781,9 @@ pub struct ExecutableJitState {
     /// Whether the executable is refused once its discarded code is detached, because it was refused while frames
     /// still ran that code (see `refuse_jit_compile_once_detached()`).
     refused_once_detached: Cell<bool>,
+    /// How often the executable's code was discarded because a captured variable that it used as a constant was assigned
+    /// (see `MAX_ASSIGNED_CAPTURED_BINDINGS`).
+    assigned_captured_binding_count: Cell<u32>,
     /// Why the discarded code is discarded, if for a reason that says nothing about the code, which does not count as
     /// a discard.
     uncounted_discard: Cell<Option<UncountedDiscard>>,
@@ -797,7 +800,7 @@ pub struct ExecutableJitState {
 libgc_api::trace_fields!(unsafe ExecutableJitState {
     builtin_exit_sites;
     untraced: exit_sites, shape_exit_cache_sizes, discard_count, fruitless_discard_count, learned_exit_site,
-    refused_once_detached, uncounted_discard, captured_binding_loads, import_loads, hint
+    refused_once_detached, assigned_captured_binding_count, uncounted_discard, captured_binding_loads, import_loads, hint
 });
 
 /// A place in a builtin where JIT code that inlined it exited.
@@ -822,10 +825,14 @@ pub(crate) struct ImportLoads {
 /// it.
 pub const EXIT_COUNT_BEFORE_DISCARD: u32 = 10;
 
-/// After this many exits, JIT code is discarded sooner, once a frame runs a loop in the interpreter from where it
-/// reaches no on-stack replacement entry of the code. Code that exits and leaves frames looping in the interpreter
-/// costs more than code that exits as often elsewhere.
-pub const EXIT_COUNT_BEFORE_DISCARD_FROM_LOOP: u32 = 5;
+/// After this many exits, JIT code is discarded even while its replacement is being compiled (see
+/// `tier_up::compile_replacement()`): code that exits at every call costs more than the interpreter.
+pub const EXIT_COUNT_BEFORE_DISCARD_WHILE_REPLACING: u32 = 2 * EXIT_COUNT_BEFORE_DISCARD;
+
+/// After this many exits, JIT code is compiled again sooner, once a frame runs a loop in the interpreter from where it
+/// reaches no on-stack replacement entry of the code (see `tier_up::compile_replacement()`). Code that exits and leaves
+/// frames looping in the interpreter costs more than code that exits as often elsewhere.
+pub const EXIT_COUNT_BEFORE_REPLACEMENT_FROM_LOOP: u32 = 5;
 
 /// After this many tier-up checks of the frame that JIT code last exited into, at back edges from where it reaches no
 /// on-stack replacement entry, the code is discarded even if it exited fewer times: a long call that exited once into
@@ -851,6 +858,11 @@ pub const MAX_FRUITLESS_DISCARD_COUNT: u32 = 8;
 /// recompile compiles the whole executable, so code that keeps reaching new sites would otherwise cost compile time
 /// without bound.
 pub const MAX_DISCARD_COUNT: u32 = 64;
+
+/// Once this many captured variables were assigned after an executable's code used them as constants, recompiles load
+/// all of them that can still be assigned: a program that sets up its variables while a function runs would have it
+/// compiled again for each.
+const MAX_ASSIGNED_CAPTURED_BINDINGS: u32 = 8;
 
 impl Executable {
     pub fn jit_compile_state(&self) -> CompileState {
@@ -1093,10 +1105,21 @@ impl Executable {
         self.jit_state().discard_count.get()
     }
 
-    /// Notes that an exit of the executable's installed code was at a site the code did not know of, which a
-    /// recompile learns from (see `MAX_FRUITLESS_DISCARD_COUNT`).
+    /// Notes that an exit of the executable's installed code was at a site the code did not know of, or that something
+    /// else happened that a recompile learns from (see `MAX_FRUITLESS_DISCARD_COUNT`).
     pub fn note_learned_jit_exit_site(&self) {
         self.jit_state().learned_exit_site.set(true);
+    }
+
+    /// Notes that the executable's code is discarded because a captured variable it used as a constant was assigned.
+    pub fn note_assigned_captured_binding(&self) {
+        let count = &self.jit_state().assigned_captured_binding_count;
+        count.set(count.get().saturating_add(1));
+    }
+
+    /// Whether the executable's code may use captured variables that nothing assigned yet as constants.
+    pub fn may_rely_on_unassigned_bindings(&self) -> bool {
+        self.jit_state().assigned_captured_binding_count.get() < MAX_ASSIGNED_CAPTURED_BINDINGS
     }
 
     /// Has the next minor collection visit the executable, which holds the cells of its attached JIT code, for code that
@@ -1230,10 +1253,7 @@ impl Executable {
             && !state.refused_once_detached.get()
         {
             vm.jit.count_coverage(reason.coverage_key());
-            self.set_jit_compile_state(CompileState::None);
-            self.head
-                .tier_up_budget
-                .set(super::tier_up::initial_tier_up_budget(&vm.jit));
+            self.set_state_without_jit_code(vm, super::tier_up::initial_tier_up_budget(&vm.jit));
             return;
         }
         vm.jit.count_coverage("discard");
@@ -1266,7 +1286,27 @@ impl Executable {
             super::tier_up::refuse_jit_compile(vm, self, reason);
             return;
         }
-        self.set_jit_compile_state(CompileState::None);
-        self.head.tier_up_budget.set(super::tier_up::recompile_budget(&vm.jit));
+        self.set_state_without_jit_code(vm, super::tier_up::recompile_budget(&vm.jit));
+    }
+
+    /// Counts an exit from `code`, which the executable was compiled to, and returns whether the code is installed and
+    /// exited too often to stay in use. Code whose replacement is being compiled may exit more often.
+    pub(super) fn count_exit_and_check_limit(&self, vm: &Vm, code: &JitCode) -> bool {
+        let exit_count = code.count_exit();
+        exit_count >= EXIT_COUNT_BEFORE_DISCARD
+            && self.jit_compile_state() == CompileState::Installed
+            && (exit_count >= EXIT_COUNT_BEFORE_DISCARD_WHILE_REPLACING || !vm.jit.has_compile_job_of(self))
+    }
+
+    /// Has the executable, whose JIT code was detached, wait for the code that is compiled to replace it, if any, and
+    /// compile again after `tier_up_budget` otherwise.
+    fn set_state_without_jit_code(&self, vm: &Vm, tier_up_budget: i32) {
+        if vm.jit.has_compile_job_of(self) {
+            self.set_jit_compile_state(CompileState::Queued);
+            self.head.tier_up_budget.set(super::tier_up::QUEUED_BUDGET);
+        } else {
+            self.set_jit_compile_state(CompileState::None);
+            self.head.tier_up_budget.set(tier_up_budget);
+        }
     }
 }

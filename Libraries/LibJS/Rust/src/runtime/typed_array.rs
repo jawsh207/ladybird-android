@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::{ControlFlow, Deref};
 
 use ak::Utf16FlyString;
 use libgc_api::Trace;
@@ -18,8 +17,7 @@ use crate::layout::member::RecordedCell;
 use crate::layout::object::{Object, TYPED_ARRAY_CACHED_DATA_OFFSET_INVALID, ViewWindow, typed_array_kind};
 use crate::layout::value::Value;
 use crate::runtime::abstract_operations::{
-    CanonicalIndexMode, IntrinsicDefaultPrototype, canonical_numeric_index_string, construct,
-    get_prototype_from_constructor, length_of_array_like,
+    CanonicalIndexMode, canonical_numeric_index_string, construct, get_prototype_from_constructor, length_of_array_like,
 };
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::{
@@ -42,7 +40,7 @@ use crate::runtime::object::{
     ORDINARY_OBJECT_METHODS, ObjectMethods, PropertyLookupPhase, SetResult, define_object_class,
 };
 use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
+use crate::runtime::property_attributes::PropertyAttributes;
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
@@ -162,14 +160,6 @@ define_cell!(TypedArrayBase, Object, extends: [Object], methods: TYPED_ARRAY_BAS
 
 // SAFETY: The viewed buffer in the storage is the only cell a TypedArrayBase adds to its Object.
 libgc_api::trace_fields!(unsafe TypedArrayBase { base, storage; untraced: window, kind, element_size });
-
-impl Deref for TypedArrayBase {
-    type Target = Object;
-
-    fn deref(&self) -> &Object {
-        &self.base
-    }
-}
 
 /// The typed array an internal method of a typed array was called on.
 fn as_typed_array(object: &Object) -> &TypedArrayBase {
@@ -687,31 +677,11 @@ impl TypedArrayBase {
             }
         }
 
-        // The keys are copied out first, since turning them into values allocates.
-        let string_keys = MarkedVec::new(vm);
-        let symbol_keys = MarkedVec::new(vm);
-        object.shape().for_each_property_in_insertion_order(|property_key, _| {
-            if property_key.is_string() {
-                string_keys.push(property_key.clone());
-            } else if property_key.is_symbol() && !property_key.is_private() {
-                symbol_keys.push(property_key.clone());
-            }
-            ControlFlow::Continue(())
-        });
-
         // 4. For each own property key P of O such that P is a String and P is not an integer index, in ascending chronological order of property creation, do
-        for index in 0..string_keys.len() {
-            let property_key: PropertyKey = string_keys.get(index).expect("the index is in bounds");
-            // a. Append P to keys.
-            keys.push(property_key.to_value(vm));
-        }
-
+        //     a. Append P to keys.
         // 5. For each own property key P of O such that P is a Symbol, in ascending chronological order of property creation, do
-        for index in 0..symbol_keys.len() {
-            let property_key: PropertyKey = symbol_keys.get(index).expect("the index is in bounds");
-            // a. Append P to keys.
-            keys.push(property_key.to_value(vm));
-        }
+        //     a. Append P to keys.
+        object.push_named_property_keys(vm, &keys);
 
         // 6. Return keys.
         Ok(keys)
@@ -1572,14 +1542,6 @@ macro_rules! define_typed_arrays {
 
             define_cell!($class, Object, extends: [TypedArrayBase, Object]);
 
-            impl Deref for $class {
-                type Target = TypedArrayBase;
-
-                fn deref(&self) -> &TypedArrayBase {
-                    &self.base
-                }
-            }
-
             impl $class {
                 /// Without a length, the typed array has no buffer yet.
                 pub fn create_with_new_target(
@@ -1692,12 +1654,7 @@ macro_rules! define_typed_arrays {
 
                 fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
                     // 23.2.6.2 TypedArray.prototype, https://tc39.es/ecma262/#sec-typedarray.prototype
-                    object.define_direct_property(
-                        vm,
-                        &NAMES.prototype,
-                        Value::from_object(realm.intrinsics().$prototype_accessor(vm)),
-                        PropertyAttributes::new(0),
-                    );
+                    object.define_constructor_prototype(vm, realm.intrinsics().$prototype_accessor(vm));
 
                     // 23.2.6.1 TypedArray.BYTES_PER_ELEMENT, https://tc39.es/ecma262/#sec-typedarray.bytes_per_element
                     object.define_direct_property(
@@ -1707,12 +1664,7 @@ macro_rules! define_typed_arrays {
                         PropertyAttributes::new(0),
                     );
 
-                    object.define_direct_property(
-                        vm,
-                        &NAMES.length,
-                        Value::from_i32(3),
-                        PropertyAttributes::new(Attribute::CONFIGURABLE),
-                    );
+                    object.define_function_length(vm, 3);
 
                     if Kind::$class == Kind::Uint8Array {
                         Uint8ArrayConstructorHelpers::initialize(vm, realm, object);
@@ -1744,13 +1696,6 @@ macro_rules! define_typed_arrays {
                 return Some(Kind::$class);
             })*
             None
-        }
-
-        /// The %TypedArray.prototype% of the typed array of `kind`, as an intrinsic default prototype.
-        pub fn intrinsic_prototype_of(kind: Kind) -> IntrinsicDefaultPrototype {
-            match kind {
-                $(Kind::$class => Intrinsics::$prototype_accessor,)*
-            }
         }
 
         /// create_with_new_target() of the typed array class of `kind`.

@@ -302,6 +302,11 @@ impl<'a> GraphBuilder<'a, '_> {
         };
         let feedback = self.arith_feedback(instruction).unwrap_or(0);
         let (lhs, rhs) = (self.read_value(lhs)?, self.read_input(rhs)?);
+        // NB: Operands that are known to be int32 values need no feedback.
+        if let (Some(lhs), Some(rhs)) = (self.int32_value_of(lhs), self.int32_value_of(rhs)) {
+            let result = self.emit(Op::Int32Compare { comparison }, &[lhs, rhs], Some(Repr::Bool));
+            return self.finish_comparison(result, outcome);
+        }
         let result = match self.build_comparison_paths(comparison, lhs, rhs, feedback, Repr::Bool)? {
             Some(paths) => self.join_hot_paths(paths).expect("comparisons have one value"),
             None => self.call_strictly_equals(comparison, lhs, rhs),
@@ -313,6 +318,30 @@ impl<'a> GraphBuilder<'a, '_> {
         let equal = comparison == Comparison::StrictlyEquals;
         let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
         self.emit(Op::StrictlyEquals { equal }, &[lhs, rhs], Some(Repr::Bool))
+    }
+
+    /// Builds `dst = lhs ** rhs`. Squares of numbers multiply, as `exp_double()` of the runtime does, where feedback only
+    /// saw numbers. Everything else takes the slow path, which converts an object only once.
+    pub(super) fn build_exp_rhs_int32(
+        &mut self,
+        instruction: &Instruction,
+        info: GenericInfo,
+        dst: Operand,
+        lhs: Operand,
+        rhs: i32,
+    ) -> Result<Flow, CompileFailure> {
+        if rhs == 2 {
+            let square = Operation::Binary {
+                op: BinaryOp::Mul,
+                dst,
+                lhs: OperationInput::Operand(lhs),
+                rhs: OperationInput::Operand(lhs),
+            };
+            if let Some(flow) = self.try_build_speculatively(instruction, square)? {
+                return Ok(flow);
+            }
+        }
+        self.build_generic(instruction, info)
     }
 
     /// Builds an arithmetic, relational, loose equality or update instruction.
@@ -698,6 +727,13 @@ impl<'a> GraphBuilder<'a, '_> {
     /// `lhs op rhs` of two `Repr::Int32` values, which exits where the
     /// result is not an int32.
     pub(super) fn int32_binary(&mut self, op: BinaryOp, lhs: NodeId, rhs: NodeId) -> NodeId {
+        // An unsigned shift can only overflow when shifting a negative int32 by zero.
+        if op == BinaryOp::UnsignedRightShift
+            && (self.graph.int32_constant(rhs).is_some_and(|count| count & 31 != 0)
+                || self.graph.is_non_negative_int32(lhs))
+        {
+            return self.emit(Op::Int32WrappingBinary { op }, &[lhs, rhs], Some(Repr::Int32));
+        }
         let node = self.emit(Op::Int32Binary { op }, &[lhs, rhs], Some(Repr::Int32));
         if op.int32_can_overflow() {
             let frame_state = self.eager_frame_state();
@@ -866,8 +902,16 @@ impl<'a> GraphBuilder<'a, '_> {
             );
             return self.finish_comparison(result, outcome).map(Some);
         }
-        let lhs = if constant_compares_by_identity {
-            lhs
+        let (lhs, rhs) = if constant_compares_by_identity {
+            (lhs, rhs)
+        } else if feedback == arith_feedback::OBJECT_PAIR && self.may_speculate(ExitKind::NotObject) {
+            // Strict equality needs only one object. Prefer checking the
+            // earlier definition, which may come from outside a search loop.
+            if rhs < lhs {
+                (lhs, self.check_object(rhs))
+            } else {
+                (self.check_object(lhs), rhs)
+            }
         } else {
             if feedback == 0
                 || feedback & !arith_feedback::IDENTITY_COMPARABLE != 0
@@ -875,7 +919,7 @@ impl<'a> GraphBuilder<'a, '_> {
             {
                 return Ok(None);
             }
-            self.emit_checked(Op::CheckIdentityComparable, &[lhs, rhs], None)
+            (self.emit_checked(Op::CheckIdentityComparable, &[lhs, rhs], None), rhs)
         };
         let result = self.emit(Op::TaggedEquals { equal }, &[lhs, rhs], Some(Repr::Bool));
         self.finish_comparison(result, outcome).map(Some)
@@ -1217,17 +1261,6 @@ impl<'a> GraphBuilder<'a, '_> {
             self.end_hot_path(&mut paths, &[result]);
             return Ok(Some(paths));
         }
-        if op == BinaryOp::Mod {
-            if !int32_results {
-                return Ok(None);
-            }
-            let mut paths = self.start_slow_paths(Some(Repr::Tagged))?;
-            let (lhs, rhs) = (self.int32_on_path(&mut paths, lhs), self.int32_on_path(&mut paths, rhs));
-            let result = self.int32_binary(op, lhs, rhs);
-            let result = self.tagged(result);
-            self.end_hot_path(&mut paths, &[result]);
-            return Ok(Some(paths));
-        }
         let numbers = (feedback & (arith_feedback::DOUBLE | arith_feedback::INT32_OVERFLOW) != 0
             || (feedback & arith_feedback::INT32 != 0 && !int32_results))
             && self.may_be_number(&[lhs, rhs]);
@@ -1251,7 +1284,11 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.float64_on_path(&mut paths, lhs),
                 self.float64_on_path(&mut paths, rhs),
             );
-            let result = self.emit(Op::Float64Binary { op }, &[lhs, rhs], Some(Repr::Float64));
+            let result = if op == BinaryOp::Mod {
+                self.integer_remainder_on_path(&mut paths, lhs, rhs)
+            } else {
+                self.emit(Op::Float64Binary { op }, &[lhs, rhs], Some(Repr::Float64))
+            };
             let result = self.emit(Op::BoxFloat64, &[result], Some(Repr::Tagged));
             self.end_hot_path(&mut paths, &[result]);
             started = true;
@@ -1261,6 +1298,38 @@ impl<'a> GraphBuilder<'a, '_> {
             self.build_concatenation_paths(&mut paths, lhs, rhs, integers);
         }
         Ok(Some(paths))
+    }
+
+    /// The remainder of two doubles, where they are positive integers below 2^53: tests send other values on.
+    ///
+    /// NB: The remainder is exact, as the truncated quotient is the integer part of the exact one. Rounding moves a
+    ///     quotient of a dividend below 2^53 by less than 1 / rhs, while the next integer is at least that far away.
+    fn integer_remainder_on_path(&mut self, paths: &mut SlowPaths<'a>, lhs: NodeId, rhs: NodeId) -> NodeId {
+        const LIMIT: f64 = 9_007_199_254_740_992.0;
+        let trunc = Op::Float64Unary {
+            op: Float64UnaryOp::Trunc,
+        };
+        for operand in [lhs, rhs] {
+            if self.graph.constant_value(operand).is_some_and(|bits| {
+                let number = f64::from_bits(bits);
+                number > 0.0 && number < LIMIT && number.fract() == 0.0
+            }) {
+                continue;
+            }
+            for (comparison, bound) in [(Comparison::GreaterThan, 0.0_f64), (Comparison::LessThan, LIMIT)] {
+                let bound = self.typed_constant(bound.to_bits(), Repr::Float64);
+                self.branch_to_next_case(paths, BranchCondition::Float64(comparison), &[operand, bound], true);
+            }
+            let integer = self.emit(trunc.clone(), &[operand], Some(Repr::Float64));
+            let is_integer = BranchCondition::Float64(Comparison::StrictlyEquals);
+            self.branch_to_next_case(paths, is_integer, &[integer, operand], true);
+        }
+        let binary =
+            |this: &mut Self, op, lhs, rhs| this.emit(Op::Float64Binary { op }, &[lhs, rhs], Some(Repr::Float64));
+        let quotient = binary(self, BinaryOp::Div, lhs, rhs);
+        let quotient = self.emit(trunc, &[quotient], Some(Repr::Float64));
+        let product = binary(self, BinaryOp::Mul, quotient, rhs);
+        binary(self, BinaryOp::Sub, lhs, product)
     }
 
     /// The paths of an `Add` of strings: two strings, and if `integers`, a
@@ -1532,7 +1601,7 @@ impl<'a> GraphBuilder<'a, '_> {
         let with_int32 = [lhs, rhs]
             .iter()
             .any(|value| self.int32_value_of(*value).is_some() || self.int32_constant_of(*value).is_some());
-        let strings = equality.is_some() && feedback & arith_feedback::STRING != 0 && !with_int32;
+        let strings = feedback & arith_feedback::STRING != 0 && !with_int32;
         // NB: Strict equality with an int32 is false for anything but
         //     numbers.
         let strict_with_int32 = equality.is_some() && !comparison.is_loose() && with_int32;
@@ -1583,14 +1652,19 @@ impl<'a> GraphBuilder<'a, '_> {
                 self.end_hot_path(&mut paths, &[result]);
             }
         }
-        if let Some(equal) = equality
-            && strings
-            && (!started || self.start_next_case(&mut paths))
-        {
+        if strings && (!started || self.start_next_case(&mut paths)) {
             let (lhs, rhs) = (self.tagged(lhs), self.tagged(rhs));
             let lhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[lhs], true);
             let rhs = self.branch_to_next_case(&mut paths, BranchCondition::String, &[rhs], true);
-            let result = self.emit(Op::StringsEqual { equal }, &[lhs, rhs], Some(Repr::Bool));
+            let result = if let Some(equal) = equality {
+                self.emit(Op::StringsEqual { equal }, &[lhs, rhs], Some(Repr::Bool))
+            } else {
+                let lhs = self.emit(Op::StringAddress, &[lhs], Some(Repr::Pointer));
+                let rhs = self.emit(Op::StringAddress, &[rhs], Some(Repr::Pointer));
+                let order = self.emit(Op::StringOrder, &[lhs, rhs], Some(Repr::Int32));
+                let zero = self.int32_constant(0);
+                self.emit(Op::Int32Compare { comparison }, &[order, zero], Some(Repr::Bool))
+            };
             self.end_hot_path(&mut paths, &[result]);
             started = true;
         }

@@ -8,17 +8,20 @@
 //! https://drafts.csswg.org/css-pseudo-4/#first-line-pseudo
 
 use super::layout_node_arena::LayoutNodeArena;
-use super::node_data::{GENERATED_FOR_MARKER, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of};
+use super::node_data::{
+    GENERATED_FOR_FIRST_LETTER, GENERATED_FOR_MARKER, NodeFlag, NodeKind, NodeSlotId, pseudo_kind_of,
+};
 use super::node_facts;
 use super::style_values::StyleValues;
 use super::tree_mutation::HostCalls;
+use super::tree_plan::TextWrapperKind;
 use super::used_values::RootInputCells;
 use crate::cow_map::{CowMap, CowSet};
 use crate::css::computed_value_views::ComputedValuesView;
 use crate::css::css_enums::white_space_collapse;
 use crate::css::css_pixels::CssPixels;
 use crate::css::style::bridge::FfiStyleInvalidationField;
-use crate::css::style::layout_style::HeldLayoutStyle;
+use crate::css::style::layout_style::{DerivedStyleRecord, HeldLayoutStyle};
 use crate::css::style::pipeline::FirstLineStyleInputs;
 use crate::css::style::tree::StyleNodeID;
 use std::sync::Arc;
@@ -31,6 +34,8 @@ pub(crate) struct FirstLineStyle {
     /// The style of the `::first-line` pseudo-element, for the block container the line is in.
     pseudo_element: Option<HeldLayoutStyle>,
     inputs: Option<FirstLineStyleInputs>,
+    /// The size of the viewport that the style was computed from, where it may have read it.
+    viewport: Option<[u64; 2]>,
 }
 
 impl FirstLineStyle {
@@ -42,9 +47,10 @@ impl FirstLineStyle {
         self.pseudo_element.as_ref().map(HeldLayoutStyle::view)
     }
 
-    /// Whether the style was computed from `inputs`, so that it is the one they give.
-    fn is_from(&self, inputs: Option<&FirstLineStyleInputs>) -> bool {
-        inputs.is_some() && self.inputs.as_ref() == inputs
+    /// Whether the style was computed from `inputs`, and from a viewport of the size `viewport` if it read that, so
+    /// that it is the one they give.
+    fn is_from(&self, inputs: Option<&FirstLineStyleInputs>, viewport: [u64; 2]) -> bool {
+        inputs.is_some() && self.inputs.as_ref() == inputs && self.viewport.is_none_or(|read| read == viewport)
     }
 
     fn records(&self) -> [Option<u64>; 2] {
@@ -63,11 +69,47 @@ pub(super) struct FirstLineStyles {
     /// The rows of the elements that match rules for `::first-line`.
     originating_rows: CowSet<NodeSlotId>,
     styles: FirstLineStyleTable,
+    /// The boxes of floated `::first-letter`s that hold a style inherited from a first line. A float is laid out just
+    /// once, so its box holds that style itself.
+    floated_letters: CowMap<NodeSlotId, Arc<FloatedLetter>>,
+}
+
+/// What the style of a floated `::first-letter` on a first line was computed from, as for [`FirstLineStyle`].
+struct FloatedLetter {
+    inputs: Option<FirstLineStyleInputs>,
+    viewport: Option<[u64; 2]>,
+}
+
+/// The styles found for the content of first formatted lines.
+#[derive(Default)]
+struct FoundLineStyles {
+    rows: FirstLineStyleTable,
+    /// The boxes of floated `::first-letter`s, with the record that each inherits from.
+    floated_letters: Vec<(NodeSlotId, u64)>,
 }
 
 impl LayoutNodeArena {
     pub(crate) fn first_line_styles(&self) -> &FirstLineStyleTable {
         &self.first_line.styles
+    }
+
+    /// The elements whose `::first-line` rules apply to a line with a style that may read the size of the viewport, one
+    /// for each such style.
+    pub(crate) fn nodes_with_first_line_reading_viewport(&self) -> impl Iterator<Item = StyleNodeID> {
+        let styles = self.first_line.styles.iter();
+        let letters = self.first_line.floated_letters.iter();
+        styles
+            .map(|(&slot, style)| (slot, style.viewport))
+            .chain(letters.map(|(&slot, letter)| (slot, letter.viewport)))
+            .filter(|(_, viewport)| viewport.is_some())
+            .filter_map(|(slot, _)| {
+                std::iter::successors(Some(slot), |&slot| {
+                    let parent = self.data(slot).parent.get();
+                    (!parent.is_invalid()).then_some(parent)
+                })
+                .find(|slot| self.first_line.originating_rows.contains(slot))
+                .and_then(|block| self.node_style_node(block))
+            })
     }
 
     /// Notes whether the element of `slot`, whose style changed, matches rules for `::first-line`.
@@ -96,22 +138,32 @@ impl LayoutNodeArena {
         if !self.first_line.styles.is_empty() {
             forgotten = self.first_line.styles.remove(&slot);
         }
+        if !self.first_line.floated_letters.is_empty() {
+            self.first_line.floated_letters.remove(&slot);
+        }
         forgotten.into_iter().flat_map(|style| style.records()).flatten()
     }
 
     /// Styles the content of each line that rules for `::first-line` apply to, as the tree, the styles of its rows and
     /// the rules are now. A line whose styles changed is laid out or painted again.
     pub(crate) fn refresh_first_line_styles(&mut self, host_calls: HostCalls<'_>) {
-        if self.first_line.originating_rows.is_empty() && self.first_line.styles.is_empty() {
+        if self.first_line.originating_rows.is_empty()
+            && self.first_line.styles.is_empty()
+            && self.first_line.floated_letters.is_empty()
+        {
             return;
         }
         let originating_rows: Vec<_> = self.first_line.originating_rows.iter().copied().collect();
-        let mut styles = FirstLineStyleTable::default();
+        let mut found = FoundLineStyles::default();
         for block in originating_rows {
             if let Some(line_block) = self.block_of_first_formatted_line(block) {
-                self.style_first_line(block, line_block, &mut styles);
+                self.style_first_line(block, line_block, &mut found);
             }
         }
+        let FoundLineStyles {
+            rows: styles,
+            floated_letters,
+        } = found;
         let previous = std::mem::replace(&mut self.first_line.styles, styles.clone());
         for (&slot, style) in styles.iter() {
             let previous_style = previous.get(&slot);
@@ -132,6 +184,66 @@ impl LayoutNodeArena {
                 engine.unpin_layout_style_record(record);
             }
         });
+        self.style_floated_letters(host_calls, floated_letters);
+    }
+
+    /// Whether the box `slot` of a floated `::first-letter` holds a style inherited from a first line.
+    pub(super) fn is_floated_letter_on_first_line(&self, slot: NodeSlotId) -> bool {
+        !self.first_line.floated_letters.is_empty() && self.first_line.floated_letters.contains_key(&slot)
+    }
+
+    /// Has the box of each floated `::first-letter` in `letters` inherit from the record given for it, and those that
+    /// did so before inherit from their parent again.
+    // https://drafts.csswg.org/css-pseudo-4/#first-letter-styling
+    fn style_floated_letters(&mut self, host_calls: HostCalls<'_>, letters: Vec<(NodeSlotId, u64)>) {
+        let mut previous = std::mem::take(&mut self.first_line.floated_letters);
+        for (slot, parent_record) in letters {
+            let Some(originating) = self.node_style_node(slot) else {
+                continue;
+            };
+            let inputs_of = |arena: &mut Self| {
+                let own_record = arena.node_style_record(slot);
+                arena.with_style_engine(|engine| {
+                    engine.first_line_style_inputs(Some(originating), own_record, parent_record)
+                })
+            };
+            let inputs = inputs_of(self);
+            let viewport = self.with_style_engine(|engine| engine.viewport_size());
+            if let Some(letter) = previous.remove(&slot)
+                && inputs.is_some()
+                && letter.inputs == inputs
+                && letter.viewport.is_none_or(|read| read == viewport)
+            {
+                self.first_line.floated_letters.insert(slot, letter);
+                continue;
+            }
+            // FIXME: A letter that sets a property such as `border` to `inherit` should take that from the block and the
+            //        rest from the first line. It keeps the style from its parent.
+            let derived = self.with_style_engine(|engine| {
+                let pseudo_kind = pseudo_kind_of(GENERATED_FOR_FIRST_LETTER);
+                let record = engine.first_line_record_of_pseudo_element(originating, pseudo_kind, parent_record)?;
+                (!engine.style_record_reads_parent_reset_values(record))
+                    .then(|| DerivedStyleRecord::pin(engine, record))
+            });
+            let viewport = match &derived {
+                // NB: An element that generates no box may be what read the viewport for the record the letter inherits.
+                Some(derived) => self.with_style_engine(|engine| {
+                    let letter = engine.viewport_size_read_by(derived.record);
+                    letter.or_else(|| engine.viewport_size_read_by(parent_record))
+                }),
+                None => Some(viewport),
+            };
+            if let Some(derived) = derived {
+                self.apply_first_letter_style_record(host_calls, slot, originating, derived);
+            }
+            // NB: These are the inputs with the style the box holds now, so that they differ once it takes another one.
+            let inputs = inputs_of(self);
+            let letter = Arc::new(FloatedLetter { inputs, viewport });
+            self.first_line.floated_letters.insert(slot, letter);
+        }
+        for (&slot, _) in previous.iter() {
+            self.reinherit_first_letter_box_from_parent(host_calls, slot);
+        }
     }
 
     fn first_line_style_changed(
@@ -184,22 +296,25 @@ impl LayoutNodeArena {
     }
 
     /// Adds the style of each row on the first formatted line of `line_block`, which `block` starts with, to `styles`.
-    fn style_first_line(&mut self, block: NodeSlotId, line_block: NodeSlotId, styles: &mut FirstLineStyleTable) {
+    fn style_first_line(&mut self, block: NodeSlotId, line_block: NodeSlotId, styles: &mut FoundLineStyles) {
         let Some((block_node, line_block_node)) = self.node_style_node(block).zip(self.nearest_style_node(line_block))
         else {
             return;
         };
         let line_block_record = self.node_style_record(line_block);
         let block_record = self.node_style_record(block);
-        let inputs = self.with_style_engine(|engine| {
-            engine.first_line_style_inputs(Some(block_node), block_record, line_block_record)
+        let (inputs, viewport) = self.with_style_engine(|engine| {
+            (
+                engine.first_line_style_inputs(Some(block_node), block_record, line_block_record),
+                engine.viewport_size(),
+            )
         });
         // OPTIMIZATION: Computing a style takes far longer than telling that nothing it was computed from moved.
         if let Some(style) = self.first_line.styles.get(&line_block)
-            && style.is_from(inputs.as_ref())
+            && style.is_from(inputs.as_ref(), viewport)
             && let Some(record) = style.pseudo_element.as_ref().map(HeldLayoutStyle::record)
         {
-            styles.insert(line_block, style.clone());
+            styles.rows.insert(line_block, style.clone());
             self.style_inlines_on_first_line(line_block, record, styles);
             return;
         }
@@ -213,22 +328,18 @@ impl LayoutNodeArena {
                     style: HeldLayoutStyle::adopt(engine, derived),
                     pseudo_element: Some(pseudo_element),
                     inputs,
+                    viewport: engine.viewport_size_read_by(record),
                 },
             ))
         });
         let Some((record, style)) = styled else {
             return;
         };
-        styles.insert(line_block, Arc::new(style));
+        styles.rows.insert(line_block, Arc::new(style));
         self.style_inlines_on_first_line(line_block, record, styles);
     }
 
-    fn style_inlines_on_first_line(
-        &mut self,
-        parent: NodeSlotId,
-        parent_record: u64,
-        styles: &mut FirstLineStyleTable,
-    ) {
+    fn style_inlines_on_first_line(&mut self, parent: NodeSlotId, parent_record: u64, styles: &mut FoundLineStyles) {
         let mut child = self.data(parent).first_child.get();
         while !child.is_invalid() {
             let data = self.data(child);
@@ -240,9 +351,16 @@ impl LayoutNodeArena {
                 && !is_marker_content(data)
             {
                 let style = self.style_inline_on_first_line(child, parent_record);
-                let record = style.style.record();
-                styles.insert(child, style);
+                // NB: What a letter in the wrapper of a text inherits from elements that generate no box is found below.
+                let record = match self.text_wrapper_kind(child) {
+                    Some(TextWrapperKind::DisplayContents) => parent_record,
+                    _ => style.style.record(),
+                };
+                styles.rows.insert(child, style);
                 self.style_inlines_on_first_line(child, record, styles);
+            } else if is_first_letter_box(data) {
+                let parent_record = self.record_inherited_on_first_line(self.first_letter_parent(child), parent_record);
+                styles.floated_letters.push((child, parent_record));
             }
             child = next;
         }
@@ -269,22 +387,38 @@ impl LayoutNodeArena {
             0 => style_node
                 .or_else(|| self.text_node_in_wrapper(inline))
                 .and_then(|node| self.with_style_store(|engine| engine.inheritance_parent(node))),
+            GENERATED_FOR_FIRST_LETTER => self.first_letter_parent(inline),
             _ => style_node,
         };
-        let parent_record = self.record_inherited_on_first_line(inherits_from, parent_record);
-        let inputs =
-            self.with_style_engine(|engine| engine.first_line_style_inputs(style_node, own_record, parent_record));
+        let box_record = parent_record;
+        let parent_record = self.record_inherited_on_first_line(inherits_from, box_record);
+        let (inputs, viewport) = self.with_style_engine(|engine| {
+            (
+                engine.first_line_style_inputs(style_node, own_record, parent_record),
+                engine.viewport_size(),
+            )
+        });
         if let Some(style) = self.first_line.styles.get(&inline)
-            && style.is_from(inputs.as_ref())
+            && style.is_from(inputs.as_ref(), viewport)
         {
             return style.clone();
         }
-        let style = self.with_style_engine(|engine| {
+        let (style, viewport) = self.with_style_engine(|engine| {
             let record = style_node.and_then(|node| match generated_for {
                 0 => engine.first_line_record_of_inline(node, parent_record),
                 _ => engine.first_line_record_of_pseudo_element(node, pseudo_kind_of(generated_for), parent_record),
             });
-            match record {
+            let viewport = match record {
+                Some(record) => engine.viewport_size_read_by(record),
+                None => style_node.map(|_| engine.viewport_size()),
+            };
+            // NB: The styles of elements that generate no box are noted here, as no other box has them.
+            let viewport = viewport.or_else(|| {
+                (parent_record != box_record)
+                    .then(|| engine.viewport_size_read_by(parent_record))
+                    .flatten()
+            });
+            let style = match record {
                 // FIXME: Inherited values that an animation sets, such as a color, don't animate on the line.
                 // NB: The record the inline holds shows its running animations, which the one for the line does not, so
                 //     only what it inherits differs on the line.
@@ -296,13 +430,24 @@ impl LayoutNodeArena {
                     let derived = engine.reinherited_anonymous_style_record(own_record, parent, None);
                     HeldLayoutStyle::adopt(engine, derived)
                 }
-            }
+            };
+            (style, viewport)
         });
         Arc::new(FirstLineStyle {
             style,
             pseudo_element: None,
             inputs,
+            viewport,
         })
+    }
+
+    /// The element that the `::first-letter` whose box is `slot` inherits from.
+    fn first_letter_parent(&self, slot: NodeSlotId) -> Option<StyleNodeID> {
+        let originating = self.node_style_node(slot)?;
+        let letter = self.data(slot).first_child.get();
+        let text = (!letter.is_invalid()).then(|| self.node_style_node(letter)).flatten();
+        text.and_then(|text| self.with_style_store(|engine| engine.first_letter_inheritance_parent(originating, text)))
+            .or(Some(originating))
     }
 
     /// The record that content which inherits from the element `parent` inherits on a first formatted line, where the
@@ -386,17 +531,26 @@ impl LayoutNodeArena {
                 let collapse = node_facts::node_style_view(self.data(parent)).map(|style| style.white_space_collapse());
                 let source = self.published_text_source(child, false);
                 let text = source.data.to_utf16();
-                let is_collapsed = collapse == Some(white_space_collapse::COLLAPSE)
-                    && text
-                        .iter()
-                        .all(|&unit| u8::try_from(unit).is_ok_and(|unit| unit.is_ascii_whitespace()));
+                let preserves_breaks = collapse == Some(white_space_collapse::PRESERVE_BREAKS);
+                let is_collapsed = (preserves_breaks || collapse == Some(white_space_collapse::COLLAPSE))
+                    && text.iter().all(|&unit| {
+                        u8::try_from(unit)
+                            .is_ok_and(|unit| unit.is_ascii_whitespace() && !(preserves_breaks && unit == b'\n'))
+                    });
                 if !text.is_empty() && !is_collapsed {
                     return Some(FirstInlineContent::OnLine);
                 }
-            } else if node_facts::node_is_out_of_flow(data, style)
+            } else if is_first_letter_box(data)
+                || (data.kind.get() == NodeKind::BreakNode
+                    && !style.is_some_and(|style| style.is_absolutely_positioned()))
+            {
+                return Some(FirstInlineContent::OnLine);
+            } else if data.kind.get() == NodeKind::WordBreakOpportunityNode
+                || node_facts::node_is_out_of_flow(data, style)
                 || node_facts::kind_is_svg_resource_box(data.kind.get())
             {
-                // Neither forms a line.
+                child = data.next_sibling.get();
+                continue;
             } else if node_facts::node_is_fragmented_inline(data, style) {
                 if let Some(content) = self.first_inline_content(child) {
                     return Some(content);
@@ -440,4 +594,9 @@ fn has_inline_edges(style: StyleValues<'_>) -> bool {
 
 fn is_marker_content(data: &super::node_data::NodeData) -> bool {
     data.kind.get() == NodeKind::ListItemMarkerBox || data.generated_for.get() == GENERATED_FOR_MARKER
+}
+
+fn is_first_letter_box(data: &super::node_data::NodeData) -> bool {
+    data.generated_for.get() == GENERATED_FOR_FIRST_LETTER
+        && node_facts::has_flag(data, NodeFlag::IsPseudoElementPrincipalBox)
 }

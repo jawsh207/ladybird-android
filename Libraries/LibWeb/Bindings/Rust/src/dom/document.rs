@@ -44,7 +44,6 @@ use libweb_rust::dom::node_core::{
 use libweb_rust::dom::node_ref::NodeRef;
 use libweb_rust::editing::exec_command::{self, ExecCommandError, QueryCommand};
 use libweb_rust::html::browsing_context::BrowsingContextRef;
-use libweb_rust::html::custom_element_registry::RawCustomElementRegistry;
 use libweb_rust::html::environments::CrossOriginIsolationMode;
 use libweb_rust::html::navigable::{SourceSnapshotParams, snapshot_source_snapshot_params};
 use libweb_rust::web_animations::TimelineRecordRef;
@@ -70,12 +69,12 @@ use crate::bindings::conversions::{
 };
 use crate::bindings::cpp_cell::{CppCell, LentCppCell, WeakCppCell, cpp_class, vm_of_cell};
 use crate::bindings::dom_node::{
-    DomNode, check_validity, dom_exception, hook_exception, kept_collection, kept_object,
-    validate_and_extract_exception, validity_exception,
+    DomNode, check_validity, hook_exception, kept_collection, kept_object, validate_and_extract_exception,
+    validity_exception,
 };
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, relevant_settings_object};
 use crate::bindings::global_object::{CppWindow, window_from_global_object};
-use crate::bindings::interface::{Ref, cell_from_abi, cell_into_abi};
+use crate::bindings::interface::{Ref, cell_from_abi};
 use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::StoredPromise;
@@ -91,7 +90,7 @@ use crate::dom::range::Range;
 use crate::fetch::infrastructure::fetch_timing_info::CppFetchTimingInfo;
 use crate::file_api::file::File;
 use crate::html::before_unload_event::create_before_unload_event_for_create_event;
-use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::{CustomElementRegistry, handle_of_registry};
 use crate::html::dom_string_list::DOMStringList;
 use crate::html::drag_event::DragEvent;
 use crate::html::environments::create_a_new_javascript_realm;
@@ -519,14 +518,9 @@ impl CppDocument {
 
     /// https://dom.spec.whatwg.org/#document-custom-element-registry
     pub(crate) fn set_custom_element_registry(&self, registry: Ref<CustomElementRegistry>) {
-        // SAFETY: The registry is live, and a Document is only used on the main thread.
-        unsafe {
-            dom_bindings::set_custom_element_registry_of_document(
-                OnMainThreadByContract::new(),
-                self.cell(),
-                RawCustomElementRegistry::from_raw(cell_into_abi(registry)),
-            );
-        }
+        // SAFETY: A Document is only used on the main thread.
+        let cx = unsafe { OnMainThreadByContract::new() };
+        dom_bindings::set_custom_element_registry_of_document(cx, self.cell(), handle_of_registry(registry));
     }
 
     /// https://html.spec.whatwg.org/multipage/dom.html#ancestor-origins-list-creation-steps
@@ -735,12 +729,12 @@ pub(crate) fn body(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<
 pub(crate) fn set_body(this: &DomNode, cx: &BrandedCallContext<'_>, value: Option<DomNode>) -> WebIdlResult<()> {
     match dom_bindings::set_document_body(cx, this.cell(), value.as_ref().map(DomNode::cell)) {
         Ok(()) => Ok(()),
-        Err(SetBodyError::NotABodyOrFrameset) => Err(dom_exception(
+        Err(SetBodyError::NotABodyOrFrameset) => Err(Exception::dom(
             "HierarchyRequestError",
             "Invalid document body element, must be 'body' or 'frameset'",
         )),
         Err(SetBodyError::MissingDocumentElement) => {
-            Err(dom_exception("HierarchyRequestError", "Missing document element"))
+            Err(Exception::dom("HierarchyRequestError", "Missing document element"))
         }
         Err(SetBodyError::Insertion(validity)) => check_validity(validity),
     }
@@ -918,12 +912,12 @@ pub(crate) fn create_cdata_section(
 ) -> WebIdlResult<DomNode> {
     match dom_bindings::create_cdata_section(cx, this.cell(), data) {
         Ok(section) => Ok(node_of(section)),
-        Err(CreateCDATASectionError::IsAnHTMLDocument) => Err(dom_exception(
+        Err(CreateCDATASectionError::IsAnHTMLDocument) => Err(Exception::dom(
             "NotSupportedError",
             "This operation is not supported for HTML documents",
         )),
         Err(CreateCDATASectionError::InvalidData) => {
-            Err(dom_exception("InvalidCharacterError", "String may not contain ']]>'"))
+            Err(Exception::dom("InvalidCharacterError", "String may not contain ']]>'"))
         }
     }
 }
@@ -1050,12 +1044,12 @@ pub(crate) fn create_processing_instruction(
 ) -> WebIdlResult<DomNode> {
     match dom_bindings::create_processing_instruction(cx, this.cell(), &target, data) {
         Ok(processing_instruction) => Ok(node_of(processing_instruction)),
-        Err(CreateProcessingInstructionError::InvalidTarget) => Err(dom_exception(
+        Err(CreateProcessingInstructionError::InvalidTarget) => Err(Exception::dom(
             "InvalidCharacterError",
             "Invalid character in target name.",
         )),
         Err(CreateProcessingInstructionError::InvalidData) => {
-            Err(dom_exception("InvalidCharacterError", "String may not contain '?>'"))
+            Err(Exception::dom("InvalidCharacterError", "String may not contain '?>'"))
         }
     }
 }
@@ -1065,11 +1059,11 @@ pub(crate) fn create_processing_instruction(
 pub(crate) fn adopt_node(this: &DomNode, cx: &BrandedCallContext<'_>, node: DomNode) -> WebIdlResult<DomNode> {
     match dom_bindings::adopt_node(cx, this.cell(), node.cell()) {
         Ok(()) => Ok(node),
-        Err(AdoptNodeError::IsADocument) => Err(dom_exception(
+        Err(AdoptNodeError::IsADocument) => Err(Exception::dom(
             "NotSupportedError",
             "Cannot adopt a document into a document",
         )),
-        Err(AdoptNodeError::IsAShadowRoot) => Err(dom_exception(
+        Err(AdoptNodeError::IsAShadowRoot) => Err(Exception::dom(
             "HierarchyRequestError",
             "Cannot adopt a shadow root into a document",
         )),
@@ -1085,7 +1079,7 @@ pub(crate) fn create_attribute(
 ) -> WebIdlResult<DomNode> {
     match dom_bindings::create_attribute(cx, this.cell(), &local_name) {
         Some(attr) => Ok(node_of(attr)),
-        None => Err(dom_exception(
+        None => Err(Exception::dom(
             "InvalidCharacterError",
             "Invalid character in attribute name.",
         )),
@@ -1305,10 +1299,6 @@ fn run_document_steps(this: &DomNode, steps: impl FnOnce(*mut HookException) -> 
     Err(hook_exception(vm, &mut exception))
 }
 
-pub(super) fn registry_pointer(registry: Option<Ref<CustomElementRegistry>>) -> *mut c_void {
-    registry.map_or(core::ptr::null_mut(), cell_into_abi)
-}
-
 /// https://dom.spec.whatwg.org/#dom-document-implementation
 pub(crate) fn implementation(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<Ref<DOMImplementation>> {
     Ok(kept_object(this, cx, KeptObject::Implementation, |vm| {
@@ -1371,7 +1361,8 @@ pub(crate) fn domain(this: &DomNode, _: &BrandedCallContext<'_>) -> WebIdlResult
 pub(crate) fn set_domain(this: &DomNode, cx: &BrandedCallContext<'_>, value: UsvString) -> WebIdlResult<()> {
     // 1. If this's browsing context is null, then throw a "SecurityError" DOMException.
     if !dom_bindings::document_has_browsing_context(cx, this.cell()) {
-        return Err(Exception::security_error(
+        return Err(Exception::dom(
+            "SecurityError",
             "Document.domain setter requires a browsing context",
         ));
     }
@@ -1381,7 +1372,7 @@ pub(crate) fn set_domain(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
     if dom_bindings::document_active_sandboxing_flag_set(cx, this.cell())
         .contains(SandboxingFlagSet::SANDBOXED_DOCUMENT_DOMAIN)
     {
-        return Err(Exception::security_error("Document.domain setter is sandboxed"));
+        return Err(Exception::dom("SecurityError", "Document.domain setter is sandboxed"));
     }
 
     // 3. Let effectiveDomain be this's origin's effective domain.
@@ -1391,7 +1382,8 @@ pub(crate) fn set_domain(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
 
     // 4. If effectiveDomain is null, then throw a "SecurityError" DOMException.
     let Some(effective_domain) = effective_domain else {
-        return Err(Exception::security_error(
+        return Err(Exception::dom(
+            "SecurityError",
             "Document.domain setter called on a Document with a null effective domain",
         ));
     };
@@ -1399,7 +1391,8 @@ pub(crate) fn set_domain(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
     // 5. If the given value is not a registrable domain suffix of and is not equal to effectiveDomain, then throw a
     //    "SecurityError" DOMException.
     if !is_a_registrable_domain_suffix_of_or_is_equal_to(value.as_utf16_string(), effective_domain) {
-        return Err(Exception::security_error(
+        return Err(Exception::dom(
+            "SecurityError",
             "Document.domain setter called for an invalid domain",
         ));
     }
@@ -1425,7 +1418,7 @@ pub(crate) fn cookie(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResul
         .origin()
         .is_opaque()
     {
-        return Err(Exception::security_error("Document origin is opaque"));
+        return Err(Exception::dom("SecurityError", "Document origin is opaque"));
     }
 
     // Otherwise, the user agent must return the cookie-string for the document's URL for a "non-HTTP" API, decoded using
@@ -1448,7 +1441,7 @@ pub(crate) fn set_cookie(this: &DomNode, cx: &BrandedCallContext<'_>, value: Usv
         .origin()
         .is_opaque()
     {
-        return Err(Exception::security_error("Document origin is opaque"));
+        return Err(Exception::dom("SecurityError", "Document origin is opaque"));
     }
 
     // Otherwise, the user agent must act as it would when receiving a set-cookie-string for the document's URL via a
@@ -1552,7 +1545,7 @@ fn element_creation_options(options: &DOMStringOrElementCreationOptions) -> dom_
         DOMStringOrElementCreationOptions::ElementCreationOptions(options) => dom_bindings::ElementCreationOptions {
             custom_element_registry: options
                 .custom_element_registry
-                .map(|registry| RawCustomElementRegistry::from_raw(registry_pointer(registry))),
+                .map(|registry| registry.map(handle_of_registry)),
             is: options.is.as_ref(),
         },
     }
@@ -1560,12 +1553,8 @@ fn element_creation_options(options: &DOMStringOrElementCreationOptions) -> dom_
 
 /// The element that createElement() or createElementNS() created, or the exception it throws.
 #[inline(always)]
-fn created_element(result: Result<NonNull<NodeCell>, CreateElementError>) -> WebIdlResult<DomNode> {
-    match result {
-        // SAFETY: The element that the steps created is live.
-        Ok(element) => Ok(unsafe { DomNode::from_ptr(element.as_ptr().cast()) }.expect("the element is not null")),
-        Err(error) => Err(create_element_exception(error)),
-    }
+fn created_element(result: Result<NodeRef, CreateElementError>) -> WebIdlResult<DomNode> {
+    result.map(node_of).map_err(create_element_exception)
 }
 
 #[cold]
@@ -1573,14 +1562,14 @@ fn created_element(result: Result<NonNull<NodeCell>, CreateElementError>) -> Web
 fn create_element_exception(error: CreateElementError) -> Exception {
     match error {
         CreateElementError::InvalidLocalName => {
-            dom_exception("InvalidCharacterError", "Invalid character in tag name.")
+            Exception::dom("InvalidCharacterError", "Invalid character in tag name.")
         }
         CreateElementError::ValidateAndExtract(error) => validate_and_extract_exception(error),
-        CreateElementError::IsAndCustomElementRegistry => dom_exception(
+        CreateElementError::IsAndCustomElementRegistry => Exception::dom(
             "NotSupportedError",
             "Cannot specify both 'is' and 'customElementRegistry' in ElementCreationOptions.",
         ),
-        CreateElementError::UnsuitableCustomElementRegistry => dom_exception(
+        CreateElementError::UnsuitableCustomElementRegistry => Exception::dom(
             "NotSupportedError",
             "'customElementRegistry' in ElementCreationOptions must either be scoped or the document's custom element registry.",
         ),
@@ -1595,8 +1584,7 @@ pub(crate) fn create_element(
     options: DOMStringOrElementCreationOptions,
 ) -> WebIdlResult<DomNode> {
     let options = element_creation_options(&options);
-    // SAFETY: The registry is null or live, and the element is wrapped before anything calls into C++.
-    created_element(unsafe { dom_bindings::create_element(cx, this.cell(), &local_name, &options) })
+    created_element(dom_bindings::create_element(cx, this.cell(), &local_name, &options))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-createelementns
@@ -1608,10 +1596,13 @@ pub(crate) fn create_element_ns(
     options: DOMStringOrElementCreationOptions,
 ) -> WebIdlResult<DomNode> {
     let options = element_creation_options(&options);
-    // SAFETY: The registry is null or live, and the element is wrapped before anything calls into C++.
-    created_element(unsafe {
-        dom_bindings::create_element_ns(cx, this.cell(), namespace.as_ref(), &qualified_name, &options)
-    })
+    created_element(dom_bindings::create_element_ns(
+        cx,
+        this.cell(),
+        namespace.as_ref(),
+        &qualified_name,
+        &options,
+    ))
 }
 
 /// https://dom.spec.whatwg.org/#dom-document-importnode
@@ -1625,17 +1616,17 @@ pub(crate) fn import_node(
         BooleanOrImportNodeOptions::Boolean(subtree) => (!subtree, None),
         BooleanOrImportNodeOptions::ImportNodeOptions(options) => (options.self_only, options.custom_element_registry),
     };
-    let registry = RawCustomElementRegistry::from_raw(registry_pointer(registry));
+    let registry = registry.map(handle_of_registry);
     let mut exception = HookException::new();
-    // SAFETY: The registry is null or live, the slot holds no exception, and the node is wrapped before anything calls
+    // SAFETY: The slot holds no exception, and the node is wrapped before anything calls
     //         into C++.
     match unsafe { dom_bindings::import_node(cx, this.cell(), node.cell(), registry, self_only, &mut exception) } {
         Ok(copy) => Ok(node_of(copy)),
-        Err(ImportNodeError::IsADocumentOrShadowRoot) => Err(dom_exception(
+        Err(ImportNodeError::IsADocumentOrShadowRoot) => Err(Exception::dom(
             "NotSupportedError",
             "Cannot import a document or shadow root.",
         )),
-        Err(ImportNodeError::UnsuitableCustomElementRegistry) => Err(dom_exception(
+        Err(ImportNodeError::UnsuitableCustomElementRegistry) => Err(Exception::dom(
             "NotSupportedError",
             "'customElementRegistry' in ImportNodeOptions must either be scoped or the document's custom element registry.",
         )),
@@ -1703,7 +1694,10 @@ pub(crate) fn create_event(_: &DomNode, cx: &BrandedCallContext<'_>, interface: 
 
     // 3. If constructor is null, then throw a "NotSupportedError" DOMException.
     let Some(event) = event else {
-        return Err(dom_exception("NotSupportedError", "No constructor for interface found"));
+        return Err(Exception::dom(
+            "NotSupportedError",
+            "No constructor for interface found",
+        ));
     };
 
     // FIXME: 4. If the interface indicated by constructor is not exposed on the relevant global object of this, then
@@ -1739,10 +1733,9 @@ pub(crate) fn get_elements_by_name(
     element_name: Utf16String,
 ) -> WebIdlResult<Ref<NodeList>> {
     let recipe = dom_bindings::elements_by_name_recipe(Utf16FlyString::from_utf16_string(&element_name));
-    // SAFETY: The document is live, and the bindings run on the main thread.
-    let collection = unsafe { new_collection(this.cell(), recipe) };
+    let collection = new_collection(this.cell(), recipe);
     // SAFETY: The cell is that of a new NodeList, which nothing else holds before it is wrapped.
-    Ok(unsafe { cell_from_abi(collection.as_ptr()) })
+    Ok(unsafe { cell_from_abi(collection.as_ptr().cast()) })
 }
 
 /// https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-open
@@ -1762,13 +1755,13 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
 
     // 1. If document is an XML document, then throw an "InvalidStateError" DOMException.
     if is_in_xml_document(document) {
-        return Err(dom_exception("InvalidStateError", "open() called on XML document."));
+        return Err(Exception::dom("InvalidStateError", "open() called on XML document."));
     }
 
     // 2. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an
     //    "InvalidStateError" DOMException.
     if dom_bindings::document_throw_on_dynamic_markup_insertion_counter(cx, document.cell()) > 0 {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "InvalidStateError",
             "throw-on-dynamic-markup-insertion-counter greater than zero.",
         ));
@@ -1781,7 +1774,7 @@ fn document_open_steps(document: &DomNode, cx: &BrandedCallContext<'_>) -> WebId
     // 4. If document's origin is not same origin to entryDocument's origin, then throw a "SecurityError"
     //    DOMException.
     if !dom_bindings::document_origin(cx, document.cell()).is_same_origin(&entry_document.origin()) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "SecurityError",
             "Document.origin() not the same as entryDocument's.",
         ));
@@ -1962,7 +1955,7 @@ pub(crate) fn open_window(
 ) -> WebIdlResult<Option<CppInterface>> {
     // 1. If this is not fully active, then throw an "InvalidAccessError" DOMException.
     if !dom_bindings::document_is_fully_active(cx, this.cell()) {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "InvalidAccessError",
             "Cannot perform open on a document that isn't fully active.",
         ));
@@ -1978,13 +1971,13 @@ pub(crate) fn open_window(
 pub(crate) fn close(this: &DomNode, cx: &BrandedCallContext<'_>) -> WebIdlResult<()> {
     // 1. If this is an XML document, then throw an "InvalidStateError" DOMException.
     if is_in_xml_document(this) {
-        return Err(dom_exception("InvalidStateError", "close() called on XML document."));
+        return Err(Exception::dom("InvalidStateError", "close() called on XML document."));
     }
 
     // 2. If this's throw-on-dynamic-markup-insertion counter is greater than zero, then throw an "InvalidStateError"
     //    DOMException.
     if dom_bindings::document_throw_on_dynamic_markup_insertion_counter(cx, this.cell()) > 0 {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "InvalidStateError",
             "throw-on-dynamic-markup-insertion-counter greater than zero.",
         ));
@@ -2084,13 +2077,13 @@ fn run_the_document_write_steps(
 
     // 6. If document is an XML document, then throw an "InvalidStateError" DOMException.
     if is_in_xml_document(document) {
-        return Err(dom_exception("InvalidStateError", "write() called on XML document."));
+        return Err(Exception::dom("InvalidStateError", "write() called on XML document."));
     }
 
     // 7. If document's throw-on-dynamic-markup-insertion counter is greater than 0, then throw an "InvalidStateError"
     //    DOMException.
     if dom_bindings::document_throw_on_dynamic_markup_insertion_counter(cx, document.cell()) > 0 {
-        return Err(dom_exception(
+        return Err(Exception::dom(
             "InvalidStateError",
             "throw-on-dynamic-markup-insertion-counter greater than zero.",
         ));
@@ -2207,7 +2200,7 @@ pub(crate) fn exec_command(
 
 /// The "InvalidStateError" DOMException that the method `method` throws on a document that is not an HTML document.
 fn not_an_html_document(method: &str) -> Exception {
-    dom_exception(
+    Exception::dom(
         "InvalidStateError",
         &format!("{method} is only supported on HTML documents"),
     )

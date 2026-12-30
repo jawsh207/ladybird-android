@@ -20,11 +20,10 @@ namespace Web::Selection {
 
 // The callbacks through which the selection algorithms in Rust, see Rust/src/selection/core.rs and
 // Rust/src/selection/modifier.rs, tell the rest of the engine that the range of a selection changed or that the user
-// moved it, and read the height of the window, which DOM::Node registers with the other DOM hooks.
+// moved it, which DOM::Node registers with the other DOM hooks.
 struct RustSelectionHooks {
     static void selection_range_changed(DOM::Node* document, DOM::AbstractRange* old_range, DOM::AbstractRange* new_range);
     static void selection_moved_by_user(DOM::Node* document, bool reset_cursor_blink_cycle);
-    static i32 window_inner_height(DOM::Node* document);
 };
 
 // https://w3c.github.io/selection-api/#selection-interface
@@ -43,7 +42,6 @@ public:
     bool is_collapsed() const;
     // The offset must be in the node.
     void collapse(DOM::Node&, unsigned offset);
-    bool contains_node(GC::Ref<DOM::Node>, bool allow_partial_containment) const;
 
     // Non-standard convenience accessor for the selection's range.
     GC::Ptr<DOM::Range> range() const;

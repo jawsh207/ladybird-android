@@ -103,29 +103,23 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// `Array.prototype.push` appends to without any observable step.
     pub(in crate::codegen) fn emit_check_appendable_array(&mut self, node: NodeId) {
         let exit = self.exit_site(node);
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let array = self.input(node, 1);
 
         self.branch_unless_input_has_tag(node, 0, value::OBJECT_TAG, exit);
         self.branch_unless_plain_array(array, layout.array_flag_length_not_writable, exit);
         // Packed indexed storage, or none yet.
-        let known_kind = self.masm.new_label();
-        self.masm
-            .load8(scratch, &Address::new(array, layout.object_indexed_storage_kind as i32));
-        self.masm.branch32_imm(
-            Condition::Equal,
-            scratch,
-            i32::from(layout.indexed_storage_kind_packed),
-            known_kind,
-        );
-        self.masm.branch32_imm(
-            Condition::NotEqual,
-            scratch,
-            i32::from(layout.indexed_storage_kind_none),
-            exit,
-        );
-        self.masm.bind(known_kind);
+        let storage = Address::new(array, layout.object_indexed_storage_kind as i32);
+        let (none, packed) = (layout.indexed_storage_kind_none, layout.indexed_storage_kind_packed);
+        if (none, packed) == (0, 1) {
+            self.masm.branch8_memory_imm(Condition::Above, &storage, packed, exit);
+        } else {
+            let known_kind = self.masm.new_label();
+            self.masm
+                .branch8_memory_imm(Condition::Equal, &storage, packed, known_kind);
+            self.masm.branch8_memory_imm(Condition::NotEqual, &storage, none, exit);
+            self.masm.bind(known_kind);
+        }
     }
 
     /// Branches to `fail` unless the object at `array` is an array that
@@ -145,12 +139,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             .and32_imm(scratch, scratch, u32::from(flags | layout.object_flag_may_interfere));
         self.masm
             .branch32_imm(Condition::NotEqual, scratch, i32::from(flags), fail);
-        self.masm
-            .load8(scratch, &Address::new(array, layout.array_flags as i32));
-        self.masm.branch_test32(
+        self.masm.branch_test8_memory(
             Condition::NonZero,
-            scratch,
-            u32::from(layout.array_flag_is_proxy_target | other_flags),
+            &Address::new(array, layout.array_flags as i32),
+            layout.array_flag_is_proxy_target | other_flags,
             fail,
         );
         self.branch_unless_prototype(array, self.runtime.array_prototype, fail);
@@ -168,15 +160,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         invert: bool,
     ) {
         let prototype = self.temp(node, 0);
-        let scratch = self.pinned.scratch;
         let other = self.masm.new_label();
         let fail = if invert { target } else { other };
-        self.masm
-            .load16(scratch, &Address::new(object, self.runtime.offsets.object_flags as i32));
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::Zero,
-            scratch,
-            u32::from(self.runtime.layout.object_flag_has_magical_length),
+            object,
+            self.runtime.layout.object_flag_has_magical_length,
             fail,
         );
         // NB: %Object.prototype% is an immutable prototype exotic object,
@@ -206,14 +195,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let layout = self.runtime.layout;
         let other = self.masm.new_label();
         let fail = if invert { target } else { other };
-        self.masm
-            .load16(scratch, &Address::new(object, offsets.object_flags as i32));
-        self.masm.branch_test32(
-            Condition::Zero,
-            scratch,
-            u32::from(layout.object_flag_has_magical_length),
-            fail,
-        );
+        self.branch_on_object_flags(Condition::Zero, object, layout.object_flag_has_magical_length, fail);
         self.emit_load_compressed_cell(shape, &Address::new(object, offsets.object_shape as i32));
         self.masm.branch32_memory_cell(
             Condition::NotEqual,
@@ -328,18 +310,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Branches to `fail` if the object at `object` has indexed properties
     /// or may interfere with indexed property access.
     fn branch_unless_plain_indexed_object(&mut self, object: Gpr, fail: Label) {
-        let scratch = self.pinned.scratch;
-        let offsets = self.runtime.offsets;
         let layout = self.runtime.layout;
         self.branch_if_indexed_properties(object, fail);
-        self.masm
-            .load16(scratch, &Address::new(object, offsets.object_flags as i32));
-        self.masm.branch_test32(
-            Condition::NonZero,
-            scratch,
-            u32::from(layout.object_flag_may_interfere),
-            fail,
-        );
+        self.branch_on_object_flags(Condition::NonZero, object, layout.object_flag_may_interfere, fail);
     }
 
     /// Branches to `fail` if the object at `object` has indexed properties

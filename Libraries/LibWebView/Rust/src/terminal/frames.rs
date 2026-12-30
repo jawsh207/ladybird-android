@@ -8,11 +8,11 @@
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
-use std::io::{Error, ErrorKind, Result, Write};
+use std::io::{ErrorKind, Result, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
-use ak::{Base64Alphabet, Utf16StringUnits, encode_base64};
+use ak::base64::{self, Alphabet};
 
 use super::input::{Point, Size};
 use super::write_to_terminal;
@@ -266,7 +266,7 @@ impl FrameTransmitter {
     fn write_file(&mut self, contents: &[u8]) -> Result<PathBuf> {
         loop {
             let mut random = [0; 8];
-            getrandom::fill(&mut random).map_err(Error::other)?;
+            ak::fill_with_random(&mut random);
             // The terminal only reads image files whose path names them as such, in a temporary directory.
             let path = PathBuf::from(format!(
                 "/tmp/tty-graphics-protocol-ladybird-{}-{:016x}.rgb",
@@ -288,13 +288,9 @@ impl FrameTransmitter {
 }
 
 fn append_graphics_command(command: &mut String, keys: &str, payload: &[u8]) {
-    let payload = encode_base64(payload, Base64Alphabet::Base64, false);
-    let Utf16StringUnits::Ascii(payload) = payload.as_units() else {
-        unreachable!("base64 is ASCII");
-    };
     command.push_str("\x1b_G");
     command.push_str(keys);
     command.push(';');
-    command.extend(payload.iter().map(|&byte| char::from(byte)));
+    base64::append_to_string(command, payload, Alphabet::Standard, false);
     command.push_str("\x1b\\");
 }

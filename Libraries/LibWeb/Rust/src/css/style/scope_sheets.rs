@@ -24,7 +24,6 @@ use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
 use crate::dom::bindings::OnMainThread;
 use crate::dom::document_shadow_roots::{self, ShadowRootList, shadow_roots};
 use crate::dom::element::as_element;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::queries::{DOCUMENT_POSITION_FOLLOWING, compare_document_position};
@@ -195,6 +194,13 @@ pub const STYLE_SCOPE_COUNTER_STYLES_READ_THE_VIEWPORT: u16 = 1 << 10;
 /// Whether the scope has ever owned a sheet that could name a layer, even while disabled.
 const STYLE_SCOPE_SHEETS_MAY_NAME_LAYERS: u16 = 1 << 11;
 
+pub(crate) fn has_content_blocker_sheet(document: NodeRef) -> bool {
+    document
+        .document_core()
+        .style_engine_host()
+        .is_some_and(|host| host.non_author_sheets().content_blocker_sheet() != 0)
+}
+
 /// The STYLE_SCOPE_* flags a document or shadow root starts with, which it keeps beside its StyleScopeField.
 pub(crate) const STYLE_SCOPE_INITIAL_FLAGS: u16 =
     STYLE_SCOPE_USER_STYLE_SHEET_NEEDS_UPDATE | STYLE_SCOPE_NEEDS_COUNTER_STYLE_CACHE_UPDATE;
@@ -204,14 +210,27 @@ pub(crate) const STYLE_SCOPE_INITIAL_FLAGS: u16 =
 pub struct StyleScopeFields {
     /// The state of a document's user style sheet, whose reference the scope holds, or null.
     pub user_style_sheet: Cell<*const c_void>,
+    pub content_blocker_sheet: Cell<*const c_void>,
+    pub site_compatibility_sheet: Cell<*const c_void>,
     /// Changes whenever the injected sheets of the user origin do.
     pub injected_user_style_sheets_version: Cell<u64>,
 }
 
+impl StyleScopeFields {
+    fn user_sheets(&self) -> impl Iterator<Item = *const c_void> {
+        [
+            self.user_style_sheet.get(),
+            self.content_blocker_sheet.get(),
+            self.site_compatibility_sheet.get(),
+        ]
+        .into_iter()
+        .filter(|sheet| !sheet.is_null())
+    }
+}
+
 impl Drop for StyleScopeFields {
     fn drop(&mut self) {
-        let user_style_sheet = self.user_style_sheet.get();
-        if !user_style_sheet.is_null() {
+        for user_style_sheet in self.user_sheets() {
             // SAFETY: The scope holds a reference to the state.
             unsafe { web_css_sheet_state_unref(user_style_sheet) };
         }
@@ -268,8 +287,7 @@ unsafe impl Trace for StyleScopeField {
         let Some(raw_visitor) = visitor.as_raw() else {
             return;
         };
-        let user_style_sheet = data.fields.user_style_sheet.get();
-        if !user_style_sheet.is_null() {
+        for user_style_sheet in data.fields.user_sheets() {
             // SAFETY: The scope holds a reference to the state, and the visitor is LibGC's.
             unsafe { web_css_sheet_state_visit_edges(user_style_sheet, raw_visitor.as_ptr().cast()) };
         }
@@ -306,6 +324,8 @@ impl StyleScopeField {
             self.0.set(Box::into_raw(Box::new(StyleScopeData {
                 fields: StyleScopeFields {
                     user_style_sheet: Cell::new(std::ptr::null()),
+                    content_blocker_sheet: Cell::new(std::ptr::null()),
+                    site_compatibility_sheet: Cell::new(std::ptr::null()),
                     injected_user_style_sheets_version: Cell::new(0),
                 },
                 rule_cache: Cell::default(),
@@ -1765,9 +1785,10 @@ pub(crate) fn note_counter_style_scope_to_settle(document: NodeRef, shadow_root:
 
 /// Settles the counter style registry of the style scope of `document` and of each shadow root noted since the last
 /// style update, publishing the registry of each scope where it, or the scope its names pass on to, changed.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_scope_settle_counter_style_scopes(document: EntryNode<'_>, read: &BegunRead) {
-    let (_, document) = document.enter();
+pub(super) fn settle_counter_style_scopes(document: NodeRef, read: &BegunRead) {
+    if !document.document_core().counter_style_scopes_need_update() {
+        return;
+    }
     counter_style_environment_identity(document, read);
     while let Some(shadow_root) = document_shadow_roots::first(document, ShadowRootList::WithCounterStylesToSettle) {
         document_shadow_roots::remove(document, ShadowRootList::WithCounterStylesToSettle, shadow_root);
@@ -1778,18 +1799,12 @@ pub extern "C" fn rust_style_scope_settle_counter_style_scopes(document: EntryNo
 
 /// Whether the marker text of a list item in `scope` whose `list-style-type` is `list_style_type` differs between
 /// counter values.
-///
-/// # Safety
-///
-/// As for [`rust_style_scope_for_each_sheet`], and `read` a read of the render state of the scope's document.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_style_scope_list_style_type_depends_on_counter_value(
-    scope: &NodeCell,
+pub(crate) fn list_style_type_depends_on_counter_value(
+    scope: NodeRef,
     read: &BegunRead,
     list_style_type: &crate::css::style_value::StyleValueData,
 ) -> bool {
-    // SAFETY: Guaranteed by the caller.
-    let chain = counter_style_lookup_chain(unsafe { node(scope) }, read);
+    let chain = counter_style_lookup_chain(scope, read);
     let scopes: smallvec::SmallVec<[&RegisteredCounterStyles; 4]> = chain.iter().map(|styles| &**styles).collect();
     crate::css::counter_representation::list_style_type_depends_on_counter_value(list_style_type, &scopes)
 }

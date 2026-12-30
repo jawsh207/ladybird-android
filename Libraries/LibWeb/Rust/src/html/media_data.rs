@@ -15,6 +15,7 @@
 //! The Rust bindings make the request for the fetch, read its response, and keep the tracks and the playback of a
 //! MediaStream, see [`MediaElementOps`].
 
+use crate::bindings_hooks::bindings_hooks;
 use crate::dom::entry_node::EntryNode;
 use core::cell::Cell;
 use core::cell::RefCell;
@@ -22,7 +23,6 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::rc::Rc;
 use std::rc::Weak;
-use std::sync::OnceLock;
 
 use ak::Utf16String;
 use ak::Utf16StringUnits;
@@ -191,7 +191,7 @@ pub enum TimeMarchesOnReason {
     Other,
 }
 
-/// What the Rust bindings do for media elements, which register it with [`register_media_element_ops`].
+/// What the Rust bindings do for media elements.
 pub struct MediaElementOps {
     /// Fetches the media resource of the element from a byte offset on, for the fetch that a generation names, and
     /// returns the fetch controller.
@@ -217,23 +217,13 @@ pub struct MediaElementOps {
     pub unset_active_flag_of_cues: fn(element: &NodeCell),
     /// Queues the task again that performs automatic text track selection, if the load algorithm removed it.
     pub text_track_tasks_removed: fn(element: &NodeCell),
-    /// Fetches the poster frame of the video element from the URL, and returns the fetch controller.
-    pub fetch_poster_frame: fn(video: &NodeCell, url: &Url) -> NonNull<c_void>,
     /// Invokes each callback that the video element runs, in order, unless it is canceled, with the timestamp and the
     /// metadata.
     pub invoke_video_frame_request_callbacks: fn(video: &NodeCell, now: f64, metadata: &VideoFrameCallbackMetadata),
 }
 
-static OPS: OnceLock<MediaElementOps> = OnceLock::new();
-
 pub(crate) fn ops() -> &'static MediaElementOps {
-    OPS.get()
-        .expect("the bindings register the media element operations before any element exists")
-}
-
-/// Registers what the Rust bindings do for media elements. Only the first call has an effect.
-pub fn register_media_element_ops(ops: MediaElementOps) {
-    OPS.get_or_init(|| ops);
+    &bindings_hooks().media_elements
 }
 
 unsafe extern "C" {
@@ -275,6 +265,17 @@ fn preload_attribute_is_in_automatic_state(main_thread: &mut MainThread<'_>, ele
     })
 }
 
+/// Whether `element` has an autoplay attribute that it may act on. That holds for one that is no longer eligible for
+/// autoplay, since a script paused it, as well.
+/// https://html.spec.whatwg.org/multipage/media.html#attr-media-preload
+fn autoplay_attribute_overrides_preload_attribute(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
+    // The autoplay attribute can override the preload attribute (since if the media plays, it naturally has to buffer
+    // first, regardless of the hint given by the preload attribute).
+    has_content_attribute(main_thread, element, ak::fly_string_raw!("autoplay"))
+        && step(main_thread, element, MediaStep::NodeDocumentAllowsAutoplay)
+        && step(main_thread, element, MediaStep::IsAllowedToPlay)
+}
+
 /// Whether the download of the media resource of `element` should be suspended.
 /// https://html.spec.whatwg.org/multipage/media.html#concept-media-load-resource
 fn should_suspend_the_download(main_thread: &mut MainThread<'_>, element: NodeRef) -> bool {
@@ -299,13 +300,13 @@ fn should_suspend_the_download(main_thread: &mut MainThread<'_>, element: NodeRe
         return false;
     }
 
-    // NB: A media element that is playing, seeking or about to autoplay needs data regardless of the hint. As with the
+    // NB: A media element that is playing, seeking or set to autoplay needs data regardless of the hint. As with the
     //     None state, autoplay that isn't allowed to play doesn't keep the download going.
     let core = media_core(&element);
     if !core.paused() || core.has(MEDIA_SEEKING) {
         return false;
     }
-    if is_eligible_for_autoplay(main_thread, element) && step(main_thread, element, MediaStep::IsAllowedToPlay) {
+    if autoplay_attribute_overrides_preload_attribute(main_thread, element) {
         return false;
     }
 
@@ -425,7 +426,7 @@ fn should_wait_for_an_implementation_defined_event_before_fetching_the_resource(
         return false;
     }
 
-    if is_eligible_for_autoplay(main_thread, element) && step(main_thread, element, MediaStep::IsAllowedToPlay) {
+    if autoplay_attribute_overrides_preload_attribute(main_thread, element) {
         return false;
     }
 
@@ -824,7 +825,7 @@ pub(crate) fn load_local_resource(
                 //        3. Set [[port to main]] null.
 
                 (ops().media_source_set_assigned_to_media_element)(media_provider, element.cell());
-                media_core(&element).attached_media_source.set(media_provider.cell());
+                media_core(&element).attached_media_source.set(media_provider);
                 step(main_thread, element, MediaStep::UpdatePendingActivity);
                 set_up_playback_manager_for_local(main_thread, element);
 

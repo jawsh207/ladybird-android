@@ -11,7 +11,7 @@ use super::computed::FinalStyleRecordID;
 use super::pipeline::Record;
 use super::tree::StyleNodeID;
 use super::{RetainedState, ViewLonghands};
-use crate::css::animated_overlay::FfiAnimatedOverlayEntry;
+use crate::css::animated_overlay::AnimatedOverlayEntry;
 use crate::css::style_value::StyleValueData;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -124,7 +124,7 @@ impl TransitionBaselines {
 #[derive(Clone, Copy)]
 pub(crate) enum InheritedAnimatedValue<'a> {
     /// An ancestor's animation, other than a transition, sets the value.
-    Animation(&'a FfiAnimatedOverlayEntry),
+    Animation(&'a AnimatedOverlayEntry),
     /// Ancestors transition the value; this is the base value beneath their transitions.
     BeneathTransitions(&'a StyleValueData),
 }
@@ -153,9 +153,10 @@ impl RetainedState {
         self.transition_baselines.get(node, pseudo_kind)
     }
 
-    /// Whether an ancestor `node` inherits from holds animated values, which is the only way it inherits one.
-    pub(crate) fn ancestors_hold_animated_values(&self, node: StyleNodeID) -> bool {
-        let mut ancestor = self.projection.inheritance_parent(node);
+    /// Whether `parent`, which a transition target inherits from, or an ancestor it inherits from holds animated values,
+    /// which is the only way the target inherits one.
+    pub(crate) fn inheritance_chain_holds_animated_values(&self, parent: StyleNodeID) -> bool {
+        let mut ancestor = Some(parent);
         while let Some(current) = ancestor {
             if self
                 .computed_group_sets
@@ -169,7 +170,7 @@ impl RetainedState {
         false
     }
 
-    /// Where an inherited value of `property` in `longhands`, a record of `node`'s, comes from when an
+    /// Where an inherited value of `property` in `longhands`, a record that inherits from `parent`'s, comes from when an
     /// ancestor animates it. A record the engine derives holds the animated value its parent passed
     /// on in its table, where a transition decides against the value beneath the animations: an
     /// animation's value, where an ancestor's animation other than a transition sets it, or else the
@@ -177,7 +178,7 @@ impl RetainedState {
     /// transitions it. None when no ancestor along that chain animates the property.
     pub(crate) fn inherited_animated_value(
         &self,
-        node: StyleNodeID,
+        parent: StyleNodeID,
         longhands: ViewLonghands<'_>,
         property: u16,
     ) -> Option<InheritedAnimatedValue<'_>> {
@@ -185,7 +186,7 @@ impl RetainedState {
             return None;
         }
         let mut transition_entry = None;
-        let mut ancestor = self.projection.inheritance_parent(node);
+        let mut ancestor = Some(parent);
         while let Some(current) = ancestor {
             let record = self.computed_group_sets.assigned_style_record(current)?;
             let view = self.computed_group_sets.style_record_view(record.raw())?;

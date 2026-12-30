@@ -9,7 +9,6 @@
 
 use crate::css::css_pixels::CssPixels;
 use crate::dom::entry_node::EntryNode;
-use crate::painting::host::FfiVectorImageRenderRequest;
 use crate::painting::record::publish::VectorImagesAtNewSizes;
 use crate::painting::vector_image_records::VectorImageRecords;
 use crate::render_state::DocumentHost;
@@ -47,15 +46,6 @@ pub(crate) struct VectorImageKey {
 }
 
 impl VectorImageKey {
-    pub(crate) fn of_request(request: &FfiVectorImageRenderRequest) -> Self {
-        Self::of(&FfiVectorImageKey {
-            css_width: request.css_width,
-            css_height: request.css_height,
-            raster_scale: request.raster_scale,
-            color_scheme: request.color_scheme,
-        })
-    }
-
     pub(crate) fn of(key: &FfiVectorImageKey) -> Self {
         Self {
             css_width_raw: key.css_width.raw_value(),
@@ -352,20 +342,6 @@ pub unsafe extern "C" fn render_state_keep_image_frame_as_vector_image(
         VectorImageKey::of(key),
         VectorImageRecords::drawing_image_frame(frame, size),
     );
-}
-
-/// Sets whether force dark inverts, as a whole, the rendering the SVG image document of `host` keeps for `key`.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_vector_image_force_dark(
-    host: &DocumentHost,
-    key: &FfiVectorImageKey,
-    force_dark: bool,
-) {
-    if let Some(vector_image) = host.vector_image(&VectorImageKey::of(key)) {
-        vector_image
-            .force_dark
-            .store(force_dark, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 /// Has the SVG image document of `host` forget its renderings: what it shows changed.

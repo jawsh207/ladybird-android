@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Time.h>
-#include <LibCompositing/DisplayList/ContextRef.h>
 #include <LibGC/Ptr.h>
 #include <LibGfx/AffineTransform.h>
 #include <LibGfx/Forward.h>
@@ -31,7 +30,6 @@ WEB_API Layout::Node* layout_node_for_committed_slot(Layout::BegunRead const&, L
 
 WEB_API CSSPixelRect absolute_rect(Layout::Node const&);
 WEB_API CSSPixelRect absolute_border_box_rect(Layout::Node const&);
-WEB_API CSSPixelPoint absolute_position(Layout::Node const&);
 WEB_API CSSPixelSize content_size(Layout::Node const&);
 WEB_API CSSPixels content_width(Layout::Node const&);
 WEB_API CSSPixels content_height(Layout::Node const&);
@@ -41,7 +39,6 @@ WEB_API Optional<CSSPixelRect> scrollable_overflow_rect(Layout::Node const&);
 
 WEB_API bool is_visible(Layout::Node const&);
 WEB_API bool has_stacking_context(Layout::Node const&);
-WEB_API CSS::Display display(Layout::Node const&);
 WEB_API bool is_navigable_container_viewport_paintable(Layout::Node const&);
 
 // What maps the CSS-pixel geometry of the document's boxes to and from its viewport: the document's visual context tree,

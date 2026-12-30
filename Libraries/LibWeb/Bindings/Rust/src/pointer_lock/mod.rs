@@ -25,7 +25,6 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashMap;
 
-use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, Realm, Trace, Vm};
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::bindings::OnMainThread;
@@ -34,14 +33,13 @@ use crate::bindings::Exception;
 use crate::bindings::dom_node::DomNode;
 use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
-use crate::bindings::interface::with_temporary_execution_context_and_callbacks;
+use crate::bindings::interface::{realm_of_node_document, with_temporary_execution_context_and_callbacks};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::on_main_thread;
 use crate::bindings::world::{self, StoredPromise};
 use crate::dom::document::CppDocument;
 use crate::dom::event::Event;
 use crate::dom::node::node_of;
-use crate::html::custom_element_algorithms::document_relevant_realm;
 
 unsafe extern "C" {
     fn gc_root_create(cell: *mut c_void) -> *mut c_void;
@@ -189,7 +187,7 @@ impl LockRequestError {
             Self::InvalidState => ("InvalidStateError", "The pointer is locked by another document"),
             Self::LockRequestFailed => ("NotSupportedError", "The pointer could not be locked"),
         };
-        Exception::Dom(name, Utf16String::from_utf8(message))
+        Exception::dom(name, message)
     }
 
     fn from_u32(value: u32) -> Self {
@@ -204,11 +202,6 @@ impl LockRequestError {
     }
 }
 
-/// The relevant realm of the node, which is that of its node document.
-fn relevant_realm(node: DomNode, cx: impl OnMainThread) -> Gc<Realm> {
-    document_relevant_realm(node_document(node, cx).as_ptr())
-}
-
 /// Queues an element task on the user interaction task source, given the element, to fire an event named
 /// pointerlockerror at the element's node document and reject the promise with the error.
 ///
@@ -216,7 +209,7 @@ fn relevant_realm(node: DomNode, cx: impl OnMainThread) -> Gc<Realm> {
 ///     ends its request, may be in another one by the time the task runs.
 fn queue_a_task_to_fail(vm: &Vm, element: DomNode, promise: StoredPromise, error: LockRequestError) {
     let cx = on_main_thread(vm);
-    let realm = relevant_realm(element, cx);
+    let realm = realm_of_node_document(element.cell());
     queue_a_global_task(
         vm,
         realm.global_object(),
@@ -237,7 +230,7 @@ fn queue_a_task_to_fail(vm: &Vm, element: DomNode, promise: StoredPromise, error
 /// NB: The event goes to the element's node document as the task is queued, see queue_a_task_to_fail().
 fn queue_a_task_to_succeed(vm: &Vm, element: DomNode, promise: StoredPromise) {
     let cx = on_main_thread(vm);
-    let realm = relevant_realm(element, cx);
+    let realm = realm_of_node_document(element.cell());
     queue_a_global_task(
         vm,
         realm.global_object(),
@@ -290,7 +283,7 @@ pub(crate) fn request_pointer_lock(vm: &Vm, element: DomNode, promise: StoredPro
     //    2. Return promise.
     // NB: The chrome decides these as it answers the lock request, see handle_lock_request_response(), as it does not
     //     take the page's word for them. It hears whether the window has transient activation, which it may only doubt.
-    let has_transient_activation = window_from_global_object(relevant_realm(element, cx).global_object())
+    let has_transient_activation = window_from_global_object(realm_of_node_document(element.cell()).global_object())
         .is_some_and(|window| window.has_transient_activation());
 
     // 5. If options["unadjustedMovement"] is true and the platform does not support unadjustedMovement:
@@ -446,7 +439,7 @@ fn handle_lock_request_response(vm: &Vm, page_id: u64, response: u8) {
         page_id,
         PointerLockState {
             target: element,
-            realm: relevant_realm(element, cx),
+            realm: realm_of_node_document(element.cell()),
             cursor_position: (screen_x, screen_y),
             cursor_visual_viewport_position: (visual_viewport_x, visual_viewport_y),
         },

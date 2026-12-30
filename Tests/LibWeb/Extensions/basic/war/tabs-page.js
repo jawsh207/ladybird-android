@@ -67,6 +67,18 @@ addEventListener("message", async event => {
     const activeTabs = await browser.tabs.query({ active: true, currentWindow: true });
     report(`active in the current window: ${current.active}, ${activeTabs.some(each => each.id === current.id)}`);
 
+    // Non-finite IDs must not turn into null and select the current tab.
+    const rejected = async promise =>
+        promise.then(
+            () => false,
+            () => true
+        );
+    report(`NaN tab ID rejected: ${await rejected(browser.tabs.update(NaN, { muted: true }))}`);
+    const reread = await browser.tabs.get(current.id);
+    report(`current tab unchanged: ${reread.mutedInfo.muted === current.mutedInfo.muted}`);
+    report(`infinite tab ID rejected: ${await rejected(browser.tabs.getZoom(Infinity))}`);
+    report(`infinite window ID rejected: ${await rejected(browser.tabs.query({ windowId: -Infinity }))}`);
+
     const tab = await browser.tabs.create({ url: first, active: false });
     ownTabs.add(tab.id);
     report(`create: ${typeof tab.id}, ${typeof tab.index}, ${typeof tab.windowId}`);
@@ -242,6 +254,7 @@ addEventListener("message", async event => {
         `autoDiscardable: ${kept.autoDiscardable}, in false: ${await inQuery(false)}, in true: ${await inQuery(true)}`
     );
     report(`invalid autoDiscardable: ${await describe(browser.tabs.update(tab.id, { autoDiscardable: 1 }))}`);
+    await browser.tabs.executeScript(tab.id, { code: 'sessionStorage.setItem("test", "original")' });
     const copy = await browser.tabs.duplicate(tab.id, { active: false });
     ownTabs.add(copy.id);
     report(`autoDiscardable in duplicate: ${copy.autoDiscardable}`);
@@ -250,6 +263,11 @@ addEventListener("message", async event => {
     report(`duplicate: ${copy.id !== tab.id}, ${(await complete(copy.id, second)).tab.title.replace(id, "ID")}`);
     const [length] = await browser.tabs.executeScript(copy.id, { code: "history.length" });
     report(`duplicate history length: ${length}`);
+    const readStorage = async tabId =>
+        (await browser.tabs.executeScript(tabId, { code: 'sessionStorage.getItem("test")' }))[0];
+    report(`duplicate storage: ${await readStorage(copy.id)}`);
+    await browser.tabs.executeScript(copy.id, { code: 'sessionStorage.setItem("test", "copy")' });
+    report(`updated copy: ${await readStorage(copy.id)}, original: ${await readStorage(tab.id)}`);
     if (length === 2) {
         await browser.tabs.goBack(copy.id);
         const back = await complete(copy.id, first);

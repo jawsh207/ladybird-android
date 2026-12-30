@@ -26,22 +26,18 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SEARCH;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TELEPHONE;
 use crate::dom::element_core::INPUT_TYPE_STATE_TEXT;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::rooted_nodes::RootedNodes;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::editing::history::forget_steps_for;
 use crate::html::color_well;
-use crate::html::constraint_validation::VALIDITY_STOP_AT_FIRST;
-use crate::html::constraint_validation::VALIDITY_TOO_LONG;
-use crate::html::constraint_validation::VALIDITY_TOO_SHORT;
 use crate::html::constraint_validation::VALIDITY_VALUE_MISSING;
+use crate::html::constraint_validation::with_length_validity_flags;
 use crate::html::date_time_fields;
 use crate::html::document_accessibility;
 use crate::html::file_input;
 use crate::html::form_controls::is_disabled_form_control;
-use crate::html::form_controls::non_negative_attribute;
 use crate::html::form_owner::form_owner;
 use crate::html::input;
 use crate::html::input::InputException;
@@ -131,9 +127,7 @@ pub const INPUT_FACT_SUPPORTS_A_PICKER: u32 = 1 << 20;
 /// The element is a submit button.
 /// https://html.spec.whatwg.org/multipage/forms.html#concept-submit-button
 pub const INPUT_FACT_IS_SUBMIT_BUTTON: u32 = 1 << 21;
-/// The control can have a text editing cursor.
-pub const INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR: u32 = 1 << 22;
-pub const INPUT_FACT_DATA_LIST_SUGGESTIONS: u32 = 1 << 23;
+pub const INPUT_FACT_DATA_LIST_SUGGESTIONS: u32 = 1 << 22;
 
 /// What applies to the states that edit text on one line: the Text, Search, Telephone and Password states.
 /// NB: For web compatibility, the Email and Number states are one line plain text edit controls as well, which the URL
@@ -149,8 +143,7 @@ const TEXT_EDIT: u32 = INPUT_FACT_VALUE_MODE_VALUE
     | INPUT_FACT_MAXLENGTH_APPLIES
     | INPUT_FACT_CHANGE_EVENT_APPLIES
     | INPUT_FACT_HAS_SELECTABLE_TEXT
-    | INPUT_FACT_IS_SINGLE_LINE
-    | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR;
+    | INPUT_FACT_IS_SINGLE_LINE;
 
 /// What applies to the dates and times states: the Date, Month, Week, Time and Local Date and Time states.
 /// NB: These are edited one field at a time, and hold no text to select.
@@ -160,23 +153,21 @@ const DATE_AND_TIME: u32 = INPUT_FACT_VALUE_MODE_VALUE
     | INPUT_FACT_READONLY_APPLIES
     | INPUT_FACT_CHANGE_EVENT_APPLIES
     | INPUT_FACT_HAS_DATE_PICKER
-    | INPUT_FACT_SUPPORTS_A_PICKER
-    | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR;
+    | INPUT_FACT_SUPPORTS_A_PICKER;
 
 /// What applies to the Checkbox and Radio Button states.
 const CHECKABLE: u32 = INPUT_FACT_VALUE_MODE_DEFAULT_ON
     | INPUT_FACT_REQUIRED_APPLIES
     | INPUT_FACT_CHECKED_APPLIES
     | INPUT_FACT_CHANGE_EVENT_APPLIES
-    | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
-    | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR;
+    | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR;
 
 /// What applies to an input element in each type attribute state, as INPUT_FACT_* bits, by INPUT_TYPE_STATE_*.
 /// https://html.spec.whatwg.org/multipage/input.html#do-not-apply
 #[unsafe(no_mangle)]
 pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
     // Hidden
-    INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+    INPUT_FACT_VALUE_MODE_DEFAULT,
     // Text
     TEXT_EDIT | INPUT_FACT_DATA_LIST_SUGGESTIONS,
     // Search
@@ -209,18 +200,16 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
         | INPUT_FACT_PLACEHOLDER_APPLIES
         | INPUT_FACT_CHANGE_EVENT_APPLIES
         | INPUT_FACT_HAS_SELECTABLE_TEXT
-        | INPUT_FACT_IS_SINGLE_LINE
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+        | INPUT_FACT_IS_SINGLE_LINE,
     // Range
-    INPUT_FACT_VALUE_MODE_VALUE | INPUT_FACT_CHANGE_EVENT_APPLIES | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+    INPUT_FACT_VALUE_MODE_VALUE | INPUT_FACT_CHANGE_EVENT_APPLIES,
     // Color
     INPUT_FACT_VALUE_MODE_VALUE
         | INPUT_FACT_SELECT_APPLIES
         | INPUT_FACT_CHANGE_EVENT_APPLIES
         | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
         | INPUT_FACT_USES_BUTTON_LAYOUT
-        | INPUT_FACT_SUPPORTS_A_PICKER
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+        | INPUT_FACT_SUPPORTS_A_PICKER,
     // Checkbox
     CHECKABLE,
     // Radio Button
@@ -233,8 +222,7 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
         | INPUT_FACT_CHANGE_EVENT_APPLIES
         | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
         | INPUT_FACT_USES_BUTTON_LAYOUT
-        | INPUT_FACT_SUPPORTS_A_PICKER
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+        | INPUT_FACT_SUPPORTS_A_PICKER,
     // Submit Button
     INPUT_FACT_VALUE_MODE_DEFAULT
         | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
@@ -242,10 +230,7 @@ pub static ladybird_input_type_facts: [u32; INPUT_TYPE_STATE_COUNT] = [
         | INPUT_FACT_IS_SUBMIT_BUTTON,
     // Image Button
     // NB: Although the Image Button state is a submit button, it does not use button layout.
-    INPUT_FACT_VALUE_MODE_DEFAULT
-        | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR
-        | INPUT_FACT_IS_SUBMIT_BUTTON
-        | INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR,
+    INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR | INPUT_FACT_IS_SUBMIT_BUTTON,
     // Reset Button
     INPUT_FACT_VALUE_MODE_DEFAULT | INPUT_FACT_HAS_INPUT_ACTIVATION_BEHAVIOR | INPUT_FACT_USES_BUTTON_LAYOUT,
     // Button
@@ -820,38 +805,8 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wante
     }
 
     // https://html.spec.whatwg.org/multipage/input.html#do-not-apply
-    if wanted & (VALIDITY_TOO_LONG | VALIDITY_TOO_SHORT) == 0
-        || (wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0)
-        || facts & INPUT_FACT_MAXLENGTH_APPLIES == 0
-        || !core.has(TEXT_CONTROL_DIRTY_VALUE)
-        || !core.has(TEXT_CONTROL_VALUE_WAS_LAST_CHANGED_BY_USER_EDIT)
-    {
-        return flags;
-    }
-    let length = i64::try_from(core.value().length_in_code_units()).unwrap_or(i64::MAX);
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#limiting-user-input-length:-the-maxlength-attribute
-    // Constraint validation: If an element has a maximum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), and the length of the element's API
-    // value is greater than the element's maximum allowed value length, then the element is suffering from being too
-    // long.
-    if wanted & VALIDITY_TOO_LONG != 0 {
-        let maximum_length = non_negative_attribute(element, ak::fly_string_raw!("maxlength"));
-        if maximum_length >= 0 && length > maximum_length {
-            flags |= VALIDITY_TOO_LONG;
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#setting-minimum-input-length-requirements:-the-minlength-attribute
-    // Constraint validation: If an element has a minimum allowed value length, its dirty value flag is true, its value
-    // was last changed by a user edit (as opposed to a change made by a script), its value is not the empty string, and
-    // the length of the element's API value is less than the element's minimum allowed value length, then the element
-    // is suffering from being too short.
-    if wanted & VALIDITY_TOO_SHORT != 0 && !(wanted & VALIDITY_STOP_AT_FIRST != 0 && flags != 0) {
-        let minimum_length = non_negative_attribute(element, ak::fly_string_raw!("minlength"));
-        if minimum_length >= 0 && length != 0 && length < minimum_length {
-            flags |= VALIDITY_TOO_SHORT;
-        }
+    if facts & INPUT_FACT_MAXLENGTH_APPLIES != 0 {
+        flags = with_length_validity_flags(element, core, wanted, flags, core.value().length_in_code_units());
     }
     flags
 }
@@ -859,11 +814,4 @@ pub(crate) fn validity_flags(main_thread: &MainThread<'_>, input: NodeRef, wante
 /// The keyword of the type attribute state of `input`.
 pub(crate) fn type_keyword(input: NodeRef) -> ak::Utf16FlyString {
     ak::Utf16FlyString::from_utf8(TYPE_KEYWORDS[usize::from(type_state(input))])
-}
-
-/// See [`type_keyword`], whose string passes to the caller as a raw reference, for C++.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_input_type_keyword(input: EntryNode<'_>) -> usize {
-    let (_, input) = input.enter();
-    type_keyword(input).into_raw()
 }

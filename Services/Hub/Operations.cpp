@@ -24,6 +24,7 @@
 #include <LibWebView/DefaultBrowser.h>
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -228,6 +229,12 @@ void hub_create_view(Arguments::CreateView& arguments, void* reply)
         state.crash_overlay_active = true;
         return respond(reply, static_cast<u64>(0), state);
     }
+    // The Hub can announce the tab to extensions before the UI reports its window. Finish
+    // restoring or duplicating it here so tabs.onCreated sees the values and can edit them.
+    if (request.restore_extension_values_from.has_value())
+        WebView::ExtensionPlaces::release_session_values(*request.restore_extension_values_from, false, view->view_id());
+    else if (request.duplicate.has_value())
+        view->copy_tab_state_from(request.duplicate->view_id, request.duplicate->discarded);
     return respond(reply, view->view_id(), view->current_state());
 }
 
@@ -258,15 +265,12 @@ bool hub_web_ui_consume_user_activation(u64 web_ui_id)
     return web_ui && web_ui->consume_user_activation();
 }
 
-static Requests::Request* start_request(RequestOptions options, URL::URL const& url, HTTP::HeaderList const& headers, ReadonlyBytes body, WebView::IsPrivate is_private)
+static Requests::Request* start_request(RequestOptions options, URL::URL url, HTTP::HeaderList const& headers, ReadonlyBytes body, WebView::IsPrivate is_private)
 {
     WebView::UIRequestSession session(is_private);
-    auto client = session.client();
-    if (client.is_error())
-        return nullptr;
     auto cache_mode = options.no_store ? HTTP::CacheMode::NoStore : HTTP::CacheMode::Default;
     auto credentials = options.include_credentials ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No;
-    auto request = client.value()->start_request(ByteString(options.method), url, HTTP::Cookie::SameSiteContext::same_site(), headers, body, cache_mode, credentials);
+    auto request = session.start_request(ByteString(options.method), url, headers, body, cache_mode, credentials);
     if (!request)
         return nullptr;
     request->set_buffered_request_finished_callback(
@@ -346,6 +350,15 @@ void hub_skip_update_version(Arguments::SkipUpdateVersion& arguments)
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     if (auto* update_checker = Application::the().update_checker())
         update_checker->skip_version(version);
+#endif
+}
+
+void hub_download_update(Arguments::DownloadUpdate& arguments)
+{
+    [[maybe_unused]] auto& version = arguments.version;
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    if (auto* update_checker = Application::the().update_checker())
+        update_checker->download_update(version);
 #endif
 }
 
@@ -586,6 +599,21 @@ void hub_extension_command_activated(View* view, Arguments::ExtensionCommandActi
     WebView::ExtensionActions::dispatch_command(*view, arguments.shortcut);
 }
 
+void hub_view_extension_omnibox_query(View* view, u64 load_serial, u64 query_id, Arguments::ViewExtensionOmniboxQuery& arguments)
+{
+    WebView::ExtensionOmnibox::change(*view, load_serial, query_id, arguments.query);
+}
+
+void hub_view_delete_extension_suggestion(View* view, u64 load_serial, u64 suggestion_id)
+{
+    WebView::ExtensionOmnibox::delete_suggestion(*view, load_serial, suggestion_id);
+}
+
+void hub_view_extension_omnibox_entered(View* view, u64 load_serial, u64 suggestion_id, Arguments::ViewExtensionOmniboxEntered& arguments)
+{
+    WebView::ExtensionOmnibox::enter(*view, load_serial, arguments.query, arguments.disposition, suggestion_id);
+}
+
 void hub_extension_action_clicked(View* view, Arguments::ExtensionActionClicked& arguments)
 {
     auto& [extension_id, sidebar] = arguments;
@@ -605,6 +633,13 @@ void hub_view_tab_menu_items(View* view, u64 request_id, void* reply)
     if (!view)
         return respond(reply, Vector<WebView::ExtensionMenu> {});
     return respond(reply, WebView::ExtensionMenus::tab_menu_for(*view, request_id));
+}
+
+void hub_view_tools_menu_items(View* view, u64 request_id, void* reply)
+{
+    if (!view)
+        return respond(reply, Vector<WebView::ExtensionMenu> {});
+    return respond(reply, WebView::ExtensionMenus::tools_menu_for(*view, request_id));
 }
 
 void hub_extension_button_menu_items(View* view, u64 request_id, Arguments::ExtensionButtonMenuItems& arguments, void* reply)
@@ -714,10 +749,7 @@ void hub_gamepad_states_changed(Arguments::GamepadStatesChanged& arguments)
 
 void hub_system_time_zone_changed()
 {
-    WebView::WebContentClient::for_each_client([](WebView::WebContentClient& client) {
-        client.async_system_time_zone_changed();
-        return IterationDecision::Continue;
-    });
+    WebView::Application::the().system_time_zone_did_change();
 }
 
 void hub_translator_languages_changed()

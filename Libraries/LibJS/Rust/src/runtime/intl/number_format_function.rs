@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
@@ -22,7 +20,6 @@ use crate::runtime::native_function::{
     NATIVE_FUNCTION_METHODS, NATIVE_FUNCTION_VIRTUAL_METHODS, NativeFunction, NativeFunctionMethods,
 };
 use crate::runtime::object::ObjectMethods;
-use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::realm::Realm;
 
@@ -51,14 +48,6 @@ define_cell!(
     methods: NUMBER_FORMAT_FUNCTION_METHODS
 );
 
-impl Deref for NumberFormatFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 impl NumberFormatFunction {
     // 16.5.2 Number Format Functions, https://tc39.es/ecma402/#sec-number-format-functions
     pub fn create(vm: &Vm, realm: Gc<Realm>, number_format: Gc<NumberFormat>) -> Gc<NumberFormatFunction> {
@@ -70,12 +59,7 @@ impl NumberFormatFunction {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         (NATIVE_FUNCTION_METHODS.initialize)(object, vm, realm);
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
         object.define_direct_property(
             vm,
             &NAMES.name,
@@ -99,6 +83,6 @@ impl NumberFormatFunction {
 
         // 5. Return ? FormatNumeric(nf, x).
         let formatted = format_numeric(&number_format, &mathematical_value);
-        Ok(Value::from_string(PrimitiveString::create(vm, formatted)))
+        Ok(Value::from_utf16_string(vm, formatted))
     }
 }

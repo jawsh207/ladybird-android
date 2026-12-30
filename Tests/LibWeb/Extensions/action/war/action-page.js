@@ -8,12 +8,30 @@ const describe = async promise => {
     }
 };
 
+const rejected = async operation => {
+    try {
+        await operation();
+        return false;
+    } catch {
+        return true;
+    }
+};
+
 const commands = {
     async values(tabId) {
         const lines = [];
         lines.push(`title: ${await describe(browser.action.getTitle({}))}`);
+        if (browser.pageAction) {
+            await browser.pageAction.show(tabId);
+            const title = await browser.pageAction.getTitle({ tabId });
+            lines.push(`page title: ${title}, shown: ${await browser.pageAction.isShown({ tabId })}`);
+        }
         await browser.action.setTitle({ title: "Global" });
         await browser.action.setTitle({ title: "Tab", tabId });
+        lines.push(`invalid tab: ${await describe(browser.action.setTitle({ title: "Invalid", tabId: NaN }))}`);
+        lines.push(
+            `invalid window: ${await describe(browser.action.setTitle({ title: "Invalid", windowId: Infinity }))}`
+        );
         lines.push(`title of the tab: ${await describe(browser.action.getTitle({ tabId }))}`);
         lines.push(`global title: ${await describe(browser.action.getTitle({}))}`);
         await browser.action.setBadgeText({ text: "7", tabId });
@@ -30,6 +48,69 @@ const commands = {
             `enabled: ${await describe(browser.action.isEnabled(tabId))}, ${await describe(browser.action.isEnabled({}))}`
         );
         return lines;
+    },
+    async "invalid changes"(tabId) {
+        const action = browser.action;
+        const lines = [];
+        await action.setTitle({ title: "Keep" });
+        await action.setBadgeText({ text: "123" });
+        await action.setPopup({ popup: "" });
+        // A misspelt tab ID must not change the default button for every tab.
+        for (const [name, properties] of [
+            ["setTitle", { title: "Changed" }],
+            ["setPopup", { popup: "action-page.html" }],
+            ["setBadgeText", { text: "456" }],
+            ["setBadgeBackgroundColor", { color: "red" }],
+            ["setBadgeTextColor", { color: "green" }],
+            ["setIcon", { path: "icon.png" }],
+        ]) {
+            const typo = await rejected(() => action[name]({ ...properties, tabID: tabId }));
+            const extra = await rejected(() => action[name](properties, { tabId }));
+            lines.push(`${name} rejected typo: ${typo}, extra argument: ${extra}`);
+        }
+        lines.push(
+            `unchanged: ${await action.getTitle({})}, ${await action.getBadgeText({})}, popup ${JSON.stringify(await action.getPopup({}))}`
+        );
+        lines.push(`invalid icon: ${await rejected(() => action.setIcon([]))}`);
+        lines.push(`extra tab to disable: ${await rejected(() => action.disable(tabId, tabId))}`);
+        lines.push(`extra tab to enable: ${await rejected(() => chrome.action.enable(tabId, tabId))}`);
+        lines.push(
+            `setTitle extra argument before callback: ${await rejected(() => chrome.action.setTitle({ title: "Wrong" }, null, () => {}))}`
+        );
+        lines.push(
+            `setIcon extra argument before callback: ${await rejected(() => chrome.action.setIcon({ path: "icon.png" }, null, () => {}))}`
+        );
+        return lines;
+    },
+    async "invalid queries"(tabId) {
+        const action = browser.action;
+        const lines = [];
+        for (const name of ["getTitle", "getPopup", "getBadgeText", "getBadgeBackgroundColor", "getBadgeTextColor"]) {
+            const typo = await rejected(() => action[name]({ tabID: tabId }));
+            const extra = await rejected(() => action[name]({}, { tabId }));
+            const missing = await rejected(() => action[name]());
+            lines.push(`${name} rejected typo: ${typo}, extra argument: ${extra}, missing details: ${missing}`);
+        }
+        lines.push(`invalid target: ${await rejected(() => action.isEnabled({ tabID: tabId }))}`);
+        lines.push(`target for user settings: ${await rejected(() => chrome.action.getUserSettings({ tabId }))}`);
+        lines.push(
+            `getTitle extra argument before callback: ${await rejected(() => chrome.action.getTitle({}, null, () => {}))}`
+        );
+        lines.push(
+            `getUserSettings extra argument before callback: ${await rejected(() => chrome.action.getUserSettings(null, () => {}))}`
+        );
+        return lines;
+    },
+    async "array iterator"() {
+        const iterator = Array.prototype[Symbol.iterator];
+        let operation;
+        try {
+            delete Array.prototype[Symbol.iterator];
+            operation = browser.action.setTitle({ title: "Without an iterator" });
+        } finally {
+            Array.prototype[Symbol.iterator] = iterator;
+        }
+        return [`setTitle without an array iterator: ${await describe(operation)}`];
     },
     async enable(tabId) {
         await browser.action.enable(tabId);

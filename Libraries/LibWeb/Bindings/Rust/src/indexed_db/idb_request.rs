@@ -15,12 +15,11 @@ use core::ffi::c_void;
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use ak::Utf16String;
 use libjs_rust::api::{EmbedderCell, GcRefCell, GcWeak, RecordedCell, Trace, Value, Vm};
 
 use crate::bindings::conversions::ToJs;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, Wrapped, allocate};
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate};
 use crate::bindings::world::{self, BrandedCallContext, StoredValue};
 use crate::bindings::{Exception, WebIdlResult};
 use crate::indexed_db::idb_cursor::AnyIDBCursor;
@@ -89,9 +88,7 @@ impl Wrappable for IDBRequest {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
-}
 
-impl GetTheParent for IDBRequest {
     fn get_the_parent(&self) -> Option<CppEventTarget> {
         // https://w3c.github.io/IndexedDB/#request-construct
         // A request’s get the parent algorithm returns the request’s transaction.
@@ -187,10 +184,7 @@ impl IDBRequest {
     pub(crate) fn result<'w>(&self, cx: &mut BrandedCallContext<'w>) -> WebIdlResult<world::Value<'w>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("The request is not done"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The request is not done"));
         }
 
         // 2. Return this's result, or undefined if the request resulted in an error.
@@ -208,10 +202,7 @@ impl IDBRequest {
     pub(crate) fn error(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<Option<AnyDOMException>> {
         // 1. If this's done flag is false, then throw an "InvalidStateError" DOMException.
         if !self.done.get() {
-            return Err(Exception::Dom(
-                "InvalidStateError",
-                Utf16String::from_utf8("The request is not done"),
-            ));
+            return Err(Exception::dom("InvalidStateError", "The request is not done"));
         }
 
         // 2. Return this's error, or null if no error occurred.
@@ -260,7 +251,7 @@ impl Deref for AnyIDBRequest {
             Self::IDBRequest(request) => request,
             Self::IDBOpenDBRequest(request) => {
                 let request: &IDBOpenDBRequest = request;
-                request.parent()
+                request
             }
         }
     }

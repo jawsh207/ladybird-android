@@ -9,6 +9,7 @@
 #include <UI/Qt/StringUtils.h>
 #include <UI/Qt/SystemAppearance.h>
 #include <UI/Qt/TabBar.h>
+#include <UI/Qt/Theme.h>
 
 #include <QAbstractAnimation>
 #include <QApplication>
@@ -29,6 +30,85 @@ static void populate_tab_bar(Ladybird::TabBar& bar, int tab_count)
         bar.setTabToolTip(index, title);
     }
     bar.show();
+}
+
+TEST_CASE(selected_horizontal_tab_has_a_flat_fill_and_an_open_bottom)
+{
+    Ladybird::TabBar bar(nullptr);
+    populate_tab_bar(bar, 2);
+    bar.setTabText(0, {});
+    auto center = bar.tabRect(0).center().x();
+    QImage image(bar.size(), QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    bar.render(&image, {}, {}, {});
+
+    auto surface = image.pixelColor(center, 20);
+    EXPECT_EQ(surface.alpha(), 255);
+    EXPECT_EQ(image.pixelColor(center, bar.height() - 1), surface);
+    EXPECT_EQ(image.pixelColor(center, 11), surface);
+    EXPECT_EQ(image.pixelColor(center, 5), surface);
+    if (Ladybird::Theme::has_increased_contrast()) {
+        EXPECT_EQ(image.pixelColor(center, 4), Ladybird::Theme::chrome(bar).divider);
+    } else {
+        EXPECT_EQ(image.pixelColor(center, 4).alpha(), 0);
+    }
+}
+
+TEST_CASE(selected_sidebar_tabs_have_a_flat_fill)
+{
+    static constexpr auto card_top = 3;
+    static constexpr auto card_bottom = 33;
+
+    for (auto layout : { Ladybird::TabLayout::VerticalExpanded, Ladybird::TabLayout::VerticalCollapsed }) {
+        Ladybird::TabBar bar(nullptr);
+        bar.set_tab_layout(layout);
+        bar.setExpanding(false);
+        bar.setUsesScrollButtons(false);
+        bar.addTab(QString {});
+        bar.addTab(QString {});
+        auto width = layout == Ladybird::TabLayout::VerticalExpanded ? 200 : 40;
+        bar.set_available_width(width);
+        bar.resize(width, 70);
+        QImage image(bar.size(), QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        bar.render(&image, {}, {}, {});
+
+        auto center = width / 2;
+        auto surface = Ladybird::Theme::chrome(bar).sidebar_active_tab;
+        EXPECT_EQ(image.pixelColor(center, 6), surface);
+        EXPECT_EQ(image.pixelColor(center, card_bottom - 2), surface);
+        if (Ladybird::Theme::has_increased_contrast()) {
+            EXPECT_NE(image.pixelColor(center, card_top), surface);
+            EXPECT(image.pixelColor(center, card_bottom).alpha() > 0);
+            EXPECT_NE(image.pixelColor(center, card_bottom), surface);
+        } else {
+            EXPECT_EQ(image.pixelColor(center, card_top), surface);
+            EXPECT_EQ(image.pixelColor(center, card_bottom).alpha(), 0);
+        }
+    }
+}
+
+TEST_CASE(badges_of_collapsed_sidebar_tabs_are_not_clipped)
+{
+    Ladybird::TabBar bar(nullptr);
+    bar.set_tab_layout(Ladybird::TabLayout::VerticalCollapsed);
+    bar.setExpanding(false);
+    bar.setUsesScrollButtons(false);
+    bar.addTab(QString {});
+
+    auto* close_button = new Ladybird::TabBarButton({}, Ladybird::TabBarButton::Role::Close);
+    bar.set_tab_close_button(0, close_button);
+    auto* audio_button = new Ladybird::TabBarButton({}, Ladybird::TabBarButton::Role::Audio);
+    bar.set_tab_audio_button(0, audio_button);
+
+    bar.set_available_width(40);
+    bar.resize(static_cast<QWidget&>(bar).sizeHint());
+    bar.refresh_tab_layout();
+
+    // The close button is above the favicon, and the audio button is below it.
+    EXPECT(close_button->y() < audio_button->y());
+    EXPECT(bar.rect().contains(close_button->geometry()));
+    EXPECT(bar.rect().contains(audio_button->geometry()));
 }
 
 static String tab_at_position(Ladybird::TabBar const& bar, QPoint point)

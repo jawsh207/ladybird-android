@@ -15,7 +15,9 @@ use crate::css::style::arrival_walk::record_hover;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
-use crate::dom::cssom_view::{MouseEventGeometry, document_and_host, forced_read, layout_node};
+use crate::dom::cssom_view::{
+    ContentNavigablePointer, MouseEventGeometry, document_and_host, forced_read, layout_node,
+};
 use crate::dom::document::{self, UpdateLayoutReason};
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
@@ -24,6 +26,7 @@ use crate::html::hover_link::enclosing_link_element;
 pub use crate::html::input_interaction::{
     committed_slider_value, drag_slider_to, end_slider_drag, may_drag_slider, slider_dragged_by_press, slider_value,
 };
+use crate::html::navigable_container::natural_size_of_shown_content_document;
 use crate::html::offset_parent::flat_tree_parent_element;
 pub use crate::html::popover::LightDismissEventType;
 pub use crate::html::select_rendering::{choose_pressed_list_box_option, report_list_box_choice};
@@ -317,16 +320,25 @@ pub fn box_of_viewport(cx: impl OnMainThread, document: &NodeCell) -> Option<Nod
 }
 
 /// The position in the viewport of the content navigable that the box in `slot` of the layout of `document` shows, of
-/// `position` in the visual viewport of the document, or none if that box shows no content navigable.
+/// `position` in the visual viewport of the document, or none if that box shows no content navigable, or `pointer` hits
+/// the container itself there.
 pub fn position_in_content_navigable(
     cx: impl OnMainThread,
     document: &NodeCell,
     slot: NodeSlotId,
     position: CssPixelPoint,
+    pointer: ContentNavigablePointer,
 ) -> Option<CssPixelPoint> {
     let (main_thread, document) = main_thread_and_node(cx, document);
     let geometry = MouseEventGeometry::of_document(&main_thread, document);
-    geometry.position_in_content_navigable(slot, position)
+    // NB: The paint facts of the box have the natural size as of the last frame, which may be older than the layout.
+    let natural_size = document_and_host(&main_thread, document)?
+        .row_identities(forced_read())
+        .style_node(slot)
+        .and_then(|container| node_for_style_node(document, container.raw()))
+        .and_then(natural_size_of_shown_content_document)
+        .unwrap_or_default();
+    geometry.position_in_content_navigable(slot, &natural_size, position, pointer)
 }
 
 /// Whether the mouse event with the id `input_event_id` is older than the newest pointer move that `document` heard of,

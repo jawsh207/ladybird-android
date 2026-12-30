@@ -16,7 +16,7 @@ use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::display_list::builder::PendingInlineClip;
 use crate::painting::display_list::commands::{DisplayListGradientSpreadMethod, TextShadowLayer};
 use crate::painting::display_list::recorder::{
-    ColorStops, FillPathParams, PaintStyle, PaintStyleOrColor, StrokePathParams,
+    ColorStops, FillPathParams, PaintStyle, PaintStyleOrColor, PathGradientData, StrokePathParams,
 };
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::host::{FfiSvgGradientKind, FfiSvgGradientSpreadMethod};
@@ -155,10 +155,7 @@ fn spread_method_of(spread_method: FfiSvgGradientSpreadMethod) -> DisplayListGra
     }
 }
 
-fn gradient_paint_transform(
-    gradient: &PublishedSvgGradient,
-    paint_context: &SvgPaintContext,
-) -> crate::painting::display_list::commands::OptionalAffineTransform {
+fn gradient_paint_transform(gradient: &PublishedSvgGradient, paint_context: &SvgPaintContext) -> AffineTransform {
     use libgfx_rust::matrix::multiply_affine;
     let mut transform = paint_context.paint_transform;
     // https://svgwg.org/svg2-draft/pservers.html#LinearGradientElementGradientUnitsAttribute
@@ -179,13 +176,7 @@ fn gradient_paint_transform(
             ]),
         );
     }
-    if gradient.description.gradient_transform.has_value {
-        transform = multiply_affine(transform, gradient.description.gradient_transform.value);
-    }
-    crate::painting::display_list::commands::OptionalAffineTransform {
-        value: transform,
-        has_value: true,
-    }
+    multiply_affine(transform, gradient.description.gradient_transform)
 }
 
 fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPaintContext) -> Option<PaintStyle> {
@@ -213,9 +204,16 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
         positions: gradient.stops.iter().map(|stop| stop.position).collect(),
         repeating: false,
     };
-    let gradient_transform = gradient_paint_transform(gradient, paint_context);
-    let spread_method = spread_method_of(description.spread_method);
-    let color_space = description.color_space;
+    let gradient_between = |start_point, start_radius, end_point, end_radius| PathGradientData {
+        transform: gradient_paint_transform(gradient, paint_context),
+        start_point,
+        start_radius,
+        end_point,
+        end_radius,
+        color_stops,
+        spread_method: spread_method_of(description.spread_method),
+        color_space: description.color_space,
+    };
     match description.kind {
         FfiSvgGradientKind::Radial => {
             let (start_center, start_radius, end_center, end_radius) = if description.units_are_object_bounding_box {
@@ -233,16 +231,12 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                     description.r.resolve_relative_to(viewport.width),
                 )
             };
-            Some(PaintStyle::RadialGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
+            Some(PaintStyle::RadialGradient(gradient_between(
                 start_center,
                 start_radius,
                 end_center,
                 end_radius,
-            })
+            )))
         }
         FfiSvgGradientKind::Linear => {
             let (start_point, end_point) = if description.units_are_object_bounding_box {
@@ -256,14 +250,12 @@ fn gradient_paint_style(gradient: &PublishedSvgGradient, paint_context: &SvgPain
                     point_in_user_space(description.x2, description.y2),
                 )
             };
-            Some(PaintStyle::LinearGradient {
-                gradient_transform,
-                spread_method,
-                color_space,
-                color_stops,
+            Some(PaintStyle::LinearGradient(gradient_between(
                 start_point,
+                0.0,
                 end_point,
-            })
+                0.0,
+            )))
         }
     }
 }
@@ -326,12 +318,9 @@ fn pattern_paint_style<O: Observer>(
         recorded_to_surface = recorded_to_surface.scaled(bounding_box.width, bounding_box.height);
     }
     let tile_content_transform = affine_to_matrix(recorded_to_surface);
-    let mut pattern_transform = crate::painting::display_list::commands::OptionalAffineTransform::default();
+    let mut pattern_transform = AffineTransform::identity();
     let user_space_pattern_transform = if pattern.css_transform.is_empty() {
-        description
-            .pattern_transform_attribute
-            .has_value
-            .then_some(description.pattern_transform_attribute.value)
+        description.pattern_transform_attribute
     } else {
         let pattern_box_style = recorder.source.node_style_if_live(pattern_box)?;
         let reference_box = crate::painting::visual_context::node_values::transform_reference_box(
@@ -352,13 +341,10 @@ fn pattern_paint_style<O: Observer>(
     if let Some(user_space_pattern_transform) = user_space_pattern_transform {
         user_space_pattern_transform.inverse()?;
         if let Some(inverse) = paint_context.paint_transform.inverse() {
-            pattern_transform = crate::painting::display_list::commands::OptionalAffineTransform {
-                value: multiply_affine(
-                    multiply_affine(paint_context.paint_transform, user_space_pattern_transform),
-                    inverse,
-                ),
-                has_value: true,
-            };
+            pattern_transform = multiply_affine(
+                multiply_affine(paint_context.paint_transform, user_space_pattern_transform),
+                inverse,
+            );
         }
     }
     // The player rasterizes the tile records into a surface of this size.

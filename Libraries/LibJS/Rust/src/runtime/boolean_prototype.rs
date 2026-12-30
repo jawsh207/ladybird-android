@@ -19,8 +19,6 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
 use crate::runtime::object::{ORDINARY_OBJECT_METHODS, define_object_class};
-use crate::runtime::primitive_string::PrimitiveString;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::realm::Realm;
 
 /// %Boolean.prototype%, which is a Boolean object whose [[BooleanData]] is false.
@@ -67,17 +65,14 @@ impl BooleanPrototype {
     }
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &NAMES.toString,
-            raw_native!(BooleanPrototype::to_string),
-            0,
-            attr,
-            None,
+            &[
+                (&NAMES.toString, raw_native!(BooleanPrototype::to_string), 0),
+                (&NAMES.valueOf, VALUE_OF_FUNCTION, 0),
+            ],
         );
-        object.define_native_function(vm, realm, &NAMES.valueOf, VALUE_OF_FUNCTION, 0, attr, None);
     }
 
     // 20.3.3.2 Boolean.prototype.toString ( ), https://tc39.es/ecma262/#sec-boolean.prototype.tostring
@@ -86,10 +81,7 @@ impl BooleanPrototype {
         let b = this_boolean_value(vm, vm.this_value())?;
 
         // 2. If b is true, return "true"; else return "false".
-        Ok(Value::from_string(PrimitiveString::create_from_utf8(
-            vm,
-            if b { "true" } else { "false" },
-        )))
+        Ok(Value::from_utf8(vm, if b { "true" } else { "false" }))
     }
 
     // 20.3.3.3 Boolean.prototype.valueOf ( ), https://tc39.es/ecma262/#sec-boolean.prototype.valueof

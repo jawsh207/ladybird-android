@@ -38,7 +38,7 @@ use crate::runtime::native_function::raw_native;
 use crate::runtime::number_object::NumberObject;
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
 use crate::runtime::primitive_string::{InlineString, PrimitiveString};
-use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
+use crate::runtime::property_attributes::DEFAULT_ATTRIBUTES;
 use crate::runtime::property_key::{NonSymbolPropertyKey, PropertyKey};
 use crate::runtime::raw_json_object::RawJSONObject;
 use crate::runtime::realm::Realm;
@@ -46,7 +46,9 @@ use crate::runtime::shape::Shape;
 use crate::runtime::special_property_cache::{self, SpecialPropertyKey};
 use crate::runtime::string_object::StringObject;
 use crate::runtime::value::{DecimalDigits, append_number_to_string, same_value};
-use crate::utf16::{MAX_STRING_LENGTH, Utf16StringBuilder, Utf16View};
+use crate::utf16::{
+    MAX_STRING_LENGTH, Utf16StringBuilder, Utf16View, try_append_json_key, try_append_quoted_escaped_for_json,
+};
 
 type JSONPropertyIndex = HashMap<NonSymbolPropertyKey, u32, foldhash::fast::RandomState>;
 
@@ -429,24 +431,24 @@ impl StringifyBuilder {
     #[inline]
     fn append_json_named_key(&mut self, key: &PropertyKey, first: bool) {
         if !self.overflowed {
-            self.overflowed = self
-                .text
-                .try_append_json_key(Utf16View::of_fly_string(key.as_string()), first, MAX_STRING_LENGTH)
-                .is_none();
+            self.overflowed = try_append_json_key(
+                &mut self.text,
+                Utf16View::of_fly_string(key.as_string()),
+                first,
+                MAX_STRING_LENGTH,
+            )
+            .is_none();
         }
     }
 
     fn append_quoted_escaped_for_json(&mut self, view: Utf16View<'_>) {
         if !self.overflowed {
-            self.overflowed = self
-                .text
-                .try_append_quoted_escaped_for_json(view, MAX_STRING_LENGTH)
-                .is_none();
+            self.overflowed = try_append_quoted_escaped_for_json(&mut self.text, view, MAX_STRING_LENGTH).is_none();
         }
     }
 
-    fn finish(&self) -> Option<Utf16String> {
-        (!self.overflowed).then(|| self.text.to_utf16_string())
+    fn finish(self) -> Option<Utf16String> {
+        (!self.overflowed).then(|| self.text.into_utf16_string())
     }
 }
 
@@ -461,7 +463,7 @@ struct StringifyCachedProperty {
 
 impl StringifyCachedProperty {
     #[inline(always)]
-    fn append_serialized_key(&self, builder: &mut StringifyBuilder, keys: Utf16View<'_>, first: bool) {
+    fn append_serialized_key(&self, builder: &mut StringifyBuilder, keys: ak::Utf16View<'_>, first: bool) {
         if self.key_length == 0 {
             self.append_uncached_key(builder, first);
             return;
@@ -470,7 +472,7 @@ impl StringifyCachedProperty {
         let start = usize::from(self.key_start) + skip;
         let length = usize::from(self.key_length) - skip;
         if builder.can_append(length) {
-            builder.text.append_short(keys.substring_view(start, length));
+            builder.text.append(keys.slice(start..start + length));
         }
     }
 
@@ -505,13 +507,13 @@ impl StringifyShapeInfo {
 
             // OPTIMIZATION: Bound the space retained by the cache. Larger keys are quoted on demand.
             let start = keys.len();
-            if keys
-                .try_append_json_key(
-                    Utf16View::of_fly_string(property_key.as_string()),
-                    false,
-                    u16::MAX as usize,
-                )
-                .is_none()
+            if try_append_json_key(
+                &mut keys,
+                Utf16View::of_fly_string(property_key.as_string()),
+                false,
+                u16::MAX as usize,
+            )
+            .is_none()
             {
                 keys.truncate(start);
             }
@@ -781,7 +783,7 @@ fn append_json_large_index(builder: &mut StringifyBuilder, index: u32, first: bo
 fn append_json_property_prefix<const HAS_GAP: bool>(
     state: &mut StringifyState<'_>,
     property: &StringifyCachedProperty,
-    keys: Utf16View<'_>,
+    keys: ak::Utf16View<'_>,
     first: bool,
 ) {
     if !HAS_GAP {
@@ -795,7 +797,7 @@ fn append_json_property_prefix<const HAS_GAP: bool>(
 fn append_json_property_prefix_with_gap(
     state: &mut StringifyState<'_>,
     property: &StringifyCachedProperty,
-    keys: Utf16View<'_>,
+    keys: ak::Utf16View<'_>,
     first: bool,
 ) {
     if !first {
@@ -1018,46 +1020,19 @@ impl JSONObject {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.stringify,
-            raw_native!(JSONObject::stringify),
-            3,
-            attr,
-            None,
-        );
-        object.define_native_function(vm, realm, &names.parse, raw_native!(JSONObject::parse), 2, attr, None);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.rawJSON,
-            raw_native!(JSONObject::raw_json),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.isRawJSON,
-            raw_native!(JSONObject::is_raw_json),
-            1,
-            attr,
-            None,
+            &[
+                (&names.stringify, raw_native!(JSONObject::stringify), 3),
+                (&names.parse, raw_native!(JSONObject::parse), 2),
+                (&names.rawJSON, raw_native!(JSONObject::raw_json), 1),
+                (&names.isRawJSON, raw_native!(JSONObject::is_raw_json), 1),
+            ],
         );
 
         // 25.5.3 JSON [ @@toStringTag ], https://tc39.es/ecma262/#sec-json-@@tostringtag
-        object.define_direct_property(
-            vm,
-            &PropertyKey::from(vm.well_known_symbols().to_string_tag),
-            Value::from_string(PrimitiveString::create_from_fly_string(
-                vm,
-                &Utf16FlyString::from_utf8("JSON"),
-            )),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_to_string_tag(vm, "JSON");
     }
 
     // 25.5.2 JSON.stringify ( value [ , replacer [ , space ] ] ), https://tc39.es/ecma262/#sec-json.stringify
@@ -1188,9 +1163,8 @@ impl JSONObject {
         let Some(text) = state.builder.finish() else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
         };
-        stringify_cache.last_text_length.set(state.builder.len());
-        // NB: A builder that starts with UTF-16 storage keeps it, so the storage of the text itself tells whether the
-        //     text needed it.
+        stringify_cache.last_text_length.set(text.length_in_code_units());
+        // Predict the next width from the finished string, which can be narrower than the builder.
         stringify_cache
             .last_was_utf16
             .set(matches!(text.as_units(), ak::Utf16StringUnits::Utf16(_)));
@@ -1211,7 +1185,7 @@ impl JSONObject {
             return Ok(Value::UNDEFINED);
         };
 
-        Ok(Value::from_string(PrimitiveString::create(vm, string)))
+        Ok(Value::from_utf16_string(vm, string))
     }
 
     /// Throws the TypeError of a cycle if one of the objects that were pushed without a cycle check is being
@@ -1372,7 +1346,7 @@ impl JSONObject {
             // c. Else if value has a [[StringData]] internal slot, then
             else if value_object.is::<StringObject>() {
                 // i. Set value to ? ToString(value).
-                value = Value::from_string(PrimitiveString::create(vm, value.to_utf16_string(vm)?));
+                value = Value::from_utf16_string(vm, value.to_utf16_string(vm)?);
             }
             // d. Else if value has a [[BooleanData]] internal slot, then
             else if let Some(boolean) = value_object.downcast::<BooleanObject>() {

@@ -26,7 +26,9 @@ use crate::layout::cell::Gc;
 use crate::layout::function_object::NativeFunction;
 use crate::layout::object::{Object, TypedArrayBase};
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{can_be_held_weakly, preserve_identity_of_value_held_weakly};
+use crate::runtime::abstract_operations::{
+    can_be_held_weakly, clamp_relative_index, preserve_identity_of_value_held_weakly,
+};
 use crate::runtime::array::Array;
 use crate::runtime::array_buffer::Order;
 use crate::runtime::array_buffer::{ArrayBuffer, ElementType, Shared, construct_array_buffer_of_length};
@@ -52,7 +54,7 @@ use crate::runtime::function_object::FunctionObject;
 use crate::runtime::function_prototype::FunctionPrototype;
 use crate::runtime::function_prototype::source_text_of_function;
 use crate::runtime::global_object::GlobalObject;
-use crate::runtime::iterator::create_iterator_result_object;
+use crate::runtime::iterator::create_iterator_result_of_step;
 use crate::runtime::keyed_collections::canonicalize_keyed_collection_key;
 use crate::runtime::map::Map;
 use crate::runtime::map_constructor::MapConstructor;
@@ -101,7 +103,7 @@ use crate::runtime::typed_array::{
     typed_array_length_fits,
 };
 use crate::runtime::typed_array_prototype::{
-    clamped_relative_index, fill_typed_array, set_typed_array_without_running_code, subarray_without_running_code,
+    fill_typed_array, set_typed_array_without_running_code, subarray_without_running_code,
     typed_array_byte_length_value, typed_array_byte_offset_value, typed_array_to_string_tag_value,
 };
 use crate::runtime::value_conversions::{NumericOperationError, to_integer_or_infinity};
@@ -698,24 +700,39 @@ extern "C" fn object_create(vm: &Vm, _receiver: u64, prototype: u64, properties:
     ValueResult(Value::from_object(Object::create(vm, realm, prototype)).0)
 }
 
-/// `Object.assign(target, source)` and `Object.assign(target)` of an object, where the source is absent (the empty
-/// value), undefined or null, or an object whose properties the target takes in one go (see
-/// `Object::copy_properties_in_one_go()`), or the empty value. Copying makes no object of a realm.
+/// `Object.assign(target, ...sources)` of an object, where each source is undefined or null, or an object whose
+/// properties the target takes in one go (see `Object::copy_properties_in_one_go()`), or the empty value. Copying makes
+/// no object of a realm.
+///
+/// # Safety
+///
+/// As for `function_bind()`.
 #[jit_abi]
-extern "C" fn object_assign(vm: &Vm, _receiver: u64, target: u64, source: u64) -> ValueResult {
-    let (target, source) = (Value::from_bits(target), Value::from_bits(source));
+unsafe extern "C" fn object_assign(
+    vm: &Vm,
+    _receiver: u64,
+    target: u64,
+    sources: *const Value,
+    source_count: u32,
+) -> ValueResult {
+    let target = Value::from_bits(target);
     // NB: The builtin converts primitive targets and sources to objects, and throws for an undefined or null target.
     if !target.is_object() {
         return ValueResult::DECLINED;
     }
-    if !(source.is_empty()
-        || source.is_nullish()
-        || (source.is_object()
-            && target
+    // SAFETY: The caller passes `source_count` values at `sources`.
+    for source in unsafe { ak::slice_from_raw_parts(sources, source_count as usize) } {
+        if source.is_nullish() {
+            continue;
+        }
+        // NB: The builtin starts over with the first source. Copying it again changes nothing, since no code ran.
+        if !source.is_object()
+            || !target
                 .as_object()
-                .copy_properties_in_one_go(vm, &source.as_object(), CopyPropertiesWith::Set)))
-    {
-        return ValueResult::DECLINED;
+                .copy_properties_in_one_go(vm, &source.as_object(), CopyPropertiesWith::Set)
+        {
+            return ValueResult::DECLINED;
+        }
     }
     ValueResult(target.0)
 }
@@ -809,7 +826,7 @@ unsafe extern "C" fn function_bind(
     };
     // SAFETY: The caller passes `argument_count` values at `arguments`.
     let arguments = unsafe { ak::slice_from_raw_parts(arguments, argument_count as usize) };
-    let function = FunctionPrototype::bind_function::<false>(vm, target.as_function(), this_argument, arguments).must();
+    let function = FunctionPrototype::bind_without_running_code(vm, target.as_function(), this_argument, arguments);
     ValueResult(function.map_or(Value::EMPTY, Value::from_object).0)
 }
 
@@ -2220,21 +2237,13 @@ extern "C" fn typed_array_values(vm: &Vm, typed_array: u64) -> ValueResult {
     ValueResult(typed_array_iterator(vm, typed_array, PropertyKind::Value))
 }
 
-/// The iterator result object that the builtin `next` of Map, Set and String iterators makes of a step.
-fn iterator_next_result(vm: &Vm, done: bool, value: Value) -> u64 {
-    let realm = vm.current_realm().expect("JIT code runs in a realm");
-    Value::from_object(create_iterator_result_object(vm, realm, value, done)).0
-}
-
 /// `map_iterator.next()`, or the empty value if the `this` value is no Map iterator.
 #[jit_abi]
 extern "C" fn map_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
     let Some(iterator) = this_object::<MapIterator>(iterator) else {
         return ValueResult::DECLINED;
     };
-    let (mut done, mut value) = (false, Value::UNDEFINED);
-    iterator.next(vm, &mut done, &mut value).must();
-    ValueResult(iterator_next_result(vm, done, value))
+    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
 }
 
 /// `set_iterator.next()`, or the empty value if the `this` value is no Set iterator.
@@ -2243,9 +2252,7 @@ extern "C" fn set_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
     let Some(iterator) = this_object::<SetIterator>(iterator) else {
         return ValueResult::DECLINED;
     };
-    let (mut done, mut value) = (false, Value::UNDEFINED);
-    iterator.next(vm, &mut done, &mut value).must();
-    ValueResult(iterator_next_result(vm, done, value))
+    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
 }
 
 /// `string_iterator.next()`, or the empty value if the `this` value is no String iterator.
@@ -2254,9 +2261,7 @@ extern "C" fn string_iterator_next(vm: &Vm, iterator: u64) -> ValueResult {
     let Some(iterator) = this_object::<StringIterator>(iterator) else {
         return ValueResult::DECLINED;
     };
-    let (mut done, mut value) = (false, Value::UNDEFINED);
-    iterator.next(vm, &mut done, &mut value).must();
-    ValueResult(iterator_next_result(vm, done, value))
+    ValueResult(create_iterator_result_of_step(vm, iterator.step(vm)).0)
 }
 
 /// The value of the next step of a Map iterator, whose builtin next method the runtime does not call to take it (see
@@ -2537,8 +2542,8 @@ extern "C" fn typed_array_fill(vm: &Vm, typed_array_value: u64, value: u64, star
     } else {
         length as f64
     };
-    let k = clamped_relative_index(f64::from(start), length);
-    let final_ = clamped_relative_index(relative_end, length);
+    let k = clamp_relative_index(f64::from(start), length as f64) as usize;
+    let final_ = clamp_relative_index(relative_end, length as f64) as usize;
     if !fill_typed_array(vm, &typed_array, value, k, final_) {
         return ValueResult(declined(vm));
     }

@@ -42,11 +42,13 @@ use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeType;
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::promise::{self, PromiseRef};
 use crate::dom::range::{RangeCell, range_boundary_points, range_contains_node};
 use crate::dom::rare_extras::{ensure_rare_extras, rare_extras};
+use crate::dom::scroll_hooks::{self, ScrollBehavior};
 use crate::html::input_shadow_tree;
 pub use crate::html::key_input::KeyScroll;
-use crate::html::navigable_container::node_navigable;
+use crate::html::navigable_container::{container_of_node_navigable, node_navigable};
 use crate::html::scroll_into_view::ScrollIntoViewAlignment;
 use crate::layout::FfiCssPixelRect;
 use crate::layout::layout_changes::set_element_scroll_offset;
@@ -56,6 +58,7 @@ use crate::layout::script_entries::{TextRange, text_range_rects, unrendered_text
 use crate::layout::used_values::FfiCssPixelSize;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::painting::hit_test::to_css_point;
+use crate::painting::host::FfiNaturalSize;
 use crate::painting::paint_read::{GeometryRead as _, PaintRead, PaintRow};
 use crate::painting::paintable_data::{
     SELECTION_STATE_END, SELECTION_STATE_FULL, SELECTION_STATE_START, SELECTION_STATE_START_AND_END,
@@ -724,25 +727,24 @@ pub fn normalize_non_finite_values(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
-/// Resolves `promise`, a WebIDL::Promise, or null.
-fn resolve_promise(main_thread: &mut MainThread<'_>, _: NodeRef, promise: *mut core::ffi::c_void) {
-    if !promise.is_null() {
-        hooks::resolve_promise(main_thread, promise);
+/// Resolves the promise with undefined, if there is one.
+fn resolve_promise(promise: Option<PromiseRef>) {
+    if let Some(promise) = promise {
+        (promise::hooks().resolve)(promise);
     }
 }
 
 /// Invokes scroll() on the window of the document of `element` with `x` and `y` as arguments, and resolves `promise`
 /// with the promise that returns.
 fn scroll_window(
-    main_thread: &mut MainThread<'_>,
     element: NodeRef,
     x: f64,
     y: f64,
     relative_displacement: Option<CssPixelPoint>,
-    promise: *mut core::ffi::c_void,
+    promise: Option<PromiseRef>,
 ) {
     let window = element.document().window().expect("a scrolled document has a window");
-    hooks::scroll_window(main_thread, window, x, y, relative_displacement, promise);
+    (scroll_hooks::hooks().scroll_window)(window.cell(), x, y, relative_displacement, promise);
 }
 
 /// The element whose box scrolls for the scrolling members of `element`.
@@ -829,20 +831,20 @@ pub(crate) fn set_scroll_position(
     }
 
     // NB: The other coordinate that scroll() on window is invoked with is scrollX or scrollY on window.
-    let scroll_window_to = |main_thread: &mut MainThread<'_>| {
+    let scroll_window_to = || {
         let viewport = viewport_rect(document);
         let (x, y) = if is_top {
             (viewport.x.to_double(), value)
         } else {
             (value, viewport.y.to_double())
         };
-        scroll_window(main_thread, element, x, y, None, core::ptr::null_mut());
+        scroll_window(element, x, y, None, None);
     };
 
     // 8. If the element is the root element invoke scroll() on window with scrollX on window as first argument and y
     //    as second argument, and terminate these steps.
     if is_root {
-        scroll_window_to(main_thread);
+        scroll_window_to();
         return;
     }
 
@@ -862,7 +864,7 @@ pub(crate) fn set_scroll_position(
         // NB: Finding out whether the element is potentially scrollable can update layout, which can scroll the
         //     viewport, so the scroll position of the window is read after it.
         if !is_potentially_scrollable(main_thread, element) {
-            scroll_window_to(main_thread);
+            scroll_window_to();
             return;
         }
     }
@@ -882,18 +884,8 @@ pub(crate) fn set_scroll_position(
     } else {
         scroll_offset.x = scaled;
     }
-    hooks::perform_a_scroll(
-        main_thread,
-        element,
-        scroll_offset,
-        SCROLL_BEHAVIOR_AUTO,
-        None,
-        core::ptr::null_mut(),
-    );
+    (scroll_hooks::hooks().perform_a_scroll)(element.cell(), scroll_offset, ScrollBehavior::Auto, None, None);
 }
-
-/// The Bindings::ScrollBehavior "auto".
-const SCROLL_BEHAVIOR_AUTO: u8 = 0;
 
 /// The members of ScrollToOptions that scroll() and scrollBy() read.
 /// https://drafts.csswg.org/cssom-view/#dictdef-scrolltooptions
@@ -901,8 +893,7 @@ const SCROLL_BEHAVIOR_AUTO: u8 = 0;
 pub struct ScrollToOptions {
     pub left: Option<f64>,
     pub top: Option<f64>,
-    /// The Bindings::ScrollBehavior of the behavior member.
-    pub behavior: u8,
+    pub behavior: ScrollBehavior,
 }
 
 /// https://drafts.csswg.org/cssom-view/#dom-element-scroll
@@ -910,7 +901,7 @@ fn scroll(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     options: ScrollToOptions,
-    promise: *mut core::ffi::c_void,
+    promise: Option<PromiseRef>,
     relative_displacement: Option<CssPixelPoint>,
 ) {
     let element = element_for_scrolling(main_thread, element);
@@ -935,7 +926,7 @@ fn scroll(
 
     // 4. If document is not the active document, return a resolved Promise and abort the remaining steps.
     if !is_active(document) {
-        resolve_promise(main_thread, element, promise);
+        resolve_promise(promise);
         return;
     }
 
@@ -944,7 +935,7 @@ fn scroll(
     //        WindowProxy object.
     // 6. If window is null, return a resolved Promise and abort the remaining steps.
     if document.window().is_none() {
-        resolve_promise(main_thread, element, promise);
+        resolve_promise(promise);
         return;
     }
 
@@ -953,7 +944,7 @@ fn scroll(
     let (is_root, is_body) = root_and_body(element);
     let in_quirks_mode = document.read(main_thread).document_core().in_quirks_mode();
     if is_root && in_quirks_mode {
-        resolve_promise(main_thread, element, promise);
+        resolve_promise(promise);
         return;
     }
 
@@ -966,7 +957,7 @@ fn scroll(
         && element_scroll_offset(element).is_zero()
         && hooks::stays_at_scroll_origin(main_thread, element)
     {
-        resolve_promise(main_thread, element, promise);
+        resolve_promise(promise);
         return;
     }
 
@@ -980,7 +971,7 @@ fn scroll(
     //    scrollable, return the Promise returned by scroll() on window after the method is invoked with options as the
     //    only argument, and abort the remaining steps.
     if is_root || (is_body && in_quirks_mode && !is_potentially_scrollable(main_thread, element)) {
-        scroll_window(main_thread, element, x, y, relative_displacement, promise);
+        scroll_window(element, x, y, relative_displacement, promise);
         return;
     }
 
@@ -988,7 +979,7 @@ fn scroll(
     //     has no overflow, return a resolved Promise and abort the remaining steps.
     // FIXME: or the element has no overflow
     let Some((_, _, zoom, _)) = scroll_container_of(main_thread, element) else {
-        resolve_promise(main_thread, element, promise);
+        resolve_promise(promise);
         return;
     };
 
@@ -1008,9 +999,8 @@ fn scroll(
         CssPixels::nearest_value_for(x * zoom),
         CssPixels::nearest_value_for(y * zoom),
     );
-    hooks::perform_a_scroll(
-        main_thread,
-        element,
+    (scroll_hooks::hooks().perform_a_scroll)(
+        element.cell(),
         position,
         options.behavior,
         relative_displacement,
@@ -1023,7 +1013,7 @@ fn scroll_by(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     options: ScrollToOptions,
-    promise: *mut core::ffi::c_void,
+    promise: Option<PromiseRef>,
 ) {
     let element = element_for_scrolling(main_thread, element);
     // 1. If invoked with one argument, follow these substeps:
@@ -1056,20 +1046,15 @@ pub enum ElementScroll {
     ScrollBy,
 }
 
-/// Runs scroll() or scrollBy() on `element` with `options`, and resolves `promise`, a WebIDL::Promise, or null, as the
-/// method's promise.
+/// Runs scroll() or scrollBy() on `element` with `options`, and resolves `promise` as the method's promise.
 /// https://drafts.csswg.org/cssom-view/#dom-element-scroll
 /// https://drafts.csswg.org/cssom-view/#dom-element-scrollby
-///
-/// # Safety
-///
-/// The promise must be live or null.
-pub unsafe fn element_scroll(
+pub fn element_scroll(
     cx: impl OnMainThread,
     element: &NodeCell,
     method: ElementScroll,
     options: ScrollToOptions,
-    promise: *mut core::ffi::c_void,
+    promise: Option<PromiseRef>,
 ) {
     let (mut main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
     match method {
@@ -1630,6 +1615,7 @@ pub enum ResizerPointerEvent {
 pub(crate) struct ResizeAction {
     element: crate::editing::document_editing::WeakNode,
     pointer_down_origin: CssPixelPoint,
+    last_delta: CssPixelPoint,
     initial_border_box_size: crate::layout::used_values::FfiCssPixelSize,
 }
 
@@ -1691,11 +1677,12 @@ pub fn resizer_pointer_event(
             ResizeAction {
                 element: crate::editing::document_editing::WeakNode::new(element),
                 pointer_down_origin: position,
+                last_delta: CssPixelPoint::default(),
                 initial_border_box_size,
             }
         }
-        Some(action) => {
-            resize_element(&mut main_thread, element, &action, position);
+        Some(mut action) => {
+            resize_element(&mut main_thread, element, &mut action, position);
             action
         }
     };
@@ -1732,22 +1719,35 @@ pub fn cancel_resize_if_target_removed(cx: impl OnMainThread, document: &NodeCel
 fn resize_element(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
-    action: &ResizeAction,
+    action: &mut ResizeAction,
     pointer_position: CssPixelPoint,
 ) {
     use crate::css::property_metadata::property_id;
-    let delta = CssPixelPoint {
-        x: pointer_position.x - action.pointer_down_origin.x,
-        y: pointer_position.y - action.pointer_down_origin.y,
-    };
-    let Some(size) = host_of(main_thread, element).and_then(|host| {
+    let Some((size, axes, delta)) = host_of(main_thread, element).and_then(|host| {
         let slot = layout_node(main_thread, host, element)?;
-        crate::layout::script_entries::resized_size(host, slot, action.initial_border_box_size, delta)
+        let mapping = viewport_mapping_of(main_thread, host, element.document());
+        crate::layout::script_entries::resized_size(
+            host,
+            slot,
+            action.initial_border_box_size,
+            &mapping.mapping(),
+            action.pointer_down_origin,
+            pointer_position,
+        )
     }) else {
         return;
     };
-    for (property, length) in [(property_id::WIDTH, size.width), (property_id::HEIGHT, size.height)] {
-        let value = format!("{:.2}px", length.to_double().max(0.0));
+    let previous = core::mem::replace(&mut action.last_delta, delta);
+    // https://drafts.csswg.org/css-ui/#resize
+    // If an element is resized in only one dimension, only the corresponding property is set, not both.
+    for (property, length, changed) in [
+        (property_id::WIDTH, size.width, axes.horizontal && delta.x != previous.x),
+        (property_id::HEIGHT, size.height, axes.vertical && delta.y != previous.y),
+    ] {
+        if !changed {
+            continue;
+        }
+        let value = format!("{}px", length.round().to_int().max(0));
         hooks::set_inline_style_property(
             main_thread,
             element,
@@ -2614,11 +2614,14 @@ impl<'a> MouseEventGeometry<'a> {
     }
 
     /// The position in the viewport of the content navigable that the box in `slot` shows, of `position` in the visual
-    /// viewport of the document, or none if that box shows no content navigable.
+    /// viewport of the document, or none if that box shows no content navigable. A position that `pointer` hits is also
+    /// none where it hits the container itself. The document in it has the natural size `natural_size`.
     pub(crate) fn position_in_content_navigable(
         &self,
         slot: NodeSlotId,
+        natural_size: &FfiNaturalSize,
         position: CssPixelPoint,
+        pointer: ContentNavigablePointer,
     ) -> Option<CssPixelPoint> {
         let host = self.host?;
         let shows_content_navigable = host.row_identities(forced_read()).shell_facts(slot)?.kind
@@ -2627,10 +2630,11 @@ impl<'a> MouseEventGeometry<'a> {
         if !shows_content_navigable {
             return None;
         }
-        let (context, rect) = host.read_rows(forced_read(), false, |rows| {
+        let (context, content_box, rect) = host.read_rows(forced_read(), false, |rows| {
             (
                 PlacedContext::of_box(rows, slot),
                 paintable_geometry::page_rect_or_default(rows, slot),
+                paintable_geometry::content_navigable_rect_or_default(rows, slot, natural_size),
             )
         });
         let page_point = self
@@ -2638,8 +2642,23 @@ impl<'a> MouseEventGeometry<'a> {
             .mapping()
             .point_to_page(context, position, ViewportSpace::VisualViewport, ClipBehavior::Ignore)
             .map_or(position, to_css_point);
-        Some(PagePoint::new(page_point).offset_from(rect.location()))
+        let page_point = PagePoint::new(page_point);
+        if pointer == ContentNavigablePointer::Hits
+            && paintable_geometry::point_misses_fitted_content_navigable(page_point, content_box, rect)
+        {
+            return None;
+        }
+        Some(page_point.offset_from(rect.location()))
     }
+}
+
+/// How a pointer relates to the document in a navigable container that its position is mapped into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContentNavigablePointer {
+    /// The pointer goes to what lies at its position.
+    Hits,
+    /// The document already has the pointer, wherever it moves.
+    IsHeld,
 }
 
 /// Runs `body` with the geometry that the coordinates of the mouse events in `document` are computed from. Layout is
@@ -2653,6 +2672,18 @@ pub fn with_mouse_event_geometry<R>(
     body(&MouseEventGeometry::of_document(&main_thread, document))
 }
 
+/// Where a mouse event at `viewport_position` is relative to its target, or none if the target has no layout node. Brings
+/// the layout of the target up to date.
+pub fn mouse_event_position_in_target(
+    cx: impl OnMainThread,
+    target: &NodeCell,
+    viewport_position: CssPixelPoint,
+) -> Option<PositionInEventTarget> {
+    let (mut main_thread, node) = crate::dom::bindings::main_thread_and_node(cx, target);
+    update_layout_if_needed_for_node(&mut main_thread, node, UpdateLayoutReason::MouseEventOffset);
+    MouseEventGeometry::of_document(&main_thread, node.document()).position_in_target(target, viewport_position)
+}
+
 /// The offsetX and offsetY of a mouse event at `viewport_position` whose target has the box in `slot`, or none if that
 /// box is not committed.
 /// https://drafts.csswg.org/cssom-view/#dom-mouseevent-offsetx
@@ -2662,6 +2693,8 @@ fn mouse_event_offset_in_box(
     viewport_mapping: &ResolvedViewportMapping,
     viewport_position: CssPixelPoint,
 ) -> Option<CssPixelPoint> {
+    // INTEROP: SVG content has no padding edge. Its offset is relative to the outermost svg element around it.
+    let slot = host.read_rows(forced_read(), false, |rows| style_queries::closest_css_box(rows, slot));
     if !render_state_has_paintable_row(host, slot) {
         return None;
     }
@@ -2735,11 +2768,10 @@ pub fn record_relative_scroll(
     );
 }
 
-/// Whether a scroll with `behavior`, a Bindings::ScrollBehavior, of the box of `element`, if any, is smooth.
+/// Whether a scroll with `behavior` of the box of `element`, if any, is smooth.
 /// https://drafts.csswg.org/cssom-view/#scrolling-box
-pub fn scrolls_smoothly(cx: impl OnMainThread, behavior: u8, element: Option<&NodeCell>) -> bool {
-    const SMOOTH: u8 = 2;
-    if behavior == SCROLL_BEHAVIOR_AUTO
+pub fn scrolls_smoothly(cx: impl OnMainThread, behavior: ScrollBehavior, element: Option<&NodeCell>) -> bool {
+    if behavior == ScrollBehavior::Auto
         && let Some(element) = element
     {
         let (main_thread, element) = crate::dom::bindings::main_thread_and_node(cx, element);
@@ -2752,7 +2784,7 @@ pub fn scrolls_smoothly(cx: impl OnMainThread, behavior: u8, element: Option<&No
                 == crate::css::css_enums::scroll_behavior::SMOOTH;
         }
     }
-    behavior == SMOOTH
+    behavior == ScrollBehavior::Smooth
 }
 
 pub use crate::layout::script_entries::FfiAutoScrollStep as AutoScrollStep;
@@ -2765,8 +2797,8 @@ pub fn node_document(cx: impl OnMainThread, node: &NodeCell) -> NonNull<NodeCell
 
 /// The container of the node navigable of `document`, if it has one.
 pub fn navigable_container_of(cx: impl OnMainThread, document: &NodeCell) -> Option<NonNull<NodeCell>> {
-    let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
-    hooks::navigable_container(&mut main_thread, document).map(|container| NonNull::from(container.cell()))
+    let (_, document) = crate::dom::bindings::main_thread_and_node(cx, document);
+    container_of_node_navigable(document).map(|container| NonNull::from(container.cell()))
 }
 
 /// How a scroll of a box of a document brings its layout up to date.

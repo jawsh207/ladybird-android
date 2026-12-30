@@ -5,7 +5,7 @@
  */
 
 use core::cell::{Cell, OnceCell, Ref};
-use core::ops::{ControlFlow, Deref};
+use core::ops::ControlFlow;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -158,22 +158,6 @@ unsafe impl Trace for EcmascriptFunctionObjectWithRareData {
     }
 }
 
-impl Deref for EcmascriptFunctionObjectWithRareData {
-    type Target = EcmascriptFunctionObject;
-
-    fn deref(&self) -> &EcmascriptFunctionObject {
-        &self.base
-    }
-}
-
-impl Deref for EcmascriptFunctionObject {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
-    }
-}
-
 /// The function an internal method of an ECMAScript function object was called on.
 fn as_ecmascript_function(object: &Object) -> &EcmascriptFunctionObject {
     cast_ref(object)
@@ -269,7 +253,7 @@ impl EcmascriptFunctionObject {
         if shared_data.closure_count() == ClosureCount::None {
             shared_data.script_or_module.set(vm.get_active_script_or_module());
         }
-        shared_data.note_closure_created();
+        shared_data.note_closure_created(vm);
         let is_method = home_object.is_some();
         let function = if private_environment.is_some() || is_method || shared_data.is_class_constructor() {
             let function = allocate_object(vm, |defer_gc| EcmascriptFunctionObjectWithRareData {
@@ -518,6 +502,7 @@ impl EcmascriptFunctionObject {
 
     /// The values of "length" and "name" while the function has not made them yet, which are the values making them
     /// gives them, or `None`.
+    #[inline(always)]
     pub(crate) fn lazy_length_and_name(&self, vm: &Vm) -> Option<(Value, Value)> {
         if !self.has_flag(ecmascript_function_flags::HAS_LAZY_LENGTH_AND_NAME) {
             return None;

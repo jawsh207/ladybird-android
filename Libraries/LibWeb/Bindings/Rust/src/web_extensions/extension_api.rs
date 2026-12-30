@@ -12,6 +12,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use ak::Utf16String;
+use ak::base64::{self, Alphabet, LastChunkHandling};
 use libjs_rust::api::{
     Array, ArrayBuffer, ArrayBufferShared, ErrorKind, MarkedVec, NativeFunction, Object, PrimitiveString, PropertyKey,
     RawNativeFunction, ThrowCompletionOr, Trace, TypedArrayBase, TypedArrayKind, Value, Visitor, Vm, call,
@@ -321,7 +322,7 @@ fn target_id(vm: &Vm, context: &CppCell) -> ThrowCompletionOr<Value> {
     }
     // SAFETY: The callee gave up the string.
     let id = unsafe { Utf16String::from_raw_owned(id) };
-    Ok(Value::from_string(PrimitiveString::create(vm, id)))
+    Ok(Value::from_utf16_string(vm, id))
 }
 
 fn get_menu_target_element(vm: &Vm) -> ThrowCompletionOr<Value> {
@@ -392,7 +393,7 @@ fn compile_tab_url_filter(vm: &Vm) -> ThrowCompletionOr<Value> {
 // NB: The counter stops at its end rather than wrap around, so that no ID is given twice.
 fn next_menu_item_id(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
     static NEXT_MENU_ITEM_ID: AtomicU32 = AtomicU32::new(1);
-    match NEXT_MENU_ITEM_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) {
+    match NEXT_MENU_ITEM_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)) {
         Ok(id) => Ok(Value::from_f64(f64::from(id))),
         Err(_) => vm.throw_completion_with_utf16_message(
             ErrorKind::RangeError,
@@ -428,7 +429,7 @@ fn public_suffix(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
         PUBLIC_SUFFIX_STRING => {
             // SAFETY: The callee gave up the string.
             let string = unsafe { Utf16String::from_raw_owned(result) };
-            Ok(Value::from_string(PrimitiveString::create(vm, string)))
+            Ok(Value::from_utf16_string(vm, string))
         }
         _ => Ok(Value::UNDEFINED),
     }
@@ -445,11 +446,9 @@ fn uncloneable_message(value: Value) -> Exception {
             "Function"
         } else if let Some(buffer) = object.downcast::<ArrayBuffer>() {
             if buffer.is_shared_array_buffer() {
-                return Exception::Dom(
+                return Exception::dom(
                     "DataCloneError",
-                    Utf16String::from_utf8(
-                        "The SharedArrayBuffer object cannot be serialized. The Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy HTTP headers can be used to enable this.",
-                    ),
+                    "The SharedArrayBuffer object cannot be serialized. The Cross-Origin-Opener-Policy and Cross-Origin-Embedder-Policy HTTP headers can be used to enable this.",
                 );
             }
             "ArrayBuffer"
@@ -458,7 +457,7 @@ fn uncloneable_message(value: Value) -> Exception {
         };
         format!("{name} object could not be cloned.")
     };
-    Exception::Dom("DataCloneError", Utf16String::from_utf8(&message))
+    Exception::dom("DataCloneError", &message)
 }
 
 fn include_reply_property(value: Value) -> bool {
@@ -490,10 +489,7 @@ fn encode_message_value(
         .current_realm()
         .expect("messages and script results are encoded in a realm");
     if value.is_symbol() {
-        return Err(
-            Exception::Dom("InvalidStateError", Utf16String::from_utf8("An exception was thrown"))
-                .throw_in_current_realm(vm),
-        );
+        return Err(Exception::dom("InvalidStateError", "An exception was thrown").throw_in_current_realm(vm));
     }
     let bytes = with_call_context(vm, realm, |cx| {
         let filter: Option<fn(Value) -> bool> = is_reply.then_some(include_reply_property);
@@ -511,13 +507,12 @@ fn encode_message_value(
     if bytes.len() > (MAX_JSON_LENGTH - 2) / 4 * 3 {
         return Ok(Value::UNDEFINED);
     }
-    let encoded = ak::encode_base64(&bytes, ak::Base64Alphabet::Base64, false);
-    Ok(Value::from_string(PrimitiveString::create(vm, encoded)))
+    let encoded = base64::encode(&bytes, Alphabet::Standard, false);
+    Ok(Value::from_utf16_string(vm, encoded))
 }
 
 fn decode_message(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
-    let invalid =
-        || Exception::Dom("DataCloneError", Utf16String::from_utf8("Invalid message")).throw_in_current_realm(vm);
+    let invalid = || Exception::dom("DataCloneError", "Invalid message").throw_in_current_realm(vm);
     let value = vm.argument(0);
     if !value.is_string() {
         return Err(invalid());
@@ -526,18 +521,11 @@ fn decode_message(vm: &Vm, _context: &CppCell) -> ThrowCompletionOr<Value> {
     if encoded.length_in_code_units() > MAX_JSON_LENGTH {
         return Err(invalid());
     }
-    let decoded = ak::decode_base64(
-        encoded.as_units(),
-        ak::Base64Alphabet::Base64,
-        ak::LastChunkHandling::Strict,
-        None,
-    );
-    if decoded.error.is_some() {
-        return Err(invalid());
-    }
+    let decoded = base64::decode(encoded.as_units().into(), Alphabet::Standard, LastChunkHandling::Strict)
+        .map_err(|_| invalid())?;
     let realm = vm.current_realm().expect("a native function runs in a realm");
     with_call_context(vm, realm, |cx| {
-        structured_deserialize_for_storage(cx, &decoded.bytes).map_err(|error| error.throw(cx))
+        structured_deserialize_for_storage(cx, &decoded).map_err(|error| error.throw(cx))
     })
 }
 
@@ -694,7 +682,7 @@ pub unsafe extern "C" fn web_extensions_run_surface_script(
             None,
         );
         arguments.push(Value::from_object(set_handler.upcast::<Object>()));
-        arguments.push(Value::from_string(PrimitiveString::create(vm, bootstrap_json)));
+        arguments.push(Value::from_utf16_string(vm, bootstrap_json));
         arguments.push(Value::from_object(realm.global_object()));
         arguments.push(Value::from_bool(is_content_script));
         let public_suffix = NativeFunction::create(

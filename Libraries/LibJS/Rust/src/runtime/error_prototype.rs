@@ -19,37 +19,18 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_data::{CompactTraceback, ErrorData, StackFrameSyntax};
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
+use crate::runtime::object::{
+    MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class, define_prototype,
+};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::prototype_object::this_object;
 use crate::runtime::realm::Realm;
 use crate::utf16::{Utf16View, concatenate};
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ErrorPrototype {
-    base: Object,
-}
-
-define_object_class!(ErrorPrototype, extends: [Object], methods: {
-    initialize: ErrorPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(ErrorPrototype);
 
 impl ErrorPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ErrorPrototype> {
-        realm.create_prototype_object(vm, |_| ErrorPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
@@ -65,17 +46,13 @@ impl ErrorPrototype {
         object.define_direct_property(
             vm,
             &names.message,
-            Value::from_string(PrimitiveString::create(vm, Utf16String::default())),
+            Value::from_utf16_string(vm, Utf16String::default()),
             attributes,
         );
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.toString,
-            raw_native!(ErrorPrototype::to_string),
-            0,
-            attributes,
-            None,
+            &[(&names.toString, raw_native!(ErrorPrototype::to_string), 0)],
         );
         // Non standard property "stack"
         // Every other engine seems to have this in some way or another, and the spec
@@ -133,14 +110,14 @@ impl ErrorPrototype {
             message.length_in_utf16_code_units(),
             ErrorType::StringSizeMustNotOverflow,
         )?;
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_utf16_string(
             vm,
             concatenate(&[
                 name.utf16_string_view(),
                 Utf16View::Ascii(b": "),
                 message.utf16_string_view(),
             ]),
-        )))
+        ))
     }
 
     // B.1.1 get Error.prototype.stack ( ), https://tc39.es/proposal-error-stacks/#sec-get-error.prototype-stack
@@ -280,7 +257,7 @@ macro_rules! define_native_error_prototypes {
                     object.define_direct_property(
                         vm,
                         &NAMES.message,
-                        Value::from_string(PrimitiveString::create(vm, Utf16String::default())),
+                        Value::from_utf16_string(vm, Utf16String::default()),
                         attributes,
                     );
                 }
