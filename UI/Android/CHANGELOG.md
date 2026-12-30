@@ -24,6 +24,7 @@ explains how releases are made.
 - The popup of an extension no longer hangs when it shows a message or a list to choose from.
 - The page that a link to a missing app opens instead no longer replaces another tab.
 - A site whose bad certificate you chose to trust is shown as not secure.
+- History that you clear stays gone, even if the phone's storage is full.
 
 ## 0.4.5.2 (2026-12-30)
 

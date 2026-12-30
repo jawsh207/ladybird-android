@@ -48,6 +48,18 @@ class JsonFileTest {
     }
 
     @Test
+    fun forgetsTheLastListWhenItHasWhatTheUserTookOut() {
+        val file = JsonFile(file("history.json"))
+        assertTrue(file.write(records("https://a.example/", "https://b.example/")))
+        assertTrue(file.writeWithout(records("https://b.example/")))
+        assertEquals(listOf("https://b.example/"), urlsIn(file))
+        val obstacle = file("history.json.tmp").apply { mkdir() }
+        File(obstacle, "x").writeText("")
+        assertFalse(file.writeWithout(emptyList()))
+        assertEquals(emptyList<String>(), urlsIn(file))
+    }
+
+    @Test
     fun leavesOutRecordsThatCannotBeRead() {
         file("list.json").writeText("""[{"url": "https://a.example/"}, {"title": "No address"}, 5, null, {"url": "https://b.example/"}]""")
         assertEquals(listOf("https://a.example/", "https://b.example/"), urlsIn(JsonFile(file("list.json"))))

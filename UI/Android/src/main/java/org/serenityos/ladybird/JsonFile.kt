@@ -56,6 +56,12 @@ class JsonFile(private val file: File, private val isPrecious: Boolean = false) 
         }
     }
 
+    /**
+     * Replaces the list by one that the user took something out of, which mustn't come back: if the new list can't be
+     * written, the old one goes, and all that it had with it.
+     */
+    fun writeWithout(records: List<JSONObject>): Boolean = write(records) || (file.delete() && write(records))
+
     private companion object {
         const val TAG = "Ladybird"
     }
