@@ -8,7 +8,9 @@
 
 #include <AK/Atomic.h>
 #include <AK/HashMap.h>
+#include <AK/Mutex.h>
 #include <AK/NonnullOwnPtr.h>
+#include <AK/Vector.h>
 #include <AK/WeakPtr.h>
 #include <LibCore/EventLoopImplementation.h>
 #include <jni.h>
@@ -58,9 +60,17 @@ struct EventLoopThreadData {
 
     ~EventLoopThreadData();
 
+    // Called on the timer service's thread. The thread of the timers looks up the timer itself, as only it knows whether
+    // the timer is still there.
+    void did_fire_timer(long timer_id);
+    void post_events_of_fired_timers();
+
     HashMap<long, TimerData> timers;
     HashTable<Core::Notifier*> notifiers;
     Core::ThreadEventQueue* thread_queue = nullptr;
+
+    Mutex fired_timers_mutex {};
+    Vector<long> fired_timers {};
 };
 
 class ALooperEventLoopImplementation : public Core::EventLoopImplementation {
