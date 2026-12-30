@@ -7,10 +7,6 @@ explains how releases are made.
 
 ## Unreleased
 
-### Fixed
-- When the phone was locked just after the app was opened, the app could stop with "Vedalia couldn't start its browser
-  process" once the phone was unlocked. The time that the phone keeps the app frozen no longer counts as time to answer.
-
 ## 0.4.5.2 (2026-12-30)
 
 ### Added
@@ -35,6 +31,8 @@ explains how releases are made.
 ### Fixed
 - On some phones, such as a Poco F5 with Android 17, pages crashed or the app didn't start, as its sandbox stopped a
   step that the phone's system takes to look up a file.
+- When the phone was locked just after the app was opened, the app could stop with "Vedalia couldn't start its browser
+  process" once the phone was unlocked. The time that the phone keeps the app frozen no longer counts as time to answer.
 
 ## 0.4.5.1 (2026-12-28)
 
