@@ -5,6 +5,9 @@
  */
 
 #include <AK/Atomic.h>
+#include <AK/HashMap.h>
+#include <AK/Mutex.h>
+#include <AK/NeverDestroyed.h>
 #include <AudioServer/PlatformAudio.h>
 #include <LibAudio/RecordStream.h>
 #include <LibCore/EventLoop.h>
@@ -14,6 +17,27 @@
 namespace Audio {
 
 namespace {
+
+class RecordStreamAAudio;
+
+// The streams that there are. AAudio can tell that a stream lost its device while the stream is being destroyed, so it
+// only gets the ID of the stream to tell, and nothing uses the stream itself unless it's still here.
+struct StreamRegistry {
+    static StreamRegistry& the()
+    {
+        static NeverDestroyed<StreamRegistry> registry;
+        return *registry;
+    }
+
+    struct Entry {
+        RecordStreamAAudio* stream { nullptr };
+        Core::EventLoop* control_loop { nullptr };
+    };
+
+    Mutex mutex;
+    HashMap<FlatPtr, Entry> entries;
+    FlatPtr next_id { 1 };
+};
 
 // Android's microphone. AAudio calls back on a thread of its own with each burst of samples, converted to the rate and
 // channels asked for. The app must hold the RECORD_AUDIO permission, which it asks the user for before a page captures.
@@ -30,6 +54,11 @@ public:
 
     virtual ~RecordStreamAAudio() override
     {
+        {
+            auto& registry = StreamRegistry::the();
+            MutexLocker locker(registry.mutex);
+            registry.entries.remove(m_id);
+        }
         if (!m_stream)
             return;
         m_is_closing.store(true);
@@ -48,8 +77,11 @@ private:
     RecordStreamAAudio(SampleSpecification specification, RecordCallback callback)
         : m_specification(specification)
         , m_callback(move(callback))
-        , m_control_loop(Core::EventLoop::is_running() ? &Core::EventLoop::current() : nullptr)
     {
+        auto& registry = StreamRegistry::the();
+        MutexLocker locker(registry.mutex);
+        m_id = registry.next_id++;
+        registry.entries.set(m_id, { this, Core::EventLoop::is_running() ? &Core::EventLoop::current() : nullptr });
     }
 
     ErrorOr<void> open()
@@ -68,7 +100,7 @@ private:
         // Pages capture mostly for calls, which want the echo of what the speaker plays taken out.
         AAudioStreamBuilder_setInputPreset(builder, AAUDIO_INPUT_PRESET_VOICE_COMMUNICATION);
         AAudioStreamBuilder_setDataCallback(builder, data_callback, this);
-        AAudioStreamBuilder_setErrorCallback(builder, error_callback, this);
+        AAudioStreamBuilder_setErrorCallback(builder, error_callback, reinterpret_cast<void*>(m_id));
         auto result = AAudioStreamBuilder_openStream(builder, &m_stream);
         AAudioStreamBuilder_delete(builder);
         if (result != AAUDIO_OK) {
@@ -114,21 +146,34 @@ private:
     // A disconnected device, such as a headset that was unplugged, ends the stream. The owner opens a new one.
     static void error_callback(AAudioStream*, void* user_data, aaudio_result_t error)
     {
-        auto& self = *static_cast<RecordStreamAAudio*>(user_data);
-        if (error != AAUDIO_ERROR_DISCONNECTED || !self.m_control_loop || self.m_is_closing.load() || self.m_did_report_loss.exchange(true))
+        if (error != AAUDIO_ERROR_DISCONNECTED)
             return;
-        self.m_control_loop->deferred_invoke([self = NonnullRefPtr(self)] {
-            if (!self->m_is_closing.load() && self->on_capture_lost)
-                self->on_capture_lost();
-        });
+        auto id = reinterpret_cast<FlatPtr>(user_data);
+        auto& registry = StreamRegistry::the();
+        MutexLocker locker(registry.mutex);
+        if (auto entry = registry.entries.get(id); entry.has_value() && entry->control_loop)
+            entry->control_loop->deferred_invoke([id] { report_loss(id); });
+    }
+
+    static void report_loss(FlatPtr id)
+    {
+        Function<void()> on_capture_lost;
+        {
+            auto& registry = StreamRegistry::the();
+            MutexLocker locker(registry.mutex);
+            // The owner hears of it once, and can destroy the stream then.
+            if (auto entry = registry.entries.get(id); entry.has_value())
+                on_capture_lost = move(entry->stream->on_capture_lost);
+        }
+        if (on_capture_lost)
+            on_capture_lost();
     }
 
     SampleSpecification m_specification;
     RecordCallback m_callback;
-    Core::EventLoop* m_control_loop { nullptr };
+    FlatPtr m_id { 0 };
     AAudioStream* m_stream { nullptr };
     Atomic<bool> m_is_closing { false };
-    Atomic<bool> m_did_report_loss { false };
 };
 
 }
