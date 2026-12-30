@@ -50,8 +50,13 @@ bool LocalNetworkGuard::remember_host(String const& host, HostLocation location)
     auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_domains();
     if (hosts.contains(host))
         return false;
-    if (hosts.size() >= maximum_remembered_hosts)
+    if (hosts.size() >= maximum_remembered_hosts) {
+        // NB: A site can make up any number of names, so it must not get an earlier one forgotten. Once there are too
+        //     many, was_on_internet() takes every name for one of these.
+        if (location == HostLocation::Internet)
+            return false;
         hosts.clear();
+    }
     hosts.set(host);
     return true;
 }
@@ -157,6 +162,13 @@ static bool names_a_local_host(URL::Host const& host)
     return !name.contains('.') || any_of(suffixes, [&](auto suffix) { return name.ends_with(suffix); });
 }
 
+static bool was_on_internet(String const& host)
+{
+    if (public_hosts().contains(host))
+        return true;
+    return public_hosts().size() >= maximum_remembered_hosts && !names_a_local_host(URL::Host { String { host } });
+}
+
 RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url, Optional<IsolationKey> const& key, CausedBy caused_by)
 {
     if (!is_enabled() || !request_url.host().has_value())
@@ -209,7 +221,7 @@ bool LocalNetworkGuard::may_connect_to(bool address_is_local)
 
     // A name that moves from the internet to the local network can take the pages that came from it along, which are
     // then of the same origin as the local device. TLS tells the device apart, but without it, nothing does.
-    if (m_is_domain && !m_is_authenticated && public_hosts().contains(m_host))
+    if (m_is_domain && !m_is_authenticated && was_on_internet(m_host))
         return false;
 
     switch (m_access) {
