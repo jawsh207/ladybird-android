@@ -3442,6 +3442,10 @@ void SeccompPolicy::allow_common_runtime()
     deny_current_directory_queries();
 }
 
+void SeccompPolicy::allow_reading_own_memory()
+{
+}
+
 void SeccompPolicy::deny_current_directory_queries()
 {
 #ifdef __NR_getcwd

@@ -51,6 +51,8 @@ public:
     void allow_gpu_device_operations();
     void allow_process_metadata();
     void allow_common_runtime();
+    // Reading the memory of any other process fails with EPERM.
+    void allow_reading_own_memory();
     void allow_prctl();
     void allow_exit();
 

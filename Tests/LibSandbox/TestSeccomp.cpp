@@ -273,6 +273,27 @@ TEST_CASE(runtime_policy_refuses_other_processes_and_resource_limit_changes)
         EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+#ifdef __NR_process_vm_readv
+TEST_CASE(own_memory_policy_reads_no_other_process)
+{
+    auto parent = getpid();
+    auto body = [&] {
+        int source = 42;
+        int destination = 0;
+        iovec local { .iov_base = &destination, .iov_len = sizeof(destination) };
+        iovec remote { .iov_base = &source, .iov_len = sizeof(source) };
+        VERIFY(syscall(__NR_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) == sizeof(source));
+        VERIFY(destination == source);
+        VERIFY(syscall(__NR_process_vm_readv, parent, &local, 1, &remote, 1, 0) == -1);
+        VERIFY(errno == EPERM);
+    };
+    auto status = run_with_policy([](auto& policy) { policy.allow_reading_own_memory(); }, body);
+    EXPECT(WIFEXITED(status));
+    if (WIFEXITED(status))
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+#endif
+
 TEST_CASE(executable_mappings_are_refused_without_killing_the_process)
 {
     auto body = [] {
