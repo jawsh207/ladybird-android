@@ -113,7 +113,7 @@ private:
     virtual void view_clear_backing_stores(u64) override;
 
     virtual void view_state_changed(u64, Hub::ViewState) override;
-    virtual void view_load_start(u64) override;
+    virtual void view_navigation_load_start(u64, URL::URL) override;
     virtual void view_load_finish(u64, URL::URL) override;
     virtual void view_title_change(u64, Utf16String) override;
     virtual void view_url_change(u64, URL::URL) override;
