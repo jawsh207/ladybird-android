@@ -5550,16 +5550,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val file = File(destination)
                 val tab = hubDownloadTabs.remove(id) ?: activeTab
                 // The file stays among the app's own until it may go into the Downloads folder.
-                askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) {
-                    try {
-                        val entry = downloads.importFile(file, url, isPrivate)
-                        makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
-                            .setAction(getString(R.string.action_open)) { openDownload(entry) }
-                            .show()
-                    } catch (e: Exception) {
-                        makeSnackbar(getString(R.string.save_failed, file.name, e.message), Snackbar.LENGTH_LONG).show()
-                    }
-                }
+                askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) { importDownload(file, url, isPrivate) }
             }
             // A download the engine paused by itself has an error; one paused on request has none.
             // Its file is incomplete until it resumes: even its size is the final one from the start, as the parts
@@ -5577,6 +5568,29 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     makeSnackbar(getString(R.string.download_failed_hub, File(destination).name), Snackbar.LENGTH_LONG).show()
             }
         }
+    }
+
+    /** Copies a finished download into the Downloads folder, which takes a while for a large file. */
+    private fun importDownload(file: File, url: String, isPrivate: Boolean) {
+        Thread {
+            val result = runCatching { downloads.importFile(file, url, isPrivate) }
+            runOnUiThread {
+                // Another activity may have taken this one's place by now, with a list of downloads of its own.
+                val activity = current ?: this
+                val entry = result.getOrNull()
+                if (entry != null)
+                    activity.downloads.add(entry)
+                if (activity.isDestroyed)
+                    return@runOnUiThread
+                if (entry != null) {
+                    activity.makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
+                        .setAction(getString(R.string.action_open)) { activity.openDownload(entry) }
+                        .show()
+                } else {
+                    activity.makeSnackbar(getString(R.string.save_failed, file.name, result.exceptionOrNull()?.message), Snackbar.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     /** Media started playing in the first tab or stopped playing in the last one. */

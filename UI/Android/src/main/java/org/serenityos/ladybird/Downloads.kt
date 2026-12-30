@@ -19,6 +19,7 @@ import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.net.URLDecoder
 
 /**
@@ -145,10 +146,26 @@ class Downloads(private val context: Context) {
             entry.contentUri?.let { runCatching { context.contentResolver.delete(Uri.parse(it), null, null) } }
     }
 
-    /** Moves a file that the Hub downloaded into the public Downloads folder and records it. */
+    /**
+     * Moves a file that the Hub downloaded into the public Downloads folder, and returns its entry for [add]. This takes a
+     * while for a large file, so call it off the main thread.
+     */
     fun importFile(source: File, url: String, isPrivate: Boolean): Entry {
         val name = sanitize(source.name)
         val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
+        val uri = createFile(name, type) { output -> source.inputStream().use { it.copyTo(output) } }
+        source.delete()
+        return Entry(-1, name, url, type, System.currentTimeMillis(), uri.toString(), isPrivate)
+    }
+
+    /** Records a file that [importFile] moved. */
+    fun add(entry: Entry) {
+        entries.add(0, entry)
+        save()
+    }
+
+    /** Writes a file into the public Downloads folder, where others see it once it's complete. */
+    private fun createFile(name: String, type: String, write: (OutputStream) -> Unit): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             if (type.isNotEmpty())
@@ -157,13 +174,15 @@ class Downloads(private val context: Context) {
         }
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error(context.getString(R.string.file_create_failed))
-        resolver.openOutputStream(uri)?.use { output -> source.inputStream().use { it.copyTo(output) } } ?: error(context.getString(R.string.file_write_failed))
-        resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        source.delete()
-        val entry = Entry(-1, name, url, type, System.currentTimeMillis(), uri.toString(), isPrivate)
-        entries.add(0, entry)
-        save()
-        return entry
+        try {
+            resolver.openOutputStream(uri)?.use(write) ?: error(context.getString(R.string.file_write_failed))
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        } catch (e: Exception) {
+            // Half a file would only take up the space that there may be too little of.
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        return uri
     }
 
     private fun saveDataUrl(url: String, name: String, type: String, isPrivate: Boolean): Entry {
@@ -177,16 +196,7 @@ class Downloads(private val context: Context) {
         else
             URLDecoder.decode(payload.replace("+", "%2B"), "UTF-8").toByteArray()
 
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, name)
-            if (type.isNotEmpty())
-                put(MediaStore.Downloads.MIME_TYPE, type)
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error(context.getString(R.string.file_create_failed))
-        resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error(context.getString(R.string.file_write_failed))
-        resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        val uri = createFile(name, type) { it.write(bytes) }
         return Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString(), isPrivate)
     }
 
