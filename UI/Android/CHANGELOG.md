@@ -20,6 +20,7 @@ explains how releases are made.
 - A site no longer gets a new passkey that the phone couldn't save.
 - Installing a site no longer closes the browser if its icon is a very long image.
 - A custom DNS server can be an IPv6 address, with brackets around it if a port follows.
+- Ctrl+A, Ctrl+C, Ctrl+V and other shortcuts of a hardware keyboard work in pages.
 
 ## 0.4.5.2 (2026-12-30)
 

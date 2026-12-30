@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.recyclerview.widget.RecyclerView
@@ -112,6 +114,36 @@ internal class BrowsingTest : BrowserTest() {
                 connection.performEditorAction(EditorInfo.IME_ACTION_GO)
             }
             server.waitForReport("sent", "Grüße, Ladybird 🐞")
+    /** As a keyboard with keys sends them, which type nothing with Ctrl held. */
+    @Test
+    fun editsWithTheKeyboardsShortcuts() = PageServer().use { server ->
+        server.servePage("/field", "Field", body = """
+            <input id="field" value="Vedalia" style="display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)">
+            <script>
+                field.onkeydown = event => report("key", (event.ctrlKey ? "Ctrl+" : "") + event.key);
+                field.oninput = () => report("value", "[" + field.value + "]");
+            </script>
+        """)
+        browse(server.url("/field")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
+            fun pressWithCtrl(keyCode: Int) = onPageView(scenario) { view ->
+                val time = SystemClock.uptimeMillis()
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    view.dispatchKeyEvent(KeyEvent(time, time, action, keyCode, 0, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON))
+            }
+            pressWithCtrl(KeyEvent.KEYCODE_A)
+            server.waitForReport("key", "Ctrl+a")
+            pressWithCtrl(KeyEvent.KEYCODE_X)
+            server.waitForReport("value", "[]")
+            pressWithCtrl(KeyEvent.KEYCODE_V)
+            server.waitForReport("value", "[Vedalia]")
+            pressWithCtrl(KeyEvent.KEYCODE_Z)
+            server.waitForReport("value", "[]")
+        }
+    }
+
         }
     }
 
