@@ -971,7 +971,7 @@ mod tests {
                 context,
             );
             builder.append(&fill_of(IntRect::new(10, 10, count, 20)), &[], context);
-            DisplayListStorage::recorded(&builder.finish(), tree.clone())
+            DisplayListStorage::recorded(&builder.finish())
         };
         let green = Color::from_rgb(0, 128, 0);
         let previous = scene_installing(list_of(green, 39), tree.clone());
