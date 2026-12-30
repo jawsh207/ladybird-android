@@ -44,6 +44,7 @@ class ExtensionPopup(
     private val isPrivate: Boolean,
     height: Int,
     private val dialogBuilder: () -> MaterialAlertDialogBuilder,
+    private val onExternalUrlFailed: (String) -> Unit,
     private val onDismissed: (ExtensionPopup) -> Unit,
 ) {
     private val density = context.resources.displayMetrics.density
@@ -140,7 +141,7 @@ class ExtensionPopup(
         override fun onThemeColorChange(color: Int) {}
         override fun onPullToRefresh(progress: Float) {}
         override fun onPullToRefreshEnd(refresh: Boolean) {}
-        override fun onExternalUrlFailed(url: String) {}
+        override fun onExternalUrlFailed(url: String) = this@ExtensionPopup.onExternalUrlFailed(url)
         override fun onNewWebView(activate: Boolean, pageIndex: Long): String? = null
         override fun onCloseRequested() = dismiss()
         override fun onActivateRequested() {}
