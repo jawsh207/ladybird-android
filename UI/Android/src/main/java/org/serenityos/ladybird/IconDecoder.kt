@@ -25,6 +25,7 @@ import android.util.Log
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 /**
  * Decodes the icon of a site in an isolated process, which has no permissions and no access to the app's files, so that
@@ -63,9 +64,10 @@ class IconDecoder : Service() {
         val image = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
 
         // NB: The image can have another format than the app reads, such as with 16 bits for each color.
-        val scale = minOf(1f, maximumSide.toFloat() / maxOf(image.width, image.height))
-        val width = (image.width * scale).toInt().coerceIn(1, maximumSide)
-        val height = (image.height * scale).toInt().coerceIn(1, maximumSide)
+        //     Its sides are rounded too, which would add up for a long one.
+        val scale = minOf(1f, maximumSide.toFloat() / longestSide)
+        val width = (bounds.outWidth * scale).roundToInt().coerceIn(1, maximumSide)
+        val height = (bounds.outHeight * scale).roundToInt().coerceIn(1, maximumSide)
         val icon = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         Canvas(icon).drawBitmap(image, null, Rect(0, 0, width, height), Paint(Paint.FILTER_BITMAP_FLAG))
         return icon
