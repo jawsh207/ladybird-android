@@ -21,6 +21,7 @@ import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URL
+import java.security.MessageDigest
 
 /** A site installed as an app, from its web app manifest (https://w3c.github.io/manifest/). */
 data class WebApp(
@@ -74,6 +75,12 @@ class WebApps(context: Context) {
 
     init {
         file.read(WebApp::fromJson).forEach { apps[it.id] = it }
+        // The icons had names that two apps could share.
+        for (id in apps.keys) {
+            val oldIcon = File(iconDirectory, "%08x.png".format(id.hashCode()))
+            if (oldIcon.exists())
+                oldIcon.renameTo(iconFile(id))
+        }
     }
 
     operator fun get(id: String): WebApp? = apps[id]
@@ -83,14 +90,14 @@ class WebApps(context: Context) {
         file.write(apps.values.map { it.toJson() })
         if (icon != null) {
             iconDirectory.mkdirs()
-            runCatching { File(iconDirectory, iconFileName(app.id)).outputStream().use { icon.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+            runCatching { iconFile(app.id).outputStream().use { icon.compress(Bitmap.CompressFormat.PNG, 100, it) } }
         }
     }
 
     /** The icon that Android shows for the app among recent apps. */
-    fun icon(id: String): Bitmap? = runCatching { BitmapFactory.decodeFile(File(iconDirectory, iconFileName(id)).path) }.getOrNull()
+    fun icon(id: String): Bitmap? = runCatching { BitmapFactory.decodeFile(iconFile(id).path) }.getOrNull()
 
-    private fun iconFileName(id: String) = "%08x.png".format(id.hashCode())
+    private fun iconFile(id: String) = File(iconDirectory, "${keyOf(id)}.png")
 
     /** What a manifest says about the app, with its icons still to be fetched. */
     class Manifest(val app: WebApp, val icons: List<Icon>)
@@ -102,6 +109,10 @@ class WebApps(context: Context) {
         private const val MAXIMUM_ICON_BYTES = 4 * 1024 * 1024
         /** Adaptive icons are 108 dp, of which the launcher shows the middle 72 dp or less. */
         const val ICON_SIZE = 432
+
+        /** A short name for the app with this id. No site can make up an id that has the name of another's. */
+        fun keyOf(id: String): String =
+            MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
 
         /** Whether the page's connection is secure, as only such sites may be installed. The device itself counts. */
         fun isSecure(url: String): Boolean {

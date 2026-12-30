@@ -14,6 +14,7 @@ explains how releases are made.
 - The reader view no longer stays empty for some pages.
 - A message of a page names the site that shows it, also when that's another site's frame in the page.
 - Files that you pick for a site, or to import, are only taken from other apps.
+- Installed sites always have an icon of their own on the home screen.
 - Bookmarks and installed sites are no longer lost if the phone turns off just as the app saves them.
 
 ## 0.4.5.2 (2026-12-30)

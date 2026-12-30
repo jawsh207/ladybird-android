@@ -4536,14 +4536,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     .setData(android.net.Uri.parse(installed.startUrl))
                     .putExtra(EXTRA_SHORTCUT_TOKEN, store.shortcutToken)
                     .putExtra(EXTRA_WEB_APP, installed.id)
-                val info = android.content.pm.ShortcutInfo.Builder(this, "app:${installed.id.hashCode()}")
+                // A site installed before keeps its icon on the home screen, which gets the new name and icon. Shortcuts made
+                // by older versions have another kind of id, so what they open tells whose they are.
+                val pinnedId = shortcuts.pinnedShortcuts.find { it.intent?.getStringExtra(EXTRA_WEB_APP) == installed.id }?.id
+                val info = android.content.pm.ShortcutInfo.Builder(this, pinnedId ?: "app:${WebApps.keyOf(installed.id)}")
                     .setShortLabel(installed.shortName)
                     .setLongLabel(installed.name)
                     .setIcon(Icon.createWithAdaptiveBitmap(icon))
                     .setIntent(intent)
                     .build()
-                // A site installed before keeps its icon on the home screen, which gets the new name and icon.
-                if (shortcuts.pinnedShortcuts.any { it.id == info.id })
+                if (pinnedId != null)
                     shortcuts.updateShortcuts(listOf(info))
                 else
                     shortcuts.requestPinShortcut(info, null)
