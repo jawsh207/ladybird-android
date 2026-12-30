@@ -161,7 +161,10 @@ private:
     virtual void window_request(WebView::WindowRequest, IPC::Reply<Optional<String>, Optional<u64>>) override;
     virtual void extension_idle_time(IPC::Reply<u64>) override;
     virtual void extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>>) override;
+    virtual void extension_add_history_visit(WebView::ExtensionHistoryVisit, IPC::Reply<bool>) override;
+    virtual void extension_remove_history_entry(URL::URL, IPC::Reply<bool>) override;
     virtual void extension_bookmarks_read(IPC::Reply<String>) override;
+    virtual void extension_bookmarks_edit(String, IPC::Reply<String>) override;
     virtual void extension_read_closed_tabs(IPC::Reply<String>) override;
     virtual void extension_restore_closed_tab(Optional<u64>, IPC::Reply<Optional<String>, u64>) override;
 

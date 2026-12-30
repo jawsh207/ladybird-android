@@ -850,16 +850,33 @@ void HubConnection::extension_idle_time(IPC::Reply<u64> reply)
     reply(0);
 }
 
-// FIXME: Let extensions search the history, read the bookmarks and the recently closed tabs, which the app keeps in
-//        BrowserStore.kt. Until then they find none, rather than waiting for an answer forever.
+// FIXME: Let extensions search and change the history and the bookmarks, and read the recently closed tabs, which the app
+//        keeps in BrowserStore.kt. Until then they find none and their changes fail, rather than waiting for an answer
+//        forever.
 void HubConnection::extension_history_search(WebView::ExtensionHistorySearch, IPC::Reply<Vector<WebView::ExtensionHistoryPage>> reply)
 {
     reply({});
 }
 
+void HubConnection::extension_add_history_visit(WebView::ExtensionHistoryVisit, IPC::Reply<bool> reply)
+{
+    reply(false);
+}
+
+void HubConnection::extension_remove_history_entry(URL::URL, IPC::Reply<bool> reply)
+{
+    reply(false);
+}
+
 void HubConnection::extension_bookmarks_read(IPC::Reply<String> reply)
 {
     reply("[]"_string);
+}
+
+void HubConnection::extension_bookmarks_edit(String, IPC::Reply<String> reply)
+{
+    // What WebView::ExtensionPlaces::edit_bookmarks() answers for an edit that it can't make.
+    reply(R"({"error":"The bookmarks cannot be changed"})"_string);
 }
 
 void HubConnection::extension_read_closed_tabs(IPC::Reply<String> reply)
