@@ -2516,7 +2516,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val fds = mutableListOf<Int>()
             for (uri in uris) {
                 try {
-                    val fd = resolver.openFileDescriptor(uri, "r")?.detachFd() ?: continue
+                    val fd = resolver.openFileDescriptor(PickedFiles.require(applicationContext, uri), "r")?.detachFd() ?: continue
                     names.add(displayName(uri))
                     fds.add(fd)
                 } catch (e: Exception) {
@@ -4924,7 +4924,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private val bookmarkImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@registerForActivityResult
         Thread {
-            val html = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytesUpTo(MAX_BOOKMARK_FILE_SIZE) } }
+            val html = runCatching { contentResolver.openInputStream(PickedFiles.require(this, uri))!!.use { it.readBytesUpTo(MAX_BOOKMARK_FILE_SIZE) } }
                 .onFailure { android.util.Log.w("Ladybird", "The file of bookmarks can't be read: ${it.message}") }.getOrNull()?.decodeToString()
             val bookmarks = html?.let { BookmarkFile.read(it, System.currentTimeMillis()) }
             runOnUiThread {
@@ -4945,7 +4945,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val html = BookmarkFile.write(store.bookmarks)
         Thread {
             // "t" empties a file that the user chose to replace.
-            val written = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(html.encodeToByteArray()) } }
+            val written = runCatching { contentResolver.openOutputStream(PickedFiles.require(this, uri), "wt")!!.use { it.write(html.encodeToByteArray()) } }
                 .onFailure { android.util.Log.w("Ladybird", "The bookmarks can't be exported: ${it.message}") }.isSuccess
             runOnUiThread {
                 Toast.makeText(this, if (written) R.string.bookmarks_exported else R.string.bookmarks_export_failed, Toast.LENGTH_LONG).show()
@@ -5089,7 +5089,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 // The Hub keeps a file of its own once it has installed one, and doesn't say when it's done with this.
                 directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > DateUtils.HOUR_IN_MILLIS }?.forEach { it.delete() }
                 val file = File(directory, "install-${System.currentTimeMillis()}.xpi")
-                contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use { input.copyTo(it) } }
+                contentResolver.openInputStream(PickedFiles.require(this, uri))!!.use { input -> file.outputStream().use { input.copyTo(it) } }
                 file
             } catch (e: Exception) {
                 null
