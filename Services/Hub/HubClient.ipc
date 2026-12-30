@@ -480,6 +480,8 @@ struct Hub::ViewState {
     Gfx::Color page_background_color;
     Optional<URL::Origin> permission_origin;
     Vector<WebView::SitePermissionRow> site_permission_rows;
+    // What the Android port added: whether the user chose to trust a certificate that failed for the displayed URL's host.
+    bool has_certificate_exception;
 }
 
 // What the Hub tells the UI.

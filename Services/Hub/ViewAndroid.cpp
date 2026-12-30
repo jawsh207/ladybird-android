@@ -6,6 +6,7 @@
 
 // What a view forwards to the UI of what the Android port added. It's built on every platform, as the messages are.
 
+#include <AK/AnyOf.h>
 #include <AK/LexicalPath.h>
 #include <Hub/ConnectionFromUI.h>
 #include <Hub/View.h>
@@ -53,6 +54,17 @@ void View::forward_android_callbacks_to_ui()
     };
 }
 
+// NB: The site may have another certificate by now, which didn't need the user's trust. The UI is told of the trust all
+//     the same, as nothing says which certificate a page came with.
+bool View::has_certificate_exception() const
+{
+    auto const& url = displayed_url();
+    if (url.scheme() != "https"sv || session().trusted_certificates.is_empty())
+        return false;
+    auto host = url.serialized_host().to_byte_string();
+    return any_of(session().trusted_certificates, [&](auto const& certificate) {
+        return certificate.host == host && certificate.port == url.port_or_default();
+    });
 }
 
 void View::allow_host_without_https(String host)

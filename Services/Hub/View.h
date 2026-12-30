@@ -67,6 +67,7 @@ public:
     void allow_host_without_https(String host);
     // A picture of the whole page in a file, which the UI deletes once it's done with it, as to print the page.
     void take_full_screenshot(u64 request_id);
+    bool has_certificate_exception() const;
 
 private:
     // ^WebView::ViewImplementation
