@@ -7,7 +7,9 @@
 //! A display list as the chunks it is cut into, in paint order: chunks another process sent that passed validation, or
 //! the chunks of a recording this process made, with the visual context tree it was recorded against.
 
-use super::builder::{HEADER_SIZE, RecordedDisplayList, for_each_command, read_command, read_header};
+use super::builder::{
+    HEADER_SIZE, RecordedDisplayList, bounding_rect_computed_from_payload, for_each_command, read_command, read_header,
+};
 use super::chunks::{Chunk, ChunkId, DisplayListChunk, chunk_id, chunks_of};
 use super::commands::{
     ContextRef, DeclareMaskContent, DisplayListCommandHeader, DisplayListCommandRun, DisplayListCommandType,
@@ -20,8 +22,9 @@ use super::summary::{DisplayListSummary, summarize, summary_of_pieces};
 use super::tile_keys::{ChunkPlacedInRasterSpace, ContentHash, RecordTable};
 use super::validate::validate_tape;
 use crate::visual_context::VisualContextTree;
+use libgfx_rust::IntRect;
 use libipc_rust::wire::{Decode, Encode};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -105,6 +108,56 @@ impl ListSpan {
     pub fn contains(&self, position: ListPosition) -> bool {
         self.begin <= position && position < self.end
     }
+}
+
+/// For each group, the records of its runs in those of `chunks` that are not among `other_chunks`, each with its context.
+fn records_of_groups_only_in<'a>(
+    chunks: &'a [Arc<ListChunk>],
+    other_chunks: &[Arc<ListChunk>],
+    group_count: usize,
+    group_of: &impl Fn(&DisplayListCommandRun) -> Option<usize>,
+) -> Vec<Vec<(ContextRef, &'a [u8])>> {
+    let ids_of_other_chunks: HashSet<ChunkId> = other_chunks.iter().map(|chunk| chunk.id).collect();
+    let mut records_of_groups = vec![Vec::new(); group_count];
+    for chunk in chunks.iter().filter(|chunk| !ids_of_other_chunks.contains(&chunk.id)) {
+        for run in chunk.runs() {
+            if let Some(group) = group_of(run) {
+                let bytes = &chunk.records()[run.offset as usize..(run.offset + run.size) as usize];
+                for_each_command(bytes, |_, offset, payload| {
+                    records_of_groups[group].push((run.context, &bytes[offset..offset + HEADER_SIZE + payload.len()]));
+                });
+            }
+        }
+    }
+    records_of_groups
+}
+
+/// Those of `records` that `previous_records` does not have in their place. Where records were added or removed, those
+/// between the first and the last difference count.
+fn records_that_differ<'a>(
+    records: &[(ContextRef, &'a [u8])],
+    previous_records: &[(ContextRef, &[u8])],
+) -> Vec<(ContextRef, &'a [u8])> {
+    if records.len() == previous_records.len() {
+        return records
+            .iter()
+            .zip(previous_records)
+            .filter(|(record, previous_record)| record != previous_record)
+            .map(|(&record, _)| record)
+            .collect();
+    }
+    let same_at_start = records
+        .iter()
+        .zip(previous_records)
+        .take_while(|(record, previous_record)| record == previous_record)
+        .count();
+    let same_at_end = records[same_at_start..]
+        .iter()
+        .rev()
+        .zip(previous_records[same_at_start..].iter().rev())
+        .take_while(|(record, previous_record)| record == previous_record)
+        .count();
+    records[same_at_start..records.len() - same_at_end].to_vec()
 }
 
 /// A chunk that display lists hold, named by what it holds: its records in memory aligned for every command struct,
@@ -350,6 +403,49 @@ impl DisplayListStorage {
     /// The runs of the list in paint order.
     pub fn runs(&self) -> impl Iterator<Item = &DisplayListCommandRun> + Clone {
         self.chunks_in_paint_order.iter().flat_map(|chunk| chunk.runs().iter())
+    }
+
+    /// For each of `group_count` groups of runs, the bounds of what its runs draw otherwise than in `previous`, by the
+    /// contexts they are in. `group_of` names the group of a run in either list, if it is in one.
+    pub fn changes_of_groups_from(
+        &self,
+        previous: &Self,
+        group_count: usize,
+        group_of: impl Fn(&DisplayListCommandRun) -> Option<usize>,
+    ) -> Vec<Vec<(ContextRef, IntRect)>> {
+        let (chunks, previous_chunks) = (self.chunks(), previous.chunks());
+        let is_same = |(chunk, previous_chunk): &(&Arc<ListChunk>, &Arc<ListChunk>)| chunk.id == previous_chunk.id;
+        let same_at_start = chunks.iter().zip(previous_chunks).take_while(is_same).count();
+        let (chunks, previous_chunks) = (&chunks[same_at_start..], &previous_chunks[same_at_start..]);
+        let same_at_end = chunks
+            .iter()
+            .rev()
+            .zip(previous_chunks.iter().rev())
+            .take_while(is_same)
+            .count();
+        let chunks = &chunks[..chunks.len() - same_at_end];
+        let previous_chunks = &previous_chunks[..previous_chunks.len() - same_at_end];
+
+        let records = records_of_groups_only_in(chunks, previous_chunks, group_count, &group_of);
+        let previous_records = records_of_groups_only_in(previous_chunks, chunks, group_count, &group_of);
+        records
+            .iter()
+            .zip(&previous_records)
+            .map(|(records, previous_records)| {
+                let mut changes: Vec<(ContextRef, IntRect)> = Vec::new();
+                for (context, record) in records_that_differ(records, previous_records) {
+                    let Some(rect) = bounding_rect_computed_from_payload(&read_header(record), &record[HEADER_SIZE..])
+                    else {
+                        continue;
+                    };
+                    match changes.last_mut() {
+                        Some((last_context, bounds)) if *last_context == context => *bounds = bounds.united(rect),
+                        _ => changes.push((context, rect)),
+                    }
+                }
+                changes
+            })
+            .collect()
     }
 
     /// The index among the runs of the list of the first run of the chunk at `chunk_index`.
@@ -686,12 +782,64 @@ pub fn receive_packed_chunks(packed: &[u8], sizes: &[PackedChunkSize]) -> Result
 mod tests {
     use super::*;
     use crate::display_list::builder::DisplayListBuilder;
-    use crate::display_list::commands::{EffectNodeIndex, FillRect};
+    use crate::display_list::commands::{EffectNodeIndex, FillRect, SpatialNodeIndex};
     use crate::display_list::test_fixtures::{fill, scroll_bar};
-    use libgfx_rust::{Color, IntRect};
+    use libgfx_rust::Color;
 
     fn fill_rect(y: i32) -> FillRect {
         fill(IntRect::new(0, y, 10, 10), Color::default())
+    }
+
+    #[test]
+    fn only_what_changed_in_a_group_counts_as_its_change() {
+        const UNGROUPED: u32 = 9;
+        let context_of = |group: u32| ContextRef {
+            spatial: SpatialNodeIndex(group),
+            ..ContextRef::default()
+        };
+        // A chunk for each of `chunks`, with a rect at each of its rows in the context of a group.
+        let list_of = |chunks: &[&[(u32, i32)]]| {
+            let mut builder = DisplayListBuilder::new();
+            for chunk in chunks {
+                for &(group, row) in *chunk {
+                    builder.append(&fill_rect(row), &[], context_of(group));
+                }
+                builder.end_chunk();
+            }
+            DisplayListStorage::of_builder(&builder)
+        };
+        let changes = |list: &DisplayListStorage, previous: &DisplayListStorage| {
+            list.changes_of_groups_from(previous, 3, |run| {
+                (run.context.spatial.0 != UNGROUPED).then_some(run.context.spatial.0 as usize)
+            })
+        };
+        let rows =
+            |group: u32, begin: i32, end: i32| vec![(context_of(group), IntRect::new(0, begin, 10, end - begin))];
+        let list = list_of(&[&[(0, 10), (0, 50), (0, 90), (1, 20)], &[(2, 30)], &[(UNGROUPED, 40)]]);
+        assert_eq!(changes(&list, &list), [vec![], vec![], vec![]]);
+
+        // Neither what stayed the same in the group nor another group in the same chunk is part of the change.
+        let one_changed = list_of(&[&[(0, 10), (0, 51), (0, 90), (1, 20)], &[(2, 30)], &[(UNGROUPED, 40)]]);
+        assert_eq!(changes(&one_changed, &list), [rows(0, 51, 61), vec![], vec![]]);
+        let two_changed = list_of(&[&[(0, 11), (0, 51), (0, 90), (1, 20)], &[(2, 30)], &[(UNGROUPED, 40)]]);
+        assert_eq!(changes(&two_changed, &list), [rows(0, 11, 61), vec![], vec![]]);
+
+        let other_content_changed = list_of(&[
+            &[(UNGROUPED, 0)],
+            &[(0, 10), (0, 50), (0, 90), (1, 20)],
+            &[(2, 30)],
+            &[(UNGROUPED, 41)],
+        ]);
+        assert_eq!(changes(&other_content_changed, &list), [vec![], vec![], vec![]]);
+
+        let one_added = list_of(&[
+            &[(0, 10), (0, 50), (0, 70), (0, 90), (1, 20)],
+            &[(2, 30)],
+            &[(UNGROUPED, 40)],
+        ]);
+        assert_eq!(changes(&one_added, &list), [rows(0, 70, 80), vec![], vec![]]);
+        // What was removed draws nothing any more.
+        assert_eq!(changes(&list, &one_added), [vec![], vec![], vec![]]);
     }
 
     #[test]

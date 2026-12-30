@@ -9,7 +9,9 @@
 use crate::layer_plan::{LayerPlan, PreparedLayerPlan, WantedLayerPlan};
 use ak::time::MonotonicTime;
 use libcompositing_rust::display_list::animated_transform_spaces::nodes_that_can_anchor_spaces_in_motion;
-use libcompositing_rust::display_list::commands::{CanvasId, ClipMode, SpatialNodeIndex};
+use libcompositing_rust::display_list::commands::{
+    CanvasId, ClipMode, ContextRef, DisplayListCommandRun, SpatialNodeIndex,
+};
 use libcompositing_rust::scrolling::{DisplayList, ScrollStateSnapshot, TransformWithOrigin};
 use libcompositing_rust::visual_animation::VisualAnimationSample;
 use libcompositing_rust::visual_context::{
@@ -116,6 +118,42 @@ const SCALE_ROUNDING_OF_RASTER_TO_FRAME: f32 = 1e-4;
 const LARGEST_RASTER_SCALE: i32 = 8;
 
 const DISTANCE_CONTENT_COUNTS_AS_VISIBLE_WITHIN: i32 = 256;
+
+/// Where `rect` of `context` shows in the viewport, without the parts that the rects among its clips cut off.
+fn rect_within_its_clips(
+    tree: &VisualContextTree,
+    world: &WorldTransforms,
+    context: ContextRef,
+    rect: IntRect,
+) -> FloatRect {
+    tree.clip_chain_from(context.clip)
+        .filter_map(|clip| {
+            let node = &tree.clip_nodes[clip.0 as usize];
+            match &node.data {
+                ClipNodeData::Rect(clip) if clip.mode == ClipMode::Intersect => {
+                    Some(world.map_rect_to_root(node.spatial, clip.rect))
+                }
+                _ => None,
+            }
+        })
+        .fold(
+            world.map_rect_to_root(context.spatial, rect.to_float()),
+            |rect, clip_rect| rect.intersected(clip_rect),
+        )
+}
+
+/// For each spatial node, the position among `nodes`, which are in the order of their indices, of the nearest one at or
+/// above it.
+fn position_of_node_at_or_above_each(tree: &VisualContextTree, nodes: &[SpatialNodeIndex]) -> Vec<Option<usize>> {
+    let mut position_of_node_at_or_above: Vec<Option<usize>> = vec![None; tree.spatial_nodes.len()];
+    tree.visit_spatial_nodes_parents_first(|index| {
+        position_of_node_at_or_above[index] = nodes
+            .binary_search(&SpatialNodeIndex(index as u32))
+            .ok()
+            .or(position_of_node_at_or_above[tree.spatial_nodes[index].parent.0 as usize]);
+    });
+    position_of_node_at_or_above
+}
 
 /// The raster scale of frames that show the page zoomed by `zoom` at rest: the smallest power of two the zoom does not
 /// pass, so that frames scale their raster down, by at most half.
@@ -314,13 +352,7 @@ impl ContextScene {
         if nodes.is_empty() {
             return Vec::new();
         }
-        let mut position_of_node_at_or_above: Vec<Option<usize>> = vec![None; tree.spatial_nodes.len()];
-        tree.visit_spatial_nodes_parents_first(|index| {
-            position_of_node_at_or_above[index] = nodes
-                .binary_search(&SpatialNodeIndex(index as u32))
-                .ok()
-                .or(position_of_node_at_or_above[tree.spatial_nodes[index].parent.0 as usize]);
-        });
+        let position_of_node_at_or_above = position_of_node_at_or_above_each(tree, &nodes);
         let world = WorldTransforms::new(tree, scroll_offsets, None);
         let near_viewport = viewport_rect
             .inflated_edges(
@@ -335,29 +367,65 @@ impl ContextScene {
             let Some(position) = position_of_node_at_or_above[run.context.spatial.0 as usize] else {
                 continue;
             };
-            let visible_rect = tree
-                .clip_chain_from(run.context.clip)
-                .filter_map(|clip| {
-                    let node = &tree.clip_nodes[clip.0 as usize];
-                    match &node.data {
-                        ClipNodeData::Rect(clip) if clip.mode == ClipMode::Intersect => {
-                            Some(world.map_rect_to_root(node.spatial, clip.rect))
-                        }
-                        _ => None,
-                    }
-                })
-                .fold(
-                    world
-                        .map_rect_to_root(run.context.spatial, run.ink_bounds.to_float())
-                        .intersected(near_viewport),
-                    |visible_rect, clip_rect| visible_rect.intersected(clip_rect),
-                );
+            let visible_rect =
+                rect_within_its_clips(tree, &world, run.context, run.ink_bounds).intersected(near_viewport);
             visible_rects[position] = visible_rects[position].united(visible_rect);
         }
         nodes
             .into_iter()
             .zip(visible_rects)
             .map(|(node, visible_rect)| (node, (visible_rect.width * visible_rect.height) as i64))
+            .collect()
+    }
+
+    /// Those of `nodes` whose content can have layers of its own while their transforms are in motion, and is not what it
+    /// was in `previous_list`, each with the share of its content that what changed lies in.
+    pub fn transforms_with_other_content_than_in(
+        &self,
+        previous_list: &DisplayList,
+        nodes: &[SpatialNodeIndex],
+        scroll_offsets: &[FloatPoint],
+    ) -> Vec<(SpatialNodeIndex, f32)> {
+        let (Some(list), Some(tree)) = (&self.display_list, &self.visual_context_tree) else {
+            return Vec::new();
+        };
+        let nodes = nodes_that_can_anchor_spaces_in_motion(tree, nodes);
+        if nodes.is_empty() {
+            return Vec::new();
+        }
+        let position_of_node_at_or_above = position_of_node_at_or_above_each(tree, &nodes);
+        let position_of =
+            |run: &DisplayListCommandRun| *position_of_node_at_or_above.get(run.context.spatial.0 as usize)?;
+        let changes = list
+            .storage()
+            .changes_of_groups_from(previous_list.storage(), nodes.len(), position_of);
+        if changes.iter().all(Vec::is_empty) {
+            return Vec::new();
+        }
+        let world = WorldTransforms::new(tree, scroll_offsets, None);
+        let mut content_rects = vec![FloatRect::default(); nodes.len()];
+        for run in list.storage().runs() {
+            if let Some(position) = position_of(run)
+                && !changes[position].is_empty()
+            {
+                content_rects[position] =
+                    content_rects[position].united(rect_within_its_clips(tree, &world, run.context, run.ink_bounds));
+            }
+        }
+        nodes
+            .into_iter()
+            .zip(changes)
+            .zip(content_rects)
+            .filter_map(|((node, changes), content_rect)| {
+                let changed_rect = changes
+                    .into_iter()
+                    .fold(FloatRect::default(), |changed_rect, (context, rect)| {
+                        changed_rect.united(rect_within_its_clips(tree, &world, context, rect))
+                    });
+                let changed_area = changed_rect.width * changed_rect.height;
+                let content_area = content_rect.width * content_rect.height;
+                (changed_area > 0.0 && content_area > 0.0).then(|| (node, (changed_area / content_area).min(1.0)))
+            })
             .collect()
     }
 
@@ -802,7 +870,7 @@ mod tests {
     use super::*;
     use libcompositing_rust::animation_timing::{AnimationEffectTiming, TimeValue};
     use libcompositing_rust::display_list::builder::DisplayListBuilder;
-    use libcompositing_rust::display_list::commands::{ContextRef, EffectNodeIndex, FillRect, SpatialNodeIndex};
+    use libcompositing_rust::display_list::commands::{EffectNodeIndex, FillRect};
     use libcompositing_rust::display_list::storage::DisplayListStorage;
     use libcompositing_rust::easing::{Easing, STEP_POSITION_JUMP_START};
     use libcompositing_rust::host::FfiVisualAnimationTargetKind;
@@ -882,6 +950,51 @@ mod tests {
         snapshot.set_device_offset_for_index(scroller, FloatPoint { x: 0.0, y: -10.0 });
         scene.resolve_sticky_offsets(&mut snapshot);
         assert_eq!(snapshot.device_offset_for_index(sticky).y, 0.0);
+    }
+
+    #[test]
+    fn only_the_share_of_moving_content_that_changed_counts() {
+        const PANEL: IntRect = IntRect::new(0, 0, 400, 200);
+        let mut tree = VisualContextTree::create_identity();
+        let moving = tree.append_spatial(
+            SpatialData::Transform(TransformData {
+                matrix: translation_matrix(30.0, 40.0, 0.0),
+                ..TransformData::default()
+            }),
+            VISUAL_VIEWPORT_NODE_INDEX,
+        );
+        let tree = Arc::new(tree);
+        // A panel that moves with a counter on it, which is as wide as it counts.
+        let list_of = |color: Color, count: i32| {
+            let context = ContextRef {
+                spatial: moving,
+                ..ContextRef::default()
+            };
+            let mut builder = DisplayListBuilder::new();
+            builder.append(
+                &FillRect {
+                    color,
+                    ..fill_of(PANEL)
+                },
+                &[],
+                context,
+            );
+            builder.append(&fill_of(IntRect::new(10, 10, count, 20)), &[], context);
+            DisplayListStorage::recorded(&builder.finish(), tree.clone())
+        };
+        let green = Color::from_rgb(0, 128, 0);
+        let previous = scene_installing(list_of(green, 39), tree.clone());
+        let previous_list = previous.display_list().as_ref().expect("the scene has a list");
+        let changes = |color: Color, count: i32| {
+            scene_installing(list_of(color, count), tree.clone()).transforms_with_other_content_than_in(
+                previous_list,
+                &[moving],
+                &[],
+            )
+        };
+        assert!(changes(green, 39).is_empty());
+        assert_eq!(changes(green, 40), [(moving, 0.01)]);
+        assert_eq!(changes(Color::from_rgb(0, 0, 128), 39), [(moving, 1.0)]);
     }
 
     const VIEWPORT_SIZE: IntSize = IntSize {

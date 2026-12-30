@@ -973,6 +973,7 @@ impl ContextState {
         };
         let scroll_offsets_of_known_nodes = self.scroll_offsets_by_stable_id();
         let previous_tree = self.scene.visual_context_tree().clone();
+        let previous_list = self.scene.display_list().clone();
         self.scene.install(Rc::new(update.display_list), update.tree, now);
         self.note_transforms_the_page_changed(previous_tree, now);
         self.keyboard_scroll_controller.forget_target();
@@ -994,6 +995,7 @@ impl ContextState {
             &scroll_offsets_of_known_nodes,
             Some(previous_scroll_state),
         );
+        self.note_content_the_page_changed(previous_list, now);
         self.adopt_keyboard_scroll_state(update.keyboard_scroll_state);
         true
     }
