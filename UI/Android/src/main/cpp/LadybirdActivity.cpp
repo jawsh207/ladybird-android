@@ -1087,7 +1087,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguagesChanged(J
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeysState(JNIEnv*, jclass, jboolean, jbyteArray);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong, jboolean);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong, jboolean, jboolean);
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAddIsolatedLauncher(JNIEnv*, jclass, jint);
 
@@ -1113,10 +1113,10 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeysState(JNIEnv* env, j
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong verification_id, jboolean is_verified)
+Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong verification_id, jboolean is_verified, jboolean can_save_credentials)
 {
     if (s_hub_connection)
-        s_hub_connection->async_platform_authenticator_user_verified(static_cast<u64>(verification_id), is_verified);
+        s_hub_connection->async_platform_authenticator_user_verified(static_cast<u64>(verification_id), is_verified, can_save_credentials);
 }
 
 extern "C" JNIEXPORT void JNICALL

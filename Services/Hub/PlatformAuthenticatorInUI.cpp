@@ -142,11 +142,12 @@ u64 PlatformAuthenticatorInUI::verify_user(String const& action, RequestPin, Fun
     return m_open_verification_id;
 }
 
-void PlatformAuthenticatorInUI::did_verify_user(u64 verification_id, bool is_verified)
+void PlatformAuthenticatorInUI::did_verify_user(u64 verification_id, bool is_verified, bool can_save_credentials)
 {
     if (verification_id == 0 || verification_id != m_open_verification_id)
         return;
     m_open_verification_id = 0;
+    m_can_save_credentials = can_save_credentials;
     if (auto on_verified = move(m_on_verified))
         on_verified(is_verified);
 }
@@ -157,7 +158,7 @@ void PlatformAuthenticatorInUI::cancel_user_verification(u64 user_verification_i
         return;
     if (auto* ui = ConnectionFromUI::the())
         ui->send<Messages::HubClient::PlatformAuthenticatorCancelUserVerification>(user_verification_id);
-    did_verify_user(user_verification_id, false);
+    did_verify_user(user_verification_id, false, false);
 }
 
 Optional<Vector<WebView::PublicKeyCredentialSource>> PlatformAuthenticatorInUI::load_credentials()
@@ -170,7 +171,7 @@ Optional<Vector<WebView::PublicKeyCredentialSource>> PlatformAuthenticatorInUI::
 bool PlatformAuthenticatorInUI::store_credential(WebView::PublicKeyCredentialSource const& credential)
 {
     // NB: Before the UI gave its credentials, saving the new one alone would lose the others.
-    if (!s_platform_credentials.has_value() || !ConnectionFromUI::the())
+    if (!s_platform_credentials.has_value() || !m_can_save_credentials || !ConnectionFromUI::the())
         return false;
     s_platform_credentials->remove_all_matching([&](auto const& stored) { return stored.id == credential.id; });
     s_platform_credentials->append(credential);

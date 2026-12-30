@@ -5701,14 +5701,18 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     @Suppress("unused") // Called from native code.
     private fun onPasskeyVerifyUser(verificationId: Long, action: String) {
-        Passkeys.verifyUser(this, verificationId, action) { verified -> nativePasskeyUserVerified(verificationId, verified) }
+        Passkeys.verifyUser(this, verificationId, action) { verified ->
+            nativePasskeyUserVerified(verificationId, verified, canSave = verified && Passkeys.canSave(this))
+        }
     }
 
     @Suppress("unused") // Called from native code.
     private fun onPasskeyCancelUserVerification(verificationId: Long) = Passkeys.cancelVerification(verificationId)
 
     @Suppress("unused") // Called from native code.
-    private fun onPasskeysSave(credentialsJson: ByteArray) = Passkeys.save(this, credentialsJson)
+    private fun onPasskeysSave(credentialsJson: ByteArray) {
+        Passkeys.save(this, credentialsJson)
+    }
 
     private val passkeyPrompts = mutableMapOf<Tab, Dialog>()
 
@@ -6052,7 +6056,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private const val PASSKEY_OTHER_WAYS_TO_CREATE = 5
 
         @JvmStatic private external fun nativePasskeysState(canVerifyUser: Boolean, credentialsJson: ByteArray?)
-        @JvmStatic private external fun nativePasskeyUserVerified(verificationId: Long, verified: Boolean)
+        @JvmStatic private external fun nativePasskeyUserVerified(verificationId: Long, verified: Boolean, canSave: Boolean)
 
         @JvmStatic private external fun nativeTranslatorLanguageDetected(requestId: Long, language: String?)
         @JvmStatic private external fun nativeTranslatorTargetLanguagesReady(requestId: Long, languages: Array<String>, needsDownload: BooleanArray, downloading: BooleanArray)
