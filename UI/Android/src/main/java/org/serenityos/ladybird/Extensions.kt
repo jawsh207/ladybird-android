@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -54,6 +55,8 @@ class ExtensionPopup(
     private var dismissed = false
     /** The dialogs of the page that are open, by the WebViewImplementation.QUESTION_* kind of what they ask. */
     private val questions = mutableMapOf<Int, AlertDialog>()
+    private var messageCount = 0
+    private var blocksMessages = false
 
     init {
         val padding = (16 * density).toInt()
@@ -114,8 +117,8 @@ class ExtensionPopup(
     }
 
     /** Shows what the page asks the user, which waits for [answer]: it's called once the dialog closes, however it does. */
-    private fun ask(question: Int, answer: (WebViewImplementation) -> Unit, build: MaterialAlertDialogBuilder.() -> Unit) {
-        val asked = dialogBuilder().setTitle(extensionName).apply(build).create()
+    private fun ask(question: Int, title: String?, answer: (WebViewImplementation) -> Unit, build: MaterialAlertDialogBuilder.() -> Unit) {
+        val asked = dialogBuilder().setTitle(title).apply(build).create()
         // The dialog is a window of its own, as the sheet is.
         if (isPrivate)
             asked.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -128,6 +131,43 @@ class ExtensionPopup(
             }
         }
         asked.show()
+    }
+
+    /**
+     * Shows a message of the page or of a frame in it, with [input] below. From the second one on, a box stops it from
+     * showing more, as they would keep the user from closing the popup.
+     */
+    private fun showMessage(origin: String, message: String, input: View?, answer: (WebViewImplementation) -> Unit, build: MaterialAlertDialogBuilder.() -> Unit) {
+        if (blocksMessages) {
+            answer(webView.impl)
+            return
+        }
+        val stop = if (++messageCount > 1) CheckBox(context).apply { text = context.getString(R.string.block_more_dialogs) } else null
+        val answerAndStop = { impl: WebViewImplementation ->
+            if (stop?.isChecked == true)
+                blocksMessages = true
+            answer(impl)
+        }
+        ask(WebViewImplementation.QUESTION_DIALOG, titleFor(origin), answerAndStop) {
+            setMessage(message)
+            if (input != null || stop != null) {
+                setView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding((20 * density).toInt(), (8 * density).toInt(), (20 * density).toInt(), 0)
+                    listOfNotNull(input, stop).forEach { addView(it) }
+                })
+            }
+            build()
+        }
+    }
+
+    /** Only the extension's own pages speak in its name. A frame of another site is named as in a tab. */
+    private fun titleFor(origin: String): String {
+        val isExtension = origin.substringBefore("://").endsWith("-extension")
+        if (isExtension && webView.impl.documentUrl.startsWith("$origin/"))
+            return extensionName
+        val host = if (origin == "null") "" else BrowserStore.hostOf(origin)
+        return if (host.isEmpty()) context.getString(R.string.unnamed_page_dialog_title) else context.getString(R.string.page_dialog_title, host)
     }
 
     /** The popup's page can ask the user something and close itself. What else a page can ask a tab for is refused. */
@@ -147,15 +187,13 @@ class ExtensionPopup(
         override fun onActivateRequested() {}
         override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) {}
 
-        override fun onRequestAlert(origin: String, message: String) = ask(WebViewImplementation.QUESTION_DIALOG, { it.alertClosed() }) {
-            setMessage(message)
+        override fun onRequestAlert(origin: String, message: String) = showMessage(origin, message, null, { it.alertClosed() }) {
             setPositiveButton(android.R.string.ok, null)
         }
 
         override fun onRequestConfirm(origin: String, message: String) {
             var accepted = false
-            ask(WebViewImplementation.QUESTION_DIALOG, { it.confirmClosed(accepted) }) {
-                setMessage(message)
+            showMessage(origin, message, null, { it.confirmClosed(accepted) }) {
                 setPositiveButton(android.R.string.ok) { _, _ -> accepted = true }
                 setNegativeButton(android.R.string.cancel, null)
             }
@@ -164,9 +202,7 @@ class ExtensionPopup(
         override fun onRequestPrompt(origin: String, message: String, default: String) {
             var response: String? = null
             val input = EditText(context).apply { setText(default) }
-            ask(WebViewImplementation.QUESTION_DIALOG, { it.promptClosed(response) }) {
-                setMessage(message)
-                setView(input)
+            showMessage(origin, message, input, { it.promptClosed(response) }) {
                 setPositiveButton(android.R.string.ok) { _, _ -> response = input.text.toString() }
                 setNegativeButton(android.R.string.cancel, null)
             }
@@ -180,7 +216,7 @@ class ExtensionPopup(
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
                     super.getView(position, convertView, parent).apply { alpha = if (enabled[position] || ids[position] < 0) 1f else 0.4f }
             }
-            ask(WebViewImplementation.QUESTION_SELECT_DROPDOWN, { it.selectDropdownClosed(chosen) }) {
+            ask(WebViewImplementation.QUESTION_SELECT_DROPDOWN, null, { it.selectDropdownClosed(chosen) }) {
                 setSingleChoiceItems(adapter, selectedIndex) { dialog, which ->
                     if (enabled[which]) {
                         chosen = ids[which]
