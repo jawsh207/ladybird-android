@@ -22,6 +22,10 @@ explains how releases are made.
 - What reads the video and sound files of sites runs in an isolated process, as the pages do, without the app's
   permissions or files. The parts of the engine that play video and sound and use the camera can do less, too.
 
+### Fixed
+- On some phones, such as a Poco F5 with Android 17, pages crashed or the app didn't start, as its sandbox stopped a
+  step that the phone's system takes to look up a file.
+
 ## 0.4.5.1 (2026-12-28)
 
 ### Added
