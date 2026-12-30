@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.5.2 (2026-12-30)
+
 ### Added
 - The tab counter wears bunny ears from Palm Sunday to Easter Monday. It follows the Orthodox Easter where your phone's region
   does, such as in Greece. The red hat around Christmas stays.
