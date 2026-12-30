@@ -119,6 +119,7 @@
     <string name="action_switch">Afficher</string>
     <string name="block_more_dialogs">Empêcher cette page d\'afficher d\'autres boîtes de dialogue</string>
     <string name="page_dialog_title">%1$s indique</string>
+    <string name="unnamed_page_dialog_title">Une page indique</string>
     <string name="no_file_picker">Aucune application ne peut choisir de fichiers</string>
     <string name="file_open_failed">Impossible d\'ouvrir un fichier</string>
     <string name="color_red">Rouge</string>

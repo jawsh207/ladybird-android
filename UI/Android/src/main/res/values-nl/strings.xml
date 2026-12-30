@@ -120,6 +120,7 @@
     <string name="action_switch">Wisselen</string>
     <string name="block_more_dialogs">Deze pagina geen dialoogvensters meer laten tonen</string>
     <string name="page_dialog_title">%1$s meldt</string>
+    <string name="unnamed_page_dialog_title">Een pagina meldt</string>
     <string name="no_file_picker">Geen app kan bestanden kiezen</string>
     <string name="file_open_failed">Kan een bestand niet openen</string>
     <string name="color_red">Rood</string>

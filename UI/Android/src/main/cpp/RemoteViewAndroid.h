@@ -12,6 +12,7 @@
 #include <AK/Optional.h>
 #include <Hub/HubClientEndpoint.h>
 #include <LibGfx/Size.h>
+#include <LibURL/Origin.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebView/PageBackingStores.h>
 #include <android/native_window.h>
@@ -116,9 +117,9 @@ public:
     void did_request_activation();
     void did_request_close();
     void did_request_context_menu(WebView::ContextMenuRequest const&);
-    void did_request_alert(Utf16String const&, IPC::Reply<>);
-    void did_request_confirm(Utf16String const&, IPC::Reply<bool>);
-    void did_request_prompt(Utf16String const&, Utf16String const& default_value, IPC::Reply<Optional<Utf16String>>);
+    void did_request_alert(URL::Origin const&, Utf16String const& message, IPC::Reply<>);
+    void did_request_confirm(URL::Origin const&, Utf16String const& message, IPC::Reply<bool>);
+    void did_request_prompt(URL::Origin const&, Utf16String const& message, Utf16String const& default_value, IPC::Reply<Optional<Utf16String>>);
     void did_request_select_dropdown(Vector<Web::HTML::SelectItem> const&, IPC::Reply<Optional<u32>>);
     void did_update_select_dropdown(Vector<Web::HTML::SelectItem> const&);
     void did_request_file_picker(Web::HTML::FileFilter const&, Web::HTML::AllowMultipleFiles, IPC::Reply<Vector<Web::HTML::SelectedFile>>);
@@ -178,6 +179,7 @@ private:
     void did_stop_showing(SurfaceControlPresenter::BufferID);
     void call_java(jmethodID, ...) const;
     void call_java_with_string(jmethodID, StringView) const;
+    void call_java_with_strings(jmethodID, StringView, StringView) const;
     void call_java_with_autofill_form(WebView::AutofillFormOfSite const&, bool is_submitted) const;
 
     jobject m_java_instance { nullptr };

@@ -119,6 +119,7 @@
     <string name="action_switch">देखें</string>
     <string name="block_more_dialogs">इस पेज को और डायलॉग दिखाने से रोकें</string>
     <string name="page_dialog_title">%1$s का संदेश</string>
+    <string name="unnamed_page_dialog_title">एक पेज का संदेश</string>
     <string name="no_file_picker">कोई ऐप फ़ाइलें नहीं चुन सकता</string>
     <string name="file_open_failed">फ़ाइल नहीं खुल सकी</string>
     <string name="color_red">लाल</string>

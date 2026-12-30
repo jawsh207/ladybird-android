@@ -119,6 +119,7 @@
     <string name="action_switch">انتقال</string>
     <string name="block_more_dialogs">منع هذه الصفحة من عرض مزيد من مربعات الحوار</string>
     <string name="page_dialog_title">رسالة من %1$s</string>
+    <string name="unnamed_page_dialog_title">رسالة من إحدى الصفحات</string>
     <string name="no_file_picker">لا يوجد تطبيق يمكنه اختيار الملفات</string>
     <string name="file_open_failed">تعذّر فتح ملف</string>
     <string name="color_red">أحمر</string>

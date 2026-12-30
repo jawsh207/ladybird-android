@@ -278,16 +278,16 @@ class WebViewImplementation(private val view: WebView) {
         view.client?.onContextMenu(kind, url, x, y, hasImage)
     }
 
-    fun onRequestAlert(message: String) {
-        view.client?.onRequestAlert(message) ?: alertClosed()
+    fun onRequestAlert(origin: String, message: String) {
+        view.client?.onRequestAlert(origin, message) ?: alertClosed()
     }
 
-    fun onRequestConfirm(message: String) {
-        view.client?.onRequestConfirm(message) ?: confirmClosed(false)
+    fun onRequestConfirm(origin: String, message: String) {
+        view.client?.onRequestConfirm(origin, message) ?: confirmClosed(false)
     }
 
-    fun onRequestPrompt(message: String, default: String) {
-        view.client?.onRequestPrompt(message, default) ?: promptClosed(null)
+    fun onRequestPrompt(origin: String, message: String, default: String) {
+        view.client?.onRequestPrompt(origin, message, default) ?: promptClosed(null)
     }
 
     fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {

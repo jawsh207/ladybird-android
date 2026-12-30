@@ -166,6 +166,35 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** The frame is of another site than the page, and the other frame of none. */
+    @Test
+    fun namesTheSiteOfADialog() = PageServer().use { server ->
+        val button = """<body style="margin: 0"><button style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)" onclick="alert('A frame')"></button>"""
+        server.serve("/frame", "text/html; charset=utf-8", "<!DOCTYPE html>$button".toByteArray())
+        val style = "display: block; width: 100%; height: 100%; border: none"
+        val frame = server.url("/frame")
+        server.servePage("/own", "Own", body = """<iframe src="/frame" style="$style"></iframe>""")
+        server.servePage("/other", "Other", body = """<iframe src="$frame" style="$style"></iframe>""")
+        server.servePage("/none", "None", body = """<iframe src="/frame" sandbox="allow-scripts allow-modals" style="$style"></iframe>""")
+        val page = server.url("").replace("127.0.0.1", "localhost")
+        browse("$page/other") { scenario ->
+            for ((path, title) in listOf(
+                "/other" to string(R.string.page_dialog_title).format("127.0.0.1"),
+                "/own" to string(R.string.page_dialog_title).format("localhost"),
+                "/none" to string(R.string.unnamed_page_dialog_title),
+            )) {
+                if (path != "/other")
+                    onPageView(scenario) { it.loadURL("$page$path") }
+                server.waitForReport("shown", path)
+                waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                touchPage(scenario)
+                assertTrue("No dialog has the title '$title'", waitUntil(timeoutSeconds = 40) { isOnScreen(title) })
+                pressButtonUnder("A frame", string(android.R.string.ok))
+                assertTrue("The dialog stayed open", waitUntil { !isOnScreen("A frame") })
+            }
+        }
+    }
+
     @Test
     fun picksFromAMenuAndADate() = PageServer().use { server ->
         val style = "display: block; width: 100%; height: 100vh; border: none"

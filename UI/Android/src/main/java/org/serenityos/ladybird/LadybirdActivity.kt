@@ -2310,39 +2310,39 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .show()
     }
 
-    override fun onTabAlert(tab: Tab, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.alertClosed() }) {
+    override fun onTabAlert(tab: Tab, origin: String, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.alertClosed() }) {
         val stop = stopDialogsBox(tab)
         menuDialog()
-            .setTitle(dialogTitle(tab))
+            .setTitle(dialogTitle(origin))
             .setMessage(message)
             .apply { stop?.let { setView(pageDialogView(it)) } }
             .setPositiveButton(android.R.string.ok, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.alertClosed() }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabAlert(tab, message) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.alertClosed() }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabAlert(tab, origin, message) }
     }
 
-    override fun onTabConfirm(tab: Tab, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.confirmClosed(false) }) {
+    override fun onTabConfirm(tab: Tab, origin: String, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.confirmClosed(false) }) {
         val stop = stopDialogsBox(tab)
         var accepted = false
         menuDialog()
-            .setTitle(dialogTitle(tab))
+            .setTitle(dialogTitle(origin))
             .setMessage(message)
             .apply { stop?.let { setView(pageDialogView(it)) } }
             .setPositiveButton(android.R.string.ok) { _, _ -> accepted = true }
             .setNegativeButton(android.R.string.cancel, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.confirmClosed(accepted) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabConfirm(tab, message) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.confirmClosed(accepted) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabConfirm(tab, origin, message) }
     }
 
-    override fun onTabPrompt(tab: Tab, message: String, default: String): Unit = showPageDialog(tab, { tab.view?.impl?.promptClosed(null) }) {
+    override fun onTabPrompt(tab: Tab, origin: String, message: String, default: String): Unit = showPageDialog(tab, { tab.view?.impl?.promptClosed(null) }) {
         val stop = stopDialogsBox(tab)
         val input = EditText(this).apply { setText(default) }
         var response: String? = null
         menuDialog()
-            .setTitle(dialogTitle(tab))
+            .setTitle(dialogTitle(origin))
             .setMessage(message)
             .setView(pageDialogView(input, stop))
             .setPositiveButton(android.R.string.ok) { _, _ -> response = input.text.toString() }
             .setNegativeButton(android.R.string.cancel, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.promptClosed(response) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabPrompt(tab, message, input.text.toString()) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.promptClosed(response) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabPrompt(tab, origin, message, input.text.toString()) }
     }
 
     /** Dialogs of pages in tabs that aren't on screen, which wait for the user to go to their tab. */
@@ -2437,7 +2437,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.postDelayed({ buttons.forEach { it.isEnabled = true } }, DIALOG_BUTTON_DELAY_MS)
     }
 
-    private fun dialogTitle(tab: Tab) = getString(R.string.page_dialog_title, BrowserStore.hostOf(tab.documentUrl))
+    /** Names the site of a dialog, which can be that of a frame. Some documents have none, whose origin is "null". */
+    private fun dialogTitle(origin: String): String {
+        val host = if (origin == "null") "" else BrowserStore.hostOf(origin)
+        return if (host.isEmpty()) getString(R.string.unnamed_page_dialog_title) else getString(R.string.page_dialog_title, host)
+    }
 
     override fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {
         var chosen = -1

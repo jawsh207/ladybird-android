@@ -95,9 +95,9 @@ void RemoteViewAndroid::cache_java_methods(JNIEnv* env, jclass clazz)
     s_methods.on_close = get("onClose", "()V");
     s_methods.on_activate_tab = get("onActivateTab", "()V");
     s_methods.on_context_menu = get("onContextMenu", "(ILjava/lang/String;IIZ)V");
-    s_methods.on_request_alert = get("onRequestAlert", "(Ljava/lang/String;)V");
-    s_methods.on_request_confirm = get("onRequestConfirm", "(Ljava/lang/String;)V");
-    s_methods.on_request_prompt = get("onRequestPrompt", "(Ljava/lang/String;Ljava/lang/String;)V");
+    s_methods.on_request_alert = get("onRequestAlert", "(Ljava/lang/String;Ljava/lang/String;)V");
+    s_methods.on_request_confirm = get("onRequestConfirm", "(Ljava/lang/String;Ljava/lang/String;)V");
+    s_methods.on_request_prompt = get("onRequestPrompt", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
     s_methods.on_request_select_dropdown = get("onRequestSelectDropdown", "([Ljava/lang/String;[I[ZI)V");
     s_methods.on_request_file_picker = get("onRequestFilePicker", "([Ljava/lang/String;Z)V");
     s_methods.on_request_color_picker = get("onRequestColorPicker", "(I)V");
@@ -241,6 +241,16 @@ void RemoteViewAndroid::call_java_with_string(jmethodID method, StringView strin
     auto jstr = env.jstring_from_ak_string(String::from_utf8_with_replacement_character(string));
     env.get()->CallVoidMethod(m_java_instance, method, jstr);
     env.get()->DeleteLocalRef(jstr);
+}
+
+void RemoteViewAndroid::call_java_with_strings(jmethodID method, StringView first, StringView second) const
+{
+    JavaEnvironment env(global_vm);
+    auto jfirst = env.jstring_from_ak_string(String::from_utf8_with_replacement_character(first));
+    auto jsecond = env.jstring_from_ak_string(String::from_utf8_with_replacement_character(second));
+    env.get()->CallVoidMethod(m_java_instance, method, jfirst, jsecond);
+    env.get()->DeleteLocalRef(jfirst);
+    env.get()->DeleteLocalRef(jsecond);
 }
 
 // Kotlin -> Hub
@@ -1064,25 +1074,27 @@ void RemoteViewAndroid::request_context_menu_image()
     HubConnection::the().async_view_copy_context_menu_image(m_view_id);
 }
 
-void RemoteViewAndroid::did_request_alert(Utf16String const& message, IPC::Reply<> reply)
+void RemoteViewAndroid::did_request_alert(URL::Origin const& origin, Utf16String const& message, IPC::Reply<> reply)
 {
     keep_reply(Question::Dialog, m_alert_reply, move(reply));
-    call_java_with_string(s_methods.on_request_alert, message.to_utf8());
+    call_java_with_strings(s_methods.on_request_alert, origin.serialize(), message.to_utf8());
 }
 
-void RemoteViewAndroid::did_request_confirm(Utf16String const& message, IPC::Reply<bool> reply)
+void RemoteViewAndroid::did_request_confirm(URL::Origin const& origin, Utf16String const& message, IPC::Reply<bool> reply)
 {
     keep_reply(Question::Dialog, m_confirm_reply, move(reply));
-    call_java_with_string(s_methods.on_request_confirm, message.to_utf8());
+    call_java_with_strings(s_methods.on_request_confirm, origin.serialize(), message.to_utf8());
 }
 
-void RemoteViewAndroid::did_request_prompt(Utf16String const& message, Utf16String const& default_value, IPC::Reply<Optional<Utf16String>> reply)
+void RemoteViewAndroid::did_request_prompt(URL::Origin const& origin, Utf16String const& message, Utf16String const& default_value, IPC::Reply<Optional<Utf16String>> reply)
 {
     keep_reply(Question::Dialog, m_prompt_reply, move(reply));
     JavaEnvironment env(global_vm);
+    auto jorigin = env.jstring_from_ak_string(origin.serialize());
     auto jmessage = env.jstring_from_ak_string(message.to_utf8());
     auto jdefault = env.jstring_from_ak_string(default_value.to_utf8());
-    env.get()->CallVoidMethod(m_java_instance, s_methods.on_request_prompt, jmessage, jdefault);
+    env.get()->CallVoidMethod(m_java_instance, s_methods.on_request_prompt, jorigin, jmessage, jdefault);
+    env.get()->DeleteLocalRef(jorigin);
     env.get()->DeleteLocalRef(jmessage);
     env.get()->DeleteLocalRef(jdefault);
 }

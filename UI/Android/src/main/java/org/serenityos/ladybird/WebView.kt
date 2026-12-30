@@ -60,9 +60,9 @@ interface WebViewClient {
     fun onCloseRequested()
     fun onActivateRequested()
     fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean)
-    fun onRequestAlert(message: String)
-    fun onRequestConfirm(message: String)
-    fun onRequestPrompt(message: String, default: String)
+    fun onRequestAlert(origin: String, message: String)
+    fun onRequestConfirm(origin: String, message: String)
+    fun onRequestPrompt(origin: String, message: String, default: String)
     fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
     /** MIME types, which can end in a wildcard, or extensions such as .pdf; none for any file. */
     fun onRequestFilePicker(types: Array<String>, multiple: Boolean)

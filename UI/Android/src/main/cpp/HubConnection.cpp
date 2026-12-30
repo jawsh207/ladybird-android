@@ -522,26 +522,26 @@ void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuR
     FOR_VIEW(view_id, did_request_context_menu(request));
 }
 
-void HubConnection::view_request_alert(u64 view_id, URL::Origin, Utf16String message, IPC::Reply<> reply)
+void HubConnection::view_request_alert(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<> reply)
 {
     if (auto* view = RemoteViewAndroid::find(view_id))
-        view->did_request_alert(message, move(reply));
+        view->did_request_alert(origin, message, move(reply));
     else
         reply();
 }
 
-void HubConnection::view_request_confirm(u64 view_id, URL::Origin, Utf16String message, IPC::Reply<bool> reply)
+void HubConnection::view_request_confirm(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<bool> reply)
 {
     if (auto* view = RemoteViewAndroid::find(view_id))
-        view->did_request_confirm(message, move(reply));
+        view->did_request_confirm(origin, message, move(reply));
     else
         reply(false);
 }
 
-void HubConnection::view_request_prompt(u64 view_id, URL::Origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply)
+void HubConnection::view_request_prompt(u64 view_id, URL::Origin origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply)
 {
     if (auto* view = RemoteViewAndroid::find(view_id))
-        view->did_request_prompt(message, default_value, move(reply));
+        view->did_request_prompt(origin, message, default_value, move(reply));
     else
         reply({});
 }

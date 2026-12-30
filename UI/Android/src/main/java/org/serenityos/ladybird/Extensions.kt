@@ -118,9 +118,9 @@ class ExtensionPopup(
         override fun onCloseRequested() = dismiss()
         override fun onActivateRequested() {}
         override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) {}
-        override fun onRequestAlert(message: String) {}
-        override fun onRequestConfirm(message: String) {}
-        override fun onRequestPrompt(message: String, default: String) {}
+        override fun onRequestAlert(origin: String, message: String) {}
+        override fun onRequestConfirm(origin: String, message: String) {}
+        override fun onRequestPrompt(origin: String, message: String, default: String) {}
         override fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {}
         override fun onRequestFilePicker(types: Array<String>, multiple: Boolean) {}
         override fun onRequestColorPicker(color: Int) {}

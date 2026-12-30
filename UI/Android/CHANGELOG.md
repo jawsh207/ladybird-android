@@ -12,6 +12,7 @@ explains how releases are made.
 - The app no longer freezes for a while when a large download is done.
 - The app no longer crashes when the phone's storage is full.
 - The reader view no longer stays empty for some pages.
+- A message of a page names the site that shows it, also when that's another site's frame in the page.
 - Bookmarks and installed sites are no longer lost if the phone turns off just as the app saves them.
 
 ## 0.4.5.2 (2026-12-30)

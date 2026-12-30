@@ -24,9 +24,9 @@ interface TabHost {
     fun onTabRequestsClose(tab: Tab)
     fun onTabRequestsActivate(tab: Tab)
     fun onTabContextMenu(tab: Tab, kind: Int, url: String?, hasImage: Boolean)
-    fun onTabAlert(tab: Tab, message: String)
-    fun onTabConfirm(tab: Tab, message: String)
-    fun onTabPrompt(tab: Tab, message: String, default: String)
+    fun onTabAlert(tab: Tab, origin: String, message: String)
+    fun onTabConfirm(tab: Tab, origin: String, message: String)
+    fun onTabPrompt(tab: Tab, origin: String, message: String, default: String)
     fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
     fun onTabFilePicker(tab: Tab, types: Array<String>, multiple: Boolean)
     fun onTabColorPicker(tab: Tab, color: Int)
@@ -366,9 +366,9 @@ class Tab(
 
     override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) = host.onTabContextMenu(this, kind, url, hasImage)
 
-    override fun onRequestAlert(message: String) = host.onTabAlert(this, message)
-    override fun onRequestConfirm(message: String) = host.onTabConfirm(this, message)
-    override fun onRequestPrompt(message: String, default: String) = host.onTabPrompt(this, message, default)
+    override fun onRequestAlert(origin: String, message: String) = host.onTabAlert(this, origin, message)
+    override fun onRequestConfirm(origin: String, message: String) = host.onTabConfirm(this, origin, message)
+    override fun onRequestPrompt(origin: String, message: String, default: String) = host.onTabPrompt(this, origin, message, default)
 
     override fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) =
         host.onTabSelectDropdown(this, labels, ids, enabled, selectedIndex)
