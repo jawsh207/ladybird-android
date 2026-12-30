@@ -16,6 +16,7 @@ explains how releases are made.
 - Files that you pick for a site, or to import, are only taken from other apps.
 - Installed sites always have an icon of their own on the home screen.
 - Bookmarks and installed sites are no longer lost if the phone turns off just as the app saves them.
+- Files that a page makes itself, such as pictures, are no longer damaged when you download them from a `data:` address.
 
 ## 0.4.5.2 (2026-12-30)
 

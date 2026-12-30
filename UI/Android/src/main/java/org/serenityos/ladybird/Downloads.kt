@@ -18,6 +18,7 @@ import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.net.URLDecoder
@@ -190,11 +191,8 @@ class Downloads(private val context: Context) {
         val comma = url.indexOf(',')
         require(comma > 0) { "This data: URL is malformed" }
         val header = url.substring(5, comma)
-        val payload = url.substring(comma + 1)
-        val bytes = if (header.endsWith(";base64", ignoreCase = true))
-            Base64.decode(payload, Base64.DEFAULT)
-        else
-            URLDecoder.decode(payload.replace("+", "%2B"), "UTF-8").toByteArray()
+        val payload = percentDecode(url.substring(comma + 1))
+        val bytes = if (header.endsWith(";base64", ignoreCase = true)) Base64.decode(payload, Base64.DEFAULT) else payload
 
         val uri = createFile(name, type) { it.write(bytes) }
         return Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString(), isPrivate)
@@ -244,6 +242,25 @@ class Downloads(private val context: Context) {
             if (!isSameOrigin)
                 return origin
             return origin + from.encodedPath.orEmpty().removePrefix("/") + (from.encodedQuery?.let { "?$it" } ?: "")
+        }
+
+        /** The bytes that a part of an address stands for, which needn't be text. A "%" without two digits is itself. */
+        fun percentDecode(text: String): ByteArray {
+            val bytes = text.toByteArray()
+            val decoded = ByteArrayOutputStream(bytes.size)
+            var i = 0
+            while (i < bytes.size) {
+                val high = if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) Character.digit(bytes[i + 1].toInt(), 16) else -1
+                val low = if (high >= 0) Character.digit(bytes[i + 2].toInt(), 16) else -1
+                if (low >= 0) {
+                    decoded.write(high * 16 + low)
+                    i += 3
+                } else {
+                    decoded.write(bytes[i].toInt())
+                    i++
+                }
+            }
+            return decoded.toByteArray()
         }
 
         private fun fileNameFromDisposition(contentDisposition: String): String? {
