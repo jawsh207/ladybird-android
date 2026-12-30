@@ -595,19 +595,17 @@ impl VideoDecoder for FFmpegVideoDecoder {
 
     fn signal_end_of_stream(&mut self) {
         let result = self.session.send_end_of_stream();
+        let was_accepted = matches!(result.status(), FFmpegStatus::Success | FFmpegStatus::EndOfFile);
         #[cfg(target_os = "android")]
         {
             self.draining_deadline = Some(Instant::now() + TIME_LIMIT_FOR_DRAINING_A_FRAME);
+            // One of Android's decoders can fail at any time, also one that has no software decoder to go on with.
+            if !was_accepted {
+                self.failed_at_end_of_stream = true;
+                return;
+            }
         }
-        #[cfg(target_os = "android")]
-        if self.has_software_fallback && !matches!(result.status(), FFmpegStatus::Success | FFmpegStatus::EndOfFile) {
-            self.failed_at_end_of_stream = true;
-            return;
-        }
-        assert!(matches!(
-            result.status(),
-            FFmpegStatus::Success | FFmpegStatus::EndOfFile
-        ));
+        assert!(was_accepted);
     }
 
     fn take_next_output(

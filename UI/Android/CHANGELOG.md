@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- A page's other videos no longer stop when the phone's decoder fails at the end of an H.264 or H.265 video.
+
 ## 0.4.5.2 (2026-12-30)
 
 ### Added
