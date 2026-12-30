@@ -15,7 +15,8 @@
 #
 # weekly-release.yml runs this too, with the settings in fdroid-config.yml.
 #
-# fdroidserver needs jar and jarsigner from a JDK: on the PATH, or in JAVA_HOME.
+# fdroidserver needs jar and jarsigner from a JDK: on the PATH, or in JAVA_HOME. The APKs' signatures are checked with
+# apksigner, from the build tools of the Android SDK in ANDROID_HOME (~/Android/Sdk by default).
 
 set -e
 
@@ -32,6 +33,8 @@ PAGES_URL=https://kleops9.github.io/ladybird-android-fdroid
 APP_ID=org.unllock.ladybird
 # How many releases the repository offers. Each is about 100 MB, and GitHub Pages sites should stay under 1 GB.
 KEEP=3
+# The SHA-256 of the certificate of the app's release key. Android only installs an update that the same key signed.
+CERTIFICATE=1e36c6829ba2bc9de372ac7bed4c950260c967806ad7373930f349500a4827b5
 
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Android/Sdk}
 if [ -n "$JAVA_HOME" ]; then
@@ -45,6 +48,14 @@ if [ ! -f "$FDROID_DIR/config.yml" ]; then
     echo "There's no F-Droid repository in $FDROID_DIR. Documentation/BuildInstructionsAndroid.md explains how to make one." >&2
     exit 1
 fi
+
+# Fails unless the app's release key signed the APK, and only that key. apksigner fails for a signature that is wrong.
+check_signature() {
+    apksigner=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+    certificates=$("$apksigner" verify --print-certs "$1") || return 1
+    certificates=$(echo "$certificates" | sed -n 's/.*certificate SHA-256 digest: *\([0-9a-f]\{64\}\).*/\1/p' | sort -u)
+    [ "$certificates" = "$CERTIFICATE" ]
+}
 
 # The APKs of the newest releases that aren't prereleases, from Build/release if they were built here, or else from GitHub.
 mkdir -p "$FDROID_DIR/repo"
@@ -65,6 +76,12 @@ for tag in $TAGS; do
         apk=$(cd "$FDROID_DIR/repo" && ls -- *-"$version"-arm64-v8a.apk | head -1)
     elif [ ! -f "$FDROID_DIR/repo/$apk" ]; then
         cp "$SOURCE_DIR/Build/release/$apk" "$FDROID_DIR/repo/"
+    fi
+    # The repository vouches for what it offers, so an APK that somebody put in the place of a release must not get there.
+    if ! check_signature "$FDROID_DIR/repo/$apk"; then
+        rm -f "$FDROID_DIR/repo/$apk"
+        echo "$apk isn't signed with the app's release key." >&2
+        exit 1
     fi
     KEPT="$KEPT $apk"
 done
