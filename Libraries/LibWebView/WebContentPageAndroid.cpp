@@ -71,8 +71,17 @@ void WebContentPage::did_change_scrolled_to_top(bool scrolled_to_top)
         view().on_scrolled_to_top_change(scrolled_to_top);
 }
 
+void WebContentPage::request_page_content(u64 request_id)
+{
+    m_page_content_requests.set(request_id);
+    async_get_page_content(request_id);
+}
+
 void WebContentPage::did_get_page_content(u64 request_id, Optional<URL::URL> url, Optional<URL::URL> manifest_url, String title, String html)
 {
+    // A frame of another site in the tab has a page too, which nobody asked.
+    if (!m_page_content_requests.remove(request_id))
+        return;
     // NB: Whoever asked waits for an answer, so the page answers even if another one is showing by now.
     if (view().on_received_page_content)
         view().on_received_page_content(request_id, url, manifest_url, title, html);

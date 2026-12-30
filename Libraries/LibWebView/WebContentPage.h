@@ -314,6 +314,8 @@ public:
     Optional<PresentedBackingStores> take_presented_backing_stores();
     void release_presented_bitmap(i32 bitmap_id);
     void reset_state_for_testing();
+    // What the Android port added, in WebContentPageAndroid.cpp: asks for the content, which the view hears of.
+    void request_page_content(u64 request_id);
 
 private:
     void did_show_frame(u64 generation);
@@ -329,6 +331,7 @@ private:
     virtual void did_update_input_type(Utf16String input_type) override;
     // The input type that the next did_update_input_method_state() is of.
     Utf16String m_input_type;
+    HashTable<u64> m_page_content_requests;
 
     void relay_finished_input_event(WebContentPage const& reporting_page, u64 event_id, Web::EventResult event_result, Optional<Web::HTML::CrossProcessId> scrolling_navigable_id);
     Optional<CanonicalNavigable&> population_worker_navigable(Web::HTML::CrossProcessId navigable_id) const;
