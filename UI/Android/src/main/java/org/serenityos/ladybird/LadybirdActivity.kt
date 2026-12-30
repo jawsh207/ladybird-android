@@ -1807,7 +1807,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val url = tab.url
             binding.urlField.setText(when {
                 url == Tab.NEW_TAB_URL -> ""
-                tab.isReaderView -> displayUrl(tab.pageUrl, tab.pageUrl.startsWith("https://"))
+                tab.isReaderView -> displayUrl(tab.pageUrl, tab.isConnectionSecure)
                 webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) && (tab.isConnectionSecure || !url.startsWith("https://")) -> webApp.name
                 customTab != null -> displayUrl(Regex("^https?://[^/?#]*", RegexOption.IGNORE_CASE).find(url)?.value ?: url, tab.isConnectionSecure)
                 else -> displayUrl(url, tab.isConnectionSecure)
@@ -4450,6 +4450,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** Opens the page's article in a tab of its own, which Back closes. */
     private fun openReaderView(tab: Tab) {
+        // The tab can go on to another page while this one's content is on its way.
+        val wasSecure = tab.isConnectionSecure
         tab.requestPageContent { content ->
             if (content == null || content.html.isEmpty() || !BrowserStore.isRecordable(content.url)) {
                 makeSnackbar(getString(R.string.reader_unavailable), Snackbar.LENGTH_LONG).show()
@@ -4457,9 +4459,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             if (isDestroyed)
                 return@requestPageContent
+            val isSecure = wasSecure && tab.isConnectionSecure && content.url.startsWith("https://")
             val reader = createTab(null, activate = true, opener = tab)
             reader.title = content.title
-            reader.loadReaderView(this, Reader.page(this, content), content.url)
+            reader.loadReaderView(this, Reader.page(this, content), content.url, isSecure)
             showActiveTab()
         }
     }

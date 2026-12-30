@@ -90,7 +90,9 @@ class Tab(
     /** The page failed to load and Ladybird shows its error page (whose own URL is about:error). */
     var isErrorPage = false
     /** Whether the page's connection keeps what's sent private, and shows that the site is the one of the address. */
-    val isConnectionSecure get() = url.startsWith("https://", ignoreCase = true) && view?.impl?.hasCertificateException != true
+    val isConnectionSecure get() =
+        if (isReaderView) isReaderOfSecurePage else url.startsWith("https://", ignoreCase = true) && view?.impl?.hasCertificateException != true
+    private var isReaderOfSecurePage = false
     /** The page whose article the tab shows in reader view, while it's on the reader page. */
     var readerOf: String? = null
     val isReaderView get() = readerOf != null && url == ABOUT_SRCDOC
@@ -181,8 +183,9 @@ class Tab(
     }
 
     /** Shows the reader view of a page. */
-    fun loadReaderView(context: Context, html: String, sourceUrl: String) {
+    fun loadReaderView(context: Context, html: String, sourceUrl: String, isSourceSecure: Boolean) {
         readerOf = sourceUrl
+        isReaderOfSecurePage = isSourceSecure
         url = ABOUT_SRCDOC
         navigatingTo = ABOUT_SRCDOC
         ensureView(context).impl.loadHtml(html)
