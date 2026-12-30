@@ -2297,10 +2297,26 @@ static sock_filter refused_path_syscall_action(int error)
     return SECCOMP_ERRNO(error);
 }
 
+// Some phones' C library reads the path that it's given with process_vm_readv() inside stat(). A process can read its own
+// memory anyway, so this lets it, and refuses to read any other's. Goes after the load of the system call's number.
+static void append_own_memory_reads(Vector<sock_filter>& filter)
+{
+#ifdef __NR_process_vm_readv
+    MUST(filter.try_append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_process_vm_readv, 0, 4)));
+    MUST(filter.try_append(SECCOMP_LOAD_ARGUMENT(0)));
+    MUST(filter.try_append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<u32>(getpid()), 0, 1)));
+    MUST(filter.try_append(SECCOMP_ALLOW));
+    MUST(filter.try_append(SECCOMP_ERRNO(EPERM)));
+#endif
+}
+
 SeccompPolicy::SeccompPolicy()
 {
     append_architecture_check();
     append_load_syscall_number();
+#if defined(AK_OS_ANDROID)
+    allow_reading_own_memory();
+#endif
 }
 
 void SeccompPolicy::append(sock_filter filter)
@@ -3444,6 +3460,7 @@ void SeccompPolicy::allow_common_runtime()
 
 void SeccompPolicy::allow_reading_own_memory()
 {
+    append_own_memory_reads(m_filter);
 }
 
 void SeccompPolicy::deny_current_directory_queries()
@@ -3876,6 +3893,10 @@ ErrorOr<void> install_file_system_filter()
     TRY(filter.try_append(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SIG_UNBLOCK, 0, 1)));
     TRY(filter.try_append(SECCOMP_ALLOW));
     TRY(filter.try_append(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | signal_mask_trap)));
+#endif
+#if defined(AK_OS_ANDROID)
+    // Ahead of the answers, which refuse to read any process's memory: of all filters, the strictest answer wins.
+    append_own_memory_reads(filter);
 #endif
     auto logs_refusals = sandbox_debugging_is_enabled();
     for (auto const& answer : answers) {
