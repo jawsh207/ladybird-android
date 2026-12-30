@@ -67,16 +67,21 @@ fn main() {
 
     let manifest_directory = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let source_root = manifest_directory.join("../..");
-    ladybird_build_support::link_library_for_tests(
-        "LADYBIRD_SIMDUTF_LIBRARY",
-        &[
-            "lib/libsimdutf.so",
-            "lib/libsimdutf.dylib",
-            "lib/libsimdutf.a",
-            "lib/simdutf.lib",
-        ],
-        "simdutf",
-    );
+    // NB: A cross build has simdutf for its target alone. It leaves the variable empty for a program that it builds for its
+    //     own machine, whose linker drops the code that names simdutf.
+    println!("cargo:rerun-if-env-changed=LADYBIRD_SIMDUTF_LIBRARY");
+    if env::var_os("LADYBIRD_SIMDUTF_LIBRARY").is_none_or(|library| !library.is_empty()) {
+        ladybird_build_support::link_library_for_tests(
+            "LADYBIRD_SIMDUTF_LIBRARY",
+            &[
+                "lib/libsimdutf.so",
+                "lib/libsimdutf.dylib",
+                "lib/libsimdutf.a",
+                "lib/simdutf.lib",
+            ],
+            "simdutf",
+        );
+    }
     let source = source_root.join("AK/MathFunctions.cpp");
     let Some(llvm_libc) = llvm_libc_include_directory() else {
         println!(

@@ -489,6 +489,8 @@ function(build_rust_binary)
         set(host_triple "${CMAKE_MATCH_1}")
         list(TRANSFORM cargo_common_flags REPLACE "^--target=.*$" "--target=${host_triple}")
         string(REPLACE "/${RUST_TARGET_TRIPLE}/" "/${host_triple}/" cargo_output_dir "${cargo_output_dir}")
+        # The simdutf of the build is the target's, which the host's linker can't take.
+        list(TRANSFORM cargo_env REPLACE "^LADYBIRD_SIMDUTF_LIBRARY=.*$" "LADYBIRD_SIMDUTF_LIBRARY=")
     endif()
 
     set(cargo_feature_flags "")
