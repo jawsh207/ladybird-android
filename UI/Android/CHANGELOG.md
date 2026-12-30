@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- When the phone was locked just after the app was opened, the app could stop with "Vedalia couldn't start its browser
+  process" once the phone was unlocked. The time that the phone keeps the app frozen no longer counts as time to answer.
+
 ## 0.4.5.2 (2026-12-30)
 
 ### Added
