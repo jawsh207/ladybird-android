@@ -5118,7 +5118,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         extensionPopup?.dismiss()
-        extensionPopup = ExtensionPopup(this, viewId, name, tab.isIncognito, height) { popup ->
+        extensionPopup = ExtensionPopup(this, viewId, name, tab.isIncognito, height, { menuDialog() }) { popup ->
             nativeExtensionPopupDismissed(popup.viewId)
             if (extensionPopup === popup)
                 extensionPopup = null
