@@ -19,6 +19,15 @@
 
 namespace IPC {
 
+// A system can stop this process for as long as it likes, as Android does with an app that isn't on the screen, and the
+// peer often along with it. The clock goes on, but the peer had no time to respond, so a time limit leaves out the time
+// that this process was stopped. All that tells is that a wait took far longer than it was meant to.
+//
+// A thread that waits for a response wakes up this often to notice, and leaves out what a wait took longer than that.
+static constexpr auto longest_uninterrupted_wait = AK::Duration::from_milliseconds(250);
+// A timer that fires later than this starts over. One that wakes up in between would keep the processor from sleeping.
+static constexpr auto longest_timer_delay = AK::Duration::from_seconds(1);
+
 // NB: Drop each thread's reference when that thread exits.
 #ifdef AK_COMPILER_CLANG
 AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local RefPtr<SyncRequestCanceller> s_sync_request_canceller)
@@ -140,11 +149,13 @@ void ConnectionBase::send_request(MessageBuffer& request, i32 response_message_i
 
     auto cancellable_request = on_reply.terms().cancellable_request;
     RefPtr<Core::Timer> time_limit;
+    MonotonicTime time_limit_end = MonotonicTime::now();
     if (on_reply.terms().time_limit.has_value()) {
+        time_limit_end += *on_reply.terms().time_limit;
         time_limit = Core::Timer::create_single_shot(*on_reply.terms().time_limit, [this, request_id] { time_out_request(request_id); });
         time_limit->start();
     }
-    m_unanswered_requests.set(request_id, { endpoint_magic, response_message_id, on_reply.release_callback(), move(time_limit) });
+    m_unanswered_requests.set(request_id, { endpoint_magic, response_message_id, on_reply.release_callback(), move(time_limit), time_limit_end });
     if (cancellable_request) {
         cancellable_request->did_send([weak_this = make_weak_ptr<ConnectionBase>(), request_id] {
             if (weak_this)
@@ -172,6 +183,16 @@ Function<void(ReplyOr<NonnullOwnPtr<Message>>)> ConnectionBase::cancel_request(u
 
 void ConnectionBase::time_out_request(u64 request_id)
 {
+    auto request = m_unanswered_requests.find(request_id);
+    if (request == m_unanswered_requests.end())
+        return;
+    if (auto now = MonotonicTime::now(); now - request->value.time_limit_end > longest_timer_delay) {
+        auto& time_limit = *request->value.time_limit;
+        request->value.time_limit_end = now + time_limit.interval();
+        time_limit.start();
+        return;
+    }
+
     // NB: The callback can end the connection, and with it the timer that calls this.
     Core::deferred_invoke([on_reply = cancel_request(request_id)] { on_reply(ReplyError::TimedOut); });
 }
@@ -559,7 +580,14 @@ OwnPtr<IPC::Message> ConnectionBase::wait_for_matching_message(Function<bool(Mes
         if (deadline.has_value() && MonotonicTime::now() >= *deadline)
             return {};
 
-        wait_for_transport_to_become_readable(deadline);
+        if (deadline.has_value()) {
+            auto end_of_wait = min(*deadline, MonotonicTime::now() + longest_uninterrupted_wait);
+            wait_for_transport_to_become_readable(end_of_wait);
+            if (auto delay = MonotonicTime::now() - end_of_wait; delay > longest_uninterrupted_wait)
+                *deadline += delay;
+        } else {
+            wait_for_transport_to_become_readable();
+        }
         if (drain_messages_from_peer() == PeerEOF::Yes) {
             peer_disconnected_during_wait = true;
             break;

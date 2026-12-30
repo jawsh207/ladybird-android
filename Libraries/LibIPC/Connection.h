@@ -139,7 +139,8 @@ public:
         return wait_for_response<typename RequestType::ResponseType>(request_id.value(), MayCancel::Yes);
     }
 
-    // None if the deadline passes first, or the peer goes away. A response that comes after the deadline is dropped.
+    // None if the deadline passes first, or the peer goes away. A response that comes after the deadline is dropped. The
+    // deadline moves by the time that this process is stopped meanwhile.
     template<typename RequestType, typename... Args>
     OwnPtr<typename RequestType::ResponseType> send_sync_until(MonotonicTime deadline, Args&&... args)
     {
@@ -216,6 +217,7 @@ protected:
         // gave up or it was cancelled, so that a late response is expected.
         Function<void(ReplyOr<NonnullOwnPtr<Message>>)> on_reply {};
         RefPtr<Core::Timer> time_limit {};
+        MonotonicTime time_limit_end {};
     };
     void handle_response(NonnullOwnPtr<Message>);
     // Tells the peer that nothing waits for the reply any longer, and gives up the callback without calling it.

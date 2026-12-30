@@ -31,6 +31,12 @@
 #include <LibTest/TestCase.h>
 #include <LibThreading/Thread.h>
 
+#if !defined(AK_OS_WINDOWS)
+#    include <signal.h>
+#    include <sys/wait.h>
+#    include <unistd.h>
+#endif
+
 namespace {
 
 constexpr u32 TEST_MAGIC = 0xCAFEF00D;
@@ -874,3 +880,97 @@ TEST_CASE(sync_wait_on_a_closed_peer_that_owns_this_process_shuts_down)
     while (loop.pump(Core::EventLoop::WaitMode::PollForEvents) != 0)
         ;
 }
+
+#if !defined(AK_OS_WINDOWS)
+// Has another process stop this one half a second from now, and let it go on three seconds later.
+static pid_t stop_this_process_for_a_while()
+{
+    auto this_process = getpid();
+    auto child = fork();
+    VERIFY(child >= 0);
+    if (child == 0) {
+        usleep(500'000);
+        kill(this_process, SIGSTOP);
+        sleep(3);
+        kill(this_process, SIGCONT);
+        _exit(0);
+    }
+    return child;
+}
+
+static void expect_success_of(pid_t child)
+{
+    int status = 0;
+    VERIFY(waitpid(child, &status, 0) == child);
+    EXPECT(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+TEST_CASE(sync_wait_leaves_out_the_time_that_this_process_was_stopped)
+{
+    Core::EventLoop loop;
+
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+    CountingStub peer_stub;
+    auto peer = TestConnection::construct(peer_stub, TRY_OR_FAIL(pair.remote_handle.create_transport()));
+
+    // The peer is stopped along with this process, and responds a moment after both go on.
+    auto child = stop_this_process_for_a_while();
+    auto peer_thread = Threading::Thread::construct("Peer"sv, [&] -> intptr_t {
+        auto start = MonotonicTime::now();
+        auto last_time_running = start;
+        for (;;) {
+            usleep(10'000);
+            auto now = MonotonicTime::now();
+            if (now - last_time_running > AK::Duration::from_seconds(2) || now - start > AK::Duration::from_seconds(10))
+                break;
+            last_time_running = now;
+        }
+        usleep(300'000);
+        MUST(peer->post_message(TestMessage { TARGET_MESSAGE_ID }));
+        return 0;
+    });
+    peer_thread->start();
+
+    auto wait_for = [&](AK::Duration time) {
+        return connection->call_wait_for_specific_endpoint_message_impl(TEST_MAGIC, TARGET_MESSAGE_ID, TestConnection::MayCancel::No, MonotonicTime::now() + time);
+    };
+    EXPECT(wait_for(AK::Duration::from_seconds(2)));
+    TRY_OR_FAIL(peer_thread->join());
+    expect_success_of(child);
+
+    // A peer that has the time to respond and doesn't is still given up on.
+    EXPECT(!wait_for(AK::Duration::from_milliseconds(600)));
+    EXPECT(connection->is_open());
+}
+
+TEST_CASE(time_limit_of_a_request_starts_over_after_this_process_was_stopped)
+{
+    Core::EventLoop loop;
+
+    auto pair = TRY_OR_FAIL(IPC::Transport::create_paired());
+    CountingStub stub;
+    auto connection = TestConnection::construct(stub, move(pair.local));
+
+    auto start = MonotonicTime::now();
+    auto child = stop_this_process_for_a_while();
+    Optional<AK::Duration> time_until_reply;
+    IPC::RequestTerms terms;
+    terms.time_limit = AK::Duration::from_seconds(1);
+    auto request = MUST(TestMessage { OTHER_MESSAGE_ID }.encode());
+    auto on_reply = [&](IPC::ReplyOr<NonnullOwnPtr<IPC::Message>> reply) {
+        EXPECT(reply.is_error() && reply.error() == IPC::ReplyError::TimedOut);
+        time_until_reply = MonotonicTime::now() - start;
+    };
+    connection->send_request(request, OTHER_MESSAGE_ID, { move(on_reply), move(terms) });
+
+    pump_until(loop, [&] { return time_until_reply.has_value(); });
+    expect_success_of(child);
+
+    // This process goes on three and a half seconds after the start, and the request then has another second.
+    EXPECT(time_until_reply.has_value());
+    if (time_until_reply.has_value())
+        EXPECT(*time_until_reply > AK::Duration::from_seconds(4));
+}
+#endif
