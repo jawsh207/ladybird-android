@@ -57,6 +57,8 @@ interface WebViewClient {
     fun onPullToRefresh(progress: Float)
     /** The pull ended, refreshing the page if it went far enough. */
     fun onPullToRefreshEnd(refresh: Boolean)
+    /** No app opened the link. */
+    fun onExternalUrlFailed(url: String)
     fun onNewWebView(activate: Boolean, pageIndex: Long): String?
     fun onCloseRequested()
     fun onActivateRequested()

@@ -5847,7 +5847,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val resolution = ExternalApps.resolve(this, url)
         if (resolution == null) {
             nativeExternalUrlHandlerResolved(requestId, -1, "")
-            noAppOpens(url)
             return
         }
         val handler = nextExternalUrlHandler++
@@ -5858,8 +5857,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun onLaunchExternalUrl(handler: Long, requestId: Long, url: String) {
         val intent = externalUrlHandlers[handler] ?: ExternalApps.intentFor(this, url)
         val launched = intent != null && runCatching { startActivity(intent) }.isSuccess
-        if (!launched)
-            noAppOpens(url)
         nativeExternalUrlLaunched(requestId, launched)
     }
 
@@ -5868,13 +5865,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /** Opens the web page that an intent: link names instead, or says that no app opens the link. */
-    private fun noAppOpens(url: String) {
+    override fun onTabExternalUrlFailed(tab: Tab, url: String) {
         val fallback = ExternalApps.fallbackUrl(url)
         if (fallback != null) {
-            activeTab?.load(this, fallback)
+            tab.load(this, fallback)
             return
         }
-        if (ExternalApps.intentFor(this, url) != null)
+        if (tab === activeTab && ExternalApps.intentFor(this, url) != null)
             makeSnackbar(getString(R.string.no_app_for_link), Snackbar.LENGTH_LONG).show()
     }
 

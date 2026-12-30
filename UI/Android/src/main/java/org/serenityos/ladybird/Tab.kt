@@ -49,6 +49,7 @@ interface TabHost {
     fun configureNewView(tab: Tab, view: WebView)
     fun onTabPullToRefresh(tab: Tab, progress: Float)
     fun onTabPullToRefreshEnd(tab: Tab, refresh: Boolean)
+    fun onTabExternalUrlFailed(tab: Tab, url: String)
 }
 
 /**
@@ -349,6 +350,8 @@ class Tab(
     override fun onPullToRefresh(progress: Float) = host.onTabPullToRefresh(this, progress)
 
     override fun onPullToRefreshEnd(refresh: Boolean) = host.onTabPullToRefreshEnd(this, refresh)
+
+    override fun onExternalUrlFailed(url: String) = host.onTabExternalUrlFailed(this, url)
 
     override fun onThemeColorChange(color: Int) {
         // Pages without <meta name="theme-color"> report a transparent color.

@@ -475,6 +475,11 @@ void HubConnection::view_scrolled_to_top_change(u64 view_id, bool scrolled_to_to
     FOR_VIEW(view_id, did_change_scrolled_to_top(scrolled_to_top));
 }
 
+void HubConnection::view_external_url_failed(u64 view_id, URL::URL url)
+{
+    FOR_VIEW(view_id, did_fail_to_open_external_url(url));
+}
+
 // Only the answers to touches matter here, which tell whether the page took the finger's drag.
 void HubConnection::view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result)
 {

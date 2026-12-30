@@ -227,6 +227,11 @@ class WebViewImplementation(private val view: WebView) {
         view.isScrolledToTop = scrolledToTop
     }
 
+    /** No app opened a link to one, which the page or the user followed. */
+    fun onExternalUrlFailed(url: String) {
+        view.client?.onExternalUrlFailed(url)
+    }
+
     /** The page's answer to a touch, one of the TOUCH_* results. */
     fun onTouchEventHandled(inputId: Long, result: Int) {
         view.onTouchEventHandled(inputId, result)

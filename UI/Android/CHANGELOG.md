@@ -22,6 +22,7 @@ explains how releases are made.
 - A custom DNS server can be an IPv6 address, with brackets around it if a port follows.
 - Ctrl+A, Ctrl+C, Ctrl+V and other shortcuts of a hardware keyboard work in pages.
 - The popup of an extension no longer hangs when it shows a message or a list to choose from.
+- The page that a link to a missing app opens instead no longer replaces another tab.
 
 ## 0.4.5.2 (2026-12-30)
 

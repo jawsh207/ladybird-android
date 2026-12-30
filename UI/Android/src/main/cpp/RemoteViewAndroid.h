@@ -109,6 +109,7 @@ public:
     void did_change_favicon(Optional<Gfx::ShareableBitmap> const&);
     void did_change_theme_color(Gfx::Color);
     void did_change_scrolled_to_top(bool);
+    void did_fail_to_open_external_url(URL::URL const&);
     void did_finish_handling_touch_event(u64 input_id, Web::EventResult);
     void did_change_input_method_state();
     void did_change_autofill_form(Optional<WebView::AutofillFormOfSite> const&);

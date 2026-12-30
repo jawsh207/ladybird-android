@@ -140,6 +140,7 @@ class ExtensionPopup(
         override fun onThemeColorChange(color: Int) {}
         override fun onPullToRefresh(progress: Float) {}
         override fun onPullToRefreshEnd(refresh: Boolean) {}
+        override fun onExternalUrlFailed(url: String) {}
         override fun onNewWebView(activate: Boolean, pageIndex: Long): String? = null
         override fun onCloseRequested() = dismiss()
         override fun onActivateRequested() {}

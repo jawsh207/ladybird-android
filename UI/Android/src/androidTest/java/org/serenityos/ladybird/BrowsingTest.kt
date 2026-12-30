@@ -31,6 +31,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
+import java.net.URLEncoder
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
@@ -114,6 +115,9 @@ internal class BrowsingTest : BrowserTest() {
                 connection.performEditorAction(EditorInfo.IME_ACTION_GO)
             }
             server.waitForReport("sent", "Grüße, Ladybird 🐞")
+        }
+    }
+
     /** As a keyboard with keys sends them, which type nothing with Ctrl held. */
     @Test
     fun editsWithTheKeyboardsShortcuts() = PageServer().use { server ->
@@ -144,6 +148,26 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** The other tab is on screen by the time that the link turns out to be of an app that the phone doesn't have. */
+    @Test
+    fun opensAnAppLinksFallbackInItsOwnTab() = PageServer().use { server ->
+        val fallback = URLEncoder.encode(server.url("/fallback"), "UTF-8")
+        server.servePage("/link", "Link", body = """
+            <button id="link" style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)"></button>
+            <script>
+                link.onclick = () => {
+                    window.open("/other");
+                    setTimeout(() => location.href = "intent://open#Intent;scheme=vedalia-test;S.browser_fallback_url=$fallback;end", 1000);
+                };
+            </script>
+        """)
+        server.servePage("/fallback", "Fallback", color = "rgb(250, 200, 200)")
+        server.servePage("/other", "Other", color = "rgb(200, 200, 250)")
+        browse(server.url("/link")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            server.waitForReport("shown", "/fallback")
+            waitForPageColor(scenario, Color.rgb(200, 200, 250))
         }
     }
 
