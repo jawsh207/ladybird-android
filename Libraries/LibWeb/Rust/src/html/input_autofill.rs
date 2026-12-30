@@ -29,6 +29,14 @@ pub extern "C" fn rust_html_input_may_autofill(input: EntryNode<'_>) -> bool {
         && is_visible_for_focus(&mut main_thread, input)
 }
 
+/// The keyword of the state of the type attribute of `input`, an input element, as the raw word of an interned string
+/// that the caller owns.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_html_input_type_keyword(input: EntryNode<'_>) -> usize {
+    let (_, input) = input.enter();
+    input_state::type_keyword(input).into_raw()
+}
+
 /// Sets the value of `input`, an input element, as a password manager does, and fires the events of that.
 ///
 /// # Safety

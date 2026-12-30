@@ -24,6 +24,11 @@
 
 namespace Web::HTML {
 
+Utf16FlyString input_type_keyword(HTMLInputElement const& input)
+{
+    return Utf16FlyString::adopt_raw(DOM::RustFFI::rust_html_input_type_keyword(&input));
+}
+
 static bool is_autofill_field(HTMLInputElement const& input)
 {
     using enum InputTypeState;
