@@ -630,7 +630,13 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     setenv("XDG_RUNTIME_DIR", ByteString::formatted("{}/runtime", cache_directory).characters(), 1);
     setenv("TMPDIR", cache_directory.characters(), 1);
     setenv("XDG_DOWNLOAD_DIR", byte_string_from_jstring(env, downloads_dir).characters(), 1);
-    setenv("LD_LIBRARY_PATH", native_library_directory.characters(), 1);
+    // The system's linker has no settings for the programs of an app on a memory card that Android uses as internal
+    // storage, and only looks in the system's own directory for the system's libraries. Some of those are in modules of the
+    // system (APEXes). Its directory comes first, as the modules have copies of their own of some of its libraries.
+    auto library_path = native_library_directory;
+    if (native_library_directory.starts_with("/mnt/expand/"sv))
+        library_path = ByteString::formatted("{}:/system/lib64:/apex/com.android.art/lib64:/apex/com.android.i18n/lib64:/apex/com.android.os.statsd/lib64", native_library_directory);
+    setenv("LD_LIBRARY_PATH", library_path.characters(), 1);
     (void)Core::System::mkdir(ByteString::formatted("{}/runtime", cache_directory), 0700);
 
     env->GetJavaVM(&global_vm);
