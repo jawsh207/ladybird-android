@@ -12,6 +12,9 @@ explains how releases are made.
   does, such as in Greece. The red hat around Christmas stays.
 
 ### Changed
+- The Ladybird engine as of 30 December 2026. Pages can start to load sooner, as they fetch scripts, styles and pictures
+  earlier and use the connections that they open ahead. Back and forward no longer wait for a page that is still reloading,
+  WebM videos start sooner, and downloads use a secure connection where the site asked for it.
 - Games and animations that draw many circles into a canvas run faster.
 - Canvas drawings that use many `hsl()` colors, such as rainbow effects and some charts, draw faster.
 - Pages that change the pixels of a picture over and over, such as photo filters, run faster.
