@@ -164,9 +164,20 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // NB: Of several initializations of a property, the last one wins.
         //     If it is a constant, the allocation stores it, and none of
         //     them runs; otherwise they all run.
-        let initialized = initializations_without_gc(self.graph, self.block, node);
+        let rest = nodes_after(self.graph, self.block, node);
+        let initialized = initializations_without_gc(self.graph, rest, node);
         self.inline_initializations
             .extend(initialized.clone().map(|(_, initialization, _)| initialization));
+        // NB: The values of the stores that directly follow the allocation were
+        //     live while it ran, or are the object itself. If the allocation
+        //     collected, and the object is old already, so are these values.
+        //     Any other node could be a value that is still young.
+        self.fresh_initializations.extend(
+            rest.iter()
+                .filter(|&&id| self.graph.node(id).op != Op::CellAddress)
+                .zip(initialized.clone())
+                .map_while(|(&id, (_, initialization, _))| (id == initialization).then_some(id)),
+        );
         let last_initialization = |index: u32| initialized.clone().rev().find(|(offset, _, _)| *offset == index);
         for index in 0..size_class.inline_capacity {
             let value = match last_initialization(index) {
@@ -295,7 +306,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let inline_storage = self.inline_initializations.contains(&node);
         let slot = if inline_storage {
             let offset = u64::from(self.runtime.object_allocation.plain_inline_storage_offset) + 8 * u64::from(offset);
-            Address::new(object, super::checked_i32(offset)?)
+            let offset = super::checked_i32(offset)?;
+            if self.fresh_initializations.contains(&node) {
+                self.store_input_in_new_cell(object, offset, node, 1);
+                return Ok(());
+            }
+            Address::new(object, offset)
         } else {
             let storage_field = Address::new(object, self.runtime.offsets.object_named_properties as i32);
             self.masm.load64(storage, &storage_field);
@@ -440,6 +456,19 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let at = |base: Gpr, offset: u32| Address::new(base, offset as i32);
 
+        // NB: The values of the stores that directly follow the allocation need no write barrier, as in
+        //     emit_allocate_object().
+        self.fresh_initializations
+            .extend(
+                nodes_after(self.graph, self.block, node)
+                    .iter()
+                    .copied()
+                    .take_while(|&id| {
+                        let next = self.graph.node(id);
+                        matches!(next.op, Op::InitializeElement { .. }) && next.inputs[0] == node
+                    }),
+            );
+
         // NB: Both allocators must have a free cell before either gives one.
         let storage_size_class = storage_size_class.filter(|_| count != 0);
         let storage_cell_size = storage_size_class.map_or(0, |size_class| size_class.cell_size);
@@ -521,7 +550,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.emit_unbox_cell(elements, self.input(node, 0));
         let elements_field = Address::new(elements, self.runtime.layout.object_indexed_elements as i32);
         self.masm.load64(elements, &elements_field);
-        self.store_input_in_cell(&slot, node, 1);
+        if self.fresh_initializations.contains(&node) {
+            self.store_input_in_new_cell(slot.base, slot.displacement, node, 1);
+        } else {
+            self.store_input_in_cell(&slot, node, 1);
+        }
         Ok(())
     }
 
@@ -657,20 +690,25 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 }
 
-/// The `InitializeNamed` nodes right after the `AllocateObject` `node` in
-/// `block`, before anything that could collect garbage or look at the object
-/// (a call, an allocation or an exit): their offsets, and their values if
-/// they are constants.
-fn initializations_without_gc<'g>(
-    graph: &'g Graph<'g>,
-    block: BlockId,
-    node: NodeId,
-) -> impl DoubleEndedIterator<Item = (u32, NodeId, Option<u64>)> + Clone + 'g {
+/// The nodes after `node` in `block`.
+fn nodes_after<'g>(graph: &'g Graph<'g>, block: BlockId, node: NodeId) -> &'g [NodeId] {
     let body = &graph.block(block).body;
     let position = body
         .iter()
         .position(|id| *id == node)
         .expect("the node is in the block");
+    &body[position + 1..]
+}
+
+/// The `InitializeNamed` nodes among `rest`, the nodes right after the
+/// `AllocateObject` `node`, before anything that could collect garbage or look
+/// at the object (a call, an allocation or an exit): their offsets, and their
+/// values if they are constants.
+fn initializations_without_gc<'g>(
+    graph: &'g Graph<'g>,
+    rest: &'g [NodeId],
+    node: NodeId,
+) -> impl DoubleEndedIterator<Item = (u32, NodeId, Option<u64>)> + Clone + 'g {
     let initialization = move |id: NodeId| {
         let next = graph.node(id);
         match next.op {
@@ -680,7 +718,6 @@ fn initializations_without_gc<'g>(
             _ => None,
         }
     };
-    let rest = &body[position + 1..];
     let end = rest
         .iter()
         .position(|id| {

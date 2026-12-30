@@ -107,6 +107,8 @@ public:
 
     // A page asking to leave names its tab, so a tab that already lost fullscreen can't end another tab's.
     void exit(ExitInitiatedBy, Tab const* requesting_tab = nullptr);
+    // Whether nothing over the window asks the user something, for which the address of the page has to stay in view.
+    bool may_enter() const;
     void enter(Tab* tab);
     // Called after a window change event that has identifed the current window state to be fullscreen. Tells the tab
     // that asked for fullscreen that it has it.
@@ -187,6 +189,7 @@ public:
     WebContentView& view() const { return m_current_tab->view(); }
     WebView::IsPrivate is_private() const { return m_is_private; }
     SessionStore& session() const;
+    void restore_extension_values(SavedSessionValues&);
     Optional<WebView::HistoryEntry> history_entry_for_url(URL::URL const&) const;
     QIcon favicon_for_unloaded_tab(URL::URL const&, Optional<WebView::HistoryEntry> const&) const;
     Optional<SessionWindowId> session_window_id() const { return m_session_window_id; }
@@ -229,7 +232,7 @@ public:
     void unpin_tab(Tab&);
     void activate_first_unpinned_tab();
 
-    Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation, Optional<SessionStore::ReopenedTab> = {});
+    Tab& create_new_tab(Web::HTML::ActivateTab activate_tab, TabLocation, InitialTabState = {}, Optional<SessionStore::ReopenedTab> = {});
     // A tab opened in the background waits to load until it's selected, or until the background tab loader gets to it.
     Tab& create_deferred_tab(Variant<URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load, TabLocation);
     void duplicate_tab(Tab&, Web::HTML::ActivateTab = Web::HTML::ActivateTab::Yes, Optional<i32> history_step = {});
@@ -247,7 +250,6 @@ public:
     void reposition_page_cards();
 
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment);
-    virtual void request_window_close(Function<void(bool closed)> on_complete) override;
     virtual void request_close_preflight(Function<void(bool approved)> on_complete) override;
     // Brings the window forward for a page's beforeunload prompt during an application-wide close check.
     void raise_for_close_prompt();
@@ -255,10 +257,8 @@ public:
     Tab* tab_for_view(RemoteView const&) const;
     Tab& create_new_tab(Web::HTML::ActivateTab, Optional<u64> hub_view_id);
     virtual bool is_window_close_approved() const override;
-    bool is_deciding_on_downloads() const { return m_is_deciding_on_downloads; }
     void report_activation_to_session_store();
     virtual void cancel_window_close_preflight() override;
-    void on_tab_load_start(Tab&);
     void on_tab_navigated_by_user(Tab&);
     FullscreenMode& fullscreen_mode();
     void did_change_pointer_lock(Tab&);
@@ -379,9 +379,7 @@ private:
     // Sends the Hub a complete report of the window, as each change of its tabs, its state or its focus does, with the
     // view of the tab that the user moved, if a move made the report.
     void report_window_to_hub(Optional<u64> moved_view_id = {});
-    bool close_after_preflight();
-    Function<void()> confirm_stopping_downloads();
-    void begin_window_close_preflight(Function<void(bool approved)> on_complete = {});
+    virtual bool can_request_window_close() const override { return !m_closing_for_hub && !m_window_close_coordinator.is_running(); }
 
     void set_current_tab(Tab* tab);
     Qt::Edges resize_edges_for_position(QPoint const&) const;
@@ -485,12 +483,8 @@ private:
     bool m_window_was_fullscreen_before_page { false };
     bool m_window_was_maximized_before_page { false };
     QPointer<Tab> m_window_close_original_active_tab;
-    QPointer<Tab> m_window_close_current_preflight_tab;
-    Vector<QPointer<Tab>> m_window_close_approved_tabs;
     WindowCloseCoordinator m_window_close_coordinator;
     Function<void(bool approved)> m_window_close_preflight_on_complete;
-    bool m_window_close_approved { false };
-    bool m_is_deciding_on_downloads { false };
     QPointer<TabCloseOperation> m_tab_close_operation;
 
     ExclusiveAccessToast* m_toast { nullptr };

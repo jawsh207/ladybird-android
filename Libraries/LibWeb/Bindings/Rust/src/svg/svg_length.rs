@@ -30,7 +30,6 @@ use crate::svg::svg_list::reserialize_reflected_attribute;
 unsafe extern "C" {
     fn web_svg_animated_length(element: *mut c_void, name: usize) -> usize;
     fn web_svg_length_viewport_size(element: *mut c_void, out_width: &mut f64, out_height: &mut f64);
-    fn web_svg_length_update_style(element: *mut c_void, update_layout: bool) -> bool;
 }
 
 const SVG_LENGTHTYPE_UNKNOWN: u16 = 0;
@@ -76,17 +75,14 @@ impl InternalValue {
 }
 
 fn read_only_error() -> Exception {
-    Exception::Dom(
+    Exception::dom(
         "NoModificationAllowedError",
-        Utf16String::from_ascii(b"Cannot modify value of read-only SVGLength"),
+        "Cannot modify value of read-only SVGLength",
     )
 }
 
 fn unsupported_unit_type_error() -> Exception {
-    Exception::Dom(
-        "NotSupportedError",
-        Utf16String::from_ascii(b"Unsupported SVGLength unit type"),
-    )
+    Exception::dom("NotSupportedError", "Unsupported SVGLength unit type")
 }
 
 // Every SVGLength object operates in one of four modes. It can:
@@ -323,7 +319,9 @@ impl SVGLength {
         // - has an associated element
         //     size is the computed value of the associated element's font-size property
         // SAFETY: The element is live.
-        unsafe { web_svg_length_update_style(element, update_layout).then(|| &*element.cast::<NodeCell>()) }
+        let element = unsafe { &*element.cast::<NodeCell>() };
+        let cx = on_main_thread(Vm::of_this_thread());
+        svg_length_value::update_style_for_element(cx, element, update_layout).then_some(element)
     }
 
     // https://w3c.github.io/svgwg/svg2-draft/types.html#__svg__SVGLength__value
@@ -382,9 +380,9 @@ impl SVGLength {
                     px_per_length_unit(on_main_thread(Vm::of_this_thread()), element, unit)
                 });
                 let Some(px_per_unit) = px_per_unit else {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "NotSupportedError",
-                        Utf16String::from_ascii(b"Cannot convert to relative length without an associated element"),
+                        "Cannot convert to relative length without an associated element",
                     ));
                 };
                 let ratio = 1.0 / px_per_unit;
@@ -558,9 +556,10 @@ impl SVGLength {
         // 3. Parse value using the CSS syntax [ <number> | <length> | <percentage> ].
         let Some(new_value) = parse_css_length_value(&value.to_utf16()) else {
             // 4. If parsing failed, then throw a SyntaxError.
-            return Err(Exception::syntax_error(Utf16String::from_ascii(
-                b"Failed to parse value as a <number>, <length> or <percentage>",
-            )));
+            return Err(Exception::dom(
+                "SyntaxError",
+                "Failed to parse value as a <number>, <length> or <percentage>",
+            ));
         };
 
         // 5. Otherwise, parsing succeeded. Set SVGLength's value to the parsed value.

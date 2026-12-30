@@ -36,10 +36,6 @@ impl CSSImageValue {
         object
     }
 
-    pub(crate) fn style_value(&self) -> &CSSStyleValue {
-        &self.style_value
-    }
-
     // https://drafts.css-houdini.org/css-typed-om-1/#create-an-internal-representation
     pub(crate) fn create_an_internal_representation(
         &self,
@@ -54,10 +50,10 @@ impl CSSImageValue {
         if perform_type_check == PerformTypeCheck::Yes
             && !typed_om::property_accepts_type(property_id, TypedOmValueType::Image)
         {
-            return Err(Exception::TypeError(Utf16String::from_utf8(&format!(
+            return Err(Exception::type_error(&format!(
                 "Property '{}' does not accept <image>",
                 typed_om::to_rust_string(property_name)
-            ))));
+            )));
         }
 
         //     FIXME: If any component of property’s CSS grammar has a limited numeric range, and the corresponding part

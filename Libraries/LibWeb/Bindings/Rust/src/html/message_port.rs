@@ -27,7 +27,7 @@ use libjs_rust::api::{
     is_host_instance_of,
 };
 
-use crate::bindings::event_target::{CppEventTarget, GetTheParent, set_event_handler_attribute};
+use crate::bindings::event_target::{CppEventTarget, set_event_handler_attribute};
 use crate::bindings::interface::{
     Interface, Ref, Wrappable, Wrapped, allocate, implementation_if_wrapper, implementation_of,
     with_temporary_execution_context,
@@ -105,12 +105,6 @@ impl Wrappable for MessagePort {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for MessagePort {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -327,9 +321,9 @@ impl MessagePort {
 
         // 2. If transfer contains sourcePort, then throw a "DataCloneError" DOMException.
         if Self::transfer_list_contains(transfer, this) {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "DataCloneError",
-                Utf16String::from_ascii(b"Cannot transfer a MessagePort to itself"),
+                "Cannot transfer a MessagePort to itself",
             ));
         }
 
@@ -663,10 +657,7 @@ impl Transferable for MessagePort {
         let vm = cx.vm();
 
         if this.is_entangled() && this.fail_next_transfer_for_testing.replace(false) {
-            return Err(Exception::Dom(
-                "DataCloneError",
-                Utf16String::from_ascii(b"Forced MessagePort transfer failure"),
-            ));
+            return Err(Exception::dom("DataCloneError", "Forced MessagePort transfer failure"));
         }
 
         // 1. Set value's has been shipped flag to true.

@@ -79,20 +79,27 @@ pub enum Background {
     },
 }
 
-/// The toolbar button of an extension: browser_action in Manifest V2, and action in Manifest V3. A page_action of
-/// Manifest V2 without a browser_action is the toolbar button too, which shows for the tabs that the extension shows it
-/// for.
+/// The toolbar button is browser_action in Manifest V2 and action in Manifest V3. In either version, page_action
+/// takes its place if the extension has only a page action.
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/browser_action
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/action
 /// https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/page_action
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BrowserAction {
     pub is_page_action: bool,
+    pub theme_icons: Vec<ThemeIcon>,
     pub default_icon: Option<Icon>,
     pub default_title: Option<String>,
     pub default_popup: Option<String>,
     pub default_area: Option<String>,
     pub browser_style: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThemeIcon {
+    pub size: u32,
+    pub light: String,
+    pub dark: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -797,7 +804,7 @@ impl Manifest {
         // INTEROP: A key of the other manifest version is not used, with a warning, rather than make the manifest
         //          invalid.
         let keys_of_other_version: &[&str] = if manifest_version >= 3 {
-            &["browser_action", "page_action", "applications", "user_scripts"]
+            &["browser_action", "applications", "user_scripts"]
         } else {
             &["action", "host_permissions", "optional_host_permissions"]
         };
@@ -1110,6 +1117,38 @@ fn read_icon(reader: &Reader<'_>, key: &str) -> Result<Option<Icon>> {
     }
 }
 
+fn read_theme_icons(action: &Reader<'_>) -> Result<Vec<ThemeIcon>> {
+    let Some(value) = action.value("theme_icons") else {
+        return Ok(Vec::new());
+    };
+    let key = action.key_path("theme_icons");
+    let icons = value
+        .as_array()
+        .filter(|icons| !icons.is_empty())
+        .ok_or_else(|| ManifestError::new(&key, "Expected a nonempty array"))?;
+    icons
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let path = format!("{key}[{index}]");
+            let object = value
+                .as_object()
+                .ok_or_else(|| ManifestError::new(&path, "Expected an object"))?;
+            let icon = Reader::new(object, &path);
+            let size = icon
+                .value("size")
+                .and_then(Value::as_u64)
+                .and_then(|size| u32::try_from(size).ok())
+                .ok_or_else(|| ManifestError::new(icon.key_path("size"), "Expected an icon size in pixels"))?;
+            Ok(ThemeIcon {
+                size,
+                light: icon.required_string("light")?,
+                dark: icon.required_string("dark")?,
+            })
+        })
+        .collect()
+}
+
 fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Option<BrowserAction>> {
     let key = if manifest_version >= 3 {
         "action"
@@ -1118,7 +1157,7 @@ fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Opt
     };
     let mut is_page_action = false;
     let mut action = reader.object(key)?;
-    if action.is_none() && manifest_version < 3 {
+    if action.is_none() {
         action = reader.object("page_action")?;
         is_page_action = action.is_some();
     }
@@ -1127,6 +1166,11 @@ fn read_browser_action(reader: &Reader<'_>, manifest_version: u64) -> Result<Opt
     };
     Ok(Some(BrowserAction {
         is_page_action,
+        theme_icons: if is_page_action {
+            Vec::new()
+        } else {
+            read_theme_icons(&action)?
+        },
         default_icon: read_icon(&action, "default_icon")?,
         default_title: action.string("default_title")?,
         default_popup: action.string("default_popup")?,
@@ -2125,6 +2169,33 @@ mod tests {
     }
 
     #[test]
+    fn theme_icons_override_manifest_icons_for_action() {
+        let manifest = manifest_v3(
+            r#""icons": {"32":"fallback.png"}, "action": {"theme_icons": [
+                {"size":32, "light":"light.svg", "dark":"dark.svg"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            super::super::toolbar::action_icon_path(&manifest, 32, false),
+            Some("dark.svg")
+        );
+    }
+
+    #[test]
+    fn theme_icons_require_a_size_and_both_paths() {
+        for (icons, key) in [
+            ("[]", ""),
+            (r#"[{"size":32, "dark":"a"}]"#, "[0].light"),
+            (r#"[{"size":32, "light":"a", "dark":false}]"#, "[0].dark"),
+            (r#"[{"size":"32", "light":"a", "dark":"b"}]"#, "[0].size"),
+        ] {
+            let error = manifest_v3(&format!(r#""action": {{"theme_icons": {icons}}}"#)).unwrap_err();
+            assert_eq!(error.key, format!("action.theme_icons{key}"));
+        }
+    }
+
+    #[test]
     fn the_toolbar_button_is_the_action_of_the_manifest_version() {
         let manifest = manifest_v3(
             r#""action": { "default_popup": "popup.html", "default_title": "Title", "default_icon": "icon.png" },
@@ -2162,8 +2233,14 @@ mod tests {
         assert!(!action.is_page_action);
         assert_eq!(action.default_popup.as_deref(), Some("browser.html"));
         let manifest = manifest_v3(r#""page_action": {}"#).unwrap();
-        assert_eq!(manifest.browser_action, None);
-        assert_eq!(manifest.warnings, ["page_action: Is not used in Manifest V3"]);
+        assert!(manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.warnings.is_empty());
+        let manifest = manifest_v3(r#""page_action": {}, "action": {}"#).unwrap();
+        assert!(!manifest.browser_action.unwrap().is_page_action);
+        assert!(manifest.warnings.is_empty());
+        let manifest = manifest_v3(r#""page_action": {}, "browser_action": {}"#).unwrap();
+        assert!(manifest.browser_action.unwrap().is_page_action);
+        assert_eq!(manifest.warnings, ["browser_action: Is not used in Manifest V3"]);
     }
 
     #[test]

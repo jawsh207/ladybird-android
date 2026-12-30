@@ -17,7 +17,7 @@ mod context_menu;
 mod dragging;
 mod exports;
 mod hover;
-mod key_input;
+pub(crate) mod key_input;
 mod legacy_mouse;
 mod list_box;
 mod mouse;
@@ -452,6 +452,15 @@ fn pointers_of_page(vm: &Vm, document: DomNode) -> MarkedVec<'_, PointersRef> {
     // SAFETY: The document is live, and the list outlives the call.
     unsafe { web_page_for_each_pointers(document.as_ptr(), (&raw const pointers).cast_mut().cast(), append) };
     pointers
+}
+
+/// Whether the mouse was over a node of the page of `document` that was removed, and has not hovered what is there now,
+/// which it does once a frame shows that.
+pub(crate) fn mouse_has_yet_to_hover_after_removal(vm: &Vm, document: DomNode) -> bool {
+    pointers_of_page(vm, document)
+        .values()
+        .iter()
+        .any(|pointers| pointers.legacy_mouse.removed_pointer_target_ancestor.get().is_some())
 }
 
 fn add(a: CssPixelPoint, b: CssPixelPoint) -> CssPixelPoint {

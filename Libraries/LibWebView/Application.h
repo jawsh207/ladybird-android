@@ -13,6 +13,7 @@
 #include <AK/HashTable.h>
 #include <AK/JsonValue.h>
 #include <AK/LexicalPath.h>
+#include <AK/Noncopyable.h>
 #include <AK/NonnullRawPtr.h>
 #include <AK/Optional.h>
 #include <AK/Variant.h>
@@ -96,6 +97,18 @@ namespace WebView {
 struct ApplicationSettingsObserver;
 enum class InstalledExtensionChange : u8;
 struct ApplicationPermissionManagerObserver;
+
+// Stands for a prompt that the browser process has the operating system show, for as long as it may be open.
+class WEBVIEW_API SystemPromptScope {
+    AK_MAKE_NONCOPYABLE(SystemPromptScope);
+    AK_MAKE_NONMOVABLE(SystemPromptScope);
+
+public:
+    AK_ALLOC_WITH_KMALLOC;
+
+    SystemPromptScope();
+    ~SystemPromptScope();
+};
 
 class WEBVIEW_API Application : public DevTools::DevToolsDelegate {
     AK_MAKE_NONCOPYABLE(Application);
@@ -515,8 +528,12 @@ public:
     virtual void display_error_dialog(StringView error_message) const;
     // Tells the user that Ladybird has to be rebuilt against the OpenSSL that the system's curl uses.
     virtual void display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&) { }
+    // Called right before the browser process makes the operating system ask the user something, and after the answer.
+    virtual void did_open_system_prompt() { }
+    virtual void did_close_system_prompt() { }
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
     virtual void display_update_check_result(UpdateCheckResult const&, UpdateCheckTrigger) { }
+    virtual void finish_update_download(String const&, UpdateDownloadResult, ByteString) { }
 
     UpdateChecker* update_checker() { return m_update_checker.ptr(); }
 #endif
@@ -560,7 +577,10 @@ public:
     NonnullRefPtr<Core::Promise<Empty>> clear_browsing_data(ClearBrowsingDataOptions const&);
 
     // Options every page runs with, which the user can change while browsing.
+    Web::CSS::PreferredColorScheme website_color_scheme() const { return m_color_scheme; }
+    Web::CSS::PreferredContrast preferred_contrast() const { return m_contrast; }
     void set_preferred_contrast(Web::CSS::PreferredContrast);
+    Web::CSS::PreferredMotion preferred_motion() const { return m_motion; }
     void set_preferred_motion(Web::CSS::PreferredMotion);
     void set_user_agent_string(String);
     void set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode);
@@ -580,13 +600,17 @@ public:
 
     FileDownloader& file_downloader() { return m_file_downloader; }
 
-    void apply_view_options(Badge<ViewImplementation>, ViewImplementation&, WebContentPage&);
+    void apply_view_options(Badge<ViewImplementation>, WebContentPage&);
 
     ErrorOr<void> toggle_devtools_enabled();
     ErrorOr<void> launch_devtools_client();
     void refresh_tab_list();
 
     Optional<Core::TimeZoneWatcher&> time_zone_watcher();
+
+    // A page's process can't always find out the time zone of the system from inside its sandbox.
+    void send_system_time_zone_to(WebContentClient&);
+    void system_time_zone_did_change();
 
     // The GPU that hardware decoders must output to for the Compositor to display their frames, if there is one.
     struct CompositorGpuDevice {
@@ -680,6 +704,7 @@ private:
     void run_platform_feature_callbacks();
     void reevaluate_platform_features();
     ErrorOr<void> launch_compositor_process();
+    void retry_compositor_launch_later(Error const&);
     void bring_up_compositor_process();
 #if defined(AK_OS_WINDOWS)
     bool is_window_of_compositor_process(u64 window_handle);
@@ -689,6 +714,7 @@ private:
     void answer_video_decoder_capabilities_requests();
     void handle_compositor_process_death();
     void recover_compositor_process();
+    void relaunch_compositor_process_after_failure();
     void relaunch_compositor_process(bool counts_as_crash);
     ErrorOr<void> launch_request_server();
     ErrorOr<void> launch_devtools_server();
@@ -875,6 +901,7 @@ private:
         URL::URL url;
         ByteString path;
         ContentBlockerListUpdateTrigger trigger;
+        bool may_redirect_to_http { false };
         u8 redirect_count { 0 };
     };
     Vector<ByteString> m_explicit_content_blocker_list_paths;
@@ -1056,6 +1083,18 @@ private:
     OwnPtr<CaptureAuthorizer> m_capture_authorizer;
     OwnPtr<DefaultBrowser> m_default_browser;
     OwnPtr<Core::TimeZoneWatcher> m_time_zone_watcher;
+    Optional<Utf16String> m_system_time_zone;
+
+    struct TimeZoneFile {
+        ByteString path;
+        u64 device { 0 };
+        u64 inode { 0 };
+        i64 changed_at { 0 };
+
+        bool operator==(TimeZoneFile const&) const = default;
+    };
+    static Optional<TimeZoneFile> system_time_zone_file();
+    Optional<TimeZoneFile> m_system_time_zone_file;
 
     Core::EventLoop* m_event_loop { nullptr };
 #if defined(AK_OS_WINDOWS)

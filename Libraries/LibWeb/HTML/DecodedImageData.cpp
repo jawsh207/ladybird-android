@@ -12,13 +12,15 @@
 #include <LibWeb/CSS/StyleEngineInput.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/CompositorRustFFI.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentObserver.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/HTMLEmbedElement.h>
+#include <LibWeb/HTML/HTMLImageElement.h>
 #include <LibWeb/HTML/HTMLObjectElement.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/Layout/Node.h>
+#include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/ImagePaint.h>
 #include <LibWeb/Painting/PaintFacts.h>
@@ -27,12 +29,11 @@
 namespace Web::HTML {
 
 extern "C" {
-void web_rust_decoded_image_data_restart_animation(DecodedImageData*);
+void const* web_rust_decoded_image_data_render_at_scale(DecodedImageData const*, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme);
 void web_rust_decoded_image_data_document_state_changed(DecodedImageData*, DOM::RustFFI::DocumentStateChange);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_animated_first_frame(DecodedImageData const*, bool premultiply_alpha);
 Gfx::DecodedImageFrame const* web_rust_decoded_image_data_vector_frame(DecodedImageData const*, i32 width, i32 height, u8 color_scheme);
 bool web_rust_decoded_image_data_vector_image_paint(DecodedImageData const*, float dest_width, float dest_height, float accumulated_scale_x, float accumulated_scale_y, u8 color_scheme, DOM::RustFFI::VectorImagePaint*);
-Layout::RustFFI::DocumentHost const* web_rust_decoded_image_data_render_at_scale(DecodedImageData const*, i32 css_width, i32 css_height, float raster_scale, u8 color_scheme, bool classifies_for_force_dark);
 void web_rust_decoded_image_data_did_request_frame(DecodedImageData*);
 Gfx::DecodedImageFrame* web_svg_image_rasterize(SVG::SVGSVGElement& root, Layout::RustFFI::DocumentHost const* host, i32 css_width, i32 css_height, u8 color_scheme, i32 width, i32 height);
 
@@ -42,7 +43,7 @@ void web_rust_css_image_resources_image_data_did_update(void* client);
 bool web_html_decoded_image_data_document_is_fully_active_and_visible(DOM::DocumentObserver&);
 }
 
-static CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const& natural_size)
+CSS::SizeWithAspectRatio natural_size_from(Layout::RustFFI::FfiNaturalSize const& natural_size)
 {
     CSS::SizeWithAspectRatio result { natural_size.width, natural_size.height, {} };
     if (natural_size.has_aspect_ratio)
@@ -62,15 +63,6 @@ Optional<ShownImage> shown_image_of(DOM::Element const& element)
     Layout::RustFFI::FfiNaturalSize natural_size {};
     bool shows_image = false;
     auto* data = Layout::RustFFI::rust_html_element_shown_image(&element, &natural_size, &shows_image);
-    return shown_image_from(data, natural_size, shows_image);
-}
-
-Optional<ShownImage> shown_image_of_box(Layout::Node const& image_box)
-{
-    VERIFY(image_box.kind() == Layout::RustFFI::NodeKind::ImageBox);
-    Layout::RustFFI::FfiNaturalSize natural_size {};
-    bool shows_image = false;
-    auto* data = Layout::RustFFI::rust_layout_box_shown_image(image_box.document_host(), Layout::Node::slot_id(&image_box), as_if<DOM::Element>(image_box.dom_node()), &natural_size, &shows_image);
     return shown_image_from(data, natural_size, shows_image);
 }
 
@@ -168,19 +160,16 @@ Optional<Gfx::DecodedImageFrame> DecodedImageData::default_frame(Gfx::IntSize si
 Optional<Gfx::DecodedImageFrame> DecodedImageData::vector_frame(Gfx::IntSize size, CSS::PreferredColorScheme color_scheme) const
 {
     VERIFY(is_vector());
-    Painting::VectorImageKey key { size.to_type<CSSPixels>(), 1, color_scheme };
-    auto const* host = render_at_scale(key);
+    auto css_size = size.to_type<CSSPixels>();
+    auto css_width = css_size.width().raw_value();
+    auto css_height = css_size.height().raw_value();
+    auto const* host = static_cast<Layout::RustFFI::DocumentHost const*>(web_rust_decoded_image_data_render_at_scale(this, css_width, css_height, 1, to_underlying(color_scheme)));
     if (!host)
         return {};
-    auto frame = adopt_own_if_nonnull(web_svg_image_rasterize(svg_root_element(), host, key.css_size.width().raw_value(), key.css_size.height().raw_value(), to_underlying(color_scheme), size.width(), size.height()));
+    auto frame = adopt_own_if_nonnull(web_svg_image_rasterize(svg_root_element(), host, css_width, css_height, to_underlying(color_scheme), size.width(), size.height()));
     if (!frame)
         return {};
     return *frame;
-}
-
-void DecodedImageData::restart_animation()
-{
-    web_rust_decoded_image_data_restart_animation(this);
 }
 
 CSS::SizeWithAspectRatio DecodedImageData::natural_size() const
@@ -222,11 +211,6 @@ SVG::SVGSVGElement& DecodedImageData::svg_root_element() const
 DOM::Document& DecodedImageData::svg_document() const
 {
     return svg_root_element().document();
-}
-
-Layout::RustFFI::DocumentHost const* DecodedImageData::render_at_scale(Painting::VectorImageKey const& key, ClassifiesForForceDark classifies_for_force_dark) const
-{
-    return web_rust_decoded_image_data_render_at_scale(this, key.css_size.width().raw_value(), key.css_size.height().raw_value(), key.raster_scale, to_underlying(key.color_scheme), classifies_for_force_dark == ClassifiesForForceDark::Yes);
 }
 
 void DecodedImageData::did_request_frame()
@@ -312,6 +296,10 @@ void web_html_decoded_image_data_notify_clients(void* const* slots, size_t count
         // NB: Any other slot names an element that shows the image data in its image box. An SVG image works out its
         //     natural size again after it redraws itself or changes color scheme, while that of a raster image stays.
         auto& element = *static_cast<DOM::Element*>(slot);
+        if (is<HTML::HTMLVideoElement>(element)) {
+            DOM::RustFFI::rust_html_video_element_poster_frame_changed(&element);
+            continue;
+        }
         if (auto image_data = HTML::shown_image_data_of(element); !image_data || image_data->is_vector())
             CSS::record_element_replaced_content_input(element);
         Painting::push_replaced_image_paint_facts(element);
@@ -330,7 +318,7 @@ bool web_html_decoded_image_data_have_clients_that_may_render(void* const* slots
         // NB: An object or embed element whose box is not an image box shows its document or its fallback content
         //     instead of its image.
         auto const& element = *static_cast<DOM::Element const*>(slot);
-        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || static_cast<CSS::ElementBoxKind>(CSS::StyleEngineFFI::style_engine_element_box_kind(&element)) == CSS::ElementBoxKind::Image))
+        if (element.has_layout_box() && (!(is<HTML::HTMLObjectElement>(element) || is<HTML::HTMLEmbedElement>(element)) || CSS::StyleEngineFFI::style_engine_element_asks_for_image_box(&element)))
             return true;
     }
     return false;

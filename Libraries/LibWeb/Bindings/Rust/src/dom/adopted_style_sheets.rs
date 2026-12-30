@@ -126,7 +126,7 @@ impl ObservableArrayType for AdoptedStyleSheets {
         //    DocumentOrShadowRoot's node document, throw a "NotAllowedError" DOMException.
         let not_allowed_error = |message: &str| {
             with_call_context(vm, array.realm(), |cx| {
-                Err(Exception::Dom("NotAllowedError", ak::Utf16String::from_utf8(message)).throw(cx))
+                Err(Exception::dom("NotAllowedError", message).throw(cx))
             })
         };
         if !style_sheet.native().flag(NativeStyleSheetFlag::Constructed) {
@@ -200,10 +200,13 @@ impl ObservableArrayType for AdoptedStyleSheets {
     }
 }
 
-/// Removes every sheet from the adopted style sheets, running the algorithms of the observable array, for libweb_rust.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_dom_clear_adopted_style_sheets(adopted_style_sheets: NonNull<c_void>) {
-    clear::<AdoptedStyleSheets>(Vm::of_this_thread(), array_from_cell(adopted_style_sheets));
+/// Removes every sheet from the adopted style sheets of the shadow root, running the algorithms of the observable
+/// array.
+pub(crate) fn clear_adopted_style_sheets(shadow_root: &NodeCell) {
+    let vm = Vm::of_this_thread();
+    if let Some(array) = scope_sheets::adopted_style_sheets(on_main_thread(vm), shadow_root) {
+        clear::<AdoptedStyleSheets>(vm, array_from_cell(array));
+    }
 }
 
 fn array_from_cell(cell: NonNull<c_void>) -> Gc<HostArray> {
@@ -226,7 +229,7 @@ fn adopted_style_sheets_of(vm: &Vm, node: *mut c_void) -> Gc<HostArray> {
     let array = unsafe {
         HostArray::create(
             vm,
-            realm_of_node_document(node),
+            realm_of_node_document(cell),
             &ADOPTED_STYLE_SHEETS_CLASS,
             None,
             NonNull::new(node),

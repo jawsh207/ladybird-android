@@ -106,7 +106,6 @@ pub mod embedding;
 pub mod fast_hash;
 #[cfg(not(test))]
 pub mod frontend_host;
-#[cfg(any(not(test), target_os = "linux"))]
 #[cfg(not(test))]
 pub mod gc;
 #[cfg(not(test))]
@@ -149,6 +148,8 @@ pub mod parser;
 pub mod parser_error;
 // NB: The generator of Math.random uses nothing of the runtime, so it is part of a test build.
 pub mod random;
+// NB: The bytecode generator makes the flags of literals, so they are part of a test build.
+pub mod regexp_flags;
 #[cfg(not(test))]
 pub mod runtime;
 #[cfg(not(test))]

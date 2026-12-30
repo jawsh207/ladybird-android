@@ -1044,7 +1044,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             && self
                 .peek(*callee)
                 .is_some_and(|slot| self.graph.constant_value(slot.node) == Some(function_bits));
-        if without_frames.is_some() && !constant_callee && !self.may_speculate(ExitKind::BadCallTarget) {
+        if without_frames.is_some() && !constant_callee && !self.may_check_callee(target.closures) {
             return Ok(None);
         }
         if let Some(index) = target.environment {
@@ -1485,19 +1485,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 else {
                     return Ok(None);
                 };
-                // NB: The code embeds the bound values as constants, so it lists the cells among them, which keeps them
-                //     where they are.
-                let bound_values = core::iter::once(forwarded.bound_this).chain(bound_arguments.iter().copied());
-                let (pattern, base, mask) = (
-                    self.runtime.shifted_is_cell_pattern,
-                    self.runtime.heap_region_base,
-                    self.runtime.heap_region_offset_mask,
-                );
-                for bits in bound_values.filter(|bits| bits & pattern == pattern) {
-                    let cell = CellId::from_address(base + (bits & mask));
-                    if !self.graph.embedded_cells.contains(&cell) {
-                        self.graph.embedded_cells.push(cell);
-                    }
+                for bits in core::iter::once(forwarded.bound_this).chain(bound_arguments.iter().copied()) {
+                    self.embed_value(bits);
                 }
                 InlinedCallSite {
                     callee: Some(*callee),
@@ -2541,7 +2530,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     }
 
     /// The value of `value` for an inlined call.
-    fn inline_value(&mut self, value: InlineValue) -> Result<NodeId, CompileFailure> {
+    pub(super) fn inline_value(&mut self, value: InlineValue) -> Result<NodeId, CompileFailure> {
         match value {
             InlineValue::Operand(operand) => self.read(operand),
             InlineValue::Constant(bits) => Ok(self.constant(bits)),
@@ -2554,18 +2543,29 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
     /// This lets recursive functions inline their own calls twice over, and lets functions that share one executable
     /// inline each other, like the constructors that `Class.create()` returns in Prototype-style code.
     fn may_inline_calls_of(&self, callee_executable: &crate::snapshot::ExecutableSnapshot) -> bool {
-        self.may_inline_calls_of_below(callee_executable, &[])
+        self.may_inline_calls_of_below(callee_executable, false, &[])
     }
 
-    /// Like `may_inline_calls_of()`, once the calls of the executables
+    /// Whether the call being built may check its callee: that it is the one
+    /// its feedback saw, or with `closure`, one of the closures of a function.
+    fn may_check_callee(&self, closure: bool) -> bool {
+        self.may_speculate(if closure {
+            ExitKind::BadClosure
+        } else {
+            ExitKind::BadCallTarget
+        })
+    }
+
+    /// Like `may_inline_calls_of()`, or with `closure`, for a call that checks
+    /// its callee is a closure of the function, once the calls of the executables
     /// `inlined_above` (their cells) are inlined here, one in the other.
     fn may_inline_calls_of_below(
         &self,
         callee_executable: &crate::snapshot::ExecutableSnapshot,
+        closure: bool,
         inlined_above: &[CellId],
     ) -> bool {
-        self.may_inline_unchecked_calls_of_below(callee_executable, inlined_above)
-            && self.may_speculate(ExitKind::BadCallTarget)
+        self.may_inline_unchecked_calls_of_below(callee_executable, inlined_above) && self.may_check_callee(closure)
     }
 
     /// Like `may_inline_calls_of_below()`, for a call that inlines its
@@ -2613,8 +2613,12 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         ) else {
             return false;
         };
-        self.inlined_instructions + decoded.instructions.len()
-            <= self.snapshot.options.inlining.budget_instructions as usize
+        let instruction_count = crate::bytecode::inlined_instruction_count(
+            decoded.instructions,
+            &callee_executable.layout,
+            &self.snapshot[callee_executable.feedback.arith],
+        );
+        self.inlined_instructions + instruction_count <= self.snapshot.options.inlining.budget_instructions as usize
     }
 
     /// The snapshot executable `index`, if a call of the
@@ -2640,7 +2644,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return None;
         }
         let may_inline = if checks_callee {
-            self.may_inline_calls_of_below(callee_executable, inlined_above)
+            self.may_inline_calls_of_below(callee_executable, closure, inlined_above)
         } else {
             self.may_inline_unchecked_calls_of_below(callee_executable, inlined_above)
         };
@@ -2649,8 +2653,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         }
         let decoded =
             super::decoded_function(snapshot, callee_executable, &self.decoded[index as usize], self.work).ok()?;
-        let instruction_count =
-            crate::bytecode::inlined_instruction_count(decoded.instructions, &callee_executable.layout);
+        let instruction_count = crate::bytecode::inlined_instruction_count(
+            decoded.instructions,
+            &callee_executable.layout,
+            &self.snapshot[callee_executable.feedback.arith],
+        );
         let limits = snapshot.options.inlining;
         // NB: Builtins are always inlined (see the snapshot's inlining rules).
         // A call of a freshly allocated closure can eliminate the allocation as well as the call.
@@ -2763,8 +2770,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             return Ok(None);
         }
         let function = callee_executable.function.expect("inlined callees have a function");
-        let instruction_count =
-            crate::bytecode::inlined_instruction_count(callee_function.instructions, &callee_executable.layout);
+        let instruction_count = crate::bytecode::inlined_instruction_count(
+            callee_function.instructions,
+            &callee_executable.layout,
+            &self.snapshot[callee_executable.feedback.arith],
+        );
 
         // NB: Bind `this` like the interpreter's inline calls do.
         let receiver = if construct.is_some() {

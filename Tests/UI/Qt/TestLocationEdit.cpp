@@ -18,6 +18,7 @@
 #include <QFocusEvent>
 #include <QGuiApplication>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QListView>
 #include <QMenu>
 #include <QMouseEvent>
@@ -83,6 +84,7 @@ WebView::AutocompleteSuggestion suggestion(WebView::AutocompleteSuggestionSource
         .highlight_input = {},
         .can_be_automatically_selected = true,
         .can_be_inline_completed = source == WebView::AutocompleteSuggestionSource::History,
+        .extension_load_serial = {},
     };
 }
 
@@ -174,6 +176,9 @@ TEST_CASE(zoom_indicator_hides_while_editing_or_when_the_url_is_hidden)
     field.set_zoom_action(zoom);
     auto* zoom_button = field.findChild<QToolButton*>("LadybirdLocationZoomIndicator");
     VERIFY(zoom_button);
+    EXPECT_EQ(zoom_button->height(), field.height());
+    EXPECT(zoom_button->width() >= 46);
+    EXPECT(zoom_button->accessibleName() == QStringLiteral("Page zoom, 110%"));
     EXPECT(zoom_button->isVisible());
 
     field.setFocus();
@@ -195,6 +200,7 @@ TEST_CASE(zoom_indicator_hides_while_editing_or_when_the_url_is_hidden)
     field.set_url_is_hidden(false);
     EXPECT(zoom_button->isVisible());
     EXPECT(zoom_button->text() == QStringLiteral("130%"));
+    EXPECT(zoom_button->accessibleName() == QStringLiteral("Page zoom, 130%"));
 }
 
 #ifdef AK_OS_MACOS
@@ -323,6 +329,25 @@ TEST_CASE(address_is_edited_decoded_and_copied_from_its_start_encoded)
     field.setSelection(0, QStringLiteral("https://example.com/é/..").length());
     field.copy_selected_text();
     EXPECT(clipboard->text() == QStringLiteral("https://example.com/é/.."));
+}
+
+TEST_CASE(address_is_larger_than_the_interface_font_only_on_windows)
+{
+    auto settings = WebView::Settings::create_from_json("{}"sv);
+    QWidget window;
+    Ladybird::LocationEdit field(&window, settings, make<TestSuggestionProvider>());
+
+    auto* completion_title = field.findChild<QLabel*>("LadybirdLocationCompletionTitle");
+    VERIFY(completion_title);
+    EXPECT_EQ(completion_title->font().pixelSize(), 12);
+
+    auto address_size = field.font().pointSizeF();
+    auto interface_size = QApplication::font().pointSizeF();
+#if defined(AK_OS_WINDOWS)
+    EXPECT(address_size > interface_size);
+#else
+    EXPECT_EQ(address_size, interface_size);
+#endif
 }
 
 TEST_CASE(selection_made_while_clicking_into_the_field_is_kept_in_the_edited_address)

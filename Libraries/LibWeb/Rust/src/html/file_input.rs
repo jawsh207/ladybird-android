@@ -17,13 +17,13 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use std::sync::OnceLock;
 
 use super::event_loop::task::{TaskSource, queue_an_element_task};
 use super::input_extras::{ensure_input_extras, input_extras};
 use super::input_shadow_tree::update_file_input_shadow_tree;
 use super::input_state::type_state;
 use super::presentational_hints::has_attribute;
+use crate::bindings_hooks::bindings_hooks;
 use crate::dom::dispatch::{CANCEL, CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
 use crate::dom::element::as_element;
 use crate::dom::element_core::INPUT_TYPE_STATE_FILE_UPLOAD;
@@ -33,7 +33,7 @@ use crate::dom::trace::InterfaceObjectRef;
 use crate::html::input_state::set_is_open;
 use crate::stage::MainThread;
 
-/// What the Rust bindings do with the FileList and File objects, which register it with [`register_file_list_ops`].
+/// What the Rust bindings do with the FileList and File objects.
 pub struct FileListOps {
     /// A new FileList with no files.
     pub create: fn() -> InterfaceObjectRef,
@@ -44,23 +44,13 @@ pub struct FileListOps {
     pub file_name: fn(file: InterfaceObjectRef) -> ak::Utf16String,
 }
 
-static OPS: OnceLock<FileListOps> = OnceLock::new();
-
 fn ops() -> &'static FileListOps {
-    OPS.get()
-        .expect("the bindings register the file list operations before any element exists")
-}
-
-/// Registers what the Rust bindings do with FileList and File objects, which each agent does as it starts, before any
-/// element exists in it. All of them register the same operations, of which the first stay.
-pub fn register_file_list_ops(ops: FileListOps) {
-    OPS.get_or_init(|| ops);
+    &bindings_hooks().file_lists
 }
 
 /// The FileList of the selected files of `input`, if it has one.
 fn selected_file_list(input: NodeRef) -> Option<InterfaceObjectRef> {
-    // SAFETY: The input traces the extras, and only the functions here set the field, to a FileList.
-    unsafe { input_extras(input)?.selected_files.interface_object() }
+    input_extras(input)?.selected_files.get()
 }
 
 /// The Files in `list`, a FileList, which keeps them alive.
@@ -88,7 +78,7 @@ pub(crate) fn empty_selected_files(input: NodeRef) {
     if let Some(extras) = input_extras(input)
         && extras.selected_files.get().is_some()
     {
-        extras.selected_files.set((ops().create)().cell());
+        extras.selected_files.set((ops().create)());
     }
 }
 
@@ -110,7 +100,7 @@ pub(crate) fn files(main_thread: &mut MainThread<'_>, input: NodeRef) -> Option<
 
     Some(selected_file_list(input).unwrap_or_else(|| {
         let list = (ops().create)();
-        ensure_input_extras(main_thread, input).selected_files.set(list.cell());
+        ensure_input_extras(main_thread, input).selected_files.set(list);
         list
     }))
 }
@@ -126,7 +116,7 @@ pub(crate) fn set_files(main_thread: &mut MainThread<'_>, input: NodeRef, files:
     };
 
     // 2. Replace the element's selected files with the given value.
-    ensure_input_extras(main_thread, input).selected_files.set(files.cell());
+    ensure_input_extras(main_thread, input).selected_files.set(files);
     update_file_input_shadow_tree(main_thread, input);
 }
 
@@ -175,7 +165,7 @@ fn update_the_file_selection(
                 (ops().add_file)(list, file);
             }
         }
-        _ => ensure_input_extras(main_thread, input).selected_files.set(files.cell()),
+        _ => ensure_input_extras(main_thread, input).selected_files.set(files),
     }
 
     update_file_input_shadow_tree(main_thread, input);

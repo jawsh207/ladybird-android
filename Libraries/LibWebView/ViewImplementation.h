@@ -399,13 +399,16 @@ public:
 
     [[nodiscard]] SessionHistorySnapshot session_history_snapshot() const;
     [[nodiscard]] ErrorOr<void> restore_session_history_from_snapshot(SessionHistorySnapshot);
+    // Gives the view a copy of another view's session history, and loads its current entry. Returns false, and changes
+    // nothing, if no document was ever loaded for that entry.
+    [[nodiscard]] bool copy_session_history_from(ViewImplementation const&);
+    void copy_tab_state_from(u64 source_id, bool discarded);
 
     // The UI keeps the session history of a discarded tab. The Hub keeps what else the tab should have once it is
     // loaded again, until the UI restores or forgets it. The UI asks the Hub to keep it as it discards the tab.
     Optional<u64> keep_state_for_discarding(u64 generation);
     void restore_state_of_discarded_tab(u64 discarded_tab_state_id);
     static void forget_state_of_discarded_tab(u64 discarded_tab_state_id);
-    void update_state_of_discarded_tab();
 
     // A view whose windows and tabs the application keeps tells it of each change to its session history.
     void set_reports_session_history(bool);
@@ -494,11 +497,12 @@ public:
     bool can_set_force_dark() const;
     void set_force_dark_enabled(bool);
 
-    void set_preferred_color_scheme(Web::CSS::PreferredColorScheme);
+    void preferred_color_scheme_changed();
+    bool websites_prefer_dark();
     // Sends the interface theme to the pages showing the browser's own pages, which follow it.
     void update_interface_color_scheme();
-    void set_preferred_contrast(Web::CSS::PreferredContrast);
-    void set_preferred_motion(Web::CSS::PreferredMotion);
+    void preferred_contrast_changed();
+    void preferred_motion_changed();
     // A page created to host documents of the tab in another process takes the preferences the view's page has.
     void send_preferences_to_page(WebContentPage&);
     void send_system_theme_to_page(WebContentPage&);
@@ -732,6 +736,7 @@ public:
     DiscardBlockers discard_blockers_of_activity(MonotonicTime now) const;
     // Whether the tab was asked to close since it was last shown.
     bool was_asked_to_close() const { return m_was_asked_to_close; }
+    void end_extension_discard();
 
     bool tab_indicator_visible(TabIndicator indicator) const { return m_tab_indicators.is_visible(indicator); }
     Vector<TabIndicator> visible_tab_indicators() const { return m_tab_indicators.visible_indicators(); }
@@ -1061,6 +1066,7 @@ protected:
     bool shows_background_activity() const;
     void save_history_for_discard();
     void did_save_history_for_discard();
+    void run_after_queued_history_steps_of_discard(Function<void()>);
     void finish_discard_request();
     void end_discard_request();
     Optional<u64> commit_discard();
@@ -1180,6 +1186,7 @@ protected:
     void request_context_menu_dictionary_lookup(Function<void(Optional<DictionaryLookup> const&)> on_complete);
     NonnullRefPtr<Core::Promise<Optional<DictionaryLookup>>> request_dictionary_lookup(Optional<Web::DevicePixelPoint>);
     void finish_closing_browsing_context();
+    void unregister_view();
 
     String m_window_handle;
     NonnullOwnPtr<PageBackingStores> m_backing_stores { make<PageBackingStores>() };
@@ -1392,14 +1399,11 @@ protected:
 
     Gfx::Color m_page_background_color { 255, 255, 255 };
     Gfx::Color m_system_canvas_background_color { 255, 255, 255 };
-    Web::CSS::PreferredColorScheme m_preferred_color_scheme { Web::CSS::PreferredColorScheme::Auto };
     // The geometry of the window the view sits in, as the UI last reported it. Every page the tab comes to be
     // hosted by is told it, so a page created after the window was last resized or moved answers outerWidth,
     // outerHeight, screenX and screenY like the pages before it.
     Optional<Gfx::IntPoint> m_window_position;
     Optional<Gfx::IntSize> m_window_size;
-    Web::CSS::PreferredContrast m_preferred_contrast { Web::CSS::PreferredContrast::Auto };
-    Web::CSS::PreferredMotion m_preferred_motion { Web::CSS::PreferredMotion::Auto };
 
     HistoryVisitTransition m_history_visit_transition_for_current_load { HistoryVisitTransition::Link };
     HistoryVisitTransition m_history_visit_transition_for_next_load { HistoryVisitTransition::Link };

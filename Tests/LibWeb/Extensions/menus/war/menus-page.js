@@ -75,6 +75,36 @@ const commands = {
         }
         report(`update missing: ${await describe(browser.menus.update("missing", { title: "M" }))}`);
         report(`getTargetElement: ${browser.menus.getTargetElement(1)}`);
+
+        // Invalid properties must not add an unintended page item or rename an existing one.
+        const badItem = { title: "Wrong menu", id: "extra" };
+        const renamed = { title: "Wrong title" };
+        for (const [label, invoke] of [
+            ["unknown context", () => browser.menus.create({ ...badItem, context: "link" })],
+            ["numeric id", () => chrome.contextMenus.create({ ...badItem, id: 123 })],
+            ["invalid callback", () => browser.contextMenus.create({ ...badItem, id: "bad" }, {})],
+            ["extra callback", () => browser.menus.create({ ...badItem, id: "more" }, null, null)],
+            ["update ID", () => browser.menus.update("page", { ...renamed, id: "other" })],
+            ["unknown update key", () => chrome.contextMenus.update("page", { ...renamed, context: undefined })],
+            ["extra update argument", () => browser.menus.update("page", renamed, {})],
+            ["extra argument before callback", () => browser.menus.update("page", renamed, null, () => {})],
+            ["invalid icons", () => browser.menus.create({ ...badItem, id: "icons", icons: "file.png" })],
+            ["bad icon size", () => browser.menus.update("page", { ...renamed, icons: { "01": "file.png" } })],
+            [
+                "symbol icon size",
+                () => browser.menus.update("page", { ...renamed, icons: { [Symbol("16")]: "file.png" } }),
+            ],
+            ["missing icon path", () => browser.menus.update("page", { ...renamed, icons: { 16: undefined } })],
+            ["array", () => browser.menus.update("page", [])],
+        ]) {
+            try {
+                await invoke();
+                report(`${label}: accepted`);
+            } catch (error) {
+                report(`${label}: ${error.name}`);
+            }
+        }
+        report(`omitted callback: ${await describe(browser.menus.update("page", {}, null))}`);
     },
     async update() {
         report(`show without title: ${await describe(browser.menus.update("hidden", { visible: true }))}`);

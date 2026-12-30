@@ -25,15 +25,12 @@ use libweb_webaudio::rendering::audio_worklet_render_node::create_audio_worklet_
 use libweb_webaudio::rendering::render_node::RenderAudioParam;
 
 use super::audio_array::{float32_array_length, overwrite_float32_array};
-use super::audio_node::{
-    AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions, ChannelCountMode, ChannelInterpretation,
-};
+use super::audio_node::{AnyAudioNode, AudioNode, AudioNodeDefaultOptions, AudioNodeOptions};
 use super::audio_param::{AudioParam, AutomationRate, FixedAutomationRate};
 use super::audio_param_map::AudioParamMap;
 use super::audio_worklet_global_scope::{AudioWorkletGlobalScope, PendingProcessorConstructionData};
 use super::audio_worklet_processor::AudioWorkletProcessor;
 use super::base_audio_context::{AnyBaseAudioContext, BaseAudioContext};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, Wrapped, allocate, inherits};
 use crate::bindings::interface::{
     cell_into_abi, implementation_if_wrapper, with_temporary_execution_context,
@@ -82,12 +79,6 @@ impl Wrappable for AudioWorkletNode {
             pipe.set_state(WorkletPipeState::ShutDown);
         }
         node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for AudioWorkletNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -174,9 +165,9 @@ impl AudioWorkletNode {
         // https://webaudio.github.io/web-audio-api/#configuring-channels-with-audioworkletnodeoptions
         // If both numberOfInputs and numberOfOutputs are zero, throw a NotSupportedError.
         if options.number_of_inputs == 0 && options.number_of_outputs == 0 {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "NotSupportedError",
-                Utf16String::from_ascii(b"AudioWorkletNode must have at least one input or output"),
+                "AudioWorkletNode must have at least one input or output",
             ));
         }
 
@@ -184,16 +175,16 @@ impl AudioWorkletNode {
         // throw a NotSupportedError if any entry is zero or greater than the supported maximum.
         if let Some(output_channel_count) = &options.output_channel_count {
             if output_channel_count.len() != options.number_of_outputs as usize {
-                return Err(Exception::Dom(
+                return Err(Exception::dom(
                     "IndexSizeError",
-                    Utf16String::from_ascii(b"outputChannelCount length must equal numberOfOutputs"),
+                    "outputChannelCount length must equal numberOfOutputs",
                 ));
             }
             for channel_count in output_channel_count {
                 if *channel_count == 0 || *channel_count > BaseAudioContext::MAX_NUMBER_OF_CHANNELS {
-                    return Err(Exception::Dom(
+                    return Err(Exception::dom(
                         "NotSupportedError",
-                        Utf16String::from_ascii(b"outputChannelCount entries must be between 1 and 32"),
+                        "outputChannelCount entries must be between 1 and 32",
                     ));
                 }
             }
@@ -220,13 +211,8 @@ impl AudioWorkletNode {
         });
         node.node.set_this(AnyAudioNode::AudioWorkletNode(node));
         node.node.event_target().set_owner(node);
-        let default_options = AudioNodeDefaultOptions {
-            channel_count: 2,
-            channel_count_mode: ChannelCountMode::Max,
-            channel_interpretation: ChannelInterpretation::Speakers,
-        };
         node.node
-            .initialize_audio_node_options(cx, &options.parent, &default_options)?;
+            .initialize_audio_node_options(cx, &options.parent, &AudioNodeDefaultOptions::default())?;
 
         // 3. Let map be a new AudioParamMap; for each descriptor in the parameter descriptors, create an
         //    AudioParam and append it to map; apply parameterData overrides.

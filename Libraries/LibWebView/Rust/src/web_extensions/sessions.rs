@@ -4,13 +4,145 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! The sessions API for closed tabs. The UI keeps the tabs that were closed outside private windows, so the Hub checks
+//! The sessions API. The Hub keeps each extension's values for tabs and windows.
+//! The UI keeps the tabs that were closed outside private windows, so the Hub checks
 //! a call here, asks the UI, and builds the answer here from what the UI gave.
 //! https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/sessions
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
+
+use super::storage::SESSION_QUOTA_BYTES;
+use super::tabs::{self, Caller, Tab};
+use super::window_model::Window;
+use super::windows;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Target {
+    Tab(u64),
+    // A closed tab has no API ID. The UI holds its previous view ID until the entry is reopened or discarded.
+    ClosedTab(u64),
+    Window(u64),
+    ClosedWindow(u64),
+}
+
+impl Target {
+    fn is_saved(self) -> bool {
+        matches!(self, Self::ClosedTab(_) | Self::ClosedWindow(_))
+    }
+}
+
+/// Charge both open and recently closed tabs and windows to the same quota, independent of storage.session.
+/// FIXME: Persist values across restarts.
+#[derive(Debug, Default)]
+pub(super) struct Values {
+    items: HashMap<Target, HashMap<String, String>>,
+    bytes: usize,
+}
+
+impl Values {
+    // The UI can keep the values before the Hub stops reporting the tab or window.
+    // Use the saved entry for all accesses until it is restored or forgotten.
+    fn tab_target(&self, id: u64) -> Target {
+        if self.items.contains_key(&Target::ClosedTab(id)) {
+            Target::ClosedTab(id)
+        } else {
+            Target::Tab(id)
+        }
+    }
+
+    pub(super) fn duplicate_tab(&mut self, source: u64, destination: u64) {
+        let Some(items) = self.items.get(&self.tab_target(source)) else {
+            return;
+        };
+        // Do not partially copy an extension's values if the copy would put it over quota.
+        let bytes = items.iter().map(|(key, value)| key.len() + value.len()).sum::<usize>();
+        if !items.is_empty() && self.bytes + bytes <= SESSION_QUOTA_BYTES {
+            self.items.insert(Target::Tab(destination), items.clone());
+            self.bytes += bytes;
+        }
+    }
+
+    pub(super) fn transfer(&mut self, from: Target, to: Target) {
+        if let Some(items) = self.items.remove(&from).filter(|items| !items.is_empty()) {
+            self.forget(to);
+            self.items.insert(to, items);
+        } else if to.is_saved() {
+            // Even the first key may be set between saving the values and closing the view.
+            self.items.entry(to).or_default();
+        }
+    }
+
+    pub(super) fn forget(&mut self, target: Target) {
+        if let Some(items) = self.items.remove(&target) {
+            for (key, value) in items {
+                self.bytes -= key.len() + value.len();
+            }
+        }
+    }
+
+    pub(super) fn handle(
+        &mut self,
+        function: &str,
+        arguments: &[Value],
+        tabs: &[Tab],
+        windows: &[Window],
+        caller: Caller,
+    ) -> Result<String, String> {
+        let invalid = || format!("Incorrect argument types for sessions.{function}.");
+        let [id, Value::String(key), rest @ ..] = arguments else {
+            return Err(invalid());
+        };
+        let target = match function {
+            "getTabValue" | "setTabValue" | "removeTabValue" => {
+                let id = tabs::tab_id_of(id)?;
+                if !tabs.iter().any(|tab| tab.id == id) {
+                    return Err(tabs::invalid_tab_id(id));
+                }
+                self.tab_target(id)
+            }
+            "getWindowValue" | "setWindowValue" | "removeWindowValue" => {
+                let window = windows::find_window(id, tabs, windows, caller)?;
+                window
+                    .key
+                    .map(Target::ClosedWindow)
+                    .filter(|target| self.items.contains_key(target))
+                    .unwrap_or(Target::Window(window.id))
+            }
+            _ => return Err(invalid()),
+        };
+        let previous = self.items.get(&target).and_then(|items| items.get(key));
+        match (function, rest) {
+            ("getTabValue" | "getWindowValue", []) => {
+                // NB: An empty list means undefined, as the extension may have stored null.
+                Ok(previous.map_or_else(|| "[]".to_owned(), |value| format!("[{value}]")))
+            }
+            ("setTabValue" | "setWindowValue", [value]) => {
+                let value = value.to_string();
+                let bytes = self.bytes - previous.map_or(0, |old| key.len() + old.len()) + key.len() + value.len();
+                if bytes > SESSION_QUOTA_BYTES {
+                    return Err("The session values are too large".to_owned());
+                }
+                self.items.entry(target).or_default().insert(key.clone(), value);
+                self.bytes = bytes;
+                Ok("null".to_owned())
+            }
+            ("removeTabValue" | "removeWindowValue", []) => {
+                if let Some(items) = self.items.get_mut(&target) {
+                    if let Some(value) = items.remove(key) {
+                        self.bytes -= key.len() + value.len();
+                    }
+                    if items.is_empty() && !target.is_saved() {
+                        self.items.remove(&target);
+                    }
+                }
+                Ok("null".to_owned())
+            }
+            _ => Err(invalid()),
+        }
+    }
+}
 
 /// The most sessions that sessions.getRecentlyClosed() answers with, and its default, as in the other browser.
 pub const MAX_SESSION_RESULTS: u64 = 25;
@@ -55,16 +187,16 @@ impl SessionIds {
             .retain(|_, closed_tab_id| session_ids.contains_key(closed_tab_id));
     }
 
-    fn session_id_of(&mut self, closed_tab_id: u64) -> Result<String, String> {
+    fn session_id_of(&mut self, closed_tab_id: u64) -> String {
         if let Some(session_id) = self.session_ids.get(&closed_tab_id) {
-            return Ok(session_id.clone());
+            return session_id.clone();
         }
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|_| "The closed tabs are not available".to_owned())?;
+        ak::fill_with_random(&mut random);
         let session_id: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         self.session_ids.insert(closed_tab_id, session_id.clone());
         self.closed_tab_ids.insert(session_id.clone(), closed_tab_id);
-        Ok(session_id)
+        session_id
     }
 }
 
@@ -134,7 +266,7 @@ pub fn recently_closed_result(
     let mut sessions = Vec::new();
     for (closed_tab_id, closed_tab) in closed_tabs {
         let mut tab = Map::new();
-        tab.insert("sessionId".to_owned(), json!(ids.session_id_of(closed_tab_id)?));
+        tab.insert("sessionId".to_owned(), json!(ids.session_id_of(closed_tab_id)));
         if let Some(index) = closed_tab.get("index").and_then(Value::as_u64) {
             tab.insert("index".to_owned(), json!(index));
         }
@@ -168,6 +300,40 @@ mod tests {
         { "id": 7, "url": "https://a.example/", "closedAt": 20, "index": 2, "pinned": true },
         { "id": 3, "url": "https://b.example/", "closedAt": 10, "index": 0, "pinned": false }
     ]"#;
+
+    #[test]
+    fn saved_values_count_towards_the_quota_until_forgotten() {
+        let mut values = Values::default();
+        let tabs = [1, 2, 3].map(|id| Tab { id, ..Tab::default() });
+        let set = |values: &mut Values, id: u64, key: &str, value: Value| {
+            values.handle(
+                "setTabValue",
+                &[json!(id), json!(key), value],
+                &tabs,
+                &[],
+                Caller::default(),
+            )
+        };
+        // Together the two entries take exactly half the quota, including both keys and the JSON quotes.
+        let large_value = "x".repeat(SESSION_QUOTA_BYTES / 2 - 5);
+        set(&mut values, 1, "k", Value::String(large_value)).unwrap();
+        set(&mut values, 1, "z", json!(0)).unwrap();
+        values.transfer(Target::Tab(1), Target::ClosedTab(1));
+        set(&mut values, 2, "k", json!(0)).unwrap();
+        values.duplicate_tab(1, 3);
+        // The small value alone would fit. Copy neither and leave the source intact.
+        assert!(!values.items.contains_key(&Target::Tab(3)));
+        assert_eq!(values.items[&Target::ClosedTab(1)].len(), 2);
+
+        values.forget(Target::Tab(2));
+        values.duplicate_tab(1, 3);
+        assert_eq!(values.items[&Target::Tab(3)], values.items[&Target::ClosedTab(1)]);
+        assert!(set(&mut values, 2, "k", json!(0)).is_err());
+        values.transfer(Target::ClosedTab(1), Target::Tab(1));
+        assert!(set(&mut values, 2, "k", json!(0)).is_err());
+        values.forget(Target::Tab(1));
+        set(&mut values, 2, "k", json!(0)).unwrap();
+    }
 
     #[test]
     fn calls_are_checked_and_bounded() {

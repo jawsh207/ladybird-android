@@ -17,12 +17,10 @@
 use core::ptr::NonNull;
 use std::sync::Arc;
 
-use ak::Utf16String;
-
 use libjs_rust::api::{
     ArrayBuffer, ArrayBufferShared, DataBlock, DataBlockStorage, ExternalPrimitiveStorage, ForeignCellSlot, Gc,
-    GcRefCell, HandledByHost, IntegrityLevel, MarkedVec, Must, PrimitiveString, Realm, ThrowCompletionOr, Trace, Value,
-    Vm, default_host_grow_shared_array_buffer, default_host_resize_array_buffer, detach_array_buffer, same_value,
+    GcRefCell, HandledByHost, IntegrityLevel, MarkedVec, Must, Realm, ThrowCompletionOr, Trace, Value, Vm,
+    default_host_grow_shared_array_buffer, default_host_resize_array_buffer, detach_array_buffer, same_value,
 };
 use libwasm_engine::runtime::MemoryAddress;
 use libwasm_engine::runtime::memory::{MemoryInstance, SharedMemory};
@@ -56,7 +54,7 @@ pub(crate) struct Memory {
 impl Wrappable for Memory {}
 
 fn detach_key(vm: &Vm) -> Value {
-    Value::from_string(PrimitiveString::create_from_utf8(vm, "WebAssembly.Memory"))
+    Value::from_utf8(vm, "WebAssembly.Memory")
 }
 
 impl Memory {
@@ -676,15 +674,15 @@ impl Serializable for Memory {
     ) -> WebIdlResult<()> {
         let vm = cx.vm();
         let Some(shared) = Agent::the(vm).store().memory(self.address()).shared().cloned() else {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "DataCloneError",
-                Utf16String::from_utf8("Cannot serialize a WebAssembly.Memory that is not shared"),
+                "Cannot serialize a WebAssembly.Memory that is not shared",
             ));
         };
         if for_storage {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "DataCloneError",
-                Utf16String::from_utf8("WebAssembly.Memory instances may not be serialized for storage"),
+                "WebAssembly.Memory instances may not be serialized for storage",
             ));
         }
         let this: Ref<Self> = host_object(self.address().cell()).expect("the memory has a Memory object");
@@ -704,10 +702,7 @@ impl Serializable for Memory {
         let has_fixed_length_buffer = serialized.read_bool()?;
         // NB: The memory of another process is out of reach, as its bytes do not leave that process.
         let Some(shared) = SharedMemory::with_id(id) else {
-            return Err(Exception::Dom(
-                "DataCloneError",
-                Utf16String::from_utf8("WebAssembly.Memory is out of reach"),
-            ));
+            return Err(Exception::dom("DataCloneError", "WebAssembly.Memory is out of reach"));
         };
         let max_size = max_size_of_memory_buffer(shared.ty().limits.max);
         let memory = Self::sharing(cx.vm(), shared);

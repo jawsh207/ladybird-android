@@ -10,6 +10,7 @@
 #include <AK/Noncopyable.h>
 #include <AK/NonnullRefPtr.h>
 #include <AK/Optional.h>
+#include <AK/OwnPtr.h>
 #include <AK/RefPtr.h>
 #include <Compositor/DrawnResources.h>
 #include <Compositor/Forward.h>
@@ -42,13 +43,14 @@ class PainterResources {
 public:
     // The GPU the painter makes images and rasters for, which is none for a painting on the CPU.
     virtual RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const = 0;
-    virtual Gfx::Font const* font(Compositing::FontResourceId) const = 0;
+    virtual Gfx::FFI::FontFacts const* font(Compositing::FontResourceId) const = 0;
     virtual Optional<DrawnImageFrame> image_frame(Compositing::ImageFrameResourceId) const = 0;
     virtual sk_sp<SkImage> image_of_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId) const = 0;
     virtual sk_sp<SkImage> image_of_canvas(Gfx::PaintingSurface const&) const = 0;
     // The image of a frame of the video sink, which can be larger than the frame, whose size it gives.
     virtual sk_sp<SkImage> image_of_video_frame(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, Gfx::IntSize& visible_size) const = 0;
     virtual DisplayListRasterCache* raster_cache() const { return nullptr; }
+    virtual DrawnResources const* drawn_resources() const { return nullptr; }
 
 protected:
     ~PainterResources() = default;
@@ -59,12 +61,13 @@ public:
     DisplayListPainterResources(RefPtr<Gfx::SkiaBackendContext>, DrawnResources const&, DisplayListRasterCache&);
 
     RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return m_skia_backend_context; }
-    Gfx::Font const* font(Compositing::FontResourceId) const override;
+    Gfx::FFI::FontFacts const* font(Compositing::FontResourceId) const override;
     Optional<DrawnImageFrame> image_frame(Compositing::ImageFrameResourceId) const override;
     sk_sp<SkImage> image_of_image_frame(Gfx::DecodedImageFrame const&, Compositing::ImageFrameResourceId) const override;
     sk_sp<SkImage> image_of_canvas(Gfx::PaintingSurface const&) const override;
     sk_sp<SkImage> image_of_video_frame(Media::VideoSinkHandle, LadybirdMediaRustVideoFrame const*, Gfx::IntSize& visible_size) const override;
     DisplayListRasterCache* raster_cache() const override { return &m_raster_cache; }
+    DrawnResources const* drawn_resources() const override { return &m_drawn_resources; }
 
 private:
     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
@@ -133,6 +136,7 @@ private:
     };
     sk_sp<SkImage> make_raster(Gfx::IntSize, Compositing::RustFFI::CanvasAtStart const&, RasterContent);
     void draw_raster(SkImage&, Compositing::RustFFI::RasterDraw const&);
+    OwnPtr<Gfx::DecodedImageFrame> paint_image_frame(Gfx::IntSize, Compositing::RustFFI::CanvasAtStart const&, RasterContent);
     Optional<SkPaint> skia_paint_of(Compositing::RustFFI::FfiPaint const&);
     void fill(Compositing::RustFFI::FfiShape const&, Compositing::RustFFI::FfiPaint const&);
     void stroke(Compositing::RustFFI::FfiShape const&, Compositing::RustFFI::Stroke const&, Compositing::RustFFI::FfiPaint const&);

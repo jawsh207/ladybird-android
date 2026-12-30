@@ -401,7 +401,7 @@ pub(super) fn linear_document() -> (StyleEngine, Vec<StyleNodeID>) {
     (engine, nodes)
 }
 
-fn nested_document() -> (StyleEngine, Vec<StyleNodeID>) {
+pub(super) fn nested_document() -> (StyleEngine, Vec<StyleNodeID>) {
     let mut engine = StyleEngine::new();
     let mut raw = [0_u32; 4];
     engine.allocate_style_nodes(&mut raw);
@@ -502,10 +502,7 @@ fn container_conditions_evaluate_over_any_record_source() {
     };
     // `@container card`, which holds wherever a container of that name is above the subject.
     let conditions = [std::sync::Arc::new(ContainerConditionsData {
-        conditions: Box::new([ContainerConditionData {
-            name: Some(CssString::from_utf16(&name)),
-            query: None,
-        }]),
+        conditions: Box::new([ContainerConditionData::new(Some(CssString::from_utf16(&name)), None)]),
     })];
     let installed = engine
         .retained

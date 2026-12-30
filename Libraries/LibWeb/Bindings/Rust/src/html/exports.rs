@@ -15,14 +15,17 @@ use core::ptr::NonNull;
 
 use ak::Utf16String;
 use libgfx_rust::image_frame::ImageFrameHandle;
-use libjs_rust::api::{PrimitiveString, RawDescriptor, Value, Vm};
+use libjs_rust::api::{RawDescriptor, Value, Vm};
 use liburl_rust::FfiOrigin;
+use libweb_rust::bindings_hooks::{BindingsHooks, SecurityHooks, register_bindings_hooks};
 
 use super::broadcast_channel::{BROADCAST_CHANNEL_MESSAGE_CLASS, BroadcastChannel, BroadcastChannelMessage};
 use super::event_source::EventSource;
 use super::image_bitmap::ImageBitmap;
 use super::message_event::{MessageEvent, MessageEventInit, MessageEventSource};
 use super::message_port::MessagePort;
+use super::navigable;
+use super::navigable_scrolling;
 use super::storage::Storage;
 use super::storage_event::{StorageEvent, StorageEventInit};
 use super::window::{PostedMessage, queue_posted_message};
@@ -37,17 +40,29 @@ use crate::bindings::lent_string::LentUtf16FlyString;
 use crate::bindings::pending_exception::completed_normally;
 use crate::bindings::structured_data::{TransferDataReader, TransferDataWriter, Transferable};
 use crate::bindings::world::with_call_context;
+use crate::bindings::wrapper;
+use crate::clipboard::clipboard_actions;
+use crate::content_security_policy::blocking_algorithms::inline_behavior_is_blocked;
 use crate::css::highlight_registry;
 use crate::dom::event::EventInit;
 use crate::dom::event_hooks;
+use crate::dom::mutation_observer;
 use crate::fetch::infrastructure::http::response_view::CppResponseView;
 use crate::html::port_channel::give_up_on_parked_end;
 use crate::html::structured_serialize::cpp::SerializedTransferRecord;
 use crate::html::structured_serialize::message_record::MessageRecord;
 use crate::html::structured_serialize::transfer_data_holder::{TransferDataHolder, TransferPayload};
 use crate::html::structured_serialize::transfer_record::TransferRecord;
-use crate::html::{close_watcher, file_input, form_submission, html_media_element};
+use crate::html::window;
+use crate::html::{
+    close_watcher, custom_element_registry, file_input, form_submission, html_image_element, html_link_element,
+    html_media_element, import_map,
+};
+use crate::page;
+use crate::page::pointers;
 use crate::storage_api::storage_key::StorageKey;
+use crate::trusted_types::trusted_type_policy::trusted_type_compliant_script_text;
+use crate::webidl;
 
 /// `frame` is a Gfx::DecodedImageFrame that the caller lends for the call, which the ImageBitmap keeps a copy of as its
 /// bitmap data, or null for none.
@@ -221,12 +236,31 @@ unsafe extern "C" {
 /// web_rust_release_agent_vm().
 #[unsafe(no_mangle)]
 pub extern "C" fn web_rust_create_agent_vm() {
-    event_hooks::register();
-    close_watcher::register();
-    file_input::register();
-    form_submission::register();
-    highlight_registry::register();
-    html_media_element::register();
+    register_bindings_hooks(BindingsHooks {
+        clipboard: clipboard_actions::HOOKS,
+        close_watchers: close_watcher::HOOKS,
+        custom_elements: custom_element_registry::HOOKS,
+        events: event_hooks::HOOKS,
+        file_lists: file_input::HOOKS,
+        form_submission: form_submission::HOOKS,
+        highlight_registries: highlight_registry::HOOKS,
+        images: html_image_element::HOOKS,
+        media_elements: html_media_element::HOOKS,
+        mutation_observers: mutation_observer::HOOKS,
+        navigation: navigable::HOOKS,
+        node_objects: wrapper::HOOKS,
+        page: page::HOOKS,
+        pointers: pointers::key_input::HOOKS,
+        promises: webidl::promise::HOOKS,
+        run_linked_resource_steps: html_link_element::run_linked_resource_steps,
+        scripts: import_map::HOOKS,
+        scrolling: navigable_scrolling::HOOKS,
+        security: SecurityHooks {
+            inline_behavior_is_blocked,
+            trusted_type_compliant_script_text,
+        },
+        windows: window::HOOKS,
+    });
     // SAFETY: The caller's thread has no VM.
     unsafe { js_embedder_create_vm() };
 }
@@ -358,7 +392,7 @@ pub unsafe extern "C" fn web_rust_html_create_message_event(
     let mut event_init = MessageEventInit::new(vm);
     // SAFETY: C++ gives up the string.
     let data = unsafe { Utf16String::from_raw_owned(data) };
-    event_init.data = Value::from_string(PrimitiveString::create(vm, data)).into();
+    event_init.data = Value::from_utf16_string(vm, data).into();
     // SAFETY: The caller lends the ports for the call.
     for &port in unsafe { ak::slice_from_raw_parts(ports, count) } {
         // SAFETY: Each port is a live MessagePort.

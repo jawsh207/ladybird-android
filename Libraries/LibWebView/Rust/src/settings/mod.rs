@@ -77,7 +77,7 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            show_all_tabs_button: true,
+            show_all_tabs_button: false,
             show_sidebar_button: true,
             show_home_button: false,
             show_menu_bar: false,
@@ -424,7 +424,7 @@ impl Values {
     pub fn add_content_blocker_list(&mut self, name: String, url: Option<String>) {
         let identifier = loop {
             let mut random = [0; 8];
-            getrandom::fill(&mut random).expect("the system has random bytes");
+            ak::fill_with_random(&mut random);
             let identifier = format!("list-{:016x}", u64::from_ne_bytes(random));
             if !self.has_content_blocker_list(&identifier) {
                 break identifier;

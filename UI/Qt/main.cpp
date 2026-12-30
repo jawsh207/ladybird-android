@@ -76,11 +76,6 @@ static void print_to_console_of_parent_process_if_asked_to()
     use_utf8_console_output();
 }
 
-static void hold_mutex_that_tells_installer_the_browser_is_running()
-{
-    (void)CreateMutexA(nullptr, FALSE, LADYBIRD_MUTEX_HELD_WHILE_RUNNING);
-}
-
 static BOOL WINAPI leave_console_interrupts_to_the_hub(DWORD event)
 {
     return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
@@ -115,17 +110,17 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 {
 #if defined(AK_OS_WINDOWS)
     print_to_console_of_parent_process_if_asked_to();
-    hold_mutex_that_tells_installer_the_browser_is_running();
 #else
     MUST(Core::System::signal(SIGPIPE, SIG_IGN));
 #endif
 
     AK::set_rich_debug_enabled(true);
 
-    // Headless mode has no use for a UI, so the Hub takes over this process.
+    // Neither headless mode nor printing the version or usage has a use for a UI, so the Hub takes over this process.
+    // Starting Qt fails without a display.
     auto browser_arguments = arguments.strings.slice(1);
     auto launch = Hub::LaunchArguments::inspect(browser_arguments);
-    if (launch.headless) {
+    if (launch.headless || launch.prints_information) {
         auto hub_path = TRY(Ladybird::Application::hub_executable_path());
 #if defined(AK_OS_WINDOWS)
         return run_hub_in_place_of_this_process(hub_path, browser_arguments, launch.options_end);

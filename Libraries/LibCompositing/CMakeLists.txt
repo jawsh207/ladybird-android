@@ -1,6 +1,5 @@
 set(SOURCES
     CanvasColorSpace.cpp
-    DisplayList/RustFFIAssertions.cpp
     Scrolling/SmoothScrollAnimation.cpp
     UIOverlays.cpp
 )
@@ -26,8 +25,7 @@ import_rust_crate(
     FEATURES allocator
     FFI_HEADERS
         RustFFI.h
-        TypesRustFFI.h
-        DisplayList/DisplayListCommandsGenerated.h
+        PainterTypesRustFFI.h
 )
 target_link_libraries(libcompositing_rust INTERFACE LibGfx)
 # The copy of libgfx_rust in the archive calls HarfBuzz, which it leaves to its users to link.

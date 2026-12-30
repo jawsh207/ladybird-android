@@ -8,8 +8,7 @@
 //! style, held as shared style value data with the inheritance and
 //! transition flags the overlay read rule needs.
 //!
-//! The C++ `AnimatedProperties` object owns exactly one overlay and only keeps
-//! a lazy identity cache for handing out `StyleValue&`. Animation evaluation
+//! The C++ `AnimatedProperties` object owns exactly one overlay. Animation evaluation
 //! writes sampled values here directly. The overlay read rule - important base
 //! values override animated but not transitioned properties - is implemented
 //! once here, in [`overlay_wins`], and consumed through the per-longhand
@@ -17,14 +16,13 @@
 //! longhand table.
 
 use crate::css::ffi_support::OwnedBox;
-use std::ffi::c_void;
 use std::sync::Arc;
 
-use crate::css::style_value::{RetainedStyleValueData, StyleValueData, release_style_value, retain_style_value};
+use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
 
 #[derive(Default)]
 pub struct AnimatedOverlay {
-    entries: Vec<FfiAnimatedOverlayEntry>,
+    entries: Vec<AnimatedOverlayEntry>,
     /// Properties to treat as included in will-change due to animations, separate from sampled CSS values.
     pub(crate) implicit_will_change: Vec<u16>,
     pub(crate) animation_preparation: Option<Arc<crate::css::animation::PreparedAnimationBatch>>,
@@ -45,12 +43,11 @@ impl Clone for AnimatedOverlay {
     }
 }
 
-/// The authoritative Rust-owned entry. C++ only borrows spans of this representation; while an
-/// entry is stored in the overlay, `value` owns one strong reference.
-#[repr(C)]
-pub struct FfiAnimatedOverlayEntry {
+/// The animated value of one longhand.
+#[derive(Clone)]
+pub struct AnimatedOverlayEntry {
     pub property: u16,
-    pub value: *const c_void,
+    pub value: RetainedStyleValueData,
     pub inherited: bool,
     pub result_of_transition: bool,
     /// The entry holds the post-compute adjustment of a value the overlay does not animate, made
@@ -60,77 +57,6 @@ pub struct FfiAnimatedOverlayEntry {
     /// The entry holds a value the overlay does not animate, computed again against the font it does animate. It wins
     /// over an important declaration, as it is that declaration's own value.
     pub follows_animated_font: bool,
-}
-
-// SAFETY: `value` owns one reference to immutable `StyleValueData`, whose count is an `Arc`'s;
-// `RetainedStyleValueData`, the owning form of exactly this pointer, is `Send + Sync` for the same
-// reason. An overlay installed in the computed catalog is read by every worker that computes a
-// record over it and is replaced rather than mutated, so the entries travel with it.
-unsafe impl Send for FfiAnimatedOverlayEntry {}
-unsafe impl Sync for FfiAnimatedOverlayEntry {}
-
-impl FfiAnimatedOverlayEntry {
-    fn from_owned(
-        property: u16,
-        value: RetainedStyleValueData,
-        inherited: bool,
-        result_of_transition: bool,
-        post_compute_adjustment: bool,
-    ) -> Self {
-        let pointer = value.pointer().cast();
-        std::mem::forget(value);
-        Self {
-            property,
-            value: pointer,
-            inherited,
-            result_of_transition,
-            post_compute_adjustment,
-            follows_animated_font: false,
-        }
-    }
-
-    pub(crate) fn value(&self) -> &StyleValueData {
-        self.value_handle().data()
-    }
-
-    /// The entry's value as the handle that owns it.
-    pub(crate) fn value_handle(&self) -> &RetainedStyleValueData {
-        const {
-            assert!(size_of::<RetainedStyleValueData>() == size_of::<*const c_void>());
-            assert!(align_of::<RetainedStyleValueData>() == align_of::<*const c_void>());
-        }
-        // SAFETY: `value` owns one strong reference while the entry is stored, which is exactly what a
-        //         RetainedStyleValueData holds, and that repr(C) type is a single pointer of the same layout.
-        unsafe { &*std::ptr::from_ref(&self.value).cast::<RetainedStyleValueData>() }
-    }
-
-    pub(crate) fn value_pointer(&self) -> *const StyleValueData {
-        self.value.cast()
-    }
-
-    pub(crate) fn clone_value(&self) -> RetainedStyleValueData {
-        unsafe { RetainedStyleValueData::from_retained_pointer(retain_style_value(self.value_pointer())) }
-    }
-}
-
-impl Clone for FfiAnimatedOverlayEntry {
-    fn clone(&self) -> Self {
-        let mut entry = Self::from_owned(
-            self.property,
-            self.clone_value(),
-            self.inherited,
-            self.result_of_transition,
-            self.post_compute_adjustment,
-        );
-        entry.follows_animated_font = self.follows_animated_font;
-        entry
-    }
-}
-
-impl Drop for FfiAnimatedOverlayEntry {
-    fn drop(&mut self) {
-        unsafe { release_style_value(self.value_pointer()) };
-    }
 }
 
 impl AnimatedOverlay {
@@ -144,7 +70,7 @@ impl AnimatedOverlay {
         }
     }
 
-    pub(crate) fn entries(&self) -> &[FfiAnimatedOverlayEntry] {
+    pub(crate) fn entries(&self) -> &[AnimatedOverlayEntry] {
         &self.entries
     }
 
@@ -154,7 +80,7 @@ impl AnimatedOverlay {
             && self.entries.len() == other.entries.len()
             && self.entries.iter().zip(&other.entries).all(|(entry, other)| {
                 entry.property == other.property
-                    && entry.value == other.value
+                    && entry.value.pointer() == other.value.pointer()
                     && entry.inherited == other.inherited
                     && entry.result_of_transition == other.result_of_transition
                     && entry.post_compute_adjustment == other.post_compute_adjustment
@@ -170,13 +96,13 @@ impl AnimatedOverlay {
             let mut hasher = crate::css::style::fast_hash::fast_hasher();
             hasher.write_u16(entry.property);
             hasher.write_u64(crate::css::style_value::style_value_content_hash(
-                entry.value_handle().optional_data(),
+                entry.value.optional_data(),
             ));
             hash.wrapping_add(hasher.finish())
         })
     }
 
-    pub(crate) fn get(&self, property: u16) -> Option<&FfiAnimatedOverlayEntry> {
+    pub(crate) fn get(&self, property: u16) -> Option<&AnimatedOverlayEntry> {
         self.entries.iter().find(|entry| entry.property == property)
     }
 
@@ -195,18 +121,26 @@ impl AnimatedOverlay {
         inherited: bool,
         result_of_transition: bool,
     ) {
-        self.set_entry(FfiAnimatedOverlayEntry::from_owned(
+        self.set_entry(AnimatedOverlayEntry {
             property,
             value,
             inherited,
             result_of_transition,
-            false,
-        ));
+            post_compute_adjustment: false,
+            follows_animated_font: false,
+        });
     }
 
     /// Stores the post-compute adjustment of a value the overlay does not animate.
     pub(crate) fn set_adjusted(&mut self, property: u16, value: RetainedStyleValueData) {
-        self.set_entry(FfiAnimatedOverlayEntry::from_owned(property, value, false, false, true));
+        self.set_entry(AnimatedOverlayEntry {
+            property,
+            value,
+            inherited: false,
+            result_of_transition: false,
+            post_compute_adjustment: true,
+            follows_animated_font: false,
+        });
     }
 
     /// Stores a value the overlay does not animate, computed against the font it does animate, which a transition set
@@ -217,9 +151,14 @@ impl AnimatedOverlay {
         value: RetainedStyleValueData,
         result_of_transition: bool,
     ) {
-        let mut entry = FfiAnimatedOverlayEntry::from_owned(property, value, false, result_of_transition, false);
-        entry.follows_animated_font = true;
-        self.set_entry(entry);
+        self.set_entry(AnimatedOverlayEntry {
+            property,
+            value,
+            inherited: false,
+            result_of_transition,
+            post_compute_adjustment: false,
+            follows_animated_font: true,
+        });
     }
 
     /// Drops the values computed against the font the overlay animated.
@@ -233,7 +172,7 @@ impl AnimatedOverlay {
             .retain(|entry| entry.property != property || entry.inherited || entry.post_compute_adjustment);
     }
 
-    fn set_entry(&mut self, entry: FfiAnimatedOverlayEntry) {
+    fn set_entry(&mut self, entry: AnimatedOverlayEntry) {
         let property = entry.property;
         match self.entries.iter_mut().find(|entry| entry.property == property) {
             Some(existing) => *existing = entry,
@@ -244,7 +183,7 @@ impl AnimatedOverlay {
 
 /// The single implementation of the overlay read rule: important base values
 /// override animated but not transitioned or adjusted properties, nor those that follow an animated font.
-pub(crate) fn overlay_wins(entry: &FfiAnimatedOverlayEntry, base_value_is_important: bool) -> bool {
+pub(crate) fn overlay_wins(entry: &AnimatedOverlayEntry, base_value_is_important: bool) -> bool {
     entry.result_of_transition
         || entry.post_compute_adjustment
         || entry.follows_animated_font
@@ -262,21 +201,6 @@ pub extern "C" fn rust_animated_overlay_free(overlay: OwnedBox<AnimatedOverlay>)
     drop(overlay);
 }
 
-/// Returns the overlay's borrowed entries, valid until its next mutation.
-///
-/// # Safety
-/// `overlay` and `count` must be valid. The returned entries must not outlive
-/// the overlay or a subsequent mutation.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_animated_overlay_entries(
-    overlay: &AnimatedOverlay,
-    count: *mut usize,
-) -> *const FfiAnimatedOverlayEntry {
-    let entries = &overlay.entries;
-    unsafe { *count = entries.len() };
-    entries.as_ptr()
-}
-
 /// The overlay's effective value for a longhand under the overlay read rule,
 /// or null when the overlay holds no entry or the important base value wins.
 #[unsafe(no_mangle)]
@@ -284,12 +208,11 @@ pub extern "C" fn rust_animated_overlay_effective_value(
     overlay: &AnimatedOverlay,
     property: u16,
     base_value_is_important: bool,
-) -> *const c_void {
+) -> *const StyleValueData {
     overlay
         .get(property)
         .filter(|entry| overlay_wins(entry, base_value_is_important))
-        .map_or(std::ptr::null(), FfiAnimatedOverlayEntry::value_pointer)
-        .cast()
+        .map_or(std::ptr::null(), |entry| entry.value.pointer())
 }
 
 /// Whether the values of `overlay`'s animations may have substituted against the element's custom properties: they did,

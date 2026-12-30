@@ -49,6 +49,7 @@ enum class AutocompleteSuggestionSource {
     RemoteURL,
     // Without a search engine, a query that would be searched for offers to choose one instead.
     ChooseSearchEngine,
+    Extension,
 };
 
 enum class AutocompleteMatchClass {
@@ -80,6 +81,10 @@ struct WEBVIEW_API AutocompleteSuggestion {
     bool is_visited_host { false };
     bool can_be_automatically_selected { true };
     bool can_be_inline_completed { false };
+    Optional<u64> extension_load_serial;
+    // The address bar shows a single line, but the extension receives the original content of this row.
+    u64 extension_suggestion_id { 0 };
+    bool is_deletable { false };
 };
 
 struct AutocompleteMatchRange {

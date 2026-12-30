@@ -460,7 +460,7 @@ impl Value {
                 };
 
                 // iv. Let result be ? Call(exoticToPrim, input, « hint »).
-                let hint_string = Value::from_string(PrimitiveString::create_from_utf8(vm, hint));
+                let hint_string = Value::from_utf8(vm, hint);
                 let result = call_function_object(vm, exotic_to_primitive, self, &[hint_string])?;
 
                 // v. If result is not an Object, return result.
@@ -2287,9 +2287,7 @@ pub fn is_less_than(vm: &Vm, lhs: Value, rhs: Value, left_first: bool) -> ThrowC
         //     iii. If cx < cy, return true.
         //     iv. If cx > cy, return false.
         // d. If lx < ly, return true. Otherwise, return false.
-        let is_less = x_string
-            .utf16_string_view()
-            .is_code_unit_less_than(y_string.utf16_string_view());
+        let is_less = x_string.compare_code_units(&y_string).is_lt();
         return Ok(if is_less { TriState::True } else { TriState::False });
     }
 

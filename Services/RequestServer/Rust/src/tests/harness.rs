@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use ak::Base64Alphabet;
+use ak::base64::{self, Alphabet};
 use libcrypto_rust::{ShaHashKind, sha_digest};
 use libhttp_rust::cache::{CacheMode, TEST_CACHE_STATUS_HEADER};
 use libhttp_rust::disk_cache::{DiskCache, Mode};
@@ -21,16 +21,17 @@ use libipc_rust::wire::ByteString;
 use libipc_rust::{
     AsyncMessage, CallId, ChannelEnd, Connection, Dispatcher, Endpoint, EndpointMessage, ReplyTo, SyncMessage,
 };
+use libwebsocket_rust::ReadyState;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 
 use crate::curl_sys::{CURL_GLOBAL_DEFAULT, CURLE_OK, curl_global_init};
 use crate::ipc_types::{
     HTTP_CacheMode, HTTP_Cookie_IncludeCredentials, HTTP_Cookie_SameSiteContext, HTTP_Cookie_SameSiteStatus,
     HTTP_Header, HTTP_NetworkIsolationKey, RequestServer_IsPrivate, RequestServer_SiteBinding, RequestServer_SiteGrant,
-    Requests_CertificateError, Requests_ExportedRequest, Requests_NetworkError, URL_URL, request_client,
-    request_server, request_server_control, request_server_control_client,
+    RequestServer_WebSocketFragment, Requests_CertificateError, Requests_ExportedRequest, Requests_NetworkError,
+    URL_URL, request_client, request_server, request_server_control, request_server_control_client,
 };
 use crate::request::{MAXIMUM_WAIT_FOR_CACHE, REVALIDATION_STALL_TIMEOUT, WAIT_FOR_CACHE_TIMEOUT};
 use crate::server::{self, Options};
@@ -136,6 +137,10 @@ fn run_services<const COUNT: usize>(options: [Options; COUNT], test: impl AsyncF
                 .expect("the service does not panic");
         }
     });
+
+    for server in server::STARTED_SERVERS.take() {
+        assert!(server.upgrade().is_none(), "nothing still holds the server");
+    }
 }
 
 /// A disk cache in test mode, which keeps what it stores in a directory.
@@ -628,6 +633,24 @@ pub fn network_isolation_key(top_level_site: &str, frame_site: Option<&str>) -> 
     }
 }
 
+/// A WebSocket's last fragments, each of them zeros, and a Close with code 1001.
+pub fn websocket_finish(websocket_id: u64, fragment_sizes: &[usize]) -> request_server::messages::WebsocketFinish {
+    request_server::messages::WebsocketFinish {
+        websocket_id,
+        fragments: fragment_sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| RequestServer_WebSocketFragment {
+                data: vec![0; *size],
+                is_text: false,
+                is_final: index + 1 == fragment_sizes.len(),
+            })
+            .collect(),
+        code: 1001,
+        reason: ByteString(Vec::new()),
+    }
+}
+
 /// The value of the `Sec-WebSocket-Accept` header that a server answers a `Sec-WebSocket-Key` header with.
 pub fn websocket_accept_for_key(key: &str) -> String {
     let digest = sha_digest(
@@ -635,7 +658,126 @@ pub fn websocket_accept_for_key(key: &str) -> String {
         format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
     )
     .expect("SHA-1 digests any input");
-    String::from_utf16_lossy(&ak::encode_base64(&digest, Base64Alphabet::Base64, false).to_utf16())
+    base64::encode_to_string(&digest, Alphabet::Standard, false)
+}
+
+pub async fn accept_websocket(socket: &mut TcpStream, frames: &[u8]) -> std::io::Result<()> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 4096];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match socket.read(&mut buffer).await? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            byte_count => request.extend_from_slice(&buffer[..byte_count]),
+        }
+    }
+
+    let request = String::from_utf8_lossy(&request).into_owned();
+    socket.write_all(&websocket_handshake_response(&request, frames)).await
+}
+
+pub fn websocket_handshake_response(request: &str, frames: &[u8]) -> Vec<u8> {
+    let key = request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("Sec-WebSocket-Key").then(|| value.trim())
+        })
+        .expect("the opening handshake of a WebSocket has a key");
+    let accept = websocket_accept_for_key(key);
+
+    let mut response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\
+         \r\n"
+    )
+    .into_bytes();
+    response.extend_from_slice(frames);
+    response
+}
+
+pub const ANSWER_TO_FIRST_MESSAGE: [u8; 1] = [7];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadsMessages {
+    No,
+    Yes,
+    /// It sends `ANSWER_TO_FIRST_MESSAGE` once it has received something, and then closes the connection.
+    UntilTheFirst,
+}
+
+/// A local WebSocket server that greets every client with a text message. Returns the URL that it serves.
+pub async fn start_websocket_server(
+    greeting: &'static str,
+    reads_messages: ReadsMessages,
+) -> (String, tokio::task::JoinHandle<()>) {
+    // An unmasked text frame that is the whole message.
+    let frame = [&[0x81, greeting.len() as u8], greeting.as_bytes()].concat();
+    start_websocket_server_with_frames(frame, reads_messages).await
+}
+
+/// A local WebSocket server that sends these frames to every client. Returns the URL that it serves.
+pub async fn start_websocket_server_with_frames(
+    frames: Vec<u8>,
+    reads_messages: ReadsMessages,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let frames: Rc<[u8]> = frames.into();
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("a local port to listen on");
+    let port = listener.local_addr().expect("the address of the listener").port();
+
+    let accept_task = tokio::task::spawn_local(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let frames = frames.clone();
+            tokio::task::spawn_local(async move {
+                if accept_websocket(&mut socket, &frames).await.is_err() {
+                    return;
+                }
+
+                let mut buffer = [0; 4096];
+                match reads_messages {
+                    ReadsMessages::Yes => {}
+                    ReadsMessages::No => return std::future::pending().await,
+                    ReadsMessages::UntilTheFirst => {
+                        let _ = socket.read(&mut buffer).await;
+                        let _ = socket
+                            .write_all(&[&[0x82, 1], &ANSWER_TO_FIRST_MESSAGE[..]].concat())
+                            .await;
+                        return;
+                    }
+                }
+                // Hold the connection open until the client is done with it.
+                while matches!(socket.read(&mut buffer).await, Ok(byte_count) if byte_count > 0) {}
+            });
+        }
+    });
+
+    (format!("ws://127.0.0.1:{port}/"), accept_task)
+}
+
+pub fn websocket_connect(websocket_id: u64, url: &str) -> request_server::messages::WebsocketConnect {
+    request_server::messages::WebsocketConnect {
+        websocket_id,
+        url: wire_url(url),
+        network_isolation_key: None,
+        origin: ByteString(b"http://127.0.0.1".to_vec()),
+        protocols: Vec::new(),
+        extensions: Vec::new(),
+        additional_request_headers: Vec::new(),
+        originating_page_id: 42,
+        same_site_context: HTTP_Cookie_SameSiteContext {
+            status: HTTP_Cookie_SameSiteStatus::CrossSite,
+            is_top_level_navigation: false,
+            is_safe_method: false,
+        },
+        include_credentials: HTTP_Cookie_IncludeCredentials::Yes,
+        web_request_type: ByteString(Vec::new()),
+        web_request_document_url: None,
+        web_request_document_namespace_id: None,
+        web_request_document_local_id: None,
+    }
 }
 
 pub fn wire_url(url: &str) -> URL_URL {
@@ -752,6 +894,27 @@ impl TestClient {
             .request(request_server::messages::ExportRequest { request_id })
             .await
             .exported_request
+    }
+
+    /// Has a WebSocket finish with fragments of these sizes, and a Close. Returns whether the service had room for
+    /// that, and drops what it sends until then.
+    pub async fn finish_websocket(&mut self, websocket_id: u64, fragment_sizes: &[usize]) -> bool {
+        self.post(websocket_finish(websocket_id, fragment_sizes));
+        let starts_closing = |message: &request_client::Message| {
+            matches!(message, request_client::Message::WebsocketReadyStateChanged(change)
+                if change.websocket_id == websocket_id && change.ready_state == ReadyState::Closing as u32)
+        };
+        self.connection.request(request_server::messages::GetClientId).await;
+        let mut has_room = false;
+        while let Some(message) = self
+            .connection
+            .dispatcher
+            .next_message()
+            .expect("the client stays connected")
+        {
+            has_room |= starts_closing(&message);
+        }
+        has_room
     }
 
     /// Waits for the service to say that a request has finished.

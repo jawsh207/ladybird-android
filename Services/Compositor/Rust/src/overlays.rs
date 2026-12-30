@@ -10,12 +10,12 @@
 use crate::host::WebContentClientId;
 use crate::surfaces::painting_surface::PaintingSurface;
 use ak::time::MonotonicTime;
+use libcompositing_rust::display_list::IntoBytes;
 use libcompositing_rust::display_list::builder::{DisplayListBuilder, HEADER_SIZE, PendingInlineClip};
 use libcompositing_rust::display_list::commands::{
-    ContextRef, DisplayListCommand, DisplayListDataSpan, DisplayListGlyph, DisplayListPaintStyle, DrawGlyphRun,
-    FillPath, FillRect, FontResourceId, OptionalFloatRect, PathPaintKind, ReplayLayer, StrokePath,
+    ContextRef, DisplayListCommand, DisplayListDataSpan, DisplayListGlyph, DrawGlyphRun, FillPath, FillRect,
+    FontResourceId, FontSmoothing, OptionalFloatRect, PathPaint, ReplayLayer, StrokePath,
 };
-use libcompositing_rust::display_list::ffi_bytes::FfiBytes;
 use libcompositing_rust::display_list::replay::{
     RecordsContext, ReplayCanvas, ReplayFrame, ReplayPainter, replay_records,
 };
@@ -527,9 +527,7 @@ impl OverlayRecorder<'_> {
                 path_bounding_rect,
                 path_data,
                 opacity: 1.0,
-                paint_kind: PathPaintKind::Color,
-                color,
-                paint_style: DisplayListPaintStyle::default(),
+                paint: PathPaint::with_color(color),
                 winding_rule: WindingRule::Nonzero,
                 should_anti_alias: ShouldAntiAlias::Yes,
             },
@@ -554,9 +552,7 @@ impl OverlayRecorder<'_> {
                 path_bounding_rect,
                 path_data,
                 opacity: 1.0,
-                paint_kind: PathPaintKind::Color,
-                color,
-                paint_style: DisplayListPaintStyle::default(),
+                paint: PathPaint::with_color(color),
                 thickness,
                 should_anti_alias: ShouldAntiAlias::Yes,
             },
@@ -580,13 +576,8 @@ impl OverlayRecorder<'_> {
                 glyph_id: *glyph_id,
             })
             .collect();
-        let mut glyph_bytes = vec![0u8; glyphs.len() * std::mem::size_of::<DisplayListGlyph>()];
-        for (index, glyph) in glyphs.iter().enumerate() {
-            let start = index * std::mem::size_of::<DisplayListGlyph>();
-            glyph.write_ffi_bytes(&mut glyph_bytes[start..start + std::mem::size_of::<DisplayListGlyph>()]);
-        }
         let (glyph_span, inline_data) =
-            self.data_after_command::<DrawGlyphRun>(&glyph_bytes, std::mem::align_of::<DisplayListGlyph>());
+            self.data_after_command::<DrawGlyphRun>(glyphs.as_bytes(), std::mem::align_of::<DisplayListGlyph>());
         let rect = enclosing_int_rect(FloatRect::new(
             baseline_origin.x,
             baseline_origin.y + label.ascent,
@@ -606,7 +597,7 @@ impl OverlayRecorder<'_> {
                 horizontal_scale: 1.0,
                 color,
                 orientation: GlyphRunOrientation::Horizontal,
-                font_smoothing: 0,
+                font_smoothing: FontSmoothing::Auto,
             },
             &inline_data,
         );

@@ -74,11 +74,6 @@ CSSPixelRect absolute_border_box_rect(Layout::Node const& node)
     return rect;
 }
 
-CSSPixelPoint absolute_position(Layout::Node const& node)
-{
-    return absolute_rect(node).location();
-}
-
 CSSPixelSize content_size(Layout::Node const& node)
 {
     CSSPixelSize size;
@@ -132,13 +127,6 @@ bool is_visible(Layout::Node const& node)
 bool has_stacking_context(Layout::Node const& node)
 {
     return Layout::RustFFI::render_state_row_has_stacking_context(node.document_host(), committed_row_slot(node));
-}
-
-CSS::Display display(Layout::Node const& node)
-{
-    if (!has_committed_box(node))
-        return {};
-    return as<Layout::NodeWithStyle>(node).display();
 }
 
 bool is_navigable_container_viewport_paintable(Layout::Node const& node)

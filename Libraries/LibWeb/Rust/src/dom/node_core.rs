@@ -781,6 +781,14 @@ pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
 /// before those of the controls inside it. Disconnecting the element leaves the bit set.
 pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
 
+// The flags of a document's core that concern its style updates, a bit each in its style update flags byte.
+
+/// Whether a style update of the document has applied reactions.
+pub const DOCUMENT_STYLE_UPDATE_HAS_COMPLETED: u8 = 1 << 0;
+/// Whether a style update flew beside the event loop whose reactions have not been drained yet.
+pub const DOCUMENT_STYLE_UPDATE_HAS_FLOWN: u8 = 1 << 1;
+pub const DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION: u8 = 1 << 2;
+
 // The flags of a document's core that concern document.open(), document.write(), the loads of iframes and the expect
 // links that may block its rendering, its keyboard scroll state and its SVG paint resources, a bit each in its open
 // flags byte.
@@ -1045,8 +1053,6 @@ pub struct DocumentCore {
     focused_area: NodeMember,
     /// https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
     sequential_focus_navigation_starting_point: NodeMember,
-    /// The editing host that has the focus, whose selection the user edits, see html/key_input.rs.
-    active_editing_host: NodeMember,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
     unload_counter: Cell<u32>,
     /// When the cursor last restarted its blink cycle, in nanoseconds of the monotonic clock.
@@ -1078,6 +1084,9 @@ pub struct DocumentCore {
     lifecycle_flags: Cell<u8>,
     /// https://w3c.github.io/selection-api/#dfn-has-scheduled-selectionchange-event
     pub(super) has_scheduled_selectionchange_event: Cell<bool>,
+    pub(crate) observes_removals: Cell<bool>,
+    /// Whether a content filter took a class or an attribute off an element of the document.
+    pub(crate) changed_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     target_element: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
@@ -1137,6 +1146,10 @@ pub struct DocumentCore {
     number_of_pending_style_sheet_requests: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
     render_blocking_elements: NodeListField,
+    /// The elements whose animations the next style update settles, see slots::note_assigned_slot_changed().
+    elements_whose_assigned_slot_changed: NodeListField,
+    /// Those a style update in flight knows of, which the drain of its reactions settles.
+    elements_whose_assigned_slot_change_flew_past: NodeListField,
     /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
     potentially_named_elements: NodeListField,
     /// The selector queries made of the document, and their results, see selector_query.rs.
@@ -1223,6 +1236,10 @@ pub struct DocumentCore {
     needs_to_call_page_did_load: Cell<bool>,
     /// Whether the document had a body element as the children of its html element last changed.
     had_body_element: Cell<bool>,
+    /// The DOCUMENT_STYLE_UPDATE_* flags.
+    style_update_flags: Cell<u8>,
+    /// The viewport axes whose readers were invalidated since the last style update, as StyleEnvironmentChange.
+    invalidated_viewport_axes: Cell<u8>,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     #[gc(untraced = "an origin holds no cells")]
     pub(crate) internal_ancestor_origin_objects_list: OptionalOriginListField,
@@ -1248,7 +1265,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 760);
+const _: () = assert!(size_of::<DocumentCore>() == 792);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1284,7 +1301,6 @@ impl DocumentCore {
             custom_element_registry: CustomElementRegistryMember::null(),
             focused_area: NodeMember::null(),
             sequential_focus_navigation_starting_point: NodeMember::null(),
-            active_editing_host: NodeMember::null(),
             unload_counter: Cell::new(0),
             cursor_blink_cycle_start_time_ns: Cell::new(0),
             element_tree_positions: ElementTreePositionsField::empty(),
@@ -1305,6 +1321,8 @@ impl DocumentCore {
             visibility_state: Cell::new(DOCUMENT_VISIBILITY_STATE_HIDDEN),
             lifecycle_flags: Cell::new(0),
             has_scheduled_selectionchange_event: Cell::new(false),
+            observes_removals: Cell::new(false),
+            changed_by_content_blocker: Cell::new(false),
             target_element: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
@@ -1334,6 +1352,8 @@ impl DocumentCore {
             number_of_things_delaying_the_load_event: Cell::new(0),
             number_of_pending_style_sheet_requests: Cell::new(0),
             render_blocking_elements: NodeListField::new(),
+            elements_whose_assigned_slot_changed: NodeListField::new(),
+            elements_whose_assigned_slot_change_flew_past: NodeListField::new(),
             potentially_named_elements: NodeListField::new(),
             selector_queries: SelectorQueryCacheField::empty(),
             highlights: DocumentHighlightsField::null(),
@@ -1372,6 +1392,8 @@ impl DocumentCore {
             window_is_taken_over_after_unload: Cell::new(false),
             needs_to_call_page_did_load: Cell::new(false),
             had_body_element: Cell::new(false),
+            style_update_flags: Cell::new(0),
+            invalidated_viewport_axes: Cell::new(0),
             internal_ancestor_origin_objects_list: OptionalOriginListField::default(),
             node_navigable: WeakNavigableMember::null(),
             navigable_awaiting_activation: WeakNavigableMember::null(),
@@ -1564,6 +1586,43 @@ impl DocumentCore {
         &self.needs_to_call_page_did_load
     }
 
+    pub(crate) fn has_completed_style_update(&self) -> bool {
+        self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_HAS_COMPLETED != 0
+    }
+
+    pub(crate) fn set_has_completed_style_update(&self) {
+        self.style_update_flags
+            .set(self.style_update_flags.get() | DOCUMENT_STYLE_UPDATE_HAS_COMPLETED);
+    }
+
+    pub(crate) fn has_flown_style_update(&self) -> bool {
+        self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_HAS_FLOWN != 0
+    }
+
+    pub(crate) fn set_has_flown_style_update(&self, value: bool) {
+        let flags = self.style_update_flags.get() & !DOCUMENT_STYLE_UPDATE_HAS_FLOWN;
+        self.style_update_flags.set(match value {
+            true => flags | DOCUMENT_STYLE_UPDATE_HAS_FLOWN,
+            false => flags,
+        });
+    }
+
+    pub(crate) fn needs_media_rule_evaluation(&self) -> bool {
+        self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION != 0
+    }
+
+    pub(crate) fn invalidated_viewport_axes(&self) -> &Cell<u8> {
+        &self.invalidated_viewport_axes
+    }
+
+    pub(super) fn elements_whose_assigned_slot_changed(&self) -> &NodeListField {
+        &self.elements_whose_assigned_slot_changed
+    }
+
+    pub(super) fn elements_whose_assigned_slot_change_flew_past(&self) -> &NodeListField {
+        &self.elements_whose_assigned_slot_change_flew_past
+    }
+
     pub(crate) fn had_body_element(&self) -> &Cell<bool> {
         &self.had_body_element
     }
@@ -1630,6 +1689,8 @@ impl DocumentCore {
         unsafe { self.editing.release() };
         self.parser_end_state.set(None);
         self.render_blocking_elements.free();
+        self.elements_whose_assigned_slot_changed.free();
+        self.elements_whose_assigned_slot_change_flew_past.free();
         self.potentially_named_elements.free();
         self.selector_queries.release();
         // SAFETY: Nothing reads the highlights of a document that is being destroyed.
@@ -2009,6 +2070,15 @@ impl DocumentCore {
         self.style_flags.get() & DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT != 0
     }
 
+    pub(crate) fn set_may_have_deferred_style_change_event(&self, value: bool) {
+        let flags = self.style_flags.get() & !DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
+        self.style_flags.set(if value {
+            flags | DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT
+        } else {
+            flags
+        });
+    }
+
     /// Whether the boundary events of a pointer have targeted a node of the document, see
     /// DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET.
     #[inline(always)]
@@ -2112,7 +2182,7 @@ impl DocumentCore {
     /// Whether the document was created for appropriate template contents, see
     /// DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS.
     #[inline(always)]
-    pub(super) fn created_for_appropriate_template_contents(&self) -> bool {
+    pub(crate) fn created_for_appropriate_template_contents(&self) -> bool {
         self.extra_flags.get() & DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS != 0
     }
 
@@ -2152,6 +2222,10 @@ impl DocumentCore {
             true => flags | DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS,
             false => flags,
         });
+    }
+
+    pub(crate) fn counter_style_scopes_need_update(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE != 0
     }
 
     pub(crate) fn set_counter_style_scopes_need_update(&self, value: bool) {
@@ -2255,17 +2329,6 @@ impl DocumentCore {
 
     pub(crate) fn set_first_base_element_with_target(&self, element: Option<NodeRef>) {
         self.first_base_element_with_target.set(element.map(NodeRef::pointer));
-    }
-
-    /// The editing host that has the focus, if any.
-    #[inline(always)]
-    pub(crate) fn active_editing_host(&self) -> Option<NodeRef> {
-        // SAFETY: The document keeps its active editing host alive.
-        unsafe { NodeRef::from_member(&self.active_editing_host) }
-    }
-
-    pub(crate) fn set_active_editing_host(&self, host: Option<NodeRef>) {
-        self.active_editing_host.set(host.map(NodeRef::pointer));
     }
 
     /// The target element of the document, if it has one.

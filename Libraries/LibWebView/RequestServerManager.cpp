@@ -21,7 +21,6 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/BrowsingSession.h>
 #include <LibWebView/ExtensionWebRequests.h>
-#include <LibWebView/HSTSStore.h>
 #include <LibWebView/HelperProcess.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/RequestServerSiteBindings.h>
@@ -225,7 +224,7 @@ ErrorOr<void> RequestServerManager::launch_process(RequestServerInstance& instan
         auto instance = weak_instance.strong_ref();
         if (!instance || !instance->has_client(client_id))
             return true;
-        if (instance->session()->hsts_store->is_known_hsts_host(host))
+        if (instance->session()->is_known_hsts_host(host))
             return true;
         if (!the().upgrades_to_https(*instance, host))
             return false;

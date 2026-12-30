@@ -4,10 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -32,7 +29,7 @@ use crate::runtime::iterator::{
 };
 use crate::runtime::map::Map;
 use crate::runtime::map_iterator::map_iteration_is_unobservable;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::object::ShouldThrowExceptions;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -58,9 +55,8 @@ fn array_from_array_set_or_map(
             return None;
         }
 
-        let array = Array::create(vm, realm, 0, None).must();
-        array.indexed_append_packed_elements_of(&source);
-        return Some(array);
+        let count = source.indexed_array_like_size();
+        return Some(Array::create_from_packed_range(vm, realm, &source, 0, count));
     }
     if let Some(set) = items.downcast::<Set>() {
         if !set_iteration_is_unobservable(vm, realm, using_iterator) || set.set_size() >= u32::MAX as usize {
@@ -94,53 +90,17 @@ fn array_from_array_set_or_map(
     None
 }
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ArrayConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ArrayConstructor,
-    initialize: ArrayConstructor::initialize,
-    call: ArrayConstructor::call,
-    construct: ArrayConstructor::construct
-);
+define_constructor!(ArrayConstructor, Array);
 
 impl ArrayConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ArrayConstructor> {
-        realm.create_object(vm, |_| ArrayConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Array.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 23.1.2.4 Array.prototype, https://tc39.es/ecma262/#sec-array.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().array_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().array_prototype(vm));
 
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.from,
-            raw_native!(ArrayConstructor::from),
-            1,
-            attributes,
-            None,
-        );
+        object.define_native_functions(vm, realm, &[(&names.from, raw_native!(ArrayConstructor::from), 1)]);
         object.define_native_javascript_backed_function(
             vm,
             &names.fromAsync,
@@ -148,25 +108,16 @@ impl ArrayConstructor {
             1,
             attributes,
         );
-        object.define_native_function(vm, realm, &names.isArray, IS_ARRAY_FUNCTION, 1, attributes, None);
-        object.define_native_function(vm, realm, &names.of, OF_FUNCTION, 0, attributes, None);
-
-        // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
-        object.define_native_accessor(
+        object.define_native_functions(
             vm,
             realm,
-            &PropertyKey::from(vm.well_known_symbols().species),
-            SYMBOL_SPECIES_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
+            &[(&names.isArray, IS_ARRAY_FUNCTION, 1), (&names.of, OF_FUNCTION, 0)],
         );
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        // 23.1.2.5 get Array [ @@species ], https://tc39.es/ecma262/#sec-get-array-@@species
+        object.define_species_getter(vm, realm);
+
+        object.define_function_length(vm, 1);
     }
 
     // 23.1.1.1 Array ( ...values ), https://tc39.es/ecma262/#sec-array

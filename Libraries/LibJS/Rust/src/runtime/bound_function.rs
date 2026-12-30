@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
 
 use ak::Utf16String;
 use libgc_api::Trace;
@@ -22,6 +21,7 @@ use crate::runtime::completion::ThrowCompletionOr;
 use crate::runtime::function_object::{FUNCTION_OBJECT_METHODS, FunctionObject};
 use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ObjectMethods, StackFrameInfo, allocate_object};
 use crate::runtime::realm::Realm;
+use crate::runtime::shape::Shape;
 
 #[repr(C)]
 #[derive(Trace)]
@@ -31,20 +31,18 @@ pub struct BoundFunction {
     #[gc(untraced = "the object traces its inline named storage")]
     inline_named_storage: [Cell<Value>; FUNCTION_LENGTH_AND_NAME_SLOTS],
     bound_target_function: Member<FunctionObject>, // [[BoundTargetFunction]]
-    bound_this: RecordedCell<Value>,               // [[BoundThis]]
-    bound_arguments: BoundArguments,               // [[BoundArguments]]
+    // [[BoundArguments]], which never change once they are set: this many values, in `bound_argument_storage`, or in
+    // `single_bound_argument` if there is only one.
+    bound_argument_count: Cell<u32>,
+    bound_this: RecordedCell<Value>, // [[BoundThis]]
+    /// OPTIMIZATION: Most functions with bound arguments have one, which needs no storage of its own.
+    single_bound_argument: RecordedCell<Value>,
+    bound_argument_storage: ValueStorageSlot,
 }
 
-// NB: The bound arguments are in value storage, so the sweep frees dead bound functions without reading them.
+// NB: Several bound arguments are in value storage, so the sweep frees dead bound functions without reading them.
 const _: () = assert!(!core::mem::needs_drop::<BoundFunction>());
-
-/// The bound arguments of a bound function, which never change once they are set: `count` values in value storage, or
-/// none and a null pointer.
-#[derive(Trace)]
-struct BoundArguments {
-    values: ValueStorageSlot,
-    count: Cell<u32>,
-}
+const _: () = assert!(size_of::<BoundFunction>() == 80);
 
 pub static BOUND_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
     internal_call: Some(BoundFunction::internal_call),
@@ -58,14 +56,6 @@ pub static BOUND_FUNCTION_METHODS: ObjectMethods = ObjectMethods {
 
 define_cell!(BoundFunction, Object, extends: [FunctionObject, Object], methods: BOUND_FUNCTION_METHODS);
 
-impl Deref for BoundFunction {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
-    }
-}
-
 /// The bound function an internal method of a bound function was called on.
 fn as_bound_function(object: &Object) -> &BoundFunction {
     cast_ref(object)
@@ -77,68 +67,24 @@ impl Object {
     }
 }
 
-/// Whether a bound function was created with the premade shape of Intrinsics::bound_function_shape(), whose "length"
-/// and "name" properties Function.prototype.bind fills in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LengthAndNameSlots {
-    Premade,
-    Absent,
-}
-
-/// The offset of "length" in the shape of Intrinsics::bound_function_shape().
-pub const BOUND_FUNCTION_LENGTH_OFFSET: u32 = 0;
-
-/// The offset of "name" in the shape of Intrinsics::bound_function_shape().
-pub const BOUND_FUNCTION_NAME_OFFSET: u32 = 1;
-
 impl BoundFunction {
     #[cfg(feature = "jit")]
     pub(crate) const TARGET_OFFSET: usize = core::mem::offset_of!(Self, bound_target_function);
     #[cfg(feature = "jit")]
     pub(crate) const THIS_OFFSET: usize = core::mem::offset_of!(Self, bound_this);
     #[cfg(feature = "jit")]
-    pub(crate) const ARGUMENT_COUNT_OFFSET: usize = core::mem::offset_of!(Self, bound_arguments.count);
+    pub(crate) const ARGUMENT_COUNT_OFFSET: usize = core::mem::offset_of!(Self, bound_argument_count);
 
     // 10.4.1.3 BoundFunctionCreate ( targetFunction, boundThis, boundArgs ), https://tc39.es/ecma262/#sec-boundfunctioncreate
-    // OPTIMIZATION: Function.prototype.bind, the only caller, goes on to define "length" and "name" on the new function.
-    //               When its prototype is %Function.prototype%, it is created with a premade shape that has both
-    //               properties already, holding undefined until the caller writes them, which nothing can observe
-    //               before then.
-    // NB: Where [[GetPrototypeOf]] of targetFunction may run other code and `may_run_code` is false, returns `None`
-    //     instead, having done nothing.
     pub fn create(
         vm: &Vm,
         realm: Gc<Realm>,
         target_function: Gc<FunctionObject>,
         bound_this: Value,
         bound_arguments: &[Value],
-        may_run_code: bool,
-    ) -> ThrowCompletionOr<Option<(Gc<BoundFunction>, LengthAndNameSlots)>> {
+    ) -> ThrowCompletionOr<Gc<BoundFunction>> {
         // 1. Let proto be ? targetFunction.[[GetPrototypeOf]]().
-        if !may_run_code && !target_function.has_ordinary_get_prototype_of() {
-            return Ok(None);
-        }
         let prototype = target_function.internal_get_prototype_of(vm)?;
-
-        let length_and_name_slots = if prototype == Some(realm.function_prototype()) {
-            LengthAndNameSlots::Premade
-        } else {
-            LengthAndNameSlots::Absent
-        };
-        let base = match length_and_name_slots {
-            LengthAndNameSlots::Premade => FunctionObject::new_with_shape(
-                Self::CLASS,
-                realm.intrinsics().bound_function_shape(vm),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-            LengthAndNameSlots::Absent => FunctionObject::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                prototype,
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        };
 
         // 2. Let internalSlotsList be the list-concatenation of « [[Prototype]], [[Extensible]] » and the internal slots listed in Table 34.
         // 3. Let obj be MakeBasicObject(internalSlotsList).
@@ -149,32 +95,67 @@ impl BoundFunction {
         // 7. Set obj.[[BoundTargetFunction]] to targetFunction.
         // 8. Set obj.[[BoundThis]] to boundThis.
         // 9. Set obj.[[BoundArguments]] to boundArgs.
+        let base = FunctionObject::new_with_prototype(
+            vm,
+            Self::CLASS,
+            realm,
+            prototype,
+            MayInterfereWithIndexedPropertyAccess::No,
+        );
+
+        // 10. Return obj.
+        Ok(Self::allocate(vm, base, target_function, bound_this, bound_arguments))
+    }
+
+    /// The bound function after SetFunctionLength and SetFunctionName gave it `length` and `name`, with a shape of
+    /// Intrinsics::bound_function_shape().
+    pub fn create_with_length_and_name(
+        vm: &Vm,
+        shape: Gc<Shape>,
+        target_function: Gc<FunctionObject>,
+        bound_this: Value,
+        bound_arguments: &[Value],
+        length: Value,
+        name: Value,
+    ) -> Gc<BoundFunction> {
+        let base = FunctionObject::new_with_shape(Self::CLASS, shape, MayInterfereWithIndexedPropertyAccess::No);
+        let function = Self::allocate(vm, base, target_function, bound_this, bound_arguments);
+        function.initialize_direct_values(&[length, name]);
+        function
+    }
+
+    #[inline(always)]
+    fn allocate(
+        vm: &Vm,
+        base: FunctionObject,
+        target_function: Gc<FunctionObject>,
+        bound_this: Value,
+        bound_arguments: &[Value],
+    ) -> Gc<BoundFunction> {
         base.inline_named_capacity.set(FUNCTION_LENGTH_AND_NAME_SLOTS as u8);
-        let object = allocate_object(vm, |_| BoundFunction {
+        let argument_count = u32::try_from(bound_arguments.len()).expect("the bound argument count fits in u32");
+        let object = allocate_object(vm, move |_| BoundFunction {
             base,
             inline_named_storage: [const { Cell::new(Value::UNDEFINED) }; FUNCTION_LENGTH_AND_NAME_SLOTS],
             bound_target_function: Member::new(target_function),
             bound_this: RecordedCell::new(bound_this),
-            bound_arguments: BoundArguments {
-                values: ValueStorageSlot::null(),
-                count: Cell::new(0),
-            },
+            bound_argument_count: Cell::new(argument_count),
+            single_bound_argument: RecordedCell::new(match bound_arguments {
+                &[argument] => argument,
+                _ => Value::UNDEFINED,
+            }),
+            bound_argument_storage: ValueStorageSlot::null(),
         });
         // NB: The caller keeps the bound arguments alive until the function holds them, and allocating value storage
         //     never collects garbage.
-        if !bound_arguments.is_empty() {
-            let count = u32::try_from(bound_arguments.len()).expect("the bound argument count fits in u32");
+        if argument_count > 1 {
             let values = object
-                .bound_arguments
-                .values
-                .allocate(vm.heap(), count, Value::UNDEFINED);
-            // SAFETY: The new storage has room for `count` values, and is other memory than the arguments.
+                .bound_argument_storage
+                .allocate(vm.heap(), argument_count, Value::UNDEFINED);
+            // SAFETY: The new storage has room for the arguments, and is other memory than them.
             unsafe { core::ptr::copy_nonoverlapping(bound_arguments.as_ptr(), values, bound_arguments.len()) };
-            object.bound_arguments.count.set(count);
         }
-
-        // 10. Return obj.
-        Ok(Some((object, length_and_name_slots)))
+        object
     }
 
     pub fn bound_target_function(&self) -> Gc<FunctionObject> {
@@ -196,7 +177,7 @@ impl BoundFunction {
     }
 
     pub fn bound_arguments_count(&self) -> usize {
-        self.bound_arguments().len()
+        self.bound_argument_count.get() as usize
     }
 
     pub fn bound_argument(&self, index: usize) -> Value {
@@ -204,13 +185,14 @@ impl BoundFunction {
     }
 
     pub fn bound_arguments(&self) -> &[Value] {
-        let values = self.bound_arguments.values.get();
-        if values.is_null() {
-            return &[];
-        }
-        // SAFETY: The storage holds `count` values, which nothing changes once they are set, and lives as long as the
-        //         function.
-        unsafe { ak::slice_from_raw_parts(values, self.bound_arguments.count.get() as usize) }
+        let count = self.bound_argument_count.get() as usize;
+        let values = if count > 1 {
+            self.bound_argument_storage.get().cast_const()
+        } else {
+            self.single_bound_argument.as_ptr()
+        };
+        // SAFETY: Both hold `count` values, which nothing changes once they are set, and live as long as the function.
+        unsafe { ak::slice_from_raw_parts(values, count) }
     }
 
     /// args is the list-concatenation of boundArgs and argumentsList, made in place in the callee's frame, whose

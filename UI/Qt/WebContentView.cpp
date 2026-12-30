@@ -124,14 +124,12 @@ constexpr bool AllocatedWithSystemAllocator<QKeyEvent> = true;
 
 namespace Ladybird {
 
-// A website color scheme of its own wins over the interface theme, so pages can stay light in a dark window.
+// The system preference for websites is independent of the browser's own appearance.
 static bool websites_prefer_dark()
 {
     auto const& appearance = Application::settings().appearance();
     switch (appearance.website_color_scheme) {
     case WebView::ThemePreference::System:
-        if (appearance.interface_theme != WebView::ThemePreference::System)
-            return appearance.interface_theme == WebView::ThemePreference::Dark;
         return SystemAppearance::the().prefers_dark();
     case WebView::ThemePreference::Light:
         return false;
@@ -170,6 +168,8 @@ WebContentView::WebContentView(QWidget* window, Optional<u64> hub_view_id, WebCo
               .page_host_id = initial_state.id_of_page_host_in_hub,
               .websites_prefer_dark = websites_prefer_dark(),
               .is_tab = initial_state.is_tab,
+              .restore_extension_values_from = initial_state.restore_extension_values_from,
+              .duplicate = initial_state.duplicate,
           })
 {
 #if defined(LADYBIRD_QT_USE_IOSURFACE_LAYER)
@@ -701,6 +701,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_9, Web::UIEvents::Key_9 },
         { Qt::Key_A, Web::UIEvents::Key_A },
         { Qt::Key_Alt, Web::UIEvents::Key_LeftAlt },
+        { Qt::Key_AltGr, Web::UIEvents::Key_AltGr },
         { Qt::Key_Ampersand, Web::UIEvents::Key_Ampersand },
         { Qt::Key_Apostrophe, Web::UIEvents::Key_Apostrophe },
         { Qt::Key_AsciiCircum, Web::UIEvents::Key_Circumflex },
@@ -778,6 +779,7 @@ static Web::UIEvents::KeyCode get_keycode_from_qt_key(Qt::Key key)
         { Qt::Key_ParenLeft, Web::UIEvents::Key_LeftParen },
         { Qt::Key_ParenRight, Web::UIEvents::Key_RightParen },
         { Qt::Key_Paste, Web::UIEvents::Key_Paste },
+        { Qt::Key_Pause, Web::UIEvents::Key_PauseBreak },
         { Qt::Key_Percent, Web::UIEvents::Key_Percent },
         { Qt::Key_Period, Web::UIEvents::Key_Period },
         { Qt::Key_Plus, Web::UIEvents::Key_Plus },

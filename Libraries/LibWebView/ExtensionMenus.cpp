@@ -16,6 +16,7 @@
 #include <LibWebView/CanonicalNavigable.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <LibWebView/Extension.h>
+#include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionMenus.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
@@ -372,18 +373,28 @@ Vector<ExtensionMenu> menus_for(ViewImplementation& view, ContextMenuRequest& re
     return build(view, context, request.id);
 }
 
-Vector<ExtensionMenu> tab_menu_for(ViewImplementation& view, u64 request_id, Optional<StringView> button_of)
+static Vector<ExtensionMenu> browser_menu_for(ViewImplementation& view, u64 request_id, StringView location, Optional<StringView> only_extension_id)
 {
     forget_menu(view);
     if (!ExtensionTabs::is_tab(view))
         return {};
     // These menus are for the tab and for no particular document of its page.
     JsonObject context;
-    context.set("location"sv, button_of.has_value() ? "button"sv : "tab"sv);
+    context.set("location"sv, location);
     context.set("pageUrl"sv, view.url().serialize());
     context.set("documentUrls"sv, JsonArray {});
     context.set("tabId"sv, view.view_id());
-    return build(view, context, request_id, button_of);
+    return build(view, context, request_id, only_extension_id);
+}
+
+Vector<ExtensionMenu> tab_menu_for(ViewImplementation& view, u64 request_id, Optional<StringView> button_of)
+{
+    return browser_menu_for(view, request_id, button_of.has_value() ? "button"sv : "tab"sv, button_of);
+}
+
+Vector<ExtensionMenu> tools_menu_for(ViewImplementation& view, u64 request_id)
+{
+    return browser_menu_for(view, request_id, "tools"sv, {});
 }
 
 Vector<ExtensionMenu> bookmark_menu_for(ViewImplementation& view, u64 request_id, StringView bookmark_id)
@@ -433,7 +444,7 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u
     if (!info_json.has_value())
         return "The item is gone"_string;
     auto answer = JsonValue::from_string(*info_json);
-    if (answer.is_error() || !answer.value().is_array() || answer.value().as_array().size() != 2 || !answer.value().as_array().at(0).is_object())
+    if (answer.is_error() || !answer.value().is_array() || answer.value().as_array().size() != 3 || !answer.value().as_array().at(0).is_object())
         return "The item is gone"_string;
     Optional<Web::HTML::CrossProcessId> onclick_document;
     if (auto const& owner = answer.value().as_array().at(1); owner.is_array() && owner.as_array().size() == 2) {
@@ -451,6 +462,16 @@ static ErrorOr<void, String> click_item(ViewImplementation& view, u64 item_id, u
     // NB: The third argument tells the document whose onclick of the item runs, as the pages keep their own.
     auto arguments = MUST(String::formatted("[{},{},false]", object.serialized(), tab_json.value_or("null"_string)));
     auto owner_arguments = MUST(String::formatted("[{},{},true]", object.serialized(), tab_json.value_or("null"_string)));
+    // A built-in command acts on the active tab of the menu's window, even for the tab strip
+    // menu of a different tab. A menu click also fires the usual events for its own subject.
+    if (auto const& command = answer.value().as_array().at(2); command.is_string()) {
+        auto window = ExtensionTabs::window_id_of(view);
+        if (window.has_value()) {
+            if (auto tab = ExtensionTabs::active_tab_of(*window); tab.has_value() && ExtensionTabs::is_tab_of(*extension, *tab))
+                (void)ExtensionActions::dispatch_action_command(*tab, *extension, command.as_string());
+        }
+    }
+
     auto event_name = "menus.onClicked"_string;
     auto click = make_ref_counted<WebContentPage::ExtensionClick>(Extension::allocate_event_token());
     WebContentPage::for_each_extension_document(*extension, [&](WebContentPage& page, Web::HTML::CrossProcessId document_id) {
@@ -480,6 +501,8 @@ String items_for_testing(ViewImplementation& view, StringView context_json)
             menus = bookmark_menu_for(view, 0, *bookmark_id);
         } else if (parsed.value().as_object().get_bool("tabMenu"sv).value_or(false)) {
             menus = tab_menu_for(view, 0);
+        } else if (parsed.value().as_object().get_bool("toolsMenu"sv).value_or(false)) {
+            menus = tools_menu_for(view, 0);
         } else {
             forget_menu(view);
             auto view_type = menu_view_type(view);

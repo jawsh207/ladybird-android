@@ -24,7 +24,7 @@ use libweb_rust::typed_om::font_family_names;
 use super::font_face::{FontFace, FontFaceLoadStatus};
 use super::font_face_set_load_event::FontFaceSetLoadEvent;
 use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::window_from_global_object;
 use crate::bindings::interface::{
     Ref, Wrappable, allocate, implementation_of, with_temporary_execution_context,
@@ -91,12 +91,6 @@ impl Wrappable for FontFaceSet {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for FontFaceSet {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -190,9 +184,9 @@ impl FontFaceSet {
 
         // 2. If font is CSS-connected, throw an InvalidModificationError exception and exit this algorithm immediately.
         if font.is_css_connected() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidModificationError",
-                Utf16String::from_ascii(b"Cannot add a CSS-connected FontFace to a FontFaceSet"),
+                "Cannot add a CSS-connected FontFace to a FontFaceSet",
             ));
         }
 
@@ -464,10 +458,7 @@ impl FontFaceSet {
         //    style attributes parsed from font.
         // NB: The generic font family keywords are skipped.
         let Some(font_family_list) = font_family_names(font) else {
-            return Err(Exception::Dom(
-                "SyntaxError",
-                Utf16String::from_ascii(b"Unable to parse font"),
-            ));
+            return Err(Exception::dom("SyntaxError", "Unable to parse font"));
         };
 
         // 5. Let matched font faces initially be an empty list.
@@ -625,11 +616,7 @@ impl FontFaceSet {
                 fontfaces.push(*font_face);
             }
         }
-        let event_init = EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        };
+        let event_init = EventInit::default();
         let event = FontFaceSetLoadEvent::create(vm, &Utf16String::from_utf8(name), event_init, &fontfaces);
         self.event_target.dispatch_event(event);
     }

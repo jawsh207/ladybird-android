@@ -593,7 +593,7 @@ impl RetainedState {
     /// names for `node`, or for its pseudo-element `pseudo`, as the lengths that read their metrics
     /// would once they load: the element's or pseudo-element's own, its parent's, and the document
     /// element's.
-    pub(crate) fn want_first_available_font_loads_for(
+    pub(crate) fn want_font_metric_loads_for(
         &self,
         node: StyleNodeID,
         pseudo: Option<u8>,
@@ -604,7 +604,7 @@ impl RetainedState {
                 .and_then(|record| self.published_record_view(record))
                 .map(|view| view.font());
             if let Some(list) = font.and_then(|font| font.frozen_font_list.list()) {
-                list.want_first_available_font_loads();
+                list.want_font_metric_loads(reads.ideographic_advance);
             }
         };
         let element_record =
@@ -921,7 +921,7 @@ impl RetainedState {
     }
 
     pub(super) fn generic_font_language(&self, node: StyleNodeID) -> bridge::GenericFontLanguage {
-        if cfg!(target_os = "macos") {
+        if bridge::GenericFontLanguage::CHOOSES_FONTS {
             bridge::GenericFontLanguage::from_tag(self.element_language_tag(node))
         } else {
             bridge::GenericFontLanguage::Default
@@ -997,6 +997,13 @@ impl RetainedState {
 
     /// Record the characters the text node now holds.
     pub fn set_text_data(&mut self, node: StyleNodeID, data: ak::Utf16String) {
+        if let Some(texts) = &mut self.projection.texts
+            && self.tree.text_data(node) != Some(&data)
+        {
+            std::sync::Arc::make_mut(texts)
+                .dirty
+                .extend(self.tree.text_parent(node));
+        }
         self.tree.set_text_data(node, data);
     }
 
@@ -1145,10 +1152,18 @@ impl RetainedState {
     /// Splice nodes into the DOM child sequence, given as `(node, parent, previous sibling)`
     /// triples of raw identities in tree order, so that each previous sibling is linked first.
     pub fn link_style_nodes_in_dom_order(&mut self, links: &[[u32; 3]]) {
+        if let Some(texts) = &mut self.projection.texts {
+            std::sync::Arc::make_mut(texts)
+                .dirty
+                .extend(links.iter().filter_map(|link| StyleNodeID::from_raw(link[1])));
+        }
         self.tree.link_nodes_in_dom_order(links);
     }
 
     pub fn unlink_style_node_from_dom_order(&mut self, node: StyleNodeID, parent: Option<StyleNodeID>) {
+        if let Some(texts) = &mut self.projection.texts {
+            std::sync::Arc::make_mut(texts).dirty.extend(parent);
+        }
         self.tree.unlink_from_dom_order(node, parent);
     }
 
@@ -1393,7 +1408,12 @@ impl RetainedState {
     pub fn set_counter_style_environment_identity(&mut self, tree_scope: TreeScopeID, identity: u64) {
         if self.counter_style_environment_identities.get(&tree_scope) != Some(&identity) {
             self.counter_style_environment_identities.insert(tree_scope, identity);
-            self.note_counter_style_environment_moved();
+            // OPTIMIZATION: The records of a shadow tree built from the document's style sheets name the registry of
+            //               the document, so none names this one. A document can have a great many such trees, as each
+            //               SVG use element has one, and looking for records to restyle visits all of its elements.
+            if !self.rules.scope_uses_document_sheets(tree_scope) {
+                self.note_counter_style_environment_moved();
+            }
         }
     }
 
@@ -1739,6 +1759,7 @@ impl StyleEngine {
 
                 document_style_computation_inputs: Default::default(),
                 document_fonts: super::pipeline::compute::DocumentFonts::without_document_element(Default::default()),
+                last_font_fill: 0,
                 document_resource_contexts: Default::default(),
                 document_media: Default::default(),
                 document_functions: Default::default(),
@@ -1838,7 +1859,8 @@ impl StyleEngine {
 
     #[must_use]
     pub fn has_pending_transaction(&self) -> bool {
-        (self.host.deferred_element_style_inputs_are_pending && !self.host.deferred_element_style_inputs.is_empty())
+        self.retained.projection.has_pending_text_changes()
+            || (self.host.deferred_element_style_inputs_are_pending && !self.host.deferred_element_style_inputs.is_empty())
             || !self.host.element_inputs.is_empty()
             || self.retained.projection.has_pending_changes()
             || self.retained.projection.has_sealed_changes()
@@ -1942,6 +1964,11 @@ impl StyleEngine {
         }
     }
 
+    /// The number of the last fill that [`Self::fill_loaded_font_faces`] applied.
+    pub(crate) fn last_font_fill(&self) -> u64 {
+        self.retained.last_font_fill
+    }
+
     /// Fill the faces that loaded into the frozen cascades that waited on them, which keep their
     /// identities, as a font fallback list resolves a loaded face in place: a style naming a filled
     /// cascade stays as it is, and what renders its text reads the loaded face through it. Only the
@@ -1955,7 +1982,7 @@ impl StyleEngine {
         use crate::css::table_group_builder::group_index;
 
         for fill in fills.fills {
-            fill.apply();
+            self.retained.last_font_fill = fill.apply();
         }
         let font_lists: HashSet<u64> = fills.font_lists.iter().copied().collect();
         let sets = &self.computed_group_sets;
@@ -2203,7 +2230,8 @@ impl StyleEngine {
     /// usually avoid layout: anything not explicitly known to preserve geometry remains observable.
     #[must_use]
     pub fn pending_transaction_may_affect_layout_geometry(&mut self) -> bool {
-        self.host.element_inputs.moves_environment()
+        self.retained.projection.has_pending_text_changes()
+            || self.host.element_inputs.moves_environment()
             || self.retained.projection.has_written_links()
             || self.host.program_staging.is_dirty()
             || self.host.sheet_rule_replacement.is_some()
@@ -2603,6 +2631,7 @@ impl RetainedState {
             declaration_block_version: _,
             document_style_computation_inputs: _,
             document_fonts,
+            last_font_fill: _,
             document_resource_contexts: _,
             document_media: _,
             document_functions: _,

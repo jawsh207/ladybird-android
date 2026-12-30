@@ -20,7 +20,7 @@ use libwebcommon_rust::referrer_policy::ReferrerPolicy;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::UsvString;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue, on_main_thread};
@@ -40,12 +40,6 @@ pub(crate) struct NavigationHistoryEntry {
 impl Wrappable for NavigationHistoryEntry {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for NavigationHistoryEntry {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

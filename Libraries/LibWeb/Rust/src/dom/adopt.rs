@@ -22,6 +22,7 @@ use super::document_shadow_roots::ShadowRootList;
 use super::element::is_custom;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
+use super::element_steps::run_adopting_steps;
 use super::hooks;
 use super::mutation_observers::note_observed_types_of_registered_observers;
 use super::node::NodeCell;
@@ -29,12 +30,14 @@ use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_core::DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER;
 use super::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
 use super::node_core::NodeType;
+use super::node_object_hooks;
 use super::node_ref::NodeRef;
 use super::range::move_live_ranges;
 use super::remove::remove;
 use super::rooted_nodes::with_rooted_nodes;
 use super::shadow_root;
 use super::slots::SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL;
+use super::slots::forget_assigned_slot_change;
 use super::top_layer;
 use super::traversal::move_node_iterators;
 use super::tree::for_each_shadow_including_inclusive_descendant;
@@ -57,8 +60,6 @@ unsafe extern "C" {
         old_document: NonNull<NodeCell>,
         document: NonNull<NodeCell>,
     );
-    /// Runs the adopting steps of the class of the node with the old document.
-    fn web_dom_node_adopted_from(node: NonNull<NodeCell>, old_document: NonNull<NodeCell>);
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-adopt
@@ -116,8 +117,8 @@ fn adopt_from_other_document(
                 };
                 // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
                 if !keeps_adopted_style_sheets {
-                    if let Some(adopted_style_sheets) = shadow_root.adopted_style_sheets().get() {
-                        hooks::clear_adopted_style_sheets(main_thread, adopted_style_sheets);
+                    if shadow_root.adopted_style_sheets().get().is_some() {
+                        (node_object_hooks::hooks().clear_adopted_style_sheets)(inclusive_descendant.cell());
                     }
                     return;
                 }
@@ -150,7 +151,7 @@ fn adopt_from_other_document(
                 top_layer::remove_an_element_from_the_top_layer_immediately(main_thread, inclusive_descendant);
             }
             // 1. Set inclusiveDescendant’s node document to document.
-            set_document(main_thread, inclusive_descendant, document, preserves_wrappers);
+            set_document(inclusive_descendant, document, preserves_wrappers);
 
             // NB: The document notes the record types the registered observers of the node ask for, see
             //     mutation_observers.rs.
@@ -180,7 +181,7 @@ fn adopt_from_other_document(
                 // 1. Set the node document of each attribute in inclusiveDescendant’s attribute list to document.
                 // NB: An attribute node that has not been created yet takes its document when it is.
                 for_each_attribute_node(inclusive_descendant, |attribute| {
-                    set_document(main_thread, attribute, document, preserves_wrappers);
+                    set_document(attribute, document, preserves_wrappers);
                 });
 
                 // 2. If any of the following are true:
@@ -259,13 +260,7 @@ fn adopt_from_other_document(
                 if inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_ADOPTING_STEPS == 0 {
                     return;
                 }
-                // SAFETY: The nodes are live.
-                unsafe {
-                    web_dom_node_adopted_from(
-                        NonNull::from(inclusive_descendant.cell()),
-                        NonNull::from(old_document.cell()),
-                    );
-                }
+                run_adopting_steps(main_thread, inclusive_descendant, old_document);
             });
         }
 
@@ -315,7 +310,7 @@ fn is_template_contents_document_of(
 
 /// Sets the node document of `node`, which is not a document, to `document`. The wrapper of the node is preserved
 /// before that where `preserves_wrapper` says so.
-fn set_document(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeRef, preserves_wrapper: bool) {
+fn set_document(node: NodeRef, document: NodeRef, preserves_wrapper: bool) {
     let old_document = node.document();
     if old_document == document {
         return;
@@ -324,12 +319,14 @@ fn set_document(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeR
     // https://dom.spec.whatwg.org/#create-a-node
     // NB: A node keeps the realm it was created in when it moves to a document of another realm.
     if preserves_wrapper {
-        hooks::preserve_main_world_wrapper(main_thread, node);
+        (node_object_hooks::hooks().preserve_main_world_wrapper)(node.cell());
     }
 
     node.core().set_document(document.pointer());
 
     if node.is_element() {
+        // NB: The note is settled against the style engine of the document the element is in, and it has left that one.
+        forget_assigned_slot_change(old_document, node);
         // SAFETY: The nodes are live.
         unsafe {
             web_dom_element_did_change_document(

@@ -57,70 +57,6 @@ struct SetHTMLOptions;
 
 namespace Web::DOM {
 
-#define ENUMERATE_SET_NEEDS_LAYOUT_REASONS(X)         \
-    X(CharacterDataReplaceData)                       \
-    X(DefaultPreferredSizeAttributeChange)            \
-    X(EditableStateChange)                            \
-    X(FinalizeACrossDocumentNavigation)               \
-    X(HTMLCanvasElementWidthOrHeightChange)           \
-    X(HTMLImageElementReactToChangesInTheEnvironment) \
-    X(HTMLImageElementUpdateTheImageData)             \
-    X(EmbeddedDocumentResized)                        \
-    X(HTMLVideoElementNaturalDimensionsChanged)       \
-    X(HTMLVideoElementSetVideoTrack)                  \
-    X(ImplicitAnchorChange)                           \
-    X(KeyframeEffect)                                 \
-    X(LayoutTreeUpdate)                               \
-    X(MathMLAttributeChange)                          \
-    X(FrameScrollingAttributeChange)                  \
-    X(NavigableSetViewportSize)                       \
-    X(SVGImageElementFetchTheDocument)                \
-    X(SVGResourceElementAttributeChange)              \
-    X(SVGNaturalSizeChange)                           \
-    X(SVGViewBoxChange)                               \
-    X(StyleChange)
-
-enum class SetNeedsLayoutReason {
-#define ENUMERATE_SET_NEEDS_LAYOUT_REASON(e) e,
-    ENUMERATE_SET_NEEDS_LAYOUT_REASONS(ENUMERATE_SET_NEEDS_LAYOUT_REASON)
-#undef ENUMERATE_SET_NEEDS_LAYOUT_REASON
-};
-
-[[nodiscard]] Utf16View to_string(SetNeedsLayoutReason);
-
-#define ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASONS(X) \
-    X(CharacterDataReplaceData)                           \
-    X(DetailsElementOpenedOrClosed)                       \
-    X(HTMLEmbedElementRepresentationChanged)              \
-    X(HTMLObjectElementUpdateLayoutAndChildObjects)       \
-    X(KeyframeEffect)                                     \
-    X(LanguageChangeUnderCasingTextTransform)             \
-    X(ListItemCounters)                                   \
-    X(PseudoElementChange)                                \
-    X(NodeInsertBefore)                                   \
-    X(NodeInsertBeforeWithDisplayContents)                \
-    X(NodeRemove)                                         \
-    X(TableCellSpanAttribute)                             \
-    X(None)                                               \
-    X(SlotAssignmentChange)                               \
-    X(StyleChange)                                        \
-    X(StyleRebuild)                                       \
-    X(SVGResourceContentChange)                           \
-    X(SVGResourceElementRemoved)                          \
-    X(SVGResourceReferenceChange)                         \
-    X(SVGUseElementShadowTreeRebuild)                     \
-    X(TopLayerMembershipChange)                           \
-    X(WhitespaceTextBoxChange)                            \
-    X(WritingSuggestionChange)
-
-enum class SetNeedsLayoutTreeUpdateReason {
-#define ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASON(e) e,
-    ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASONS(ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASON)
-#undef ENUMERATE_SET_NEEDS_LAYOUT_TREE_UPDATE_REASON
-};
-
-[[nodiscard]] Utf16View to_string(SetNeedsLayoutTreeUpdateReason);
-
 // What the constructors of the classes of nodes whose objects libweb_rust defines (see Rust/src/dom/node_objects.rs)
 // take: C++ only ever constructs a probe of such a class, from which it reads the vtable pointers that Rust writes into
 // every object of the class.
@@ -196,24 +132,13 @@ public:
     bool is_text() const { return type() == NodeType::TEXT_NODE || type() == NodeType::CDATA_SECTION_NODE; }
     bool is_document() const { return type() == NodeType::DOCUMENT_NODE; }
     bool is_comment() const { return type() == NodeType::COMMENT_NODE; }
-    bool is_document_fragment() const { return type() == NodeType::DOCUMENT_FRAGMENT_NODE; }
     bool is_attribute() const { return type() == NodeType::ATTRIBUTE_NODE; }
     bool is_shadow_root() const { return fast_is<ShadowRoot>(); }
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
-    bool is_svg_marker_element() const { return fast_is<SVG::SVGMarkerElement>(); }
-    bool is_svg_mask_element() const { return fast_is<SVG::SVGMaskElement>(); }
-    bool is_svg_script_element() const { return fast_is<SVG::SVGScriptElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
-    bool is_svg_svg_element() const { return fast_is<SVG::SVGSVGElement>(); }
-    bool is_svg_gradient_element() const { return fast_is<SVG::SVGGradientElement>(); }
-    bool is_svg_pattern_element() const { return fast_is<SVG::SVGPatternElement>(); }
-    bool is_svg_clip_path_element() const { return fast_is<SVG::SVGClipPathElement>(); }
     bool is_svg_geometry_element() const { return fast_is<SVG::SVGGeometryElement>(); }
-    bool is_svg_filter_element() const { return fast_is<SVG::SVGFilterElement>(); }
     bool is_mathml_anchor_element() const { return fast_is<MathML::MathMLAnchorElement>(); }
-
-    bool in_a_document_tree() const;
 
     // NOTE: This is intended for the JS bindings.
     u16 node_type() const { return (u16)m_core.node_type; }
@@ -232,17 +157,8 @@ public:
     bool is_html_button_element() const { return fast_is<HTML::HTMLButtonElement>(); }
     bool is_html_input_element() const { return fast_is<HTML::HTMLInputElement>(); }
     bool is_html_link_element() const { return fast_is<HTML::HTMLLinkElement>(); }
-    bool is_html_script_element() const { return fast_is<HTML::HTMLScriptElement>(); }
     bool is_html_style_element() const { return fast_is<HTML::HTMLStyleElement>(); }
     bool is_html_iframe_element() const { return fast_is<HTML::HTMLIFrameElement>(); }
-    bool is_html_textarea_element() const { return fast_is<HTML::HTMLTextAreaElement>(); }
-    bool is_html_menu_element() const { return fast_is<HTML::HTMLMenuElement>(); }
-    bool is_html_olist_element() const { return fast_is<HTML::HTMLOListElement>(); }
-    bool is_html_ulist_element() const { return fast_is<HTML::HTMLUListElement>(); }
-    ALWAYS_INLINE bool is_html_ol_ul_menu_element() const
-    {
-        return is_html_olist_element() || is_html_ulist_element() || is_html_menu_element();
-    }
     bool is_navigable_container() const { return fast_is<HTML::NavigableContainer>(); }
 
     WebIDL::ExceptionOr<GC::Ref<Node>> pre_insert(GC::Ref<Node>, GC::Ptr<Node>);
@@ -252,8 +168,6 @@ public:
     WebIDL::ExceptionOr<GC::Ref<Node>> remove_child(GC::Ref<Node>);
 
     void insert_before(GC::Ref<Node> node, GC::Ptr<Node> child, bool suppress_observers = false);
-    void parser_insert_before(GC::Ref<Node> node, GC::Ptr<Node> child);
-    void parser_append_child(GC::Ref<Node> node) { parser_insert_before(node, nullptr); }
     void remove(bool suppress_observers = false);
     void remove_all_children(bool suppress_observers = false);
 
@@ -267,10 +181,7 @@ public:
         DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32,
     };
 
-    u16 compare_document_position(GC::Ptr<Node> other);
-
     bool is_before(Node const&) const;
-    bool is_following(Node const&) const;
 
     WebIDL::ExceptionOr<GC::Ref<Node>> replace_child(GC::Ref<Node> node, GC::Ref<Node> child);
 
@@ -301,14 +212,11 @@ public:
     //         Every bump takes a stamp no other tree has had, so a version remembered from one tree is never
     //         mistaken for the version of another.
     u64 dom_tree_version() const;
-    u64 character_data_version() const;
     void bump_dom_tree_version();
 
     GC::Ptr<Document> owner_document() const;
 
     Element const* enclosing_link_element() const;
-
-    Utf16String child_text_content() const;
 
     Node& shadow_including_root();
     Node const& shadow_including_root() const
@@ -325,8 +233,6 @@ public:
 
     bool is_connected() const { return m_core.flags & RustFFI::NODE_IS_CONNECTED; }
 
-    bool is_tracked_by_style_engine() const;
-
     // The node's identity in its document's style engine, which only an element, a text node, a shadow root or a
     // document takes.
     [[nodiscard]] CSS::StyleNodeID style_node_id() const { return m_core.style_node_id; }
@@ -334,13 +240,7 @@ public:
     // Whether this subtree waits to take its place in the style engine's tree, and whether a shadow-including
     // descendant's subtree does. See CSS::take_in_pending_style_arrivals().
     bool style_arrival_pending() const { return m_core.cpp_flags.style_arrival_pending; }
-    void set_style_arrival_pending(bool value) { m_core.cpp_flags.style_arrival_pending = value; }
     bool descendant_style_arrival_pending() const { return m_core.cpp_flags.descendant_style_arrival_pending; }
-    void set_descendant_style_arrival_pending(bool value) { m_core.cpp_flags.descendant_style_arrival_pending = value; }
-    // Whether this element arrived alone in a display:none subtree, its children waiting to arrive until something
-    // could observe them. See CSS::take_in_pending_style_arrivals().
-    void set_child_style_arrivals_wait(bool value) { m_core.cpp_flags.child_style_arrivals_wait = value; }
-
     // OPTIMIZATION: Ancestor walks and removals ask this of every node they pass, and almost none are assigned to a slot,
     //               so a node of any kind answers it without finding the core that holds its assigned slot.
     bool has_assigned_slot() const { return m_core.cpp_flags.has_assigned_slot; }
@@ -354,8 +254,6 @@ public:
 
     GC::Ptr<Element> parent_element();
     GC::Ptr<Element const> parent_element() const;
-
-    virtual void adopted_from(Document&) { }
 
     Layout::Node const* layout_node(Layout::BegunRead const& read) const;
     Layout::Node* layout_node(Layout::BegunRead const& read);
@@ -379,7 +277,7 @@ public:
     void mark_box(Layout::RustFFI::FfiBoxMarks);
     // The facts about this node that a box built for it paints (inertness, editability, and so on) may have changed.
     void publish_dom_paint_facts();
-    void set_needs_layout_update(SetNeedsLayoutReason);
+    void set_needs_layout_update(RustFFI::LayoutUpdateReason);
 
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
     // while the StyleNodeIDs they are found through are still current.
@@ -387,9 +285,7 @@ public:
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
     [[nodiscard]] bool needs_layout_tree_update() const;
-    void set_needs_layout_tree_update(bool, SetNeedsLayoutTreeUpdateReason);
-    // Which narrower rebuild a layout tree update mark made for `reason` permits.
-    static u8 layout_tree_update_reuse_reason(SetNeedsLayoutTreeUpdateReason);
+    void set_needs_layout_tree_update(RustFFI::LayoutTreeUpdateReason);
 
     // The number of animations associated with this node's shadow-including inclusive subtree. A
     // synchronous read of layout geometry has to catch up the style of a throttled animation that
@@ -427,9 +323,7 @@ public:
     void serialize_tree_as_json(JsonObjectSerializer<Utf16StringBuilder>&) const;
     IterationDecision serialize_child_as_json(JsonArraySerializer<Utf16StringBuilder>& children_array, Node const& child) const;
 
-    bool is_shadow_including_descendant_of(Node const&) const;
     bool is_shadow_including_inclusive_descendant_of(Node const&) const;
-    bool is_shadow_including_ancestor_of(Node const&) const;
     bool is_shadow_including_inclusive_ancestor_of(Node const&) const;
 
     [[nodiscard]] UniqueNodeID unique_id() const;
@@ -438,17 +332,11 @@ public:
     // NB: Empty if the steps threw.
     Optional<Utf16String> serialize_fragment(HTML::RequireWellFormed, FragmentSerializationMode = FragmentSerializationMode::Inner) const;
 
-    void replace_all(GC::Ptr<Node>);
-
     bool is_uninteresting_whitespace_node() const;
 
     Utf16String debug_description() const;
 
     size_t length() const;
-
-    // NB: libweb_rust keeps the registered observer list in the rare data and queues the mutation records, see
-    //     Rust/src/dom/mutation_observers.rs.
-    bool has_registered_observers() const { return m_core.flags & RustFFI::NODE_HAS_REGISTERED_OBSERVERS; }
 
     // https://dom.spec.whatwg.org/#concept-shadow-including-inclusive-descendant
     template<typename Callback>
@@ -457,17 +345,6 @@ public:
     // https://dom.spec.whatwg.org/#concept-shadow-including-descendant
     template<typename Callback>
     TraversalDecision for_each_shadow_including_descendant(Callback);
-
-    template<typename Predicate>
-    requires requires(Predicate& predicate, Node const& node) { { predicate(node) } -> ConvertibleTo<bool>; }
-    Node const* find_in_shadow_including_ancestry(Predicate&& predicate) const
-    {
-        for (Node const* it = this; it; it = it->parent_or_shadow_host_node()) {
-            if (predicate(*it))
-                return it;
-        }
-        return nullptr;
-    }
 
     // https://www.w3.org/TR/accname-1.2/#mapping_additional_nd_name
 
@@ -500,8 +377,8 @@ protected:
         //     Rust/src/dom/rare_extras.rs.
         RustFFI::RareExtrasField rust_extras {};
 
-        GC::Member<NodeList> child_nodes;
-        GC::Member<HTMLCollection> children;
+        GC::Member<Bindings::RustInterfaceCell> child_nodes;
+        GC::Member<Bindings::RustInterfaceCell> children;
     };
 
     explicit Node(VtableProbe);
@@ -521,17 +398,6 @@ protected:
     // NB: In a union, so that Node(RustMadePrefix) can leave it as libweb_rust made it.
     union {
         RustFFI::NodeCore m_core;
-    };
-
-    void set_core_flag(u8 flag, bool value) { m_core.flags = static_cast<u8>(value ? (m_core.flags | flag) : (m_core.flags & ~flag)); }
-    // Which narrower rebuilds the layout tree update marks collected so far still permit.
-    enum LayoutTreeUpdateReuseReason : u8 {
-        ChildListInsertion = 1,
-        PseudoElementChange = 2,
-        // NB: Bits 4 and 8 are the marks themselves, and 32 and 64 notes of the mark.
-        ChildListRemoval = 16,
-        // The element's box may stay if a fresh build gives it a box of the same kind.
-        Restyle = 128,
     };
 
     // NB: libweb_rust keeps the count, see Rust/src/dom/links.rs.
@@ -615,29 +481,11 @@ static_assert(offsetof(TailPaddingProbe, after) == sizeof(TailPaddingProbeBase))
 }
 #endif
 
-// Constructs the payload of a node whose prefix libweb_rust made, with the id of its class (see DOM/NodeClassId.h), and
-// works out for DOM/NodeClassSteps.cpp which steps its class has (see Rust/src/dom/node_class.rs), which the class's
-// overrides decide. Every cell class befriends it, so it can name the overrides a class keeps private.
+// Constructs the payload of a node whose prefix libweb_rust made, with the id of its class (see DOM/NodeClassId.h).
+// Every cell class befriends it, so it can name the overrides a class keeps private.
 template<typename T>
 requires(IsBaseOf<Web::DOM::Node, T>)
 struct CellConstructionHook<T> {
-    // The RustFFI::NODE_CLASS_HAS_* bits of T.
-    static constexpr u16 node_class_steps()
-    {
-        using namespace Web;
-        using namespace Web::DOM::RustFFI;
-        using DOM::Node;
-        // NB: libweb_rust adds the steps of a form-associated element to those of each form-associated class.
-        u16 steps = 0;
-        if constexpr (IsBaseOf<DOM::Element, T>) {
-            if (!IsSame<decltype(&T::box_kind), CSS::ElementBoxKind (DOM::Element::*)() const>)
-                steps |= NODE_CLASS_HAS_BOX_KIND;
-        }
-        if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
-            steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
-        return steps;
-    }
-
     // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
     // finalizes or measures a node: no member, and no override of the functions that do so. libweb_rust can then make
     // a node of T as one of L, see Rust/src/dom/element_objects.rs. Every cell class befriends this, so the check can
@@ -689,7 +537,7 @@ struct CellConstructionHook<T> {
     static T& construct_payload_over(Web::DOM::Node& node, Web::DOM::RustMadePrefix prefix, Args&&... args)
     {
         static_assert(T::cell_kind_for_class == CellKind::Other, "libweb_rust makes a node a cell of GC::CellKind::Other");
-        // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeClassSteps.cpp
+        // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeObjects.cpp
         //     checks that DOM/NodeClasses.json has T under the class it derives from.
         static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
         DeferGC defer_gc { node.heap() };

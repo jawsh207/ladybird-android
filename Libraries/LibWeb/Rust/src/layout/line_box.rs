@@ -155,6 +155,7 @@ impl LineBoxData {
         fragment_inline_length_lost_on_left: Option<CssPixels>,
     ) -> &mut TextOverflowElision {
         self.hanging_space_inline_size = CssPixels::default();
+        self.hanging_preserved_space_inline_size = CssPixels::default();
         let origin = if self.uses_last_line_alignment.is_some() {
             TextOverflowOrigin::LineBoxStart(self.placed_inline_start)
         } else {
@@ -647,7 +648,10 @@ impl LineBoxData {
             }
             fragment_index -= 1;
             let fragment = &self.fragments[fragment_index];
-            if fragment.is_bidi_inline_edge() {
+            // https://drafts.csswg.org/css-text-3/#white-space-phase-2
+            // A sequence of collapsible spaces at the end of a line is removed
+            // NB: Inline boxes without content after the spaces don't keep them from being at the end.
+            if fragment.has_no_content() {
                 if should_remove {
                     whitespace_at_or_after_retained_fragments.push(whitespace_inline_size);
                 }
@@ -767,6 +771,7 @@ impl LineBoxData {
             }
         }
         self.hanging_space_inline_size = scaled(self.hanging_space_inline_size);
+        self.hanging_preserved_space_inline_size = scaled(self.hanging_preserved_space_inline_size);
         self.inline_length = inline_size;
     }
 
@@ -834,6 +839,64 @@ impl LineBoxData {
         }
     }
 
+    pub(super) fn ends_in_soft_wrap(&self) -> bool {
+        self.has_break && !self.has_forced_break
+    }
+
+    /// How many fragments at the end of the line hold only preserved spaces that hang before a soft wrap, and the empty
+    /// fragments between them.
+    pub(super) fn preserved_space_fragments_hanging_at_soft_wrap(&self) -> usize {
+        if !self.ends_in_soft_wrap() {
+            return 0;
+        }
+        let mut remaining = self.hanging_preserved_space_inline_size;
+        self.fragments
+            .iter()
+            .rev()
+            .take_while(|fragment| {
+                // NB: A space can have no advance, such as with a font size of zero, and still hangs.
+                let is_empty_or_preserved_spaces = !fragment.is_atomic_inline
+                    && (fragment.length_in_code_units() == 0
+                        || (fragment.white_space_collapse == white_space_collapse::PRESERVE
+                            && fragment.trailing_whitespace.length_in_code_units as usize
+                                == fragment.length_in_code_units()));
+                remaining -= fragment.inline_length;
+                is_empty_or_preserved_spaces && remaining >= CssPixels::default()
+            })
+            .count()
+    }
+
+    /// Measures the preserved spaces at the end of the line that hang if they don't fit.
+    pub(super) fn measure_hanging_preserved_spaces(&mut self, wraps: impl Fn(Node) -> bool) {
+        // https://drafts.csswg.org/css-text-3/#white-space-phase-2
+        // If 'white-space' is set to pre-wrap, the UA must (unconditionally) hang this sequence, unless the sequence is
+        // followed by a forced line break, in which case it must conditionally hang the sequence instead.
+        let mut inline_size = CssPixels::default();
+        if self.inline_length_before_block_ellipsis.is_none() {
+            for fragment in self.visible_fragments().rev() {
+                if !fragment.is_atomic_inline && fragment.length_in_code_units() == 0 {
+                    continue;
+                }
+                let whitespace = fragment.trailing_whitespace;
+                if fragment.is_atomic_inline
+                    || fragment.white_space_collapse != white_space_collapse::PRESERVE
+                    || whitespace.length_in_code_units == 0
+                    || !wraps(fragment.style_source)
+                {
+                    break;
+                }
+                if whitespace.length_in_code_units as usize != fragment.length_in_code_units() {
+                    if fragment.current_insert_direction == self.direction {
+                        inline_size += whitespace.inline_size;
+                    }
+                    break;
+                }
+                inline_size += fragment.inline_length;
+            }
+        }
+        self.hanging_preserved_space_inline_size = inline_size;
+    }
+
     pub(crate) fn trim_trailing_whitespace_before_block_ellipsis(&mut self) {
         while let Some(fragment) = self.fragments.last_mut() {
             let whitespace = std::mem::take(&mut fragment.trailing_whitespace);
@@ -885,6 +948,7 @@ mod tests {
         line.placed_inline_start = px(30);
         line.inline_length = px(150);
         line.hanging_space_inline_size = px(20);
+        line.hanging_preserved_space_inline_size = px(10);
 
         let mut fragment = line_box_fragment::LineBoxFragmentData::new(
             Node::INVALID,
@@ -912,6 +976,7 @@ mod tests {
         line.inline_length = px(70);
 
         assert_eq!(line.hanging_space_inline_size, px(0));
+        assert_eq!(line.hanging_preserved_space_inline_size, px(0));
         let overflow = inline_formatting_context::elided_content_rect(&line).unwrap();
         assert_eq!(overflow.x, px(30));
         assert_eq!(overflow.width, px(150));

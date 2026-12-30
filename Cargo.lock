@@ -79,8 +79,19 @@ name = "ak"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "getrandom 0.4.2",
  "ladybird_build_support",
  "libc",
+]
+
+[[package]]
+name = "ak_ffi"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "allocator_ffi",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -650,7 +661,6 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "cbindgen",
- "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
  "ladybird_objc",
@@ -1333,6 +1343,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_woff"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libgfx_rust",
+ "rustc-demangle",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1934,10 +1954,10 @@ dependencies = [
 name = "ladybird_webrtc"
 version = "0.1.0"
 dependencies = [
+ "ak",
  "anyhow",
  "async-trait",
  "audiopus",
- "base64 0.22.1",
  "bytes",
  "cpal",
  "env_logger",
@@ -2005,6 +2025,7 @@ dependencies = [
  "rustc-demangle",
  "serde_json",
  "smallvec",
+ "zerocopy",
 ]
 
 [[package]]
@@ -2106,6 +2127,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "libgfx_font_tests"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "ladybird_test_links",
+ "libc",
+ "libcore_rust",
+ "libgfx_rust",
+ "libipc_rust",
+]
+
+[[package]]
 name = "libgfx_rust"
 version = "0.1.0"
 dependencies = [
@@ -2124,6 +2158,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "yuv",
+ "zerocopy",
 ]
 
 [[package]]
@@ -2244,7 +2279,6 @@ dependencies = [
  "fARM64",
  "flapc",
  "foldhash 0.2.0",
- "getrandom 0.4.2",
  "hashbrown 0.17.1",
  "iced-x86",
  "indexmap",
@@ -2262,7 +2296,6 @@ dependencies = [
  "libregex_compiler",
  "libregex_rust",
  "libunicode_rust",
- "memchr",
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
@@ -2420,14 +2453,20 @@ name = "liburl_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "arrayvec",
  "encoding_rs",
- "getrandom 0.4.2",
+ "icu_normalizer",
+ "idna",
+ "idna_adapter",
  "ladybird_allocator",
  "ladybird_build_support",
  "libregex_compiler",
  "libregex_rust",
  "libunicode_rust",
+ "memchr",
  "rustc-demangle",
+ "simdutf8",
+ "wide",
 ]
 
 [[package]]
@@ -2437,7 +2476,6 @@ dependencies = [
  "ak",
  "cc",
  "flapc",
- "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
  "libc",
@@ -2550,7 +2588,6 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "foldhash 0.2.0",
- "getrandom 0.4.2",
  "hashbrown 0.17.1",
  "indexmap",
  "ladybird_build_support",
@@ -2632,6 +2669,7 @@ dependencies = [
 name = "libwebsocket_rust"
 version = "0.1.0"
 dependencies = [
+ "ak",
  "ladybird_test_links",
  "libcrypto_rust",
  "libhttp_rust",
@@ -2642,7 +2680,7 @@ name = "libwebview_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
- "getrandom 0.4.2",
+ "crc32fast",
  "ladybird_allocator",
  "ladybird_build_support",
  "ladybird_test_links",
@@ -3436,7 +3474,6 @@ name = "requestserver_service"
 version = "0.1.0"
 dependencies = [
  "ak",
- "getrandom 0.4.2",
  "ladybird_allocator",
  "ladybird_build_support",
  "ladybird_test_links",

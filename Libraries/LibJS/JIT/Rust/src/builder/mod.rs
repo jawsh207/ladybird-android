@@ -668,6 +668,8 @@ struct GraphBuilder<'a, 'z> {
     /// The functions among the constants that calls may inline, by value:
     /// their indices in `Snapshot::executables`.
     inlinable_functions: ZoneMap<'a, u64, u32>,
+    /// Stable shapes of object constants, by their tagged bits.
+    constant_shapes: ZoneMap<'a, u64, CellId>,
     /// The functions among the constants that calls may call directly, by
     /// value.
     direct_call_functions: ZoneMap<'a, u64, crate::snapshot::DirectCallTarget>,
@@ -718,6 +720,11 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         } else {
             0..0
         };
+        let bytecode_size = snapshot
+            .executables
+            .iter()
+            .map(|executable| executable.bytecode.len())
+            .sum();
         Ok(Self {
             snapshot,
             runtime: &snapshot.runtime,
@@ -726,9 +733,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             graph: Graph {
                 argument_slots,
                 legacy_arguments,
+                stress_exits: snapshot.options.stress.exit_countdown != 0,
                 heap_region_offset_mask: snapshot.runtime.heap_region_offset_mask,
                 heap_region_base: snapshot.runtime.heap_region_base,
-                ..Graph::new_in(zone)
+                ..Graph::with_capacity_for(bytecode_size, zone)
             },
             work,
             order: ZoneVec::new_in(work),
@@ -742,6 +750,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             build_osr_entries,
             intrinsics: ZoneMap::new_in(work),
             inlinable_functions: ZoneMap::new_in(work),
+            constant_shapes: ZoneMap::new_in(work),
             direct_call_functions: ZoneMap::new_in(work),
             has_instance: ZoneMap::new_in(work),
             constant_storage_owners: ZoneMap::new_in(work),
@@ -1148,6 +1157,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             if !compile_without_feedback
                 && !self.instruction_has_run(decoded)
                 && !self.is_builtin_counter_update(&decoded.instruction)
+                && !self.continues_int32_switch(block_index, instruction_index)
             {
                 if self.may_speculate(ExitKind::NoFeedback) {
                     let frame_state = self.eager_frame_state();
@@ -1461,6 +1471,35 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         self.snapshot[self.function.executable.feedback.call]
             .get(usize::from(slot))
             .copied()
+    }
+
+    /// Whether the instruction, the first of `block`, only tests an int32 for another constant after the only block before
+    /// it found that it does not equal one, like the tests of a `switch` do. Such a test needs no feedback. Where no
+    /// value got that far yet, exiting there would discard the code once for almost every case that comes up later.
+    fn continues_int32_switch(&self, block: BlockIndex, instruction_index: usize) -> bool {
+        let blocks = &self.function.cfg.blocks;
+        let tested_value = |block: BlockIndex| match self.function.instructions[blocks[block].instructions.end - 1] {
+            DecodedInstruction {
+                instruction: Instruction::JumpStrictlyEqualsRhsInt32 { lhs, false_target, .. },
+                ..
+            } => Some((lhs, false_target)),
+            _ => None,
+        };
+        let [predecessor] = blocks[block].predecessors.as_slice() else {
+            return false;
+        };
+        if blocks[block].instructions != (instruction_index..instruction_index + 1) {
+            return false;
+        }
+        let Some((value, _)) = tested_value(block) else {
+            return false;
+        };
+        tested_value(*predecessor) == Some((value, Label(self.function.pc)))
+            && self
+                .function
+                .layout
+                .tracked_index(value)
+                .is_some_and(|slot| self.int32_value_of(self.frame.slots[slot].node).is_some())
     }
 
     /// Whether this instruction of the function being walked ever ran.
@@ -2056,6 +2095,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 {
                     return Ok(None);
                 }
+            }
+            Instruction::PutBySpread { base, .. } => {
+                self.reserve_for_copy(base)?;
+                return Ok(None);
             }
             // NB: Only plain assignments store into existing data
             //     properties like the cache says.

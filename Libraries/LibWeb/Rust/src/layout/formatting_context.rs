@@ -467,13 +467,17 @@ impl PlacedChild {
 
     /// The child with the insets its parent resolved for it as an in-flow box.
     pub(crate) fn with_in_flow_box_insets(mut self, insets: abspos_engine::InFlowBoxInsets) -> Self {
+        self.take_in_flow_box_insets(insets);
+        self
+    }
+
+    pub(crate) fn take_in_flow_box_insets(&mut self, insets: abspos_engine::InFlowBoxInsets) {
         if let Some(used_insets) = insets.used_insets {
             self.facts_decided_by_parent.used_insets = used_insets;
         }
         if let Some(default_scroll_shift) = insets.default_scroll_shift {
             self.facts_decided_by_parent.default_scroll_shift = Some(default_scroll_shift);
         }
-        self
     }
 
     /// The child with what its parent decided its fragment shows of the parent's layout.
@@ -3349,7 +3353,9 @@ pub(super) fn empty_root_needs_no_formatting_context_algorithm(
         // NB: A box that has the baselines of an empty line while it has no content takes them from the algorithm.
         FormattingContextType::Block => {
             let facts = NodeFacts::new(pass, box_);
-            !facts.display().is_math_inside() && !facts.produces_line_box_fragment_when_empty()
+            !facts.display().is_math_inside()
+                && !facts.produces_line_box_fragment_when_empty()
+                && !facts.is_editing_host()
         }
         FormattingContextType::Flex => {
             !float_flex_container_resolves_its_own_automatic_block_size(input)
@@ -3946,6 +3952,7 @@ fn is_empty_atomic_block_sized_in_parent_run(
         )
         && created_fc_type == Some(FormattingContextType::Block)
         && run.pass.first_child(child).is_invalid()
+        && !facts.is_editing_host()
 }
 
 fn is_empty_item_sized_in_parent_run(
@@ -4430,6 +4437,7 @@ pub(crate) struct LayoutStageFacts {
     pub(crate) viewport_block_size: CssPixels,
     pub(crate) document_in_quirks_mode: bool,
     pub(crate) document_in_limited_quirks_mode: bool,
+    pub(crate) document_svg_fills_viewport: bool,
 }
 
 /// What a layout stage computes from: the arena and the layout stage's scratch, borrowed for the
@@ -4550,7 +4558,7 @@ fn compute_root_layout(
             root_cells.set_content_inline_size(viewport_inline_size);
             root_cells.set_content_block_size(viewport_block_size);
             root_cells.has_definite_block_size = true;
-            if root_for_layout != root {
+            if root_for_layout != root && !stage.document_svg_fills_viewport {
                 svg_formatting_context::size_document_element_svg_from_its_width_and_height(
                     &pass,
                     root_for_layout,
@@ -4896,6 +4904,7 @@ mod baseline_tests {
                 viewport_block_size: CssPixels::from_integer(600),
                 document_in_quirks_mode: false,
                 document_in_limited_quirks_mode: false,
+                document_svg_fills_viewport: false,
             },
         );
         RunState::with_root(pass, parent, Node::INVALID, None, |_, pass| {

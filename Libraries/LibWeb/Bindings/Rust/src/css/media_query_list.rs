@@ -20,7 +20,7 @@ use libweb_rust::media_queries_match_document;
 
 use crate::bindings::WebIdlResult;
 use crate::bindings::callback::CallbackInterface;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{Ref, Wrappable, allocate};
 use crate::bindings::world::{BrandedCallContext, on_main_thread};
 use crate::css::document_media_query_lists::add_media_query_list;
@@ -53,12 +53,6 @@ impl Wrappable for MediaQueryList {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for MediaQueryList {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -123,11 +117,7 @@ impl MediaQueryList {
         //    attribute initialized to target’s matches state.
         if did_change_internally || did_match != now_matches {
             let event_init = MediaQueryListEventInit {
-                parent: EventInit {
-                    bubbles: false,
-                    cancelable: false,
-                    composed: false,
-                },
+                parent: EventInit::default(),
                 matches: now_matches,
                 media: self.media.media_text(),
             };

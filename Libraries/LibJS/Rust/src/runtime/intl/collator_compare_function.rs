@@ -4,8 +4,6 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use core::ops::Deref;
-
 use libgc_api::Trace;
 
 use crate::gc::class::{GcCell, cast_ref, define_cell};
@@ -52,14 +50,6 @@ define_cell!(
     methods: COLLATOR_COMPARE_FUNCTION_METHODS
 );
 
-impl Deref for CollatorCompareFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 impl CollatorCompareFunction {
     pub fn create(vm: &Vm, realm: Gc<Realm>, collator: Gc<Collator>) -> Gc<CollatorCompareFunction> {
         realm.create_object(vm, |_| CollatorCompareFunction {
@@ -70,12 +60,7 @@ impl CollatorCompareFunction {
 
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         (NATIVE_FUNCTION_METHODS.initialize)(object, vm, realm);
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(2),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 2);
         object.define_direct_property(
             vm,
             &NAMES.name,

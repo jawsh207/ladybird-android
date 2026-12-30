@@ -23,6 +23,7 @@ use crate::dom::hooks;
 use crate::dom::hooks::TextControlStep;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
+use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::units_equal;
 use crate::dom::strings::units_slice;
@@ -56,6 +57,8 @@ use crate::html::text_control::selection_was_changed;
 use crate::html::text_control::set_value_was_last_changed_by_user_edit;
 use crate::html::text_control::text_control_core;
 use crate::html::text_control::text_node;
+use crate::html::window_hooks::window_inner_height;
+use crate::page;
 use crate::painting::ffi::{TextCaretMovement, text_caret_move};
 use crate::selection::caret_navigation::SelectionAlteration;
 use crate::selection::caret_navigation::SelectionGranularity;
@@ -470,7 +473,7 @@ fn did_fire_user_edit_input_event(main_thread: &mut MainThread<'_>, control: Nod
     // OPTIMIZATION: Neither service does anything while the page can neither check spelling nor suggest text.
     if services & (EDITING_SERVICE_SPELL_CHECKING | EDITING_SERVICE_WRITING_SUGGESTIONS) != 0 {
         let tasks = did_user_edit(main_thread, document, control, services);
-        hooks::queue_user_edit_tasks(main_thread, document, tasks);
+        page::queue_editing_tasks(document, tasks);
     }
     reveal_cursor_after_edit(main_thread, control);
     if control.class_id() == NodeClassId::HTMLInputElement {
@@ -815,7 +818,7 @@ fn move_cursor_without_layout(
 /// Moves the selection end of `control` by a page, forward where `forward` says so, and its start along with it where
 /// `collapse` says so, as the user does.
 fn move_cursor_by_page(main_thread: &mut MainThread<'_>, control: NodeRef, forward: bool, collapse: bool) {
-    hooks::with_temporary_execution_context(main_thread, control, |main_thread| {
+    with_temporary_execution_context(main_thread, control, |main_thread| {
         update_layout_if_needed_for_node(main_thread, control, UpdateLayoutReason::CursorLineNavigation);
         let document = control.document();
         // SAFETY: The main thread token proves that this runs on the main thread.
@@ -827,7 +830,7 @@ fn move_cursor_by_page(main_thread: &mut MainThread<'_>, control: NodeRef, forwa
             .page_padding_box_rect()
             .height()
             .to_int()
-            .min(hooks::window_inner_height(main_thread, document));
+            .min(window_inner_height(main_thread, document));
         if page_height <= 0 {
             return;
         }

@@ -28,7 +28,6 @@
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebIDL/CallbackType.h>
 
 namespace Web::HTML {
@@ -167,24 +166,11 @@ GC::Function<void()>* web_html_image_element_create_deferred_fetch(HTMLImageElem
     }).ptr();
 }
 
-size_t run_image_request_step(DOM::Node* node, DOM::RustFFI::ImageRequestStep step, void* cell, size_t string, double number, DOM::Node* document)
+size_t run_image_request_step(DOM::Node* node, DOM::RustFFI::ImageRequestStep step, void* shared_resource_request, DOM::Node* document)
 {
     using enum DOM::RustFFI::ImageRequestStep;
-    auto url = [&] { return Utf16String::from_raw(string); };
-    // NB: The element of an image the style of a box asks for may be any element.
-    if (step == ProcessAnImageThatFinishedLoading) {
-        // https://w3c.github.io/paint-timing/#sec-modifications-dom
-        // When an Element element's associated image request has become completely available, run the algorithm to
-        // process an image that finished loading passing in element and its associated image request as inputs.
-        web_rust_paint_timing_process_an_image_that_finished_loading(as<DOM::Element>(*node), url().into_raw(), static_cast<DecodedImageData*>(cell), false, 0, 0);
-        return 0;
-    }
     auto& image = as<HTMLImageElement>(*node);
-    auto* shared_resource_request = static_cast<SharedResourceRequest*>(cell);
     switch (step) {
-    case RemoveCallbacks:
-        shared_resource_request->remove_callbacks(static_cast<u64>(number));
-        return 0;
     case AvailableImagesOfDocument:
         return bit_cast<FlatPtr>(&as<DOM::Document>(*document).list_of_available_images());
     case OriginOfDocument: {
@@ -201,25 +187,14 @@ size_t run_image_request_step(DOM::Node* node, DOM::RustFFI::ImageRequestStep st
     case RecordReplacedContentInput:
         CSS::record_element_replaced_content_input(image);
         return 0;
-    case ImageDataChanged: {
+    case PushPaintFacts:
         Painting::push_replaced_image_paint_facts(image);
-        // What the new data changes of the image's box, the render state finds as it applies the mark: the data may arrive
-        // in a task beside a frame in flight, which holds the boxes.
-        Layout::RustFFI::FfiBoxMarks marks {};
-        marks.image_data_changed = true;
-        image.mark_box(marks);
-        return 0;
-    }
-    case RestartTheAnimation:
-        // https://html.spec.whatwg.org/multipage/rendering.html#restart-the-animation
-        static_cast<DecodedImageData*>(cell)->restart_animation();
         return 0;
     case SharedResourceRequestIsTheDocumentsForItsKey: {
-        auto request_for_key = as<DOM::Document>(*document).shared_resource_requests().get(shared_resource_request->key());
-        return shared_resource_request->can_be_shared() && request_for_key.has_value() && request_for_key.value().ptr() == shared_resource_request;
+        auto const& request = *static_cast<SharedResourceRequest*>(shared_resource_request);
+        auto request_for_key = as<DOM::Document>(*document).shared_resource_requests().get(request.key());
+        return request.can_be_shared() && request_for_key.has_value() && request_for_key.value().ptr() == &request;
     }
-    case ProcessAnImageThatFinishedLoading:
-        break;
     }
     VERIFY_NOT_REACHED();
 }
@@ -267,8 +242,7 @@ void web_html_image_element_listen_for_image_document_click(Node* image)
     auto callback = WebIDL::create_native_callback(HTML::relevant_settings_object(*image), GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *image }), [](auto& image, Event* event) {
         if (!event)
             return;
-        if (auto mouse = UIEvents::mouse_event_attributes(*event); mouse.has_value())
-            rust_html_image_toggle_image_document_zoom(image.ptr(), mouse->offset_x, mouse->offset_y);
+        rust_html_image_document_was_clicked(image.ptr(), event);
     }));
     image->add_event_listener(UIEvents::EventNames::click, callback, {});
 }

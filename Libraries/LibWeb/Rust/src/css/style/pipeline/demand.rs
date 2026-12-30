@@ -22,6 +22,7 @@ use super::rule_changes::RuleIndexChanges;
 use super::rules::RuleIndex;
 use super::traversal::{self, DemandedPseudoElement, PassContext, PseudoElementRead};
 use crate::css::style::input_types::StyleEnvironment;
+use crate::css::style_compute::RootFontReads;
 use std::sync::Arc;
 
 /// The records computed on demand in one generation of the engine.
@@ -688,7 +689,7 @@ impl StyleEngine {
             }
             result_of_transition |= entry.result_of_transition;
             animates_font |= !entry.inherited;
-            values.push((entry.property, entry.clone_value()));
+            values.push((entry.property, entry.value.clone()));
         }
         // NB: The style of an element computes against the animated font it inherits already.
         if !animates_font {
@@ -1329,11 +1330,11 @@ impl StyleEngine {
             None => None,
         };
         let own = self.host_record(own)?.clone();
-        // NB: The sizes of containers and the place among siblings can move the style on the line without moving the one
-        //     elsewhere.
+        // NB: The sizes of containers, the place among siblings and the font of the root element can move the style on the
+        //     line without moving the one elsewhere.
         let reads_what_moves_alone = |record: &Record| {
             let reads = &record.rare().reads;
-            reads.container_units != 0 || reads.reads_sibling_position
+            reads.container_units != 0 || reads.reads_sibling_position || reads.reads_root_font != RootFontReads::None
         };
         let first_line = element.as_ref().and_then(|element| element.first_line.as_deref());
         if reads_what_moves_alone(&own) || first_line.is_some_and(reads_what_moves_alone) {
@@ -1344,6 +1345,19 @@ impl StyleEngine {
             parent: self.host_record(parent)?.clone(),
             element,
         })
+    }
+
+    /// The width and height of the viewport, as bits.
+    pub(crate) fn viewport_size(&self) -> [u64; 2] {
+        let inputs = &self.retained.document_style_computation_inputs;
+        [inputs.viewport_width.to_bits(), inputs.viewport_height.to_bits()]
+    }
+
+    /// The size of the viewport, where `record` may have been computed from it.
+    pub(crate) fn viewport_size_read_by(&self, record: u64) -> Option<[u64; 2]> {
+        self.host_record(record)
+            .is_none_or(|record| record.may_read_viewport())
+            .then(|| self.viewport_size())
     }
 
     /// The record of the `::first-line` of `block` for the first formatted line of `line_block`, which is `block` or a
@@ -1478,11 +1492,7 @@ impl RetainedState {
     // https://drafts.csswg.org/css-pseudo-4/#first-letter-styling
     // NB: A `::first-letter` inherits from the element containing the letter, which is the
     //     originating element's descendant when the letter is inside one.
-    pub(in crate::css::style) fn first_letter_inheritance_parent(
-        &self,
-        node: StyleNodeID,
-        text: StyleNodeID,
-    ) -> Option<StyleNodeID> {
+    pub(crate) fn first_letter_inheritance_parent(&self, node: StyleNodeID, text: StyleNodeID) -> Option<StyleNodeID> {
         let parent = match self.assigned_slot_of(text) {
             Some(slot) => slot,
             None => {

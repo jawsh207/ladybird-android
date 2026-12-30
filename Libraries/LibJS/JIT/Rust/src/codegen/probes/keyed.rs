@@ -313,7 +313,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         // entries for the shapes of their prototypes.
         // NB: Strings do have some, whose keys the caches know nothing of.
         self.masm.bind(primitive);
-        if self.graph.known_tag(self.graph.node(node).inputs[0]) != Some(value::OBJECT_TAG) {
+        if self.graph.known_input_tag(node, 0) != Some(value::OBJECT_TAG) {
             let snapshot = &self.snapshot.executables[executable as usize];
             let prototypes = [
                 (value::INT32_TAG, snapshot.number_prototype),
@@ -371,6 +371,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch_test8_memory(
             Condition::Zero,
             &Address::new(entry, layout.property_lookup_cache_entry_writes_data_property as i32),
+            u8::MAX,
             fail,
         );
         // NB: The address uses the scratch register, so the tag check must not.
@@ -418,13 +419,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let fail = failure.0;
         self.unbox_object_input_or_branch(registers.object, node, 0, fail);
         // NB: The embedder has a say in what gets private elements.
-        self.masm.load16(
-            registers.shape,
-            &Address::new(registers.object, self.runtime.offsets.object_flags as i32),
+        self.branch_on_object_flags(
+            Condition::NonZero,
+            registers.object,
+            self.runtime.layout.object_flag_is_platform_object,
+            fail,
         );
-        let platform_object = u32::from(self.runtime.layout.object_flag_is_platform_object);
-        self.masm
-            .branch_test32(Condition::NonZero, registers.shape, platform_object, fail);
         let key = MegamorphicKey::Keyed { key };
         self.probe_cache_entry(&registers, executable, cache, key, fail)?;
         self.branch_unless_dictionary_generation_matches(registers.shape, registers.entry, fail);
@@ -507,9 +507,12 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             //     the runtime.
             let object_class = layout.object_class;
             if own && object_class != 0 {
-                self.emit_load_class(scratch, registers.object);
-                self.masm
-                    .branch64_imm(Condition::NotEqual, scratch, object_class as i64, probe);
+                let constant = self.graph.constant_value(self.graph.node(node).inputs[0]);
+                if !constant.is_some_and(|bits| self.graph.plain_object_constants.contains(&bits)) {
+                    self.emit_load_class(scratch, registers.object);
+                    self.masm
+                        .branch64_imm(Condition::NotEqual, scratch, object_class as i64, probe);
+                }
                 self.emit_probe_answer(node, false, done);
             } else {
                 self.masm.jump(probe);
@@ -530,14 +533,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let not_index = self.masm.new_label();
         self.branch_on_tag(Condition::NotEqual, key, value::INT32_TAG, scratch, not_index);
         self.masm.branch_test32(Condition::NonZero, key, 0x8000_0000, probe);
-        self.masm.load16(
-            scratch,
-            &Address::new(address, self.runtime.offsets.object_flags as i32),
-        );
-        self.masm.branch_test32(
+        self.branch_on_object_flags(
             Condition::NonZero,
-            scratch,
-            u32::from(layout.object_flag_is_typed_array | layout.object_flag_may_interfere),
+            address,
+            layout.object_flag_is_typed_array | layout.object_flag_may_interfere,
             probe,
         );
         self.masm.load8(

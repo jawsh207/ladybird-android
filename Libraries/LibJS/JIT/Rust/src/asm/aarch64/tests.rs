@@ -826,6 +826,35 @@ mod macro_assembler {
     }
 
     #[test]
+    fn jumps_through_tables() {
+        for (first, subtraction) in [
+            (-3, "add w17, w0, #0x3"),
+            (5, "sub w17, w0, #0x5"),
+            (i32::MIN, "mov w17, #-0x80000000; sub w17, w0, w17"),
+        ] {
+            let (mut code, work) = (crate::asm::test_code(), crate::asm::test_work());
+            let mut masm = MacroAssembler::new(&mut code, &work);
+            let [target, otherwise] = [masm.new_label(), masm.new_label()];
+            masm.jump_through_table(X0, first, &[target, otherwise, target], otherwise);
+            masm.bind(target);
+            masm.assembler.nop();
+            masm.bind(otherwise);
+            masm.assembler.nop();
+            let end = PortableMacroAssembler::finish(masm, &mut Vec::new()).unwrap();
+            // NB: The code ends with the two targets, and the table comes right after it.
+            let (otherwise, table) = (end - 4, end);
+            let actual = disassembler::aarch64(&code[..end]).join("; ");
+            let expected = format!(
+                "{subtraction}; mov w16, #0x3; cmp w17, w16; b.hs {otherwise:#x}; adr x16, {table:#x}; \
+                 ldr w17, [x16, w17, uxtw #0x2]; sub x16, x16, x17; br x16; nop; nop"
+            );
+            assert_eq!(actual, expected, "{first}");
+            let entries = [0, 4, 8].map(|offset| word_at(&code, table + offset) as usize);
+            assert_eq!(entries, [8, 4, 8], "{first}");
+        }
+    }
+
+    #[test]
     fn addresses_are_legalized() {
         assert_encodings!(MacroAssembler, disassembler::aarch64, {
             "ldr x0, [x1, #0x8]" => |m| m.load64(X0, &base(X1, 8));
@@ -909,6 +938,13 @@ mod macro_assembler {
         assert_encodings!(MacroAssembler, disassembler::aarch64, {
             "cbz w0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_imm(Condition::Equal, X0, 0, l));
             "mov w17, #0xfffa; cmp x17, x0, lsr #0x30; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_high16(Condition::NotEqual, X0, 0xfffa, X0, l));
+            "asr x1, x0, #0x30; cmn w1, #0x7; b.eq 0x0; cmn w1, #0x6; b.ne 0x0" => |m| {
+                backward!(m, |m: &mut MacroAssembler, l| {
+                    m.extract_high16_for_compare(X1, X0);
+                    m.branch_extracted_high16(Condition::Equal, X1, 0xfff9, l);
+                    m.branch_extracted_high16(Condition::NotEqual, X1, 0xfffa, l);
+                })
+            };
             "mov w17, #0x7ffa0000; cmp x17, x0, lsr #0x20; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_high32(Condition::Equal, X0, 0x7ffa_0000, X0, l));
             "cmn x0, #0x1; b.lt 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::LessThan, X0, -1, l));
             "eor x17, x0, #0x10000000000; cbz x17, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_imm(Condition::Equal, X0, 1 << 40, l));
@@ -930,8 +966,13 @@ mod macro_assembler {
             "tbnz w0, #0x1f, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Negative, X0, 0x8000_0000, l));
             "mov x17, #0x1234; tst x0, x17; b.eq 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::Zero, X0, 0x1234, l));
             "cbz w0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32(Condition::Zero, X0, u32::MAX, l));
+            "tst w0, w1; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test32_register(Condition::NonZero, X0, X1, l));
             "cbnz x0, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test64(Condition::NonZero, X0, u64::MAX, l));
             "ldrh w16, [x1]; cbz w16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch16_memory_imm(Condition::Equal, &base(X1, 0), 0, l));
+            "ldrh w16, [x1]; tbnz w16, #0xf, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test16_memory(Condition::NonZero, &base(X1, 0), 0x8000, l));
+            "ldrb w16, [x1]; tbz w16, #0x2, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test8_memory(Condition::Zero, &base(X1, 0), 4, l));
+            "ldrb w16, [x1]; cbnz w16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch_test8_memory(Condition::NonZero, &base(X1, 0), 0xff, l));
+            "ldrb w16, [x1]; cmp w16, #0x81; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch8_memory_imm(Condition::NotEqual, &base(X1, 0), 0x81, l));
             "ldr w16, [x1]; cbnz w16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch32_memory_imm(Condition::NotEqual, &base(X1, 0), 0, l));
             "ldr x16, [x1, #0x8]; cbz x16, 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_memory_imm(Condition::Equal, &base(X1, 8), 0, l));
             "ldr x16, [x1, #0x8]; cmp x16, #0x7; b.ne 0x0" => |m| backward!(m, |m: &mut MacroAssembler, l| m.branch64_memory_imm(Condition::NotEqual, &base(X1, 8), 7, l));

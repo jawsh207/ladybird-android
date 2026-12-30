@@ -13,7 +13,6 @@ use ak::Utf16StringUnits;
 use ak::character_types::is_ascii_space;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
-use core::sync::atomic::Ordering;
 
 super::trace::fields_without_cells!(FlyStringField, OptionalFlyStringField, OptionalStringField, StringField);
 
@@ -353,17 +352,8 @@ pub fn is_unique_raw(raw: usize) -> bool {
 /// `a` and `b` must be the raw words of live strings, which live for the call.
 #[inline(always)]
 pub unsafe fn raw_strings_equal(a: usize, b: usize) -> bool {
-    if a == b {
-        return true;
-    }
-    // NB: A string of fewer than 8 ASCII code units that is not kept in place can only be one that AK made from wider
-    //     storage, so only two strings kept in place, or in AK's table of static strings, compare by their raw words
-    //     alone.
-    if is_unique_raw(a) && is_unique_raw(b) {
-        return false;
-    }
-    // SAFETY: Both words name live strings, see the safety section.
-    unsafe { units_equal(ak::utf16_string_units(&a), ak::utf16_string_units(&b)) }
+    // SAFETY: Both strings stay live for the comparison.
+    unsafe { ak::utf16_strings_equal(a, b) }
 }
 
 /// The code units of the view C++ passes for `latin1`, `utf16` and `length`: `length` Latin-1 code units at `latin1`
@@ -386,14 +376,7 @@ pub(crate) unsafe fn units_of_view<'a>(latin1: *const u8, utf16: *const u16, len
 /// Whether two strings have the same code units, however AK stores them.
 #[inline]
 pub fn units_equal(a: Utf16StringUnits<'_>, b: Utf16StringUnits<'_>) -> bool {
-    use Utf16StringUnits::*;
-    match (a, b) {
-        (Ascii(a) | Latin1(a), Ascii(b) | Latin1(b)) => a == b,
-        (Utf16(a), Utf16(b)) => a == b,
-        (Ascii(narrow) | Latin1(narrow), Utf16(wide)) | (Utf16(wide), Ascii(narrow) | Latin1(narrow)) => {
-            narrow.len() == wide.len() && narrow.iter().zip(wide).all(|(&n, &w)| u16::from(n) == w)
-        }
-    }
+    ak::Utf16View::from(a) == ak::Utf16View::from(b)
 }
 
 /// Whether `string` has the code units of `ascii`.
@@ -405,52 +388,28 @@ pub fn units_equal_ascii(string: Utf16StringUnits<'_>, ascii: &str) -> bool {
 /// Whether `string` contains the code units of `ascii`.
 #[inline]
 pub fn units_contain_ascii_string(string: Utf16StringUnits<'_>, ascii: &str) -> bool {
-    let ascii = ascii.as_bytes();
-    match string {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => {
-            units.windows(ascii.len()).any(|window| window == ascii)
-        }
-        Utf16StringUnits::Utf16(units) => units
-            .windows(ascii.len())
-            .any(|window| window.iter().zip(ascii).all(|(&unit, &byte)| unit == u16::from(byte))),
-    }
+    ak::Utf16View::from(string)
+        .find(ak::Utf16View::Latin1(ascii.as_bytes()))
+        .is_some()
 }
 
 /// Whether `string` starts with the code units of `ascii`.
 #[inline]
 pub fn units_start_with_ascii(string: Utf16StringUnits<'_>, ascii: &str) -> bool {
-    let prefix = ascii.as_bytes();
-    match string {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.starts_with(prefix),
-        Utf16StringUnits::Utf16(units) => {
-            units.len() >= prefix.len() && units.iter().zip(prefix).all(|(&unit, &byte)| unit == u16::from(byte))
-        }
-    }
+    ak::Utf16View::from(string).starts_with(ak::Utf16View::Latin1(ascii.as_bytes()))
 }
 
 /// Whether `string` has the code units of `other` in ASCII lowercase.
 #[inline]
 pub fn units_equal_ascii_lowercased(string: Utf16StringUnits<'_>, other: Utf16StringUnits<'_>) -> bool {
-    fn lowercase(code_unit: u16) -> u16 {
-        match u8::try_from(code_unit) {
-            Ok(byte) => u16::from(byte.to_ascii_lowercase()),
-            Err(_) => code_unit,
-        }
-    }
-    let (string_length, string) = code_units(string);
-    let (other_length, other) = code_units(other);
-    string_length == other_length && string.eq(other.map(lowercase))
+    let string = ak::Utf16View::from(string);
+    string.equals_ignoring_ascii_case(other.into()) && !string.contains_ascii_uppercase()
 }
 
 /// Whether `string` has an ASCII uppercase code unit.
 #[inline]
 pub fn units_contain_ascii_uppercase(string: Utf16StringUnits<'_>) -> bool {
-    match string {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => units.iter().any(u8::is_ascii_uppercase),
-        Utf16StringUnits::Utf16(units) => units
-            .iter()
-            .any(|&unit| (u16::from(b'A')..=u16::from(b'Z')).contains(&unit)),
-    }
+    ak::Utf16View::from(string).contains_ascii_uppercase()
 }
 
 /// Whether `string` contains the ASCII code unit `ascii`.
@@ -478,92 +437,19 @@ pub(crate) fn units_end_in_ascii_whitespace(string: Utf16StringUnits<'_>) -> boo
     !string.is_empty() && is_ascii_space(string.code_unit_at(string.len() - 1))
 }
 
-/// The raw word of the string kept in place whose raw word is `raw`, in ASCII lowercase.
-#[inline(always)]
-pub fn ascii_lowercase_short_raw(raw: usize) -> usize {
-    debug_assert!(is_short_raw(raw));
-    // NB: Every byte of the word is below 0x80: the tag byte, which holds the length and the flag and is never an ASCII
-    //     uppercase letter, the ASCII code units, and the zero bytes after them. So adding to each byte carries into
-    //     no other, and a byte's high bit after adding says whether it is at least the letter the addend makes 0x80.
-    const ONES: usize = usize::MAX / 0xff;
-    let at_least_upper_a = raw + ONES * (0x80 - b'A' as usize);
-    let above_upper_z = raw + ONES * (0x80 - b'Z' as usize - 1);
-    let is_upper = at_least_upper_a & !above_upper_z & (ONES * 0x80);
-    raw | (is_upper >> 2)
-}
+pub use ak::ascii_lowercase_short_raw;
 
-/// The hash AK gives a string, as AK::Utf16String::hash() works it out: AK::string_hash() of its code units, which a
-/// long string caches in its header once it is worked out.
-///
-/// # Safety
-///
-/// `raw` must be the raw word of a live string, which lives for the call.
-pub unsafe fn string_hash(raw: usize) -> u32 {
-    // SAFETY: The string is live, see the safety section.
-    let work_out_hash = || units_hash(&unsafe { ak::utf16_string_units(&raw) });
-    if raw == 0 || is_unique_raw(raw) {
-        return work_out_hash();
-    }
-    // SAFETY: The string is live, see the safety section, and its storage starts with its header.
-    let header = unsafe { &*core::ptr::with_exposed_provenance::<ak::Utf16StringDataHeader>(raw) };
-    let mut hash = header.hash.load(Ordering::Relaxed);
-    if hash == 0 {
-        hash = work_out_hash();
-        // NB: Every thread that works out the hash of the string stores the same one. AK reads it once the flag is set.
-        header.hash.store(hash, Ordering::Relaxed);
-        header.flags.fetch_or(ak::HAS_HASH, Ordering::Release);
-    }
-    hash
-}
+pub use ak::utf16_string_hash as string_hash;
 
-/// The hash AK gives a string with the code units `units`, as AK::Utf16View::hash() works it out.
+/// The hash AK gives a string with the code units `units`.
 pub fn units_hash(units: &Utf16StringUnits<'_>) -> u32 {
-    // OPTIMIZATION: Each storage is hashed in a loop of its own, rather than through an iterator chained over both.
-    let (length, hash) = match *units {
-        Utf16StringUnits::Ascii(units) | Utf16StringUnits::Latin1(units) => (
-            units.len(),
-            units
-                .iter()
-                .fold(0, |hash, &unit| units_hash_step(hash, u32::from(unit))),
-        ),
-        Utf16StringUnits::Utf16(units) => (
-            units.len(),
-            units
-                .iter()
-                .fold(0, |hash, &unit| units_hash_step(hash, u32::from(unit))),
-        ),
-    };
-    if length == 0 {
-        return 0;
-    }
-    finish_units_hash(hash)
+    ak::Utf16View::from(*units).string_hash()
 }
 
-/// The hash units_hash() works out for the characters of `literal`, for constants.
+/// The same hash for a non-empty ASCII literal.
 pub const fn ascii_literal_hash(literal: &str) -> u32 {
     assert!(literal.is_ascii() && !literal.is_empty());
-    let bytes = literal.as_bytes();
-    let mut hash = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        hash = units_hash_step(hash, bytes[index] as u32);
-        index += 1;
-    }
-    finish_units_hash(hash)
-}
-
-#[inline(always)]
-const fn units_hash_step(hash: u32, unit: u32) -> u32 {
-    let hash = hash.wrapping_add(unit);
-    let hash = hash.wrapping_add(hash << 10);
-    hash ^ (hash >> 6)
-}
-
-#[inline(always)]
-const fn finish_units_hash(hash: u32) -> u32 {
-    let hash = hash.wrapping_add(hash << 3);
-    let hash = hash ^ (hash >> 11);
-    hash.wrapping_add(hash << 15)
+    ak::Utf16View::Latin1(literal.as_bytes()).string_hash()
 }
 
 /// Appends `units` to `output`.
@@ -617,15 +503,7 @@ pub(crate) fn units_slice(units: Utf16StringUnits<'_>, start: usize, end: usize)
 /// Whether two strings are equal when ASCII letters compare without their case, as AK's equals_ignoring_ascii_case()
 /// has it.
 pub fn equals_ignoring_ascii_case(a: Utf16StringUnits<'_>, b: Utf16StringUnits<'_>) -> bool {
-    fn lowercase(code_unit: u16) -> u16 {
-        match u8::try_from(code_unit) {
-            Ok(byte) => u16::from(byte.to_ascii_lowercase()),
-            Err(_) => code_unit,
-        }
-    }
-    let (a_length, a) = code_units(a);
-    let (b_length, b) = code_units(b);
-    a_length == b_length && a.map(lowercase).eq(b.map(lowercase))
+    ak::Utf16View::from(a).equals_ignoring_ascii_case(b.into())
 }
 
 /// A field that holds the raw word of a test string, which the test leaks.

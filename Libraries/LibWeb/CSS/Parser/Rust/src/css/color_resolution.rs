@@ -11,10 +11,7 @@
 // The FFI consumer of to_color() lands with the FFI flip.
 // Color values use the same thread-confined shared graph as the rest of the style core.
 
-use crate::css::style_value::{
-    CalculatedPayload, ColorFunctionPayload, ColorMixPayload, LightDarkPayload, StyleValueBox,
-};
-use crate::css::style_value_arc::StyleValueArc;
+use crate::css::style_value::{CalculatedPayload, ColorFunctionPayload, ColorMixPayload, LightDarkPayload};
 use ak::math;
 
 use crate::css::calc::{
@@ -22,15 +19,14 @@ use crate::css::calc::{
     resolve_calculated_number_with_channels, resolve_calculated_percentage_with_channels,
 };
 use crate::css::color_conversion::{self, Components};
-use crate::css::color_interpolation::{MixItem, ResolvedColor, carry_forward_missing_components, mix_colors};
+use crate::css::color_interpolation::{MixItem, ResolvedColor, convert_with_missing_components, mix_colors};
 use crate::css::css_enums::channel_keyword;
 use crate::css::css_enums::keyword;
 use crate::css::css_enums::keyword_to_channel_keyword;
 use crate::css::serialize::TextSink;
 use crate::css::style_compute::FfiLengthResolutionContext;
 use crate::css::style_value::{
-    ColorBase, CssString, RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData, is_none_keyword,
-    value_depends_on_current_color,
+    RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData, is_none_keyword, value_depends_on_current_color,
 };
 
 /// Mirrors Gfx::Color: 8-bit unpremultiplied sRGB with alpha 255 meaning fully opaque.
@@ -73,12 +69,7 @@ pub fn srgb_color_in_predefined_color_space(color: [u8; 4], predefined_color_spa
 fn from_converted(color_type: u8, components: Components) -> Rgba {
     let srgb =
         color_conversion::convert(color_type, color_conversion::SRGB, components).expect("color type converts to sRGB");
-    Rgba {
-        r: quantize(srgb[0]),
-        g: quantize(srgb[1]),
-        b: quantize(srgb[2]),
-        a: quantize(srgb[3]),
-    }
+    Rgba::from_srgb(srgb)
 }
 
 impl Rgba {
@@ -111,58 +102,17 @@ impl Rgba {
             a as f32,
         ];
         let srgb = color_conversion::legacy_color_to_srgb(color_conversion::HSL, hsl).expect("HSL converts to sRGB");
-        Self {
-            r: quantize(srgb[0]),
-            g: quantize(srgb[1]),
-            b: quantize(srgb[2]),
-            a: quantize(srgb[3]),
-        }
+        Self::from_srgb(srgb)
     }
 
-    /// Preserve the original conversion's rounding by computing in f64 and storing
-    /// the components as f32. The input ranges keep each product inside 0..=255.
     pub fn from_hsv(hue: f64, saturation: f64, value: f64) -> Self {
-        debug_assert!((0.0..360.0).contains(&hue));
-        debug_assert!((0.0..=1.0).contains(&saturation));
-        debug_assert!((0.0..=1.0).contains(&value));
-
-        let hue = f64::from(hue as f32);
-        let saturation = f64::from(saturation as f32);
-        let value = f64::from(value as f32);
-
-        let high = ((hue / 60.0) as i32) % 6;
-        let f = hue / 60.0 - f64::from(high);
-        let c1 = value * (1.0 - saturation);
-        let c2 = value * (1.0 - saturation * f);
-        let c3 = value * (1.0 - saturation * (1.0 - f));
-
-        let (r, g, b) = match high {
-            0 => (value, c3, c1),
-            1 => (c2, value, c1),
-            2 => (c1, value, c3),
-            3 => (c1, c2, value),
-            4 => (c3, c1, value),
-            5 => (value, c1, c2),
-            _ => (0.0, 0.0, 0.0),
-        };
-
-        Self {
-            r: (r as f32 * 255.0).round() as u8,
-            g: (g as f32 * 255.0).round() as u8,
-            b: (b as f32 * 255.0).round() as u8,
-            a: 255,
-        }
+        Self::from_packed(libgfx_rust::color::Color::from_hsv(hue, saturation, value).0)
     }
 
     /// Port of Gfx::srgb_to_color().
-    #[cfg(test)]
-    pub(crate) fn from_srgb(r: f32, g: f32, b: f32, alpha: f32) -> Self {
-        Self {
-            r: quantize(r),
-            g: quantize(g),
-            b: quantize(b),
-            a: quantize(alpha),
-        }
+    fn from_srgb(components: Components) -> Self {
+        let [r, g, b, a] = components.map(quantize);
+        Self { r, g, b, a }
     }
 
     /// Port of Gfx::Color::from_linear_srgb().
@@ -850,16 +800,6 @@ pub fn resolve_alpha(style_value: &StyleValueData, input: &ColorResolutionInput)
     }
 }
 
-// Shared-graph retained-value constructors, mirroring make_result() in color_interpolation.rs.
-
-fn retained_value(value: StyleValueData) -> RetainedStyleValueData {
-    RetainedStyleValueData::from_arc(StyleValueArc::new(value))
-}
-
-fn retained_null() -> RetainedStyleValueData {
-    RetainedStyleValueData::none()
-}
-
 /// Clamp a legacy RGB channel to a byte. NaN becomes 0, then values round half away from zero.
 fn clamp_to_byte(value: f64) -> u8 {
     let value = if value.is_nan() { 0.0 } else { value };
@@ -1032,118 +972,6 @@ fn color_function_to_color(value: &StyleValueData, input: &ColorResolutionInput)
     construct_color(color_type, resolved.c1, resolved.c2, resolved.c3, resolved.alpha)
 }
 
-/// Port of native_channels_to_xyz65() in ColorStyleValue.cpp. The Gfx conversion chains are
-/// reached through color_conversion::convert(), whose to-XYZ-D65 compositions match them
-/// step for step; RGB, HSL and HWB first rescale into the fraction conventions convert()
-/// expects, with RGB routed through the sRGB code because convert()'s RGB arm additionally
-/// clamps to the 0..=1 gamut, which the C++ code does not.
-fn native_channels_to_xyz65(native: Components, native_type: u8) -> Components {
-    use color_conversion as ct;
-    let converted = match native_type {
-        ct::RGB => color_conversion::convert(
-            ct::SRGB,
-            ct::XYZ_D65,
-            [native[0] / 255.0, native[1] / 255.0, native[2] / 255.0, native[3]],
-        ),
-        ct::HSL | ct::HWB => color_conversion::convert(
-            native_type,
-            ct::XYZ_D65,
-            [native[0], native[1] / 100.0, native[2] / 100.0, native[3]],
-        ),
-        _ => color_conversion::convert(native_type, ct::XYZ_D65, native),
-    };
-    converted.expect("every color type converts to XYZ-D65")
-}
-
-/// Port of set_channels_for_target() in ColorStyleValue.cpp. Conversions out of XYZ-D65 and
-/// the sRGB fraction reuse color_conversion::convert(), whose from-XYZ-D65 chains match the
-/// Gfx compositions the C++ code spells out.
-fn set_channels_for_target(
-    context: &mut RelativeColorContext,
-    target_color_type: u8,
-    xyz65: Components,
-    srgb_fraction: Components,
-    linear_srgb: Components,
-) {
-    use channel_keyword as ck;
-    use color_conversion as ct;
-    let converted_from_xyz65 =
-        |target: u8| color_conversion::convert(ct::XYZ_D65, target, xyz65).expect("XYZ-D65 converts to the target");
-    let mut set = |slot: u8, value: f64| context[usize::from(slot)] = Some(value);
-    match target_color_type {
-        ct::RGB => {
-            set(ck::R, f64::from(srgb_fraction[0]) * 255.0);
-            set(ck::G, f64::from(srgb_fraction[1]) * 255.0);
-            set(ck::B, f64::from(srgb_fraction[2]) * 255.0);
-        }
-        ct::HSL => {
-            let hsl = color_conversion::convert(ct::SRGB, ct::HSL, srgb_fraction).expect("sRGB converts to HSL");
-            set(ck::H, f64::from(hsl[0]));
-            set(ck::S, f64::from(hsl[1]) * 100.0);
-            set(ck::L, f64::from(hsl[2]) * 100.0);
-        }
-        ct::HWB => {
-            let hwb = color_conversion::convert(ct::SRGB, ct::HWB, srgb_fraction).expect("sRGB converts to HWB");
-            set(ck::H, f64::from(hwb[0]));
-            set(ck::W, f64::from(hwb[1]) * 100.0);
-            set(ck::B, f64::from(hwb[2]) * 100.0);
-        }
-        ct::LAB => {
-            let lab = converted_from_xyz65(ct::LAB);
-            set(ck::L, f64::from(lab[0]));
-            set(ck::A, f64::from(lab[1]));
-            set(ck::B, f64::from(lab[2]));
-        }
-        ct::LCH => {
-            let lch = converted_from_xyz65(ct::LCH);
-            set(ck::L, f64::from(lch[0]));
-            set(ck::C, f64::from(lch[1]));
-            set(ck::H, f64::from(lch[2]));
-        }
-        ct::OKLAB => {
-            let oklab = converted_from_xyz65(ct::OKLAB);
-            set(ck::L, f64::from(oklab[0]));
-            set(ck::A, f64::from(oklab[1]));
-            set(ck::B, f64::from(oklab[2]));
-        }
-        ct::OKLCH => {
-            let oklch = converted_from_xyz65(ct::OKLCH);
-            set(ck::L, f64::from(oklch[0]));
-            set(ck::C, f64::from(oklch[1]));
-            set(ck::H, f64::from(oklch[2]));
-        }
-        ct::SRGB => {
-            set(ck::R, f64::from(srgb_fraction[0]));
-            set(ck::G, f64::from(srgb_fraction[1]));
-            set(ck::B, f64::from(srgb_fraction[2]));
-        }
-        ct::SRGB_LINEAR => {
-            set(ck::R, f64::from(linear_srgb[0]));
-            set(ck::G, f64::from(linear_srgb[1]));
-            set(ck::B, f64::from(linear_srgb[2]));
-        }
-        ct::A98_RGB | ct::DISPLAY_P3 | ct::DISPLAY_P3_LINEAR | ct::PROPHOTO_RGB | ct::REC2020 => {
-            let rgb = converted_from_xyz65(target_color_type);
-            set(ck::R, f64::from(rgb[0]));
-            set(ck::G, f64::from(rgb[1]));
-            set(ck::B, f64::from(rgb[2]));
-        }
-        ct::XYZ_D50 => {
-            let xyz50 = converted_from_xyz65(ct::XYZ_D50);
-            set(ck::X, f64::from(xyz50[0]));
-            set(ck::Y, f64::from(xyz50[1]));
-            set(ck::Z, f64::from(xyz50[2]));
-        }
-        ct::XYZ_D65 => {
-            set(ck::X, f64::from(xyz65[0]));
-            set(ck::Y, f64::from(xyz65[1]));
-            set(ck::Z, f64::from(xyz65[2]));
-        }
-        // The C++ switch is exhaustive over ColorType.
-        _ => {}
-    }
-}
-
 /// Port of resolve_origin_native_channels() in ColorStyleValue.cpp: resolves an absolute
 /// color-function origin's channels without going through the u8 sRGB representation. The
 /// C++ empty CalculationResolutionContext maps to no channels and no length context.
@@ -1229,82 +1057,6 @@ fn channel_slots(color_type: u8) -> Option<[u8; 3]> {
     })
 }
 
-/// Applies the powerless hue rules to a color in its native units (hsl() and hwb() components other than hue in
-/// percent): a powerless hue becomes missing, and the colorfulness is set to zero.
-// https://drafts.csswg.org/css-color-4/#powerless
-pub(crate) fn make_powerless_hue_missing(color_type: u8, components: &mut [f64; 3], missing: &mut [bool; 3]) {
-    use color_conversion as ct;
-    // When performing color space conversion to a cylindrical polar color space, user agents shall treat a
-    // hue component as powerless if the chroma (or other measure of colorfulness, such as saturation in hsl)
-    // is less than or equal to the epsilon (ε) specified for that color space.
-    let (hue_index, colorfulness_index, epsilon) = match color_type {
-        ct::HSL => (0, 1, 0.001_f64),
-        ct::LCH => (2, 1, 0.0015),
-        ct::OKLCH => (2, 1, 0.000004),
-        ct::HWB => {
-            // For hwb follow these steps instead:
-            // NB: Components are stored in single precision, so they are compared at that precision.
-            let sum = components[1] + components[2];
-            if sum as f32 >= 99.999_f32 {
-                missing[0] = true;
-                // 1. if W + B is greater than or equal to ε and W + B is less than 100
-                if (sum as f32) < 100.0 {
-                    // 1.1. if W and B are not missing
-                    if !missing[1] && !missing[2] {
-                        // 1.1.1. set B to 100 - W
-                        components[2] = 100.0 - components[1];
-                    }
-                    // 1.2. else if W is not missing
-                    else if !missing[1] {
-                        // 1.2.1. set W to 100
-                        components[1] = 100.0;
-                    }
-                    // 1.3. else if B is not missing
-                    else if !missing[2] {
-                        // 1.3.1. set B to 100
-                        components[2] = 100.0;
-                    }
-                }
-            }
-            return;
-        }
-        _ => return,
-    };
-    let colorfulness = components[colorfulness_index];
-    if colorfulness as f32 <= epsilon as f32 {
-        missing[hue_index] = true;
-        // When changing a powerless hue component to a missing component, the chroma (or other measure of
-        // colorfulness, such as saturation in hsl; see analogous components) is set to zero to avoid amplifying
-        // floating-point noise. Negative values are not clamped to zero, this value is only set to zero when it
-        // is larger than zero but smaller or equal to ε.
-        if colorfulness > 0.0 {
-            components[colorfulness_index] = 0.0;
-        }
-    }
-}
-
-/// Applies the powerless hue rules to the converted target channels of a relative color.
-fn make_powerless_target_hue_missing(
-    context: &mut RelativeColorContext,
-    missing_slots: &mut u16,
-    target_color_type: u8,
-) {
-    let Some(slots) = channel_slots(target_color_type) else {
-        return;
-    };
-    let mut components = slots.map(|slot| context[usize::from(slot)].unwrap_or(0.0));
-    let mut missing = slots.map(|slot| *missing_slots & (1 << slot) != 0);
-    make_powerless_hue_missing(target_color_type, &mut components, &mut missing);
-    for (index, slot) in slots.into_iter().enumerate() {
-        if !missing[index] {
-            context[usize::from(slot)] = Some(components[index]);
-        }
-        if missing[index] {
-            *missing_slots |= 1 << slot;
-        }
-    }
-}
-
 /// Port of ColorFunctionStyleValue::resolve_relative_form(): flattens a relative color
 /// function into an absolute one whose channels are plain numbers (or `none` keywords).
 // https://drafts.csswg.org/css-color-5/#resolving-rcs
@@ -1348,7 +1100,7 @@ pub fn resolve_relative_form(value: &StyleValueData, input: &ColorResolutionInpu
     let resolve_channel = |channel: &RetainedStyleValueData, index: usize| -> StyleValueData {
         let value = channel.data();
         if is_none_keyword(value) || refers_to_missing_component(value) {
-            return StyleValueData::Keyword { keyword: keyword::NONE };
+            return StyleValueData::number_or_none(None);
         }
         let channel_descriptor = &descriptor.channels[index];
         let resolved = if channel_descriptor.is_hue {
@@ -1384,18 +1136,13 @@ pub fn resolve_relative_form(value: &StyleValueData, input: &ColorResolutionInpu
         }
     };
 
-    Some(StyleValueData::ColorFunction(StyleValueBox::new(
-        ColorFunctionPayload {
-            color_base: *color_base,
-            channel_0: retained_value(resolve_channel(channel_0, 0)),
-            channel_1: retained_value(resolve_channel(channel_1, 1)),
-            channel_2: retained_value(resolve_channel(channel_2, 2)),
-            alpha: retained_value(resolved_alpha),
-            has_name: false,
-            name: CssString::none(),
-            origin_color: retained_null(),
-        },
-    )))
+    let channels = [
+        resolve_channel(channel_0, 0),
+        resolve_channel(channel_1, 1),
+        resolve_channel(channel_2, 2),
+        resolved_alpha,
+    ];
+    Some(StyleValueData::absolute_color(target_color_type, channels))
 }
 
 /// Resolves alpha(from <color> / <alpha>) to an absolute color in the color space of its origin color.
@@ -1405,49 +1152,11 @@ fn resolve_relative_alpha(
     alpha: &StyleValueData,
     input: &ColorResolutionInput,
 ) -> Option<StyleValueData> {
-    let mut effective_origin = origin_color;
-    if let StyleValueData::Keyword { keyword: code } = effective_origin
-        && *code == keyword::CURRENTCOLOR
-        && let Some(current_color_value) = input.current_color_value
-        && !value_depends_on_current_color(current_color_value)
-    {
-        effective_origin = current_color_value;
-    }
-    let resolved_origin_storage;
-    if let StyleValueData::ColorFunction(color_function_payload) = effective_origin
-        && color_function_payload.origin_color.optional_data().is_some()
-    {
-        resolved_origin_storage = resolve_relative_form(effective_origin, input)?;
-        effective_origin = &resolved_origin_storage;
-    }
-
     // The color components of the origin color are unchanged, the alpha component is modified or replaced.
     // The result of this function is in the color space of the origin color.
-    let (color_type, components, missing) = match resolve_origin_native_channels(effective_origin) {
-        Some(native) => native,
-        None => {
-            let color = to_color(effective_origin, input)?;
-            (
-                color_conversion::SRGB,
-                [
-                    f32::from(color.r) / 255.0,
-                    f32::from(color.g) / 255.0,
-                    f32::from(color.b) / 255.0,
-                    f32::from(color.a) / 255.0,
-                ],
-                [false; 4],
-            )
-        }
-    };
-    let component = |index: usize| {
-        if missing[index] {
-            StyleValueData::Keyword { keyword: keyword::NONE }
-        } else {
-            StyleValueData::Number {
-                value: f64::from(components[index]),
-            }
-        }
-    };
+    let (color_type, components, missing) = resolve_origin_channels(origin_color, input)?;
+    let component =
+        |index: usize| StyleValueData::number_or_none((!missing[index]).then_some(f64::from(components[index])));
 
     // alpha is a <number> that corresponds to the origin color's alpha transparency.
     let mut channels: RelativeColorContext = [None; 13];
@@ -1466,22 +1175,8 @@ fn resolve_relative_alpha(
         }
     };
 
-    Some(StyleValueData::ColorFunction(StyleValueBox::new(
-        ColorFunctionPayload {
-            color_base: ColorBase {
-                has_color_type: true,
-                color_type,
-                color_syntax: crate::css::value_codes::COLOR_SYNTAX_MODERN,
-            },
-            channel_0: retained_value(component(0)),
-            channel_1: retained_value(component(1)),
-            channel_2: retained_value(component(2)),
-            alpha: retained_value(resolved_alpha),
-            has_name: false,
-            name: CssString::none(),
-            origin_color: retained_null(),
-        },
-    )))
+    let components = [component(0), component(1), component(2), resolved_alpha];
+    Some(StyleValueData::absolute_color(color_type, components))
 }
 
 /// The computed value form of an absolute rgb(), hsl() or hwb() function: the same color as
@@ -1517,19 +1212,13 @@ pub fn relative_color_computed_value_form(value: StyleValueData) -> StyleValueDa
         Some(StyleValueData::Number { value }) => Some(*value),
         _ => None,
     };
-    let none = || StyleValueData::Keyword { keyword: keyword::NONE };
     let alpha = match alpha.optional_data() {
-        None => StyleValueData::Number { value: 1.0 },
-        Some(alpha) if is_none_keyword(alpha) => none(),
-        Some(_) => StyleValueData::Number {
-            value: number(alpha).unwrap_or(0.0),
-        },
+        None => Some(1.0),
+        Some(value) if is_none_keyword(value) => None,
+        Some(_) => Some(number(alpha).unwrap_or(0.0)),
     };
     let channels = if color_type == ct::RGB {
-        [channel_0, channel_1, channel_2].map(|channel| match number(channel) {
-            Some(value) => StyleValueData::Number { value: value / 255.0 },
-            None => none(),
-        })
+        [channel_0, channel_1, channel_2].map(|channel| number(channel).map(|value| value / 255.0))
     } else {
         let native = [
             number(channel_0).unwrap_or(0.0) as f32,
@@ -1537,215 +1226,91 @@ pub fn relative_color_computed_value_form(value: StyleValueData) -> StyleValueDa
             (number(channel_2).unwrap_or(0.0) / 100.0) as f32,
             1.0,
         ];
-        let srgb = if color_type == ct::HSL {
-            ct::hsl_to_srgb(native)
-        } else {
-            ct::hwb_to_srgb(native)
-        };
-        [0, 1, 2].map(|index| StyleValueData::Number {
-            value: f64::from(srgb[index]),
-        })
+        let [red, green, blue, _] = ct::legacy_color_to_srgb(color_type, native).expect("HSL and HWB convert to sRGB");
+        [red, green, blue].map(|channel| Some(f64::from(channel)))
     };
     let [channel_0, channel_1, channel_2] = channels;
-    StyleValueData::ColorFunction(StyleValueBox::new(ColorFunctionPayload {
-        color_base: ColorBase {
-            has_color_type: true,
-            color_type: ct::SRGB,
-            color_syntax: crate::css::value_codes::COLOR_SYNTAX_MODERN,
-        },
-        channel_0: retained_value(channel_0),
-        channel_1: retained_value(channel_1),
-        channel_2: retained_value(channel_2),
-        alpha: retained_value(alpha),
-        has_name: false,
-        name: CssString::none(),
-        origin_color: retained_null(),
-    }))
+    let components = [channel_0, channel_1, channel_2, alpha].map(StyleValueData::number_or_none);
+    StyleValueData::absolute_color(ct::SRGB, components)
 }
 
-/// Port of ColorStyleValue::extract_channels_in_color_space().
-///
-/// NB: The C++ code computes linear sRGB with the direct transfer function; that function is
-/// private to color_conversion, so linear sRGB (and the gamma encode of an sRGB-linear origin)
-/// hop through XYZ-D65 via convert() here. The difference is one f32 matrix round-trip, as with
-/// from_converted() above.
+/// Resolves the origin color of a relative color to its color space, its components in the units of its channels, and
+/// which of these are missing.
+fn resolve_origin_channels(
+    origin: &StyleValueData,
+    input: &ColorResolutionInput,
+) -> Option<(u8, Components, [bool; 4])> {
+    if matches!(origin, StyleValueData::Keyword { keyword: code } if *code == keyword::CURRENTCOLOR)
+        && let Some(current_color_value) = input.current_color_value
+        && !value_depends_on_current_color(current_color_value)
+    {
+        return resolve_origin_channels(current_color_value, input);
+    }
+    if let StyleValueData::ColorFunction(color_function_payload) = origin
+        && color_function_payload.origin_color.optional_data().is_some()
+    {
+        return resolve_origin_channels(&resolve_relative_form(origin, input)?, input);
+    }
+    // NB: A color function resolves without the 8-bit representation of other colors, which clips wide-gamut colors
+    //     and loses precision.
+    resolve_origin_native_channels(origin).or_else(|| {
+        let color = to_color(origin, input)?;
+        let components = [color.r, color.g, color.b, color.a].map(|component| f32::from(component) / 255.0);
+        Some((color_conversion::SRGB, components, [false; 4]))
+    })
+}
+
+/// The color type that color_conversion::convert() takes for a color type, and what to divide the channels by, since
+/// it takes the channels of rgb() and the percentages of hsl() and hwb() as fractions.
+fn conversion_type_and_scale(color_type: u8) -> (u8, [f32; 3]) {
+    use color_conversion as ct;
+    match color_type {
+        // NB: The conversion from RGB would clamp the channels.
+        ct::RGB => (ct::SRGB, [255.0; 3]),
+        ct::HSL | ct::HWB => (color_type, [1.0, 100.0, 100.0]),
+        _ => (color_type, [1.0; 3]),
+    }
+}
+
+/// Converts an origin color to the color space of its relative color. Returns the values of the channel keywords, and
+/// a bit for each keyword that refers to a missing component.
 // https://drafts.csswg.org/css-color-5/#resolving-rcs
 fn extract_channels_in_color_space(
     origin_color: &StyleValueData,
     target_color_type: u8,
     input: &ColorResolutionInput,
 ) -> Option<(RelativeColorContext, u16)> {
-    let (mut context, missing_slots) = extract_channels_and_missing_slots(origin_color, target_color_type, input)?;
-    // https://drafts.csswg.org/css-color-5/#rcs-intro
-    // However, if calculations are done on missing values, none is treated as 0.
-    for (slot, channel) in context.iter_mut().enumerate() {
-        if missing_slots & (1 << slot) != 0 {
-            *channel = Some(0.0);
-        }
-    }
-    Some((context, missing_slots))
-}
+    let (origin_type, [c1, c2, c3, alpha], mut missing) = resolve_origin_channels(origin_color, input)?;
+    let mut channels = [c1, c2, c3].map(f64::from);
 
-fn extract_channels_and_missing_slots(
-    origin_color: &StyleValueData,
-    target_color_type: u8,
-    input: &ColorResolutionInput,
-) -> Option<(RelativeColorContext, u16)> {
-    use channel_keyword as ck;
-    use color_conversion as ct;
-
-    let mut effective_origin = origin_color;
-    if let StyleValueData::Keyword { keyword: code } = effective_origin
-        && *code == keyword::CURRENTCOLOR
-        && let Some(current_color_value) = input.current_color_value
-        && !value_depends_on_current_color(current_color_value)
-    {
-        effective_origin = current_color_value;
-    }
-
-    let resolved_origin_storage;
-    if let StyleValueData::ColorFunction(color_function_payload) = effective_origin
-        && color_function_payload.origin_color.optional_data().is_some()
-    {
-        resolved_origin_storage = resolve_relative_form(effective_origin, input)?;
-        effective_origin = &resolved_origin_storage;
-    }
-
-    // High-precision path: for color-function origins, resolve channels directly without going
-    // through the u8 sRGB representation, which clips wide-gamut colors and loses precision.
-    if let Some((origin_native_type, mut native_channels, origin_missing)) =
-        resolve_origin_native_channels(effective_origin)
-    {
-        let mut context: RelativeColorContext = [None; 13];
-        context[usize::from(ck::ALPHA)] = Some(f64::from(native_channels[3]));
+    // NB: An origin color in the color space of the relative color keeps its exact channels.
+    if origin_type != target_color_type {
+        let (source_type, source_scale) = conversion_type_and_scale(origin_type);
+        let (target_type, target_scale) = conversion_type_and_scale(target_color_type);
+        let source = [c1 / source_scale[0], c2 / source_scale[1], c3 / source_scale[2], alpha];
         // https://drafts.csswg.org/css-color-5/#rcs-intro
         // Missing components are handled the same way as with [[css-color-4#interpolation-missing]]: the origin
         // colorspace and the relative function colorspace are checked for analogous components which are then
         // carried forward as missing.
-        let mut missing_slots: u16 = if origin_missing[3] { 1 << ck::ALPHA } else { 0 };
-
-        // If the target matches the origin's native type, use the origin's channel values
-        // directly to avoid round-trip losses.
-        if origin_native_type == target_color_type {
-            let slots = channel_slots(target_color_type)?;
-            for (index, slot) in slots.into_iter().enumerate() {
-                context[usize::from(slot)] = Some(f64::from(native_channels[index]));
-                if origin_missing[index] {
-                    missing_slots |= 1 << slot;
-                }
-            }
-            return Some((context, missing_slots));
-        }
-
-        // https://drafts.csswg.org/css-color-4/#color-convert-algorithm
-        // To prepare a color col1 for conversion:
-        // 1. Change any powerless components in src to missing components
-        let mut source_components = [0, 1, 2].map(|index| f64::from(native_channels[index]));
-        let mut source_missing = [origin_missing[0], origin_missing[1], origin_missing[2]];
-        make_powerless_hue_missing(origin_native_type, &mut source_components, &mut source_missing);
-        for index in 0..3 {
-            native_channels[index] = source_components[index] as f32;
-        }
-        let carried_forward = carry_forward_missing_components(
-            [
-                source_missing[0],
-                source_missing[1],
-                source_missing[2],
-                origin_missing[3],
-            ],
-            origin_native_type,
-            target_color_type,
-        );
-        if let Some(slots) = channel_slots(target_color_type) {
-            for (index, slot) in slots.into_iter().enumerate() {
-                if carried_forward[index] {
-                    missing_slots |= 1 << slot;
-                }
-            }
-        }
-
-        // When both origin and target are in the sRGB gamut family, convert directly to avoid
-        // matrix round-trip precision loss.
-        let is_srgb_family =
-            |color_type: u8| matches!(color_type, ct::RGB | ct::HSL | ct::HWB | ct::SRGB | ct::SRGB_LINEAR);
-
-        if is_srgb_family(origin_native_type) && is_srgb_family(target_color_type) {
-            let mut srgb_fraction = match origin_native_type {
-                ct::RGB => [
-                    native_channels[0] / 255.0,
-                    native_channels[1] / 255.0,
-                    native_channels[2] / 255.0,
-                    native_channels[3],
-                ],
-                ct::HSL | ct::HWB => color_conversion::legacy_color_to_srgb(
-                    origin_native_type,
-                    [
-                        native_channels[0],
-                        native_channels[1] / 100.0,
-                        native_channels[2] / 100.0,
-                        native_channels[3],
-                    ],
-                )
-                .expect("HSL and HWB convert to sRGB"),
-                ct::SRGB => native_channels,
-                ct::SRGB_LINEAR => color_conversion::convert(ct::SRGB_LINEAR, ct::SRGB, native_channels)
-                    .expect("linear sRGB converts to sRGB"),
-                // The C++ switch VERIFYs past the family members.
-                _ => return None,
-            };
-            srgb_fraction[3] = native_channels[3];
-            let linear_srgb = color_conversion::convert(ct::SRGB, ct::SRGB_LINEAR, srgb_fraction)
-                .expect("sRGB converts to linear sRGB");
-            let xyz65 =
-                color_conversion::convert(ct::SRGB, ct::XYZ_D65, srgb_fraction).expect("sRGB converts to XYZ-D65");
-            set_channels_for_target(&mut context, target_color_type, xyz65, srgb_fraction, linear_srgb);
-            make_powerless_target_hue_missing(&mut context, &mut missing_slots, target_color_type);
-            return Some((context, missing_slots));
-        }
-
-        // Lab and LCH, and Oklab and OkLCh, are forms of the same color space, so convert between them directly.
-        if matches!(
-            (origin_native_type, target_color_type),
-            (ct::LAB, ct::LCH) | (ct::LCH, ct::LAB) | (ct::OKLAB, ct::OKLCH) | (ct::OKLCH, ct::OKLAB)
-        ) {
-            let converted = color_conversion::convert(origin_native_type, target_color_type, native_channels)?;
-            for (index, slot) in channel_slots(target_color_type)?.into_iter().enumerate() {
-                context[usize::from(slot)] = Some(f64::from(converted[index]));
-            }
-            make_powerless_target_hue_missing(&mut context, &mut missing_slots, target_color_type);
-            return Some((context, missing_slots));
-        }
-
-        let xyz65 = native_channels_to_xyz65(native_channels, origin_native_type);
-        let linear_srgb =
-            color_conversion::convert(ct::XYZ_D65, ct::SRGB_LINEAR, xyz65).expect("XYZ-D65 converts to linear sRGB");
-        let srgb_fraction = color_conversion::convert(ct::XYZ_D65, ct::SRGB, xyz65).expect("XYZ-D65 converts to sRGB");
-        set_channels_for_target(&mut context, target_color_type, xyz65, srgb_fraction, linear_srgb);
-        make_powerless_target_hue_missing(&mut context, &mut missing_slots, target_color_type);
-
-        return Some((context, missing_slots));
+        let converted;
+        (converted, missing) = convert_with_missing_components(source_type, target_type, source, missing)?;
+        channels = [0, 1, 2].map(|index| f64::from(converted[index]) * f64::from(target_scale[index]));
     }
 
-    // Low-precision fallback through the resolved 8-bit color.
-    let color = to_color(effective_origin, input)?;
-
+    let [slot_1, slot_2, slot_3] = channel_slots(target_color_type)?;
     let mut context: RelativeColorContext = [None; 13];
-    let srgb_fraction: Components = [
-        f32::from(color.r) / 255.0,
-        f32::from(color.g) / 255.0,
-        f32::from(color.b) / 255.0,
-        f32::from(color.a) / 255.0,
-    ];
-
-    context[usize::from(ck::ALPHA)] = Some(f64::from(srgb_fraction[3]));
-
-    let linear_srgb =
-        color_conversion::convert(ct::SRGB, ct::SRGB_LINEAR, srgb_fraction).expect("sRGB converts to linear sRGB");
-    let xyz65 = color_conversion::convert(ct::SRGB, ct::XYZ_D65, srgb_fraction).expect("sRGB converts to XYZ-D65");
-    set_channels_for_target(&mut context, target_color_type, xyz65, srgb_fraction, linear_srgb);
     let mut missing_slots = 0;
-    make_powerless_target_hue_missing(&mut context, &mut missing_slots, target_color_type);
-
+    for (slot, value, missing) in [
+        (slot_1, channels[0], missing[0]),
+        (slot_2, channels[1], missing[1]),
+        (slot_3, channels[2], missing[2]),
+        (channel_keyword::ALPHA, f64::from(alpha), missing[3]),
+    ] {
+        // https://drafts.csswg.org/css-color-5/#rcs-intro
+        // However, if calculations are done on missing values, none is treated as 0.
+        context[usize::from(slot)] = Some(if missing { 0.0 } else { value });
+        missing_slots |= u16::from(missing) << slot;
+    }
     Some((context, missing_slots))
 }
 
@@ -2066,7 +1631,8 @@ pub fn to_color(value: &StyleValueData, input: &ColorResolutionInput) -> Option<
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
-    use crate::css::style_value::ColorBase;
+    use crate::css::style_value::{ColorBase, CssString, StyleValueBox};
+    use crate::css::style_value_arc::StyleValueArc;
 
     fn fraction_for(alpha: u8) -> String {
         let (digits, length) = format_to_8bit_compatible(alpha);
@@ -2149,7 +1715,7 @@ mod tests {
 
     #[test]
     fn quantizes_wide_gamut_endpoints() {
-        assert_eq!(Rgba::from_srgb(0.5, 0.5, 0.5, 1.0), rgb(128, 128, 128));
+        assert_eq!(Rgba::from_srgb([0.5, 0.5, 0.5, 1.0]), rgb(128, 128, 128));
         assert_eq!(Rgba::from_linear_srgb(0.0, 0.0, 0.0, 1.0), Rgba::BLACK);
         assert_eq!(Rgba::from_linear_srgb(1.0, 1.0, 1.0, 1.0), Rgba::WHITE);
         assert_eq!(Rgba::from_display_p3(1.0, 1.0, 1.0, 1.0), Rgba::WHITE);
@@ -2213,6 +1779,14 @@ mod tests {
 
     fn percentage(value: f64) -> StyleValueData {
         StyleValueData::Percentage { value }
+    }
+
+    fn retained_value(value: StyleValueData) -> RetainedStyleValueData {
+        RetainedStyleValueData::from_arc(StyleValueArc::new(value))
+    }
+
+    fn retained_null() -> RetainedStyleValueData {
+        RetainedStyleValueData::none()
     }
 
     fn keyword_value(code: u16) -> StyleValueData {

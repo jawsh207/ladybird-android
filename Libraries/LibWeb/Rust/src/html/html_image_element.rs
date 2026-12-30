@@ -11,6 +11,8 @@
 //! An img element whose image is known not to render shows its alternative text in a shadow tree instead. The img element
 //! of an image document fits its viewport, and a click shows it at its natural size. Its image requests are in image.rs.
 
+use crate::dom::dispatch::mouse_event_facts;
+use crate::dom::event::{EventCell, EventRef};
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::shadow_root::remove_shadow_root;
 use core::cell::RefCell;
@@ -38,7 +40,6 @@ use crate::dom::hooks::ImageStep;
 use crate::dom::hooks::IsSubtreeRoot;
 use crate::dom::layout_invalidation::LayoutTreeUpdateReason;
 use crate::dom::layout_invalidation::set_needs_layout_tree_update;
-use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodePointer;
 use crate::dom::node_objects::create_text;
@@ -47,6 +48,7 @@ use crate::dom::node_ref::RawNodeRef;
 use crate::dom::rare_extras::ensure_rare_extras;
 use crate::dom::rare_extras::rare_extras;
 use crate::dom::rooted_nodes::with_rooted_nodes;
+use crate::dom::scroll_hooks;
 use crate::dom::strings::BorrowedString;
 use crate::dom::strings::StringField;
 use crate::html::html_element::set_attribute_value;
@@ -56,6 +58,7 @@ use crate::html::image::IMAGE_SHOWS_AT_NATURAL_SIZE;
 use crate::html::image::current_image_data;
 use crate::html::image::image_core;
 use crate::html::image::update_the_image_data_for_relevant_mutation;
+use crate::html::image_provider::SharedResourceRequestRef;
 use crate::html::navigable_container::node_navigable;
 use crate::html::navigable_container::retarget_document_observer;
 use crate::html::presentational_hints::attribute_in_no_namespace;
@@ -67,8 +70,7 @@ use crate::html::text_control::set_text_node_data;
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// Has the img element of an image document hand each click event at it to
-    /// rust_html_image_toggle_image_document_zoom().
+    /// Has the img element of an image document hand each click event at it to rust_html_image_document_was_clicked().
     fn web_html_image_element_listen_for_image_document_click(img: RawNodeRef);
     /// Returns a new DOM::DocumentObserver of the node document of the img element.
     fn web_html_image_element_create_document_observer(img: RawNodeRef) -> NonNull<c_void>;
@@ -146,14 +148,6 @@ pub(super) fn update_dimension_attribute_source(main_thread: &mut MainThread<'_>
 /// Has style map the presentational hints of `element` again.
 pub(crate) fn republish_presentational_hints(main_thread: &mut MainThread<'_>, element: NodeRef) {
     hooks::image_step(main_thread, element, ImageStep::RepublishPresentationalHints, 0, None);
-}
-
-/// https://html.spec.whatwg.org/multipage/embedded-content.html#concept-img-dimension-attribute-source
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_image_dimension_attribute_source(img: EntryNode<'_>) -> &NodeCell {
-    let (_, img) = img.enter();
-    // SAFETY: The img element keeps its dimension attribute source alive.
-    unsafe { &*core::ptr::from_ref(dimension_attribute_source(img).cell()) }
 }
 
 pub(crate) fn creation_steps(main_thread: &mut MainThread<'_>, img: NodeRef) {
@@ -418,11 +412,15 @@ fn image_document_zoom_factor(main_thread: &mut MainThread<'_>, img: NodeRef) ->
 }
 
 /// Has `img`, the img element of an image document, fit the viewport, or shows it at its natural size, whichever it did
-/// not do before a click at the given offset from it.
+/// not do before the click `event` at it.
 #[unsafe(no_mangle)]
-pub extern "C" fn rust_html_image_toggle_image_document_zoom(img: EntryNode<'_>, offset_x: f64, offset_y: f64) {
+pub extern "C" fn rust_html_image_document_was_clicked(img: EntryNode<'_>, event: &EventCell) {
     let (mut main_thread, img) = img.enter();
     let main_thread = &mut main_thread;
+    let event = EventRef::from_cell(event, main_thread);
+    let Some(click) = mouse_event_facts(main_thread, event) else {
+        return;
+    };
     let factor = image_document_zoom_factor(main_thread, img);
     if factor <= 1.0 || !is_fully_active(img.document()) {
         return;
@@ -437,13 +435,13 @@ pub extern "C" fn rust_html_image_toggle_image_document_zoom(img: EntryNode<'_>,
     let window = img.document().window().expect("a fully active document has a Window");
     let (x, y) = if show_at_natural_size {
         (
-            offset_x * factor - viewport.width.to_double() / 2.0,
-            offset_y * factor - viewport.height.to_double() / 2.0,
+            click.offset_x * factor - viewport.width.to_double() / 2.0,
+            click.offset_y * factor - viewport.height.to_double() / 2.0,
         )
     } else {
         (0.0, 0.0)
     };
-    hooks::scroll_window(main_thread, window, x, y, None, core::ptr::null_mut());
+    (scroll_hooks::hooks().scroll_window)(window.cell(), x, y, None, None);
 }
 
 fn update_image_document_zoom(main_thread: &mut MainThread<'_>, img: NodeRef) {
@@ -490,7 +488,7 @@ pub(super) fn update_image_document_zoom_if_needed(main_thread: &mut MainThread<
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_html_image_set_resource_from_navigation_response(
     img: EntryNode<'_>,
-    resource: NonNull<c_void>,
+    resource: SharedResourceRequestRef,
 ) {
     let (mut main_thread, img) = img.enter();
     image_core(&img).resource_from_navigation_response.set(resource);

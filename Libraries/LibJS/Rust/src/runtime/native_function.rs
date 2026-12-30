@@ -5,7 +5,6 @@
  */
 
 use core::cell::Cell;
-use core::ops::Deref;
 use core::ptr::NonNull;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -79,14 +78,6 @@ libgc_api::trace_fields!(unsafe NativeFunction {
     initial_name,
     raw_native_function_index,
 });
-
-impl Deref for NativeFunction {
-    type Target = FunctionObject;
-
-    fn deref(&self) -> &FunctionObject {
-        &self.base
-    }
-}
 
 /// as<NativeJavaScriptBackedFunction>(*this): only a NativeJavaScriptBackedFunction needs a function environment.
 fn as_native_javascript_backed_function(function: &NativeFunction) -> Gc<NativeJavaScriptBackedFunction> {
@@ -663,19 +654,16 @@ impl CapturingNativeFunction {
     }
 }
 
-impl Deref for CapturingNativeFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 /// Defines the class of a NativeFunction subclass that is a constructor, which overrides call(), construct() and
 /// has_constructor(). The type keeps its NativeFunction in a field named `base` and derefs to it.
 macro_rules! define_native_function_class {
     ($type:ident, initialize: $initialize:expr, call: $call:expr, construct: $construct:expr) => {
         const _: () = {
+            use $crate::gc::class::define_cell;
+            use $crate::layout::object::Object;
+            use $crate::runtime::function_object::FunctionObject;
+            use $crate::runtime::native_function::NativeFunction;
+
             static VIRTUAL_METHODS: $crate::runtime::native_function::NativeFunctionMethods =
                 $crate::runtime::native_function::NativeFunctionMethods {
                     call: $call,
@@ -695,18 +683,62 @@ macro_rules! define_native_function_class {
                 methods: METHODS
             );
         };
-
-        impl core::ops::Deref for $type {
-            type Target = $crate::runtime::native_function::NativeFunction;
-
-            fn deref(&self) -> &$crate::runtime::native_function::NativeFunction {
-                &self.base
-            }
-        }
     };
 }
 
 pub(crate) use define_native_function_class;
+
+/// Defines the type, the class and create() of a constructor with the name `NAMES.$name`, whose prototype is
+/// %Function.prototype%. The type has initialize(), which defines the properties of the constructor, call() and
+/// construct(). `requires_new` defines a call() that throws a TypeError, which names the constructor as it says.
+macro_rules! define_constructor {
+    ($type:ident, $name:ident $(, requires_new: $name_in_error:literal)?) => {
+        #[repr(C)]
+        #[derive(libgc_api::Trace)]
+        pub struct $type {
+            base: $crate::runtime::native_function::NativeFunction,
+        }
+
+        $crate::runtime::native_function::define_native_function_class!(
+            $type,
+            initialize: $type::initialize,
+            call: $type::call,
+            construct: $type::construct
+        );
+
+        impl $type {
+            pub fn create(
+                vm: &$crate::interpreter::vm::Vm,
+                realm: $crate::layout::cell::Gc<$crate::runtime::realm::Realm>,
+            ) -> $crate::layout::cell::Gc<$type> {
+                realm.create_object(vm, |_| $type {
+                    base: $crate::runtime::native_function::NativeFunction::new_with_prototype(
+                        vm,
+                        <$type as $crate::gc::class::GcCell>::CLASS,
+                        realm,
+                        realm.function_prototype(),
+                        Some($crate::runtime::common_property_names::NAMES.$name.as_string().clone()),
+                    ),
+                })
+            }
+
+            $(
+                fn call(
+                    _: &$crate::runtime::native_function::NativeFunction,
+                    vm: &$crate::interpreter::vm::Vm,
+                ) -> $crate::runtime::completion::ThrowCompletionOr<$crate::layout::value::Value> {
+                    vm.throw_completion(
+                        $crate::runtime::error::ErrorKind::TypeError,
+                        $crate::runtime::error_types::ErrorType::ConstructorWithoutNew,
+                        &[&$name_in_error],
+                    )
+                }
+            )?
+        }
+    };
+}
+
+pub(crate) use define_constructor;
 
 impl RawNativeFunctionResult {
     pub fn from_completion(completion: ThrowCompletionOr<Value>) -> Self {
@@ -852,14 +884,6 @@ define_cell!(
 // SAFETY: The index is a number; everything else is the NativeFunction's.
 libgc_api::trace_fields!(unsafe RawNativeFunction { base });
 
-impl Deref for RawNativeFunction {
-    type Target = NativeFunction;
-
-    fn deref(&self) -> &NativeFunction {
-        &self.base
-    }
-}
-
 impl RawNativeFunction {
     pub fn new_with_realm(
         vm: &Vm,
@@ -984,14 +1008,6 @@ define_cell!(
 
 // SAFETY: The offsets are numbers; everything else is the RawNativeFunction's.
 libgc_api::trace_fields!(unsafe DirectGetterFunction { base; untraced: descriptor });
-
-impl Deref for DirectGetterFunction {
-    type Target = RawNativeFunction;
-
-    fn deref(&self) -> &RawNativeFunction {
-        &self.base
-    }
-}
 
 impl DirectGetterFunction {
     pub fn create(

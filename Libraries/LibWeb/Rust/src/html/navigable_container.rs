@@ -30,6 +30,7 @@ use super::navigable::{
     LocalNavigableRef, NavigableMember, NavigableRef, NavigateParams, NavigationHistoryBehavior, RawLocalNavigableRef,
     RawNavigableRef, RawNullableNavigableRef, inclusive_ancestor_navigables_with_url, navigate,
 };
+use super::navigation_hooks;
 use super::presentational_hints::{attribute, attribute_in_no_namespace};
 use super::script::web_dom_document_schedule_html_parser_end_check;
 use super::{embed, iframe, object};
@@ -37,7 +38,6 @@ use crate::crypto::crypto::generate_random_uuid;
 use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
 use crate::dom::dispatch::{LOAD, fire_an_event};
 use crate::dom::element::as_element;
-use crate::dom::hooks;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::DocumentLifecycleFlag;
@@ -201,6 +201,24 @@ pub(crate) fn node_navigable(node: NodeRef) -> Option<LocalNavigableRef> {
     node.document_core().node_navigable().get()
 }
 
+/// The container of the node navigable of `document`, if that has one in this process.
+pub(crate) fn container_of_node_navigable(document: NodeRef) -> Option<NodeRef> {
+    node_navigable(document)?.container()
+}
+
+/// The active document of the top-level traversable of the node navigable of `document`, if this process hosts it.
+pub(crate) fn top_level_document(document: NodeRef) -> Option<NodeRef> {
+    node_navigable(document)?
+        .top_level_traversable()
+        .as_local()?
+        .active_document()
+}
+
+/// Whether the node navigable of `document` is a top-level traversable.
+pub(crate) fn is_top_level_document(document: NodeRef) -> bool {
+    node_navigable(document).is_some_and(|navigable| navigable.is_top_level_traversable())
+}
+
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#create-a-new-child-navigable
 pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, element: NodeRef) {
     // 1. Let parentNavigable be element's node navigable.
@@ -212,7 +230,9 @@ pub(super) fn create_new_child_navigable(main_thread: &mut MainThread<'_>, eleme
 
     // 3. Let browsingContext and document be the result of creating a new browsing context and document given element's
     //    node document, element, and group.
-    let document = hooks::create_a_new_browsing_context_and_document(main_thread, element);
+    let document = (navigation_hooks::hooks(main_thread).create_a_new_browsing_context_and_document)(element.cell());
+    // SAFETY: The bindings give a live document.
+    let document = unsafe { NodeRef::from_cell(document.as_ref(), main_thread) };
 
     // 4. Let targetName be null.
     let mut target_name = None;
@@ -382,7 +402,10 @@ pub(super) fn shared_attribute_processing_steps(
             .and_then(NavigableRef::as_local)
             .and_then(LocalNavigableRef::active_document)
             .expect("a newly inserted element's content navigable has an active document");
-        hooks::perform_url_and_history_update_steps_of_creation(main_thread, active_document, &url);
+        (navigation_hooks::hooks(main_thread).perform_url_and_history_update_steps_of_creation)(
+            active_document.cell(),
+            &url,
+        );
     }
 
     // 5. Return url.
@@ -540,6 +563,16 @@ pub extern "C" fn rust_html_embed_or_object_document_activity_changed(element: E
     }
 }
 
+/// The natural size of the document that `container` shows in its content navigable, if it is an embed or object element
+/// that shows one.
+pub(crate) fn natural_size_of_shown_content_document(container: NodeRef) -> Option<FfiNaturalSize> {
+    match container.class_id() {
+        NodeClassId::HTMLEmbedElement => embed::natural_size_of_shown_content_document(container),
+        NodeClassId::HTMLObjectElement => object::natural_size_of_shown_content_document(container),
+        _ => None,
+    }
+}
+
 /// Writes the natural size of the document that `container` shows in its content navigable to `natural_size`, and
 /// returns whether it is an embed or object element that shows one.
 #[unsafe(no_mangle)]
@@ -548,11 +581,7 @@ pub extern "C" fn rust_html_navigable_container_natural_size_of_shown_content_do
     natural_size: &mut FfiNaturalSize,
 ) -> bool {
     let (_, container) = container.enter();
-    let shown = match container.class_id() {
-        NodeClassId::HTMLEmbedElement => embed::natural_size_of_shown_content_document(container),
-        NodeClassId::HTMLObjectElement => object::natural_size_of_shown_content_document(container),
-        _ => None,
-    };
+    let shown = natural_size_of_shown_content_document(container);
     if let Some(shown) = shown {
         *natural_size = shown;
     }

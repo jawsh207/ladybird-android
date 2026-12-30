@@ -17,7 +17,7 @@ use libweb_rust::dom::bindings::{
 };
 
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::{DomNode, dom_exception, kept_object};
+use crate::bindings::dom_node::{DomNode, kept_object};
 use crate::bindings::interface::{Interface, Ref, allocate, cell_from_abi};
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue, on_main_thread};
 use crate::bindings::{Exception, WebIdlResult};
@@ -27,19 +27,11 @@ use crate::dom::element::CppElement;
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node::node_of;
 use crate::dom::node_list::NodeList;
-use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::{CustomElementRegistry, registry_of};
 use crate::html::custom_state_set::CustomStateSet;
-
-/// The objects of a node that web_dom_node_object() reads.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum NodeObject {
-    CustomElementRegistry = 0,
-}
 
 unsafe extern "C" {
     fn web_dom_active_element(document_or_shadow_root: *mut c_void) -> *mut c_void;
-    pub(crate) fn web_dom_node_object(node: *mut c_void, which: NodeObject) -> *mut c_void;
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
@@ -54,10 +46,7 @@ pub(crate) fn child_collection<T: Interface>(
     cx: &BrandedCallContext<'_>,
     which: ChildCollection,
 ) -> Ref<T> {
-    let collection = dom_bindings::child_collection(cx, this.cell(), which, |recipe| {
-        // SAFETY: The node is live, and the bindings run on the main thread.
-        unsafe { new_collection(this.cell(), recipe) }
-    });
+    let collection = dom_bindings::child_collection(cx, this.cell(), which);
     // SAFETY: The node keeps the cell of the collection alive.
     unsafe { cell_from_abi(collection.as_ptr()) }
 }
@@ -65,31 +54,24 @@ pub(crate) fn child_collection<T: Interface>(
 /// The collection that getElementsByTagName() returns with the node as root.
 fn collection_by_tag_name(this: &DomNode, cx: impl OnMainThread, qualified_name: &Utf16String) -> Ref<HTMLCollection> {
     let qualified_name = Utf16FlyString::from_utf16_string(qualified_name);
-    let collection = dom_bindings::elements_by_tag_name(cx, this.cell(), qualified_name, |recipe| {
-        // SAFETY: The node is live, and the bindings run on the main thread.
-        unsafe { new_collection(this.cell(), recipe) }
-    });
+    let collection = dom_bindings::elements_by_tag_name(cx, this.cell(), qualified_name);
     // SAFETY: The cell is that of a live HTMLCollection, which the caller holds as it is wrapped.
     unsafe { cell_from_abi(collection.as_ptr()) }
 }
 
 /// A new collection rooted at the node, made with `recipe`.
 fn new_collection_of(this: &DomNode, recipe: CollectionRecipe) -> Ref<HTMLCollection> {
-    // SAFETY: The node is live, and the bindings run on the main thread.
-    let collection = unsafe { new_collection(this.cell(), recipe) };
+    let collection = new_collection(this.cell(), recipe);
     // SAFETY: The cell is that of a new HTMLCollection, which the caller holds as it is wrapped.
-    unsafe { cell_from_abi(collection.as_ptr()) }
+    unsafe { cell_from_abi(collection.as_ptr().cast()) }
 }
 
 /// https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
 pub(crate) fn custom_element_registry(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
 ) -> WebIdlResult<Option<Ref<CustomElementRegistry>>> {
-    // SAFETY: The node is a live document, shadow root or element.
-    let registry = unsafe { web_dom_node_object(this.as_ptr(), NodeObject::CustomElementRegistry) };
-    // SAFETY: LibWeb returns the cell of a live CustomElementRegistry, or null.
-    Ok((!registry.is_null()).then(|| unsafe { cell_from_abi(registry) }))
+    Ok(dom_bindings::look_up_a_custom_element_registry(cx, this.cell()).map(registry_of))
 }
 
 /// https://drafts.csswg.org/cssom/#dom-documentorshadowroot-stylesheets
@@ -176,13 +158,13 @@ pub(crate) fn move_before(
         MoveValidity::ChildIsNotAChildOfNewParent => ("NotFoundError", "Child does not belong to the new parent"),
         MoveValidity::InvalidNodeType => ("HierarchyRequestError", "Invalid node type for insertion"),
     };
-    Err(dom_exception(name, message))
+    Err(Exception::dom(name, message))
 }
 
 /// The exception for a selectors string that does not parse.
 #[cold]
 pub(crate) fn invalid_selectors(_: InvalidSelectors) -> Exception {
-    dom_exception("SyntaxError", "Failed to parse selector")
+    Exception::dom("SyntaxError", "Failed to parse selector")
 }
 
 /// The nodes that querySelectorAll() with the parent node as this returns, or none if it throws.

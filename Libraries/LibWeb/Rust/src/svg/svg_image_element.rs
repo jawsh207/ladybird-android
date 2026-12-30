@@ -9,8 +9,6 @@
 
 use crate::dom::entry_node::EntryNode;
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
-use core::ptr::NonNull;
 
 use libgc_api::Trace;
 use liburl_rust::Url;
@@ -20,19 +18,19 @@ use crate::dom::dispatch::{ERROR, LOAD, fire_an_event};
 use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
-use crate::dom::hooks::{self, ImageRequestStep};
 use crate::dom::node_ref::{NodeRef, RawNodeRef};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::strings::BorrowedString;
 use crate::html::hyperlink::{href_or_xlink_href_value, svg_href_after_change};
 use crate::html::image::CORS_SETTING_NO_CORS;
-use crate::html::image_provider::{ElementImage, shared_resource_request_for_url};
+use crate::html::image_hooks;
+use crate::html::image_provider::{ElementImage, SharedResourceRequestRef, shared_resource_request_for_url};
 use crate::stage::MainThread;
 use crate::svg::use_element::{ensure_svg_image_state, svg_image_state};
 
 unsafe extern "C" {
     /// Fetches `resource_request` if nothing has yet, and calls rust_svg_image_element_fetch_ended() once the fetch ends.
-    fn web_svg_image_element_fetch(image: RawNodeRef, resource_request: NonNull<c_void>, fetch_id: u64);
+    fn web_svg_image_element_fetch(image: RawNodeRef, resource_request: SharedResourceRequestRef, fetch_id: u64);
     /// Queues an element task that runs rust_svg_image_element_event_task() with `task_id`.
     fn web_svg_image_element_queue_event_task(image: RawNodeRef, task_id: u64);
     /// Tells style, painting and layout that the image `image` shows changed.
@@ -80,7 +78,7 @@ unsafe impl Trace for ImageElementState {
 }
 
 /// The C++ HTML::SharedResourceRequest of the image that `image` shows, if it has one.
-pub(crate) fn resource_request(image: NodeRef) -> Option<NonNull<c_void>> {
+pub(crate) fn resource_request(image: NodeRef) -> Option<SharedResourceRequestRef> {
     svg_image_state(image)?.image.resource_request()
 }
 
@@ -222,14 +220,10 @@ fn process_an_image_that_finished_loading(main_thread: &mut MainThread<'_>, imag
     let href = state.href.borrow().clone();
     let href = href.expect("an image element that fetches has an href");
     let url = ak::Utf16String::from_utf8(href.serialize(ExcludeFragment::No));
-    hooks::image_request_step(
-        main_thread,
-        image,
-        ImageRequestStep::ProcessAnImageThatFinishedLoading,
-        state.image.image_data().map_or(core::ptr::null_mut(), NonNull::as_ptr),
-        url.raw_identity(),
-        0.0,
-        None,
+    (image_hooks::hooks(main_thread).process_an_image_that_finished_loading)(
+        image.cell(),
+        url,
+        state.image.image_data(),
     );
 }
 

@@ -33,7 +33,7 @@ namespace Ladybird {
 static HashMap<u64, RemoteView*> s_views;
 
 RemoteView::RemoteView(QWidget& widget, Optional<u64> view_id, Hub::View::InitialState initial_state)
-    : BookmarkStoreObserver(Application::bookmark_store())
+    : WebView::BookmarkStoreObserver(Application::bookmark_store())
     , m_widget(widget)
     , m_is_private(initial_state.is_private)
     , m_device_pixel_ratio(initial_state.device_pixel_ratio)
@@ -87,6 +87,8 @@ bool RemoteView::open_view(Hub::View::InitialState initial_state)
         .page_host_id = initial_state.page_host_id,
         .websites_prefer_dark = initial_state.websites_prefer_dark,
         .is_tab = initial_state.is_tab,
+        .restore_extension_values_from = initial_state.restore_extension_values_from,
+        .duplicate = initial_state.duplicate,
     });
     m_view_id = view.view_id();
     m_state = view.take_state();
@@ -638,17 +640,15 @@ void RemoteView::did_visit_page(URL::URL const& url, Optional<String> const& tit
 {
     if (is_private() == WebView::IsPrivate::Yes)
         return;
-    auto& history = Application::history_store();
-    history.record_visit(url, title, UnixDateTime::now(), transition);
-    // NB: Extensions hear only of the visits that the history kept.
-    if (auto entry = history.entry_for_url(url); entry.has_value())
-        HubConnection::the().async_history_page_visited({ .url = entry->url, .title = entry->title, .visit_count = entry->visit_count, .last_visit_time = entry->last_visited_time });
+    HubConnection::the().record_history_visit({ url, title, UnixDateTime::now().milliseconds_since_epoch(), transition });
 }
 
 void RemoteView::did_change_visited_page_title(URL::URL const& url, String const& title)
 {
-    if (is_private() == WebView::IsPrivate::No)
-        Application::history_store().update_title(url, title);
+    if (is_private() == WebView::IsPrivate::Yes)
+        return;
+    if (auto changed_url = Application::history_store().update_title(url, title); changed_url.has_value())
+        HubConnection::the().async_history_title_changed(*changed_url, title);
 }
 
 void RemoteView::did_finish_loading(URL::URL const& url)

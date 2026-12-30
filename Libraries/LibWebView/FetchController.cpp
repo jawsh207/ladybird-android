@@ -29,8 +29,6 @@
 #include <LibFetch/Loader/LocalResources.h>
 #include <LibFetch/WebDriver/BiDiNetwork.h>
 #include <LibHTTP/Cache/Utilities.h>
-#include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
-#include <LibHTTP/HSTSPreloadData.h>
 #include <LibHTTP/Header.h>
 #include <LibRequests/Request.h>
 #include <LibThreading/ThreadPool.h>
@@ -45,7 +43,6 @@
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionWebRequests.h>
 #include <LibWebView/FetchController.h>
-#include <LibWebView/HSTSStore.h>
 #include <LibWebView/RequestServerManager.h>
 #include <LibWebView/Utilities.h>
 #include <LibWebView/ViewImplementation.h>
@@ -65,12 +62,10 @@ public:
 
     virtual Optional<bool> known_answer(String const& host) const override
     {
-        if (HTTP::HSTSPreloadData::the().is_known_preloaded_hsts_host(HTTP::HSTS::canonicalize_domain_name(host)))
-            return true;
         auto session = m_session.strong_ref();
         if (!session)
             return false;
-        if (session->hsts_store && session->hsts_store->is_known_hsts_host(host))
+        if (session->is_known_hsts_host(host))
             return true;
 
         // NB: A navigation uses HTTPS where the user asked for it on every host, as do the requests that RequestServer

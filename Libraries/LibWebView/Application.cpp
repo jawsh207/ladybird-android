@@ -47,6 +47,7 @@
 #include <LibURL/InternalURLs.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
+#include <LibUnicode/TimeZone.h>
 #include <LibWebCommon/CSS/PropertyList.h>
 #include <LibWebCommon/Fetch/Infrastructure/HTTP/Statuses.h>
 #include <LibWebCommon/Loader/ContentBlocking.h>
@@ -72,6 +73,7 @@
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionIdle.h>
 #include <LibWebView/ExtensionNativeApplication.h>
+#include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionPopup.h>
 #include <LibWebView/ExtensionPorts.h>
 #include <LibWebView/ExtensionRegistry.h>
@@ -107,6 +109,7 @@
 #include <LibWebView/TabDiscarder.h>
 #include <LibWebView/TabPerformanceMonitor.h>
 #include <LibWebView/Translator.h>
+#include <LibWebView/UIRequestSession.h>
 #include <LibWebView/URL.h>
 #include <LibWebView/UpdateCheck.h>
 #include <LibWebView/UserAgent.h>
@@ -360,6 +363,17 @@ Application::ExitingHelpers::~ExitingHelpers()
     }
 }
 #endif
+
+SystemPromptScope::SystemPromptScope()
+{
+    Application::the().did_open_system_prompt();
+}
+
+SystemPromptScope::~SystemPromptScope()
+{
+    if (Application::is_initialized())
+        Application::the().did_close_system_prompt();
+}
 
 Application::~Application()
 {
@@ -925,6 +939,9 @@ ErrorOr<void> Application::initialize(Main::Arguments const& arguments)
         m_update_checker->on_result = [this](UpdateCheckResult const& result, UpdateCheckTrigger trigger) {
             display_update_check_result(result, trigger);
         };
+        m_update_checker->on_download_finished = [this](String const& version, UpdateDownloadResult result, ByteString path) {
+            finish_update_download(version, result, move(path));
+        };
         if (!profile().is_temporary())
             m_update_checker->start();
     }
@@ -1099,6 +1116,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     //     if it had been answered.
     ExtensionIdentity::cancel_for_extension(uuid);
     NotificationManager::the().close_extension_notifications(*extension);
+    ExtensionPlaces::extension_did_unload(*extension);
     ExtensionPorts::extension_did_unload(uuid);
     WebContentPage::extension_did_unload(uuid);
     deny_extension_permission_prompts_if([&](auto const& pending) { return pending.extension == extension; });
@@ -1127,7 +1145,7 @@ ErrorOr<void, String> Application::unload_extension(StringView id)
     // NB: The settings that the extension controlled go back to what they were without it.
     extension_settings_may_have_changed();
     ExtensionWebRequests::listeners_may_have_changed();
-    ExtensionWebRequests::start_hold_may_have_ended();
+    ExtensionWebRequests::hold_may_have_ended();
     // NB: A page of the extension cannot keep its tab open, with a beforeunload handler or with a script that does not
     //     stop, as it could no longer work. The tab goes at once, and its page closes without a prompt to unload, or is
     //     made to exit after a while.
@@ -1920,7 +1938,7 @@ void Application::start_content_blocker_list_update(ContentBlockerListUpdateTrig
         auto updated_at = content_blocker_list_last_updated_at(list.identifier);
         if (trigger == ContentBlockerListUpdateTrigger::Automatic && updated_at.has_value() && UnixDateTime::now() - *updated_at < AK::Duration::from_seconds(24 * 60 * 60))
             continue;
-        m_pending_content_blocker_list_updates.append({ list.identifier, list.name, *list.url, content_blocker_list_path(list.identifier), trigger });
+        m_pending_content_blocker_list_updates.append({ list.identifier, list.name, *list.url, content_blocker_list_path(list.identifier), trigger, list.url->scheme() == "http"sv });
     }
 
     if (!m_active_content_blocker_list_update.has_value())
@@ -1945,14 +1963,9 @@ void Application::start_next_content_blocker_list_update()
     auto request_headers = HTTP::HeaderList::create();
     request_headers->set({ "User-Agent"sv, Web::default_user_agent });
 
-    auto client = request_server_client();
-    if (client.is_error()) {
-        warnln("Unable to launch RequestServer: {}", client.error());
-        finish_current_content_blocker_list_update();
-        return;
-    }
-    m_content_blocker_list_update_request = client.value()->start_request(
-        "GET"sv, update.url, {}, *request_headers, {}, HTTP::CacheMode::NoStore,
+    UIRequestSession session { IsPrivate::No };
+    m_content_blocker_list_update_request = session.start_request(
+        "GET"sv, update.url, *request_headers, {}, HTTP::CacheMode::NoStore,
         HTTP::Cookie::IncludeCredentials::No);
     if (!m_content_blocker_list_update_request) {
         warnln("Unable to start update request for {}", update.name);
@@ -1984,7 +1997,10 @@ void Application::start_next_content_blocker_list_update()
                 auto update = *m_active_content_blocker_list_update;
                 auto location = headers->get("Location"sv);
                 auto url = location.has_value() ? URL::Parser::basic_parse(*location, update.url) : Optional<URL::URL> {};
-                if (url.has_value() && (url->scheme() == "https"sv || (url->scheme() == "http"sv && update.url.scheme() == "http"sv)) && update.redirect_count < 20) {
+                if (url.has_value() && (url->scheme() == "https"sv || (url->scheme() == "http"sv && update.may_redirect_to_http)) && update.redirect_count < 20) {
+                    // A relative URL has the scheme of the request, which can come from an upgrade.
+                    if (auto absolute_url = URL::Parser::basic_parse(*location); absolute_url.has_value() && absolute_url->scheme() == "https"sv)
+                        update.may_redirect_to_http = false;
                     update.url = url.release_value();
                     ++update.redirect_count;
                     m_pending_content_blocker_list_updates.prepend(move(update));
@@ -2282,20 +2298,18 @@ void Application::prompt_for_credentials(ViewImplementation& view, NonnullRefPtr
 
 bool Application::request_server_client_may_use_cookies_in(int client_id, Optional<HTTP::Cookie::PartitionContext> const& context) const
 {
-    auto instance = RequestServerManager::the().instance_for_client(client_id);
-    if (m_unrestricted_request_server_clients.contains(client_id)) {
-        // NB: Every RequestServer has a client of the UI process, and knows its ID. The one of a site makes requests
-        //     under that site alone.
-        return instance && (!instance->site().has_value() || (context.has_value() && context->top_level_site == *instance->site()));
-    }
-
-    if (instance && instance->has_navigation_client(client_id))
-        return context.has_value() && instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
+    // NB: The UI process makes requests with cookies only through clients that are bound to a site.
+    if (m_unrestricted_request_server_clients.contains(client_id))
+        return false;
 
     // NB: A bound client makes a request without a context for a document under a top-level document with an opaque
     //     origin. That is a third-party context of no site, which has no cookies.
     if (!context.has_value())
         return false;
+
+    auto instance = RequestServerManager::the().instance_for_client(client_id);
+    if (instance && instance->has_navigation_client(client_id))
+        return instance->navigation_client_may_use_cookies_under(client_id, context->top_level_site);
 
     bool may_use_cookies = false;
     auto check_bindings = [&](RequestServerSiteBindings& bindings) {
@@ -2902,6 +2916,7 @@ ErrorOr<NonnullRefPtr<WebContentPage>> Application::open_page_for_new_tab(IsPriv
         web_content_client = TRY(create_web_content_client(session_for_new_view(IsPrivate::Yes), allocate_page_id()));
     } else if (m_spare_web_content_process) {
         web_content_client = m_spare_web_content_process.release_nonnull();
+        send_system_time_zone_to(*web_content_client);
         launch_spare_web_content_process();
     } else {
         launch_spare_web_content_process();
@@ -3191,6 +3206,7 @@ ErrorOr<void> Application::launch_services()
         m_download_store = DownloadStore::create_disabled();
     }
 
+    m_default_session->cookie_jar->set_lax_allowing_unsafe(m_browser_options.lax_allowing_unsafe_cookies);
     m_default_session->cookie_jar->set_on_cookie_change([](HTTP::Cookie::Cookie const& cookie, CookieChange change) {
         ExtensionCookies::cookie_did_change(cookie, change, IsPrivate::No);
     });
@@ -3238,19 +3254,20 @@ ErrorOr<void> Application::launch_services()
         } else {
             m_time_zone_watcher = time_zone_watcher.release_value();
 
-            m_time_zone_watcher->on_time_zone_changed = [] {
-                WebContentClient::for_each_client([&](WebView::WebContentClient& client) {
-                    client.async_system_time_zone_changed();
-                    return IterationDecision::Continue;
-                });
-            };
+            m_time_zone_watcher->on_time_zone_changed = [this] { system_time_zone_did_change(); };
         }
     }
 
     m_image_decoder_manager = make<ImageDecoderManager>();
     TRY(launch_request_server());
     if (prepare_platform_features() == CompositorLaunch::Now) {
-        TRY(launch_compositor_process());
+        auto generation = m_compositor_generation;
+        if (auto result = launch_compositor_process(); result.is_error()) {
+            // A launch leaves the generation unchanged if its process can't be started at all, which trying again won't fix.
+            if (m_compositor_generation == generation)
+                return result.release_error();
+            retry_compositor_launch_later(result.error());
+        }
     } else {
         // Pages opened in the meantime are attached to the Compositor once it is up, as after a crash.
         when_platform_features_are_current([this] {
@@ -3720,17 +3737,20 @@ void Application::recover_compositor_process()
     if (counts_as_crash && MonotonicTime::now() - m_compositor_launch_time >= m_compositor_stable_uptime)
         m_compositor_restart_count = 0;
 
+    if (counts_as_crash)
+        relaunch_compositor_process_after_failure();
+    else
+        relaunch_compositor_process(false);
+}
+
+void Application::relaunch_compositor_process_after_failure()
+{
     // A Compositor started from cached facts may have died because the system changed. Wait for the probe or the
     // startup deadline, and only count a crash if the features are the same.
-    if (counts_as_crash && m_platform_features_startup_timer) {
-        when_platform_features_are_current([this] {
-            auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
-            relaunch_compositor_process(features == m_compositor_launched_features);
-        });
-        return;
-    }
-
-    relaunch_compositor_process(counts_as_crash);
+    when_platform_features_are_current([this] {
+        auto features = m_platform_feature_decisions->features_for(FeatureProcess::Compositor).to_byte_string();
+        relaunch_compositor_process(features == m_compositor_launched_features);
+    });
 }
 
 void Application::relaunch_compositor_process(bool counts_as_crash)
@@ -3792,20 +3812,25 @@ void Application::relaunch_compositor_process(bool counts_as_crash)
     bring_up_compositor_process();
 }
 
+void Application::retry_compositor_launch_later(Error const& error)
+{
+    warnln("Unable to launch Compositor process: {}", error);
+    // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
+    m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
+        m_compositor_relaunch_timer = nullptr;
+        if (!m_compositor_client)
+            relaunch_compositor_process_after_failure();
+    });
+    m_compositor_relaunch_timer->start();
+}
+
 void Application::bring_up_compositor_process()
 {
     if (Core::EventLoop::current().was_exit_requested())
         return;
 
     if (auto result = launch_compositor_process(); result.is_error()) {
-        warnln("Unable to launch Compositor process: {}", result.error());
-        // The launch is tried again as a crash, so a Compositor that never launches ends as one that keeps crashing does.
-        m_compositor_relaunch_timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(1), [this] {
-            m_compositor_relaunch_timer = nullptr;
-            if (!m_compositor_client)
-                relaunch_compositor_process(true);
-        });
-        m_compositor_relaunch_timer->start();
+        retry_compositor_launch_later(result.error());
         return;
     }
 
@@ -3857,11 +3882,10 @@ void Application::bring_up_compositor_process()
     WorkerAgentManager::the().notify_compositor_process_reconnected(m_compositor_generation);
 }
 
-static Function<void()> post_report_through_request_server(URL::URL const& url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)
+static Function<void()> post_report_through_request_server(URL::URL url, Vector<HTTP::Header> headers, ByteString body, Function<void(ReportSubmission::PostResponse)> on_response)
 {
-    RefPtr<Requests::Request> request;
-    if (auto client = Application::request_server_client(); !client.is_error())
-        request = client.value()->start_request("POST"sv, url, {}, *HTTP::HeaderList::create(move(headers)), body.bytes(), HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
+    UIRequestSession session { IsPrivate::No };
+    auto request = session.start_request("POST"sv, url, *HTTP::HeaderList::create(move(headers)), body.bytes(), HTTP::CacheMode::NoStore, HTTP::Cookie::IncludeCredentials::No);
     if (!request) {
         on_response({ .had_network_error = true, .response_code = {}, .headers = {}, .body = {} });
         return {};
@@ -3935,6 +3959,13 @@ static Optional<Utf16String> authentication_partition(Optional<HTTP::Cookie::Par
     return partition_context.map([](auto const& context) { return context.top_level_site; });
 }
 
+// Whether the URL is of a serialized site, leaving aside the scheme: The page of a site may still be an insecure one.
+static bool is_of_site(URL::URL const& url, Utf16String const& site)
+{
+    auto site_url = URL::Parser::basic_parse(site.to_utf8());
+    return site_url.has_value() && url.origin().is_schemelessly_same_site(site_url->origin());
+}
+
 void Application::configure_request_server_control_client(Requests::RequestControlClient& control_client, RequestServerInstance& instance)
 {
     // NB: Each RequestServer counts the IDs of its webRequest decisions from its own start.
@@ -3962,13 +3993,18 @@ void Application::configure_request_server_control_client(Requests::RequestContr
             return;
 
         // NB: The client must be bound to the context that it names before the Hub may give it another one.
-        if (the().request_server_client_may_use_cookies_in(client_id, partition_context)) {
+        auto is_bound_to_context = the().request_server_client_may_use_cookies_in(client_id, partition_context);
+        auto is_first_party = is_bound_to_context && is_of_site(url, partition_context->top_level_site);
+        if (is_bound_to_context) {
             use_cookies_as_extension_with_host_permission(client_id, url, partition_context, same_site_context);
             for (auto const& cookie : cookies)
                 session->cookie_jar->set_cookie(url, cookie, HTTP::Cookie::Source::Http, partition_context, same_site_context);
         }
 
-        if (hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
+        // https://www.rfc-editor.org/rfc/rfc6797#section-8.1
+        // AD-HOC: The RFC has the UA note the host of any response with a valid header field as a Known HSTS Host. We
+        //         do so only for the site that the user is visiting, so that no site decides how another one is loaded.
+        if (is_first_party && hsts_policy.has_value() && url.host().has_value() && url.host()->is_domain())
             session->hsts_store->store_policy(url.host()->get<String>(), *hsts_policy);
     };
 
@@ -4053,19 +4089,19 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         Optional<ExtensionWebRequestBody> request_body;
         if (request_body_form_data.has_value() || request_body_bytes.has_value() || request_body_error.has_value())
             request_body = ExtensionWebRequestBody { .form_data = move(request_body_form_data), .bytes = move(request_body_bytes), .size = request_body_size, .error = move(request_body_error) };
-        ExtensionWebRequests::will_start_request(session, client_id, { request_server_id, web_request_id }, web_request_chain_id, { .id = 0, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id), .request_body = move(request_body) }, move(decide));
+        ExtensionWebRequests::will_start_request(session, client_id, { request_server_id, web_request_id }, web_request_chain_id, { .id = 0, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id), .request_body = move(request_body) }, move(decide));
     };
     control_client.on_web_request_will_send_headers = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, Vector<HTTP::Header> const& request_headers, Requests::RequestControlClient::DecideWebRequest decide) {
         auto session = session_of_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
         auto frame = ExtensionWebRequests::frame_of_request(client_id, page_id, document_namespace_id, document_local_id);
-        ExtensionWebRequests::will_send_headers(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = request_headers, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, move(decide));
+        ExtensionWebRequests::will_send_headers(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = request_headers, .status_code = {}, .response_headers = {}, .from_cache = false, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, move(decide));
     };
     control_client.on_web_request_headers_received = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 web_request_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString const& status_line, ByteString const& ip, Vector<HTTP::Header> const& response_headers, bool from_cache, bool takes_supplied_credentials, Requests::RequestControlClient::DecideWebRequest decide) {
         auto session = session_of_client(client_id);
         auto tab_id = ExtensionTabs::tab_of_request(client_id, page_id);
         auto frame = ExtensionWebRequests::frame_of_request(client_id, page_id, document_namespace_id, document_local_id);
-        ExtensionWebRequests::headers_received(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, takes_supplied_credentials, move(decide));
+        ExtensionWebRequests::headers_received(session, { request_server_id, web_request_id }, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id), .child_id_of_requester = ExtensionWebRequests::child_id_of_client(client_id) }, takes_supplied_credentials, move(decide));
     };
     control_client.on_web_request_finished = [request_server_id, session_of_client](int client_id, Optional<u64> page_id, u64 extension_request_id, URL::URL const& url, ByteString const& method, ByteString const& resource_type, Optional<URL::URL> const& document_url, Optional<u64> document_namespace_id, Optional<u64> document_local_id, u32 status_code, ByteString const& status_line, ByteString const& ip, Vector<HTTP::Header> const& response_headers, Optional<Requests::NetworkError> network_error, bool was_stopped, u64 awaited_web_request_id, bool from_cache) {
         auto session = session_of_client(client_id);
@@ -4074,7 +4110,7 @@ void Application::configure_request_server_control_client(Requests::RequestContr
         Optional<u32> response_status_code;
         if (status_code != 0)
             response_status_code = status_code;
-        ExtensionWebRequests::request_did_finish(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = response_status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id) }, network_error, was_stopped ? ExtensionWebRequests::WasStopped::Yes : ExtensionWebRequests::WasStopped::No, { request_server_id, awaited_web_request_id });
+        ExtensionWebRequests::request_did_finish(session, { .id = extension_request_id, .url = url, .method = method, .resource_type = resource_type, .document_url = ExtensionWebRequests::document_url_of_request(client_id, page_id, document_namespace_id, document_local_id, document_url), .document_origin = move(frame.document_origin), .document_id = frame.document_id, .parent_document_url = move(frame.parent_document_url), .request_headers = {}, .status_code = response_status_code, .status_line = status_line, .ip = ip, .response_headers = response_headers, .from_cache = from_cache, .tab_id = tab_id, .redirect_url = {}, .error = {}, .frame_id = frame.frame_id, .parent_frame_id = frame.parent_frame_id, .is_of_background_page = ExtensionWebRequests::is_request_of_background_page(client_id, page_id) }, network_error, was_stopped ? ExtensionWebRequests::WasStopped::Yes : ExtensionWebRequests::WasStopped::No, { request_server_id, awaited_web_request_id });
     };
 
     TabPerformanceMonitor::configure(control_client, instance);
@@ -4568,8 +4604,8 @@ void Application::initialize_page_options()
 void Application::set_preferred_contrast(Web::CSS::PreferredContrast contrast)
 {
     m_contrast = contrast;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_contrast(m_contrast);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_contrast_changed();
         return IterationDecision::Continue;
     });
 }
@@ -4579,8 +4615,8 @@ void Application::platform_contrast_preference_changed()
     // Only Auto follows the platform.
     if (m_contrast != Web::CSS::PreferredContrast::Auto)
         return;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_contrast(m_contrast);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_contrast_changed();
         return IterationDecision::Continue;
     });
 }
@@ -4588,8 +4624,8 @@ void Application::platform_contrast_preference_changed()
 void Application::set_preferred_motion(Web::CSS::PreferredMotion motion)
 {
     m_motion = motion;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_motion(m_motion);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_motion_changed();
         return IterationDecision::Continue;
     });
     send_motion_preference_to_compositor();
@@ -4600,8 +4636,8 @@ void Application::platform_motion_preference_changed()
     // Only Auto follows the platform.
     if (m_motion != Web::CSS::PreferredMotion::Auto)
         return;
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_motion(m_motion);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_motion_changed();
         return IterationDecision::Continue;
     });
     send_motion_preference_to_compositor();
@@ -4683,12 +4719,8 @@ void Application::dump_cookies() const
 }
 
 // The options every page hosting the tab's document runs with.
-void Application::apply_view_options(Badge<ViewImplementation>, ViewImplementation& view, WebContentPage& page)
+void Application::apply_view_options(Badge<ViewImplementation>, WebContentPage& page)
 {
-    view.set_preferred_color_scheme(m_color_scheme);
-    view.set_preferred_contrast(m_contrast);
-    view.set_preferred_motion(m_motion);
-
     apply_content_blocking_policy(page);
 
     page.async_debug_request("set-line-box-borders"sv, m_shows_line_box_borders ? "on"sv : "off"sv);
@@ -4899,14 +4931,12 @@ void Application::update_website_color_scheme()
 {
     auto const& appearance = m_settings->appearance();
     auto color_scheme = preferred_color_scheme_for(appearance.website_color_scheme);
-    if (color_scheme == Web::CSS::PreferredColorScheme::Auto)
-        color_scheme = preferred_color_scheme_for(appearance.interface_theme);
     if (color_scheme == m_color_scheme)
         return;
     m_color_scheme = color_scheme;
 
-    ViewImplementation::for_each_view([&](ViewImplementation& view) {
-        view.set_preferred_color_scheme(m_color_scheme);
+    ViewImplementation::for_each_view([](ViewImplementation& view) {
+        view.preferred_color_scheme_changed();
         return IterationDecision::Continue;
     });
 }
@@ -5130,6 +5160,61 @@ void Application::refresh_tab_list()
     if (!m_devtools)
         return;
     m_devtools->refresh_tab_list();
+}
+
+Optional<Application::TimeZoneFile> Application::system_time_zone_file()
+{
+#if defined(AK_OS_WINDOWS)
+    return {};
+#else
+    if (Core::Environment::has("TZ"sv))
+        return {};
+    auto path = FileSystem::real_path("/etc/localtime"sv);
+    if (path.is_error())
+        return {};
+    auto status = Core::System::stat(path.value());
+    if (status.is_error())
+        return {};
+    return TimeZoneFile {
+        .path = path.release_value(),
+        .device = static_cast<u64>(status.value().st_dev),
+        .inode = static_cast<u64>(status.value().st_ino),
+        .changed_at = static_cast<i64>(status.value().st_ctime),
+    };
+#endif
+}
+
+void Application::send_system_time_zone_to(WebContentClient& client)
+{
+    // A process started with a time zone of its own keeps that one.
+    if (web_content_options().default_time_zone.has_value())
+        return;
+
+    // We aren't told of every change, so look again for each process. But if /etc/localtime is a copy, finding its name
+    // takes a search through every time zone file of the system, so don't repeat that for an unchanged file.
+    auto time_zone_file = system_time_zone_file();
+    if (!time_zone_file.has_value() || time_zone_file != m_system_time_zone_file)
+        system_time_zone_did_change();
+
+    client.async_set_system_time_zone(*m_system_time_zone);
+}
+
+void Application::system_time_zone_did_change()
+{
+    if (web_content_options().default_time_zone.has_value())
+        return;
+
+    m_system_time_zone_file = system_time_zone_file();
+    Unicode::clear_system_time_zone_cache();
+    auto time_zone = Unicode::current_time_zone();
+    if (m_system_time_zone == time_zone)
+        return;
+
+    m_system_time_zone = move(time_zone);
+    WebContentClient::for_each_client([&](WebContentClient& client) {
+        client.async_set_system_time_zone(*m_system_time_zone);
+        return IterationDecision::Continue;
+    });
 }
 
 Optional<Core::TimeZoneWatcher&> Application::time_zone_watcher()

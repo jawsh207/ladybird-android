@@ -12,11 +12,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
-use libgc_api::Trace;
 use libjs_abi::Builtin;
 
 use crate::bytecode::executable::StaticPropertyLookupCacheSite as CacheSite;
-use crate::gc::class::{GcCell, define_cell};
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -37,7 +35,7 @@ use crate::runtime::ecmascript_regex::{EcmaScriptRegex, MatchPair, MatchResult};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::native_function::raw_native;
-use crate::runtime::object::{MayInterfereWithIndexedPropertyAccess, ORDINARY_OBJECT_METHODS, define_object_class};
+use crate::runtime::object::define_prototype;
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, DEFAULT_ATTRIBUTES, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -93,14 +91,9 @@ macro_rules! define_regexp_flag_getters {
         impl RegExpPrototype {
             fn define_flag_accessors(object: &Object, vm: &Vm, realm: Gc<Realm>) {
                 $(
-                    object.define_native_accessor(
-                        vm,
-                        realm,
-                        &NAMES.$property_name,
-                        $getter_static,
-                        None,
-                        PropertyAttributes::new(Attribute::CONFIGURABLE),
-                    );
+                    object.define_native_getters(vm, realm, &[
+                        (&NAMES.$property_name, $getter_static),
+                    ]);
                 )*
             }
 
@@ -190,17 +183,7 @@ define_regexp_flag_getters! {
     STICKY, sticky, sticky, STICKY_GETTER, RegExpPrototypeFlagsSticky;
 }
 
-/// %RegExp.prototype%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct RegExpPrototype {
-    base: Object,
-}
-
-define_object_class!(RegExpPrototype, extends: [Object], methods: {
-    initialize: RegExpPrototype::initialize,
-    ..ORDINARY_OBJECT_METHODS
-});
+define_prototype!(RegExpPrototype);
 
 // Non-standard abstraction around steps used by multiple prototypes.
 fn increment_last_index(
@@ -1017,33 +1000,19 @@ fn has_intrinsic_getter(
 }
 
 impl RegExpPrototype {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<RegExpPrototype> {
-        realm.create_prototype_object(vm, |_| RegExpPrototype {
-            base: Object::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                Some(realm.object_prototype()),
-                MayInterfereWithIndexedPropertyAccess::No,
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
         let symbols = vm.well_known_symbols();
 
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.toString,
-            raw_native!(RegExpPrototype::to_string),
-            0,
-            attributes,
-            None,
+            &[
+                (&names.toString, raw_native!(RegExpPrototype::to_string), 0),
+                (&names.test, TEST_FUNCTION, 1),
+            ],
         );
-        object.define_native_function(vm, realm, &names.test, TEST_FUNCTION, 1, attributes, None);
         object.define_native_function(
             vm,
             realm,
@@ -1053,33 +1022,14 @@ impl RegExpPrototype {
             attributes,
             Some(Builtin::RegExpPrototypeExec),
         );
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.compile,
-            raw_native!(RegExpPrototype::compile),
-            2,
-            attributes,
-            None,
-        );
-
-        object.define_native_function(
-            vm,
-            realm,
-            &PropertyKey::from(symbols.match_),
-            SYMBOL_MATCH_FUNCTION,
-            1,
-            attributes,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &PropertyKey::from(symbols.match_all),
-            SYMBOL_MATCH_ALL_FUNCTION,
-            1,
-            attributes,
-            None,
+            &[
+                (&names.compile, raw_native!(RegExpPrototype::compile), 2),
+                (&PropertyKey::from(symbols.match_), SYMBOL_MATCH_FUNCTION, 1),
+                (&PropertyKey::from(symbols.match_all), SYMBOL_MATCH_ALL_FUNCTION, 1),
+            ],
         );
         object.define_native_function(
             vm,
@@ -1090,14 +1040,10 @@ impl RegExpPrototype {
             attributes,
             Some(Builtin::RegExpPrototypeReplace),
         );
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &PropertyKey::from(symbols.search),
-            SYMBOL_SEARCH_FUNCTION,
-            1,
-            attributes,
-            None,
+            &[(&PropertyKey::from(symbols.search), SYMBOL_SEARCH_FUNCTION, 1)],
         );
         object.define_native_function(
             vm,
@@ -1109,21 +1055,13 @@ impl RegExpPrototype {
             Some(Builtin::RegExpPrototypeSplit),
         );
 
-        object.define_native_accessor(
+        object.define_native_getters(
             vm,
             realm,
-            &names.flags,
-            FLAGS_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
-        object.define_native_accessor(
-            vm,
-            realm,
-            &names.source,
-            raw_native!(RegExpPrototype::source),
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
+            &[
+                (&names.flags, FLAGS_GETTER),
+                (&names.source, raw_native!(RegExpPrototype::source)),
+            ],
         );
 
         Self::define_flag_accessors(object, vm, realm);
@@ -1314,10 +1252,7 @@ impl RegExpPrototype {
         Self::append_truthy_flags(vm, regexp_object, &mut builder)?;
 
         // 20. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     /// RegExp.prototype[@@match](string) of `typed_regexp`, which unmodified_regexp() takes, where the steps from step 4
@@ -1484,11 +1419,7 @@ impl RegExpPrototype {
             let match_string_is_empty = Utf16View::of_string(&match_string).is_empty();
 
             // 2. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(n)), matchStr).
-            array.indexed_put(
-                n,
-                Value::from_string(PrimitiveString::create(vm, match_string)),
-                DEFAULT_ATTRIBUTES,
-            );
+            array.indexed_put(n, Value::from_utf16_string(vm, match_string), DEFAULT_ATTRIBUTES);
 
             // 3. If matchStr is the empty String, then
             if match_string_is_empty {
@@ -1548,7 +1479,7 @@ impl RegExpPrototype {
 
         // NB: The source and flags of a RegExp object are a valid pattern and flags, but compiling the pattern again
         //     throws where too little native stack is left for it. The steps throw there.
-        let Some(matcher) = regexp_create_of_strings(vm, typed_regexp.pattern(), flags.to_utf16_string()) else {
+        let Some(matcher) = regexp_create_of_strings(vm, typed_regexp.pattern(), flags.into_utf16_string()) else {
             return Err(HandOver::Steps);
         };
         let last_index = regexp_object
@@ -1632,10 +1563,7 @@ impl RegExpPrototype {
         let matcher = construct(
             vm,
             constructor,
-            &[
-                Value::from_object(regexp_object),
-                Value::from_string(PrimitiveString::create(vm, flags)),
-            ],
+            &[Value::from_object(regexp_object), Value::from_utf16_string(vm, flags)],
             None,
         )?;
 
@@ -2003,9 +1931,9 @@ impl RegExpPrototype {
             accumulated_result.append(utf16_view.substring_view(next_source_position, length_s - next_source_position));
         }
 
-        Ok(Some(Value::from_string(PrimitiveString::create(
+        Ok(Some(Value::from_string(PrimitiveString::create_from_builder(
             vm,
-            accumulated_result.to_utf16_string(),
+            accumulated_result,
         ))))
     }
 
@@ -2052,11 +1980,9 @@ impl RegExpPrototype {
             && let Some(matches) = compiled_regex.find_all(string_view, 0)
         {
             slots.reserve_exact(matches.len() * slots_per_match);
-            slots.extend(
-                matches
-                    .iter()
-                    .flat_map(|found| [found.start() as i32, found.end() as i32]),
-            );
+            for found in matches.iter() {
+                slots.extend_from_slice(&[found.start() as i32, found.end() as i32]);
+            }
         } else {
             let mut last_index = 0;
             while last_index <= length {
@@ -2279,7 +2205,7 @@ impl RegExpPrototype {
                 });
             let template = Utf16View::of_string(template);
             let result = replace_with_template(vm, string.utf16_string_view(), template, matches)?;
-            return Ok(Value::from_string(PrimitiveString::create(vm, result)));
+            return Ok(Value::from_utf16_string(vm, result));
         }
 
         let string_data = string.utf16_string();
@@ -2355,7 +2281,7 @@ impl RegExpPrototype {
                     // ii. If capN is not undefined, then
                     if !capture.is_undefined() {
                         // 1. Set capN to ? ToString(capN).
-                        capture = Value::from_string(PrimitiveString::create(vm, capture.to_utf16_string(vm)?));
+                        capture = Value::from_utf16_string(vm, capture.to_utf16_string(vm)?);
                     }
 
                     // iii. Append capN as the last element of captures.
@@ -2448,9 +2374,9 @@ impl RegExpPrototype {
 
         // 16. If nextSourcePosition ≥ lengthS, return accumulatedResult.
         if next_source_position >= string.length_in_utf16_code_units() {
-            return Ok(Value::from_string(PrimitiveString::create(
+            return Ok(Value::from_string(PrimitiveString::create_from_builder(
                 vm,
-                accumulated_result.to_utf16_string(),
+                accumulated_result,
             )));
         }
 
@@ -2461,9 +2387,9 @@ impl RegExpPrototype {
         );
         append_replacement_part(vm, &mut accumulated_result, substring)?;
 
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_string(PrimitiveString::create_from_builder(
             vm,
-            accumulated_result.to_utf16_string(),
+            accumulated_result,
         )))
     }
 
@@ -2615,7 +2541,7 @@ impl RegExpPrototype {
         let Some(source) = typed_regexp_object.escape_regexp_pattern() else {
             return vm.throw_completion(ErrorKind::RangeError, ErrorType::StringSizeMustNotOverflow, &[]);
         };
-        Ok(Value::from_string(PrimitiveString::create(vm, source)))
+        Ok(Value::from_utf16_string(vm, source))
     }
 
     // 22.2.6.14 RegExp.prototype [ @@split ] ( string, limit ), https://tc39.es/ecma262/#sec-regexp.prototype-@@split
@@ -2892,7 +2818,7 @@ impl RegExpPrototype {
             constructor,
             &[
                 Value::from_object(regexp_object),
-                Value::from_string(PrimitiveString::create(vm, new_flags)),
+                Value::from_utf16_string(vm, new_flags),
             ],
             None,
         )?;
@@ -3162,7 +3088,7 @@ impl RegExpPrototype {
             ErrorType::StringSizeMustNotOverflow,
         )?;
         // 6. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
+        Ok(Value::from_utf16_string(
             vm,
             concatenate(&[
                 Utf16View::Ascii(b"/"),
@@ -3170,7 +3096,7 @@ impl RegExpPrototype {
                 Utf16View::Ascii(b"/"),
                 flags.utf16_string_view(),
             ]),
-        )))
+        ))
     }
 
     // B.2.4.1 RegExp.prototype.compile ( pattern, flags ), https://tc39.es/ecma262/#sec-regexp.prototype.compile
@@ -3217,10 +3143,10 @@ impl RegExpPrototype {
             }
 
             // b. Let P be pattern.[[OriginalSource]].
-            pattern = Value::from_string(PrimitiveString::create(vm, regexp_pattern.pattern()));
+            pattern = Value::from_utf16_string(vm, regexp_pattern.pattern());
 
             // c. Let F be pattern.[[OriginalFlags]].
-            flags = Value::from_string(PrimitiveString::create(vm, regexp_pattern.flags()));
+            flags = Value::from_utf16_string(vm, regexp_pattern.flags());
         }
         // 8. Else,
         //     a. Let P be pattern.

@@ -26,6 +26,7 @@ use crate::painting::record::change_ticks::RowChanges;
 use crate::painting::record::paint::background_resolution::{
     root_clip_path_clips_root_background, root_paint_covers_canvas,
 };
+use crate::painting::record::paint::table_backgrounds;
 use crate::painting::record::svg_resources::MaskLayerSet;
 use crate::painting::space::Space;
 use crate::painting::{node_painting, paintable_geometry};
@@ -100,7 +101,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // embedded document’s used color scheme instead of a transparent canvas.
             if inputs.opaque_canvas {
                 this.recorder.fill_rect(
-                    inputs.bitmap_rect,
+                    inputs.bitmap_rect(),
                     inputs.uncaptured.canvas_color,
                     ForceDarkRole::Background,
                 );
@@ -115,7 +116,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             // would otherwise be applied twice.
             if inputs.uncaptured.background_color.alpha() == 255 || !root_paint_covers_canvas(this.source, root) {
                 this.recorder.fill_rect(
-                    inputs.bitmap_rect,
+                    inputs.bitmap_rect(),
                     inputs.uncaptured.background_color,
                     ForceDarkRole::Background,
                 );
@@ -178,6 +179,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
 
     fn producer_is_skipped(&mut self, owner: NodeSlotId, kind: ProducerKind) -> bool {
         draw_phase(kind).is_some_and(|phase| self.base_paint_facts(owner).paint_phase_mask & phase.bit() == 0)
+            || (kind == ProducerKind::ScrollMetadata && !self.may_record_async_scrolling_metadata(owner))
             || (kind != ProducerKind::Svg
                 && !self.is_recording_svg_resource_content()
                 && self.inputs.isolated_subtree.is_some()
@@ -351,9 +353,17 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
         let Some(published) = &self.source_recording else {
             return RowChanges::NONE;
         };
-        self.source
-            .paint_change_stamps(row)
-            .changes_since(published.recorded_as_of)
+        let changes_of = |row| {
+            self.source
+                .paint_change_stamps(row)
+                .changes_since(published.recorded_as_of)
+        };
+        let mut changes = changes_of(row);
+        // What a column paints depends on how the table places its cells.
+        if let Some(table) = table_backgrounds::table_of_column(self.source, row) {
+            changes.inputs |= changes_of(table).order;
+        }
+        changes
     }
 
     fn placement_of_row(&mut self, row: NodeSlotId) -> RowPlacement {
@@ -511,7 +521,6 @@ impl<O: Observer> AssemblyHost for PaintRecorder<'_, O> {
             }
             PaintOrderItem::Producer(producer) => {
                 let paints_nothing = crate::painting::record::assemble::producer_kinds(producer)
-                    .into_iter()
                     .all(|kind| self.producer_is_skipped(scope.owner, kind));
                 return paints_nothing.then(InkBound::nothing);
             }

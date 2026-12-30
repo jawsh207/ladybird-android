@@ -13,6 +13,8 @@
 #include <LibWebView/AutocompleteService.h>
 #include <LibWebView/CaptureAuthorizer.h>
 #include <LibWebView/CrashReportOutbox.h>
+#include <LibWebView/ExtensionPlaces.h>
+#include <LibWebView/HistoryStore.h>
 #include <LibWebView/NotificationBackend.h>
 #include <UI/Qt/Application.h>
 #include <UI/Qt/Bookmarks.h>
@@ -24,6 +26,7 @@
 #include <UI/Qt/RemoteView.h>
 #include <UI/Qt/SessionStore.h>
 #include <UI/Qt/StringUtils.h>
+#include <UI/Qt/SuggestionProvider.h>
 #include <UI/Qt/SystemIdleTime.h>
 #include <UI/Qt/Tab.h>
 #include <UI/Qt/WebContentView.h>
@@ -397,16 +400,45 @@ void HubConnection::extension_history_search(WebView::ExtensionHistorySearch sea
     auto answer = [reply = move(reply)](Vector<WebView::HistoryEntry> entries) {
         Vector<WebView::ExtensionHistoryPage> pages;
         pages.ensure_capacity(entries.size());
-        for (auto& entry : entries)
-            pages.unchecked_append({ .url = move(entry.url), .title = move(entry.title), .visit_count = entry.visit_count, .last_visit_time = entry.last_visited_time });
+        for (auto const& entry : entries)
+            pages.unchecked_append(WebView::ExtensionPlaces::history_page(entry));
         reply(pages);
     };
     // NB: Without a database connection of its own, the omnibox thread does not see the history of the UI's store.
     Application::the().autocomplete_service().search_history(search, [search = search, answer = move(answer)](auto entries) mutable {
         if (!entries.has_value())
-            entries = Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = search.visited_since, .visited_until = search.visited_until, .with_favicons = false, .match_each_word = true });
+            entries = Application::history_store().list_entries(search.text, 0, search.max_results, { .visited_since = UnixDateTime::from_milliseconds_since_epoch(search.visited_since_in_milliseconds), .visited_until = UnixDateTime::from_milliseconds_since_epoch(search.visited_until_in_milliseconds), .with_favicons = false, .match_each_word = true });
         answer(entries.release_value());
     });
+}
+
+bool HubConnection::record_history_visit(WebView::ExtensionHistoryVisit const& visit)
+{
+    auto recorded = Application::history_store().record_visit(visit.url, visit.title, UnixDateTime::from_milliseconds_since_epoch(visit.time_in_milliseconds), visit.transition);
+    if (!recorded.entry.has_value())
+        return false;
+    async_history_page_visited(WebView::ExtensionPlaces::history_page(*recorded.entry), recorded.title_changed);
+    return true;
+}
+
+void HubConnection::extension_add_history_visit(WebView::ExtensionHistoryVisit visit, IPC::Reply<bool> reply)
+{
+    reply(record_history_visit(visit));
+}
+
+bool HubConnection::remove_history_entry(URL::URL const& url)
+{
+    // NB: What was typed to reach a bookmarked page stays, so the omnibox keeps offering it.
+    auto remove_engagements = Application::bookmark_store().is_bookmarked(url, URL::ExcludeFragment::Yes) ? WebView::RemoveHistoryEntryEngagements::No : WebView::RemoveHistoryEntryEngagements::Yes;
+    auto result = Application::history_store().remove_entry_for_url(url, remove_engagements);
+    if (result == WebView::HistoryStore::Removal::Removed)
+        async_history_pages_removed(false, Vector<String> { url.serialize(URL::ExcludeFragment::Yes) });
+    return result != WebView::HistoryStore::Removal::Failed;
+}
+
+void HubConnection::extension_remove_history_entry(URL::URL url, IPC::Reply<bool> reply)
+{
+    reply(remove_history_entry(url));
 }
 
 // NB: Extensions get only the closed tabs of windows that are not private, and only those that were closed alone, as
@@ -462,6 +494,11 @@ void HubConnection::extension_bookmarks_read(IPC::Reply<String> reply)
     reply(Application::bookmark_store().serialize_items().serialized());
 }
 
+void HubConnection::extension_bookmarks_edit(String edit_json, IPC::Reply<String> reply)
+{
+    reply(WebView::ExtensionPlaces::edit_bookmarks(Application::bookmark_store(), edit_json));
+}
+
 void HubConnection::app_display_error_dialog(String message)
 {
     Application::the().display_error_dialog(message);
@@ -472,10 +509,17 @@ void HubConnection::app_display_openssl_mismatch(String curl_openssl_version, St
     Application::the().display_openssl_mismatch(curl_openssl_version, linked_openssl_version);
 }
 
-void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
+void HubConnection::app_display_update_check_result([[maybe_unused]] WebView::UpdateCheckResult::Kind kind, [[maybe_unused]] Optional<String> version, [[maybe_unused]] Optional<URL::URL> release_notes, [[maybe_unused]] WebView::InstallMethod install_method, [[maybe_unused]] bool has_artifact, [[maybe_unused]] WebView::UpdateCheckTrigger trigger)
 {
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    Application::the().display_update_check_result(kind, version, release_notes, install_method, trigger);
+    Application::the().display_update_check_result(kind, version, release_notes, install_method, has_artifact, trigger);
+#endif
+}
+
+void HubConnection::app_finish_update_download([[maybe_unused]] String version, [[maybe_unused]] WebView::UpdateDownloadResult result, [[maybe_unused]] ByteString path)
+{
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    Application::the().finish_update_download(version, result, move(path));
 #endif
 }
 
@@ -561,8 +605,25 @@ void HubConnection::new_tab_page_override_changed(Optional<URL::URL> url)
     }
 }
 
-void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts)
+void HubConnection::extension_suggestions_changed(u64 view_id, u64 load_serial, u64 query_id, Vector<WebView::ExtensionOmnibox::Suggestion> suggestions)
 {
+    SuggestionProvider::suggestions_changed(view_id, load_serial, query_id, move(suggestions));
+}
+
+void HubConnection::extension_default_suggestion_changed(u64 load_serial, String description)
+{
+    for (auto& entry : m_extension_keywords) {
+        if (entry.load_serial == load_serial) {
+            entry.description = move(description);
+            SuggestionProvider::default_suggestion_changed(load_serial, entry.description);
+            return;
+        }
+    }
+}
+
+void HubConnection::extension_shortcuts_changed(Vector<String> shortcuts, Vector<String> private_shortcuts, Vector<Hub::ExtensionKeyword> keywords)
+{
+    m_extension_keywords = move(keywords);
     if (shortcuts == m_extension_shortcuts && private_shortcuts == m_private_extension_shortcuts)
         return;
     m_extension_shortcuts = move(shortcuts);
@@ -716,6 +777,17 @@ Core::GeolocationProvider* HubConnection::ensure_geolocation_provider()
     m_geolocation_provider->on_authorization_change = [this] {
         async_geolocation_authorization_changed(m_geolocation_provider->authorization());
     };
+    m_geolocation_provider->on_system_prompt_change = [this](bool is_asking_user) {
+        m_geolocation_prompt = is_asking_user ? make<SystemPrompt>() : OwnPtr<SystemPrompt> {};
+    };
+    // A question would end full screen, and a try that fails without one looks the same as one that asks.
+    m_geolocation_provider->may_ask_user_unprompted = [] {
+        for (auto* widget : QApplication::topLevelWidgets()) {
+            if (auto* window = as_if<BrowserWindow>(widget); window && window->fullscreen_mode().is_api_fullscreen())
+                return false;
+        }
+        return true;
+    };
     async_geolocation_authorization_changed(m_geolocation_provider->authorization());
     return m_geolocation_provider.ptr();
 }
@@ -833,7 +905,22 @@ void HubConnection::capture_request_authorization(WebView::CaptureDevice device,
     auto* authorizer = Application::the().capture_authorizer();
     if (!authorizer)
         return reply(WebView::CaptureAuthorization::Authorized);
-    authorizer->request_authorization(device, move(reply));
+    if (authorizer->authorization(device) != WebView::CaptureAuthorization::NotDetermined)
+        return authorizer->request_authorization(device, move(reply));
+    authorizer->request_authorization(device, [reply = move(reply), prompt = make<SystemPrompt>()](WebView::CaptureAuthorization authorization) mutable {
+        reply(authorization);
+    });
+}
+
+void HubConnection::system_prompt_did_open()
+{
+    m_system_prompts_of_hub.append(make<SystemPrompt>());
+}
+
+void HubConnection::system_prompt_did_close()
+{
+    if (!m_system_prompts_of_hub.is_empty())
+        (void)m_system_prompts_of_hub.take_last();
 }
 
 void HubConnection::default_browser_make_default(IPC::Reply<WebView::MakeDefaultBrowserResult> reply)
@@ -1073,12 +1160,6 @@ void HubConnection::view_state_changed(u64 view_id, Hub::ViewState state)
         if (Application::the().active_view() == view)
             Application::the().update_actions_for_active_view();
     }
-}
-
-void HubConnection::view_load_start(u64 view_id)
-{
-    if (auto* view = RemoteView::find(view_id); view && view->on_load_start)
-        view->on_load_start();
 }
 
 void HubConnection::view_load_finish(u64 view_id, URL::URL url)

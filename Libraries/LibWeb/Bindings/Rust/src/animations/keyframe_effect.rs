@@ -12,11 +12,11 @@ use core::ptr::{NonNull, null_mut};
 
 use ak::Utf16String;
 use libjs_rust::api::{
-    ErrorKind, ErrorType, Gc, MarkedVec, Object, PrimitiveString, PropertyKey, PropertyKind, Realm, Trace, Value,
-    Visitor, Vm, get_iterator_from_method_impl, is_host_instance_of, iterator_step_value,
+    ErrorKind, ErrorType, Gc, MarkedVec, Object, PropertyKey, PropertyKind, Realm, Trace, Value, Visitor, Vm,
+    get_iterator_from_method_impl, is_host_instance_of, iterator_step_value,
 };
 use libweb_rust::typed_om::parse_a_numeric_value;
-pub(crate) use libweb_rust::web_animations::CompositeOperation;
+pub(crate) use libweb_rust::web_animations::{CompositeOperation, IterationCompositeOperation};
 use libweb_rust::web_animations::{
     CompositeOperationOrAuto, CssKeyframeValues, EffectRecordRef, KeyframePropertyName, KeyframeSetInput,
     KeyframeSetRef, PROPERTY_ID_CUSTOM, PROPERTY_ID_FLOAT, PROPERTY_ID_OFFSET, ParsedEasing, ParsedPseudoElement,
@@ -48,6 +48,7 @@ pub(crate) struct KeyframeEffectOptions {
     pub(crate) parent: EffectTiming,
     pub(crate) composite: CompositeOperation,
     pub(crate) pseudo_element: Option<Utf16String>,
+    pub(crate) iteration_composite: IterationCompositeOperation,
 }
 
 /// The union (unrestricted double or KeyframeEffectOptions) of the options of the KeyframeEffect constructor.
@@ -163,7 +164,7 @@ impl Clone for ProcessedKeyframe {
 }
 
 fn type_error(message: String) -> Exception {
-    Exception::TypeError(Utf16String::from_utf8(&message))
+    Exception::type_error(&message)
 }
 
 fn display(string: &Utf16String) -> String {
@@ -401,7 +402,7 @@ fn animation_properties(vm: &Vm, keyframe_object: Gc<Object>) -> WebIdlResult<Ve
     }
 
     // 6. Sort animation properties in ascending order by the Unicode codepoints that define each property name.
-    animation_properties.sort_by(|a, b| a.to_utf16().cmp(&b.to_utf16()));
+    animation_properties.sort();
 
     Ok(animation_properties)
 }
@@ -413,9 +414,7 @@ fn animation_properties(vm: &Vm, keyframe_object: Gc<Object>) -> WebIdlResult<Ve
 fn keyframe_member(vm: &Vm, keyframe_object: Gc<Object>, name: &str, default: Option<&[u8]>) -> WebIdlResult<Value> {
     let value = keyframe_object.get(vm, &PropertyKey::from_utf8(name))?;
     Ok(match default {
-        Some(default) if value.is_undefined() => {
-            Value::from_string(PrimitiveString::create(vm, Utf16String::from_ascii(default)))
-        }
+        Some(default) if value.is_undefined() => Value::from_utf16_string(vm, Utf16String::from_ascii(default)),
         _ => value,
     })
 }
@@ -954,10 +953,10 @@ pub(super) fn pseudo_element_parsing(value: Option<&Utf16String>) -> WebIdlResul
     };
     match parse_pseudo_element_selector(value) {
         Some(pseudo_element) => Ok(Some(pseudo_element)),
-        None => Err(Exception::syntax_error(Utf16String::from_utf8(&format!(
-            "Invalid pseudo-element selector: \"{}\"",
-            display(value)
-        )))),
+        None => Err(Exception::dom(
+            "SyntaxError",
+            &format!("Invalid pseudo-element selector: \"{}\"", display(value)),
+        )),
     }
 }
 
@@ -1046,6 +1045,11 @@ impl KeyframeEffect {
         self.invalidate();
     }
 
+    fn set_iteration_composite_operation(&self, iteration_composite: IterationCompositeOperation) {
+        self.effect.record().set_iteration_composite(iteration_composite);
+        self.invalidate();
+    }
+
     /// Sets the keyframes of the effect to the processed keyframes.
     pub(crate) fn set_processed_keyframes(&self, keyframes: Vec<ProcessedKeyframe>) {
         self.set_processed_keyframes_copied_from(keyframes, None);
@@ -1126,11 +1130,11 @@ impl KeyframeEffect {
         // NB: This is the default when constructed.
 
         // 4. Let timing input be the result corresponding to the first matching condition below:
-        let (timing_input, composite) = match options {
+        let (timing_input, composites) = match options {
             //     If options is a KeyframeEffectOptions object,
             //         Let timing input be options.
             UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
-                (options.parent, Some(options.composite))
+                (options.parent, Some((options.composite, options.iteration_composite)))
             }
             //     Otherwise (if options is a double),
             //         Let timing input be a new EffectTiming object with all members set to their default values and
@@ -1176,8 +1180,9 @@ impl KeyframeEffect {
         //    When assigning this property, the error-handling defined for the corresponding setter on the KeyframeEffect
         //    interface is applied. If the setter requires an exception to be thrown for the value specified by options,
         //    this procedure must throw the same exception and abort all further steps.
-        if let Some(composite) = composite {
+        if let Some((composite, iteration_composite)) = composites {
             effect.set_composite_operation(composite);
+            effect.set_iteration_composite_operation(iteration_composite);
         }
 
         // 7. Initialize the set of keyframes by performing the procedure defined for setKeyframes() passing keyframes as
@@ -1227,6 +1232,7 @@ impl KeyframeEffect {
 
         //   - composite operation, and
         effect.set_composite_operation(source.effect.record().composite());
+        effect.set_iteration_composite_operation(source.effect.record().iteration_composite());
 
         //   - all specified timing properties:
 
@@ -1293,6 +1299,24 @@ impl KeyframeEffect {
 
     pub(crate) fn set_composite(&self, _cx: &BrandedCallContext<'_>, value: CompositeOperation) -> WebIdlResult<()> {
         self.set_composite_operation(value);
+        Ok(())
+    }
+
+    // https://drafts.csswg.org/web-animations-2/#dom-keyframeeffect-iterationcomposite
+    pub(crate) fn iteration_composite(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+    ) -> WebIdlResult<IterationCompositeOperation> {
+        self.effect.update_style_if_needed();
+        Ok(self.effect.record().iteration_composite())
+    }
+
+    pub(crate) fn set_iteration_composite(
+        &self,
+        _cx: &BrandedCallContext<'_>,
+        value: IterationCompositeOperation,
+    ) -> WebIdlResult<()> {
+        self.set_iteration_composite_operation(value);
         Ok(())
     }
 
@@ -1377,7 +1401,7 @@ impl KeyframeEffect {
 
         // NB: The getKeyframes() algorithm returns a fresh sequence of fresh objects on every invocation.
         let keyframes = MarkedVec::new(vm);
-        let string = |string: Utf16String| Value::from_string(PrimitiveString::create(vm, string));
+        let string = |string: Utf16String| Value::from_utf16_string(vm, string);
         for keyframe in reflected_keyframes {
             let object = Object::create(vm, realm, Some(realm.intrinsics().object_prototype(vm)));
             keyframes.push(StoredValue::from(Value::from_object(object)));

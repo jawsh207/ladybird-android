@@ -297,6 +297,7 @@ public:
     Optional<Web::PageId> page_id_for_compositor_context_id(Web::CompositorContextId) const;
     bool has_requested_close() const { return m_requested_close; }
     void close_server_if_unused();
+    void render_svg_icon(Core::AnonymousBuffer const&, Gfx::IntSize, Web::CSS::PreferredColorScheme, IPC::ReplyCallback<Optional<Gfx::ShareableBitmap>>);
 
     pid_t pid() const { return m_child_identity.pid; }
     u64 child_id() const { return m_child_identity.child_id; }
@@ -438,7 +439,7 @@ private:
 
     ErrorOr<void> connect_audio_server_client(IPC::ChannelEnd<AudioServerEndpoint> client);
     ErrorOr<void> ensure_audio_server_controller();
-    ErrorOr<void> initialize_audio_server_controller();
+    void initialize_audio_server_controller();
     ErrorOr<void> tell_audio_server_of_capture_permission();
     ErrorOr<void> tell_audio_server_of_playback_authorization(Audio::PlaybackGroupId);
     void did_change_audio_playback_audibility(Audio::PlaybackGroupId, Audio::Audibility);

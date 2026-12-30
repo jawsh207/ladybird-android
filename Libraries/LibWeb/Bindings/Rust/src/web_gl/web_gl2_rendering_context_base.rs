@@ -51,7 +51,7 @@ use super::web_gl_uniform_location::WebGLUniformLocation;
 use super::web_gl_vertex_array_object::WebGLVertexArrayObject;
 use crate::bindings::WebIdlResult;
 use crate::bindings::conversions::ArrayBufferView;
-use crate::bindings::interface::{Inherits, Ref};
+use crate::bindings::interface::Ref;
 use crate::bindings::world::{self, BrandedCallContext, ToWorldValue};
 
 pub(crate) enum Uint32List {
@@ -785,9 +785,6 @@ impl RenderingContext<WebGL2> {
         location: Option<Ref<WebGLUniformLocation>>,
         v0: u32,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
         let Some(location_handle) = self.uniform_location_handle(location) else {
             return Ok(());
         };
@@ -802,9 +799,6 @@ impl RenderingContext<WebGL2> {
         v0: u32,
         v1: u32,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
         let Some(location_handle) = self.uniform_location_handle(location) else {
             return Ok(());
         };
@@ -820,9 +814,6 @@ impl RenderingContext<WebGL2> {
         v1: u32,
         v2: u32,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
         let Some(location_handle) = self.uniform_location_handle(location) else {
             return Ok(());
         };
@@ -839,9 +830,6 @@ impl RenderingContext<WebGL2> {
         v2: u32,
         v3: u32,
     ) -> WebIdlResult<()> {
-        let Some(location) = location else {
-            return Ok(());
-        };
         let Some(location_handle) = self.uniform_location_handle(location) else {
             return Ok(());
         };
@@ -1574,8 +1562,7 @@ impl RenderingContext<WebGL2> {
             return Ok(());
         };
         // NB: GL refuses to delete an active transform feedback object.
-        if transform_feedback.activity.active.get()
-            && matches!(transform_feedback.parent().handle_for_query(self), Ok(Some(_)))
+        if transform_feedback.activity.active.get() && matches!(transform_feedback.handle_for_query(self), Ok(Some(_)))
         {
             self.set_error(GL_INVALID_OPERATION);
             return Ok(());

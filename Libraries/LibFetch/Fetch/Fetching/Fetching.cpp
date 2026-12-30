@@ -289,20 +289,22 @@ static bool is_request_from_an_svg_image(Infrastructure::Request const& request)
 }
 
 // https://fetch.spec.whatwg.org/#concept-main-fetch
-Optional<String> host_to_match_against_known_hsts_hosts(Infrastructure::Request const& request)
+Optional<String> host_to_match_against_known_hsts_hosts(URL::URL const& url)
 {
     // 10. Set request’s current URL’s scheme to "https" if all of the following conditions are true:
     if (
         // - request’s current URL’s scheme is "http"
-        request.current_url().scheme() == "http"sv
+        url.scheme() == "http"sv
         // - request’s current URL’s host is a domain
-        && request.current_url().host().has_value() && request.current_url().host()->is_domain()
+        && url.host().has_value() && url.host()->is_domain()
+        // - request's current URL's host's public suffix is not "localhost" or "localhost."
+        && !url.host()->is_loopback_or_localhost()
         // - Matching request’s current URL’s host per Known HSTS Host Domain Name Matching results in either a
         //   superdomain match with an asserted includeSubDomains directive or a congruent match (with or without an
         //   asserted includeSubDomains directive) [HSTS]
         // FIXME: or DNS resolution for the request finds a matching HTTPS RR per section 9.5 of [SVCB].
     ) {
-        return request.current_url().host()->get<String>();
+        return url.host()->get<String>();
     }
     return {};
 }
@@ -560,7 +562,7 @@ MainFetchPreparation prepare_main_fetch(Infrastructure::FetchParams const& fetch
     }
 
     // 10. Set request’s current URL’s scheme to "https" if all of the following conditions are true:
-    auto host = host_to_match_against_known_hsts_hosts(*request);
+    auto host = host_to_match_against_known_hsts_hosts(request->current_url());
     if (!host.has_value())
         return { move(response), {} };
     if (auto is_known_hsts_host = known_hsts_host_provider.known_answer(*host); is_known_hsts_host.has_value()) {
@@ -705,7 +707,9 @@ void run_main_fetch_parallel_steps(Engine::MainFetchInput input, NonnullRefPtr<E
             internal_response->set_navigation_timing_allow_values_list(request->navigation_timing_allow_values_list());
 
         // 19. If request’s timing allow failed flag is unset, then set internalResponse’s timing allow passed flag.
-        if (!request->timing_allow_failed())
+        // AD-HOC: A preloaded response has the flag if it passed the check for the request that it was fetched for. This
+        //         one was never checked.
+        if (!request->timing_allow_failed() && !fetch_params->preloaded_response_candidate().has<NonnullRefPtr<Infrastructure::Response>>())
             internal_response->set_timing_allow_passed(true);
 
         // 20. If response is not a network error and any of the following returns blocked
@@ -2442,7 +2446,7 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
 
         // 23. Run the WebDriver BiDi before request sent steps with request.
         // AD-HOC: Their update of the request's headers applies to httpRequest, which is the request Fetch sends.
-        update_request_headers_for_webdriver_bidi(*http_fetch_params);
+        update_request_headers_for_webdriver_bidi(http_fetch_params->engine_record()->network_activity_observers(), *http_request);
         if (can_wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent)) {
             auto returned_pending_response = PendingResponse::create(fetch_params);
             wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr, request, [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::NetworkDecision const& decision, RefPtr<Infrastructure::Response> continued_response) {

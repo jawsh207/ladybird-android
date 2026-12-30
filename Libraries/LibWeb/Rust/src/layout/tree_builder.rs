@@ -1600,7 +1600,7 @@ pub(crate) fn find_first_letter_in_text(
     next_grapheme_boundary: impl Fn(usize) -> usize,
     code_point_facts: impl Fn(u32) -> CodePointCategoryFacts,
 ) -> FirstLetterTarget {
-    // NB: Matches the first-letter text pattern: (P (Zs|P)*)? (L|N|S) ((Zs|P-(Ps|Pd))* (P-(Ps|Pd))?)?
+    // NB: Matches the first-letter text pattern: (P (Zs|P)*)? (L|N|S) ((Zs|P-(Ps|Pd))* P-(Ps|Pd))?
 
     let code_units = text.len();
     let mut match_start = 0;
@@ -1660,9 +1660,10 @@ pub(crate) fn find_first_letter_in_text(
 
         let mut letter_end = next_grapheme_boundary(cursor);
 
-        // Trailing group: greedy match of (Zs|P-(Ps|Pd))*.
-        while letter_end < code_units {
-            let code_point = code_point_at(text, letter_end);
+        // Trailing group: greedy match of (Zs|P-(Ps|Pd))*, up to the last punctuation in it.
+        let mut cursor = letter_end;
+        while cursor < code_units {
+            let code_point = code_point_at(text, cursor);
             let facts = code_point_facts(code_point);
             // For the trailing run: Zs excluding U+3000 IDEOGRAPHIC SPACE and word separators.
             // NB: css-text-4 defines word separators as a non-exhaustive list, but of the seven code
@@ -1678,7 +1679,10 @@ pub(crate) fn find_first_letter_in_text(
             if !is_trailing_intervening_space && !is_trailing_punctuation {
                 break;
             }
-            letter_end = next_grapheme_boundary(letter_end);
+            cursor = next_grapheme_boundary(cursor);
+            if is_trailing_punctuation {
+                letter_end = cursor;
+            }
         }
 
         return FirstLetterTarget {
@@ -1917,6 +1921,13 @@ enum FirstLetterSearch {
     Found(FirstLetterTarget),
 }
 
+fn first_letter_search_skips(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
+    let data = host.data(node);
+    is_marker_content(data)
+        || (node_facts::kind_is_box(data.kind.get()) && node_is_out_of_flow(host, node))
+        || node_facts::kind_is_svg_resource_box(data.kind.get())
+}
+
 // https://drafts.csswg.org/css-pseudo-4/#first-letter-application
 fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode) -> FirstLetterSearch {
     if !node_facts::has_flag(host.data(block), NodeFlag::Anonymous)
@@ -1934,13 +1945,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
                 is_root = false;
                 return TraversalDecision::Continue;
             }
-            let data = host.data(node);
-            if is_marker_content(data)
-                || node_is_out_of_flow(host, node)
-                || node_facts::kind_is_svg_resource_box(data.kind.get())
-            {
+            if first_letter_search_skips(host, node) {
                 return TraversalDecision::SkipChildrenAndContinue;
             }
+            let data = host.data(node);
             if node_facts::kind_is_text(data.kind.get()) {
                 let target = find_first_letter_in_layout_text(host, node);
                 if target.blocked_by_preserved_line_break {
@@ -1969,15 +1977,12 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
     // so walk into each in-flow block child in document order until one yields a letter.
     let mut child = host.first_child(block);
     while !child.is_invalid() {
-        let data = host.data(child);
-        let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
-        if is_marker_content(data)
-            || node_is_out_of_flow(host, child)
-            || node_facts::kind_is_svg_resource_box(data.kind.get())
-        {
+        if first_letter_search_skips(host, child) {
             child = host.next_sibling(child);
             continue;
         }
+        let data = host.data(child);
+        let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
         if !node_facts::kind_is_block_container(data.kind.get()) {
             break;
         }

@@ -13,6 +13,7 @@ mod harness;
 mod scripted_http_server;
 mod tls_server;
 
+mod accept_encoding;
 mod alternative_services;
 mod certificate_exceptions;
 mod cookie_responses;
@@ -33,3 +34,4 @@ mod shared_connections;
 mod site_binding;
 mod supplied_credentials;
 mod unspecified_addresses;
+mod websocket_messages;

@@ -14,7 +14,6 @@
 #include <AK/Utf16StringBuilder.h>
 #include <LibAudio/ClientConnection.h>
 #include <LibCamera/ClientConnection.h>
-#include <LibCompositing/DisplayList/DisplayListResources.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/System.h>
 #include <LibCore/ThreadEventQueue.h>
@@ -31,6 +30,7 @@
 #include <LibMediaCodecs/Limits.h>
 #include <LibThreading/Thread.h>
 #include <LibURL/Parser.h>
+#include <LibWeb/Animations/RustFFI.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/Wrappable.h>
 #include <LibWeb/CSS/PropertyID.h>
@@ -42,7 +42,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/DOM/EventTarget.h>
-#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOM/Text.h>
 #include <LibWeb/DOMURL/DOMURL.h>
@@ -101,7 +100,6 @@
 #include <LibWeb/WebAudio/AudioServerConnection.h>
 #include <LibWeb/WebDriver/Actions.h>
 #include <LibWeb/WebDriver/JSON.h>
-#include <LibWeb/WebIDL/AbstractOperations.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
 #include <LibWeb/WebIDL/Promise.h>
 #include <LibWebCommon/Bindings/Internals.h>
@@ -146,21 +144,6 @@ static InternalsInputTraceRecord internals_input_trace_record(InputTraceRecord c
         .decision = record.decision,
     };
 }
-
-// Same as Internals.idl
-// The statistics of the style updates of a document, StyleUpdateStatistics in Bindings/Rust/src/internals/internals.rs.
-struct InternalsStyleUpdateStatistics {
-    u64 reaction_batch_runs;
-    u64 reaction_elements;
-    u64 published_reactions;
-    u64 transaction_setups;
-    u64 transaction_setup_microseconds;
-    u64 update_microseconds;
-    u64 submission_microseconds;
-    u64 bridge_microseconds;
-    u64 apply_microseconds;
-    u64 remainder_microseconds;
-};
 
 static u16 s_echo_server_port { 0 };
 static u16 s_https_echo_server_port { 0 };
@@ -1282,7 +1265,6 @@ FlatPtr web_internals_current_cursor(HTML::Window&);
 FlatPtr web_internals_current_cursor_pixel(HTML::Window&, i32 x, i32 y);
 FlatPtr web_internals_drag_image_rect(HTML::Window&);
 FlatPtr web_internals_drag_image_pixel(HTML::Window&, i32 x, i32 y);
-FlatPtr web_internals_theme_color(HTML::Window&);
 FlatPtr web_internals_selected_text_for_clipboard(HTML::Window&);
 void web_internals_find_in_page(HTML::Window&, FlatPtr query, bool highlight_all, bool case_sensitive, bool dim_page);
 void web_internals_find_in_page_next_match(HTML::Window&);
@@ -1356,7 +1338,6 @@ void web_internals_send_key_input_through_ui_process(DOM::Document&, WebDriver::
 void web_internals_hold_next_frame(bool layout);
 u64 web_internals_wheel_event_listener_state_generation(HTML::Window&);
 void web_internals_compositor_animation_timers(HTML::Window&, bool* wakeup_is_armed, bool* observation_is_armed);
-void web_internals_style_update_statistics(HTML::Window&, InternalsStyleUpdateStatistics*);
 void web_internals_for_each_active_document_of_frames(HTML::Window&, void* context, void (*append)(void* context, DOM::Document&));
 FlatPtr web_internals_last_frame_presented_by(GC::Cell& document);
 FlatPtr web_internals_display_list_window_scroll_positions(GC::Cell& document);
@@ -1387,7 +1368,6 @@ bool web_internals_headless(HTML::Window&);
 bool web_internals_screen_wake_lock_active(HTML::Window&);
 bool web_internals_needs_repaint(HTML::Window&);
 bool web_internals_needs_display_list_record(HTML::Window&);
-void web_internals_update_style(HTML::Window&);
 void web_internals_set_user_style(HTML::Window&, FlatPtr source);
 void web_internals_set_preferred_color_scheme(HTML::Window&, FlatPtr color_scheme);
 void web_internals_set_page_focus(HTML::Window&, bool has_focus);
@@ -1516,13 +1496,6 @@ FlatPtr web_internals_drag_image_rect(HTML::Window& window)
 FlatPtr web_internals_drag_image_pixel(HTML::Window& window, i32 x, i32 y)
 {
     return raw_nullable_string(drag_image_pixel(window, x, y));
-}
-
-FlatPtr web_internals_theme_color(HTML::Window& window)
-{
-    auto& document = window.associated_document();
-    Layout::ForcedReadScope read { document };
-    return Utf16String::from_utf8(document.theme_color(read).to_string()).into_raw();
 }
 
 FlatPtr web_internals_selected_text_for_clipboard(HTML::Window& window)
@@ -2029,23 +2002,6 @@ void web_internals_compositor_animation_timers(HTML::Window& window, bool* wakeu
     *observation_is_armed = document.compositor_animation_observation_timer_is_active();
 }
 
-void web_internals_style_update_statistics(HTML::Window& window, InternalsStyleUpdateStatistics* out)
-{
-    auto const& statistics = window.associated_document().style_update_statistics();
-    *out = {
-        .reaction_batch_runs = statistics.style_engine_reaction_batch_runs,
-        .reaction_elements = statistics.style_engine_reaction_elements,
-        .published_reactions = statistics.style_engine_published_reactions,
-        .transaction_setups = statistics.style_engine_transaction_setups,
-        .transaction_setup_microseconds = statistics.style_engine_transaction_setup_microseconds,
-        .update_microseconds = statistics.style_update_microseconds,
-        .submission_microseconds = statistics.style_update_submission_microseconds,
-        .bridge_microseconds = statistics.style_update_bridge_microseconds,
-        .apply_microseconds = statistics.style_update_apply_microseconds,
-        .remainder_microseconds = statistics.style_update_remainder_microseconds,
-    };
-}
-
 void web_internals_for_each_active_document_of_frames(HTML::Window& window, void* context, void (*append)(void* context, DOM::Document&))
 {
     for (auto const& navigable : window.associated_document().inclusive_descendant_navigables()) {
@@ -2100,7 +2056,7 @@ void web_internals_update_compositor_animations(HTML::Window& window)
 
 bool web_internals_run_empty_animation_style_update_for_testing(HTML::Window& window)
 {
-    return window.associated_document().run_empty_animation_style_update_for_testing();
+    return Animations::RustFFI::animations_document_run_empty_animation_style_update_for_testing(&window.associated_document());
 }
 
 void web_internals_arm_compositor_animation_timers_for_testing(HTML::Window& window)
@@ -2118,9 +2074,9 @@ void web_internals_force_visual_context_tree_rebuild_on_next_compositor_animatio
     window.associated_document().force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing();
 }
 
-void web_internals_request_reentrant_animation_style_flush_for_testing(HTML::Window& window, GC::Cell& node)
+void web_internals_request_reentrant_animation_style_flush_for_testing(HTML::Window&, GC::Cell& node)
 {
-    window.associated_document().request_reentrant_animation_style_flush_for_testing(as<DOM::Node>(node));
+    Animations::RustFFI::animations_request_reentrant_animation_style_flush_for_testing(&as<DOM::Node>(node));
 }
 
 void web_internals_request_full_layout_tree_update(HTML::Window& window)
@@ -2262,11 +2218,6 @@ bool web_internals_needs_display_list_record(HTML::Window& window)
     window.associated_document().update_highlight_states_if_needed(read);
     auto local_root = local_root_of(window);
     return local_root && local_root->needs_to_record_display_list();
-}
-
-void web_internals_update_style(HTML::Window& window)
-{
-    window.associated_document().update_style();
 }
 
 void web_internals_set_user_style(HTML::Window& window, FlatPtr source)

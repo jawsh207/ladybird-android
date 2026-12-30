@@ -14,7 +14,6 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{Gc, Realm, Trace};
 
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
 use crate::bindings::interface::{Ref, Wrappable, inherits};
 use crate::media_source_extensions::source_buffer::SourceBuffer;
 
@@ -38,12 +37,6 @@ impl Wrappable for ManagedSourceBuffer {
 
     fn finalize(source_buffer: Ref<Self>) {
         source_buffer.source_buffer.finalize_engine();
-    }
-}
-
-impl GetTheParent for ManagedSourceBuffer {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 

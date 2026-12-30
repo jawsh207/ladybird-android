@@ -11,11 +11,11 @@
 #include <LibGC/Heap.h>
 #include <LibGC/WeakHashSet.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibWeb/CSS/Sizing.h>
 #include <LibWeb/HTML/DecodedImageData.h>
 #include <LibWeb/HTML/PaintConfig.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/ImagePaint.h>
+#include <LibWebCommon/CSS/SizeWithAspectRatio.h>
 #include <LibWebCommon/Page/PageId.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
 
@@ -25,6 +25,8 @@ namespace Web::SVG {
 // resolves once the document has loaded completely.
 using SVGImageDecodePromise = Core::Promise<GC::Root<HTML::DecodedImageData>>;
 WEB_API NonnullRefPtr<SVGImageDecodePromise> decode_svg_image(GC::Ref<Page>, URL::URL const&, ReadonlyBytes encoded_svg);
+
+WEB_API NonnullRefPtr<Core::Promise<RefPtr<Gfx::Bitmap const>>> render_svg_icon(GC::Ref<Page>, ReadonlyBytes, Gfx::IntSize, CSS::PreferredColorScheme);
 
 // The client of the page of the documents of SVG images, see decode_svg_image().
 class SVGPageClient final : public PageClient {

@@ -18,8 +18,7 @@
 #include <LibTextCodec/Decoder.h>
 #include <LibWeb/CSS/Parser/Parser.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
+#include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/DocumentFragment.h>
 #include <LibWeb/DOM/Element.h>
@@ -27,7 +26,6 @@
 #include <LibWeb/DOM/NamedNodeMap.h>
 #include <LibWeb/DOM/QualifiedName.h>
 #include <LibWeb/DOM/Text.h>
-#include <LibWeb/HTML/CustomElements/CustomElementDefinition.h>
 #include <LibWeb/HTML/CustomElements/CustomElementRegistry.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/EventNames.h>
@@ -167,6 +165,7 @@ enum class TheEndOperation : u8 {
     ReportFinishedLoading,
     NotifyOfReadiness,
     DiscardSpeculativePreloads,
+    StopSharingResponses,
     UpdateLayoutIfContainerIsRendered,
     SetDOMContentLoadedEventStartTime,
     LogDOMContentLoadedStatsEvent,
@@ -205,6 +204,9 @@ void web_html_the_end_stop_timeout(Platform::Timer&);
 
 // Defined in Bindings/Rust/src/html/preload_entry.rs.
 void web_html_discard_speculative_preloads(DOM::Document&);
+
+// Defined in Bindings/Rust/src/html/shared_responses.rs.
+void web_html_stop_sharing_responses(DOM::Document&);
 }
 
 HTMLParser::ParserlessCompletionToken HTMLParser::parserless_completion_token(DOM::Document const& document)
@@ -283,6 +285,9 @@ void web_html_the_end_run(DOM::Document& document, TheEndOperation operation)
         return;
     case TheEndOperation::DiscardSpeculativePreloads:
         web_html_discard_speculative_preloads(document);
+        return;
+    case TheEndOperation::StopSharingResponses:
+        web_html_stop_sharing_responses(document);
         return;
     case TheEndOperation::UpdateLayoutIfContainerIsRendered:
         if (auto navigable = document.navigable(); navigable && navigable->container()) {
@@ -450,22 +455,6 @@ static decltype(auto) with_view_code_units(Utf16View string, Callback callback)
     if (string.has_latin1_storage())
         return callback(string.latin1_span().data(), nullptr, string.length_in_code_units());
     return callback(nullptr, reinterpret_cast<u16 const*>(string.utf16_span().data()), string.length_in_code_units());
-}
-
-// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-dimension-values
-// NB: libweb_rust runs the algorithm, see Rust/src/html/microsyntaxes.rs.
-RefPtr<CSS::StyleValue const> parse_dimension_value(Utf16View input, double& unclamped_value, bool& has_asterisk_suffix)
-{
-    bool is_percentage = false;
-    double value = 0;
-    auto parsed = with_view_code_units(input, [&](u8 const* latin1, u16 const* utf16, size_t length) {
-        return DOM::RustFFI::rust_html_parse_dimension_value(latin1, utf16, length, &is_percentage, &value, &unclamped_value, &has_asterisk_suffix);
-    });
-    if (!parsed)
-        return nullptr;
-    if (is_percentage)
-        return CSS::PercentageStyleValue::create(CSS::Percentage(value));
-    return CSS::LengthStyleValue::create(CSS::Length::make_px(value));
 }
 
 // https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-a-legacy-colour-value

@@ -8,18 +8,16 @@
 
 use core::ptr::NonNull;
 
-use crate::dom::collection::COLLECTION_OF_NODES;
 use crate::dom::collection::CollectionCell;
 use crate::dom::collection::CollectionFilter;
-use crate::dom::collection::CollectionNames;
-use crate::dom::collection::CollectionRecipe;
-use crate::dom::collection::cached_collection_made_by;
+use crate::dom::collection::cached_collection;
+use crate::dom::dispatch::{click_labeled_control, mouse_event_facts};
 use crate::dom::element_core::INPUT_TYPE_STATE_HIDDEN;
 use crate::dom::element_kind_facts::HTML_ELEMENT_CATEGORIES_DEPEND_ON_INPUT_TYPE;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_LABELABLE;
 use crate::dom::element_kind_facts::ladybird_html_element_categories;
 use crate::dom::event::EventRef;
-use crate::dom::hooks;
+use crate::dom::hooks::event_handler_of_document;
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -27,8 +25,10 @@ use crate::html::focus::run_focusing_steps_for;
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::form_owner::form_owner;
 use crate::html::form_owner::is_form_associated_custom_element;
+use crate::html::key_input_hooks::pointers_hooks;
 use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
+use crate::selection::core::get_selection;
 use crate::stage::MainThread;
 
 /// The bit of the class state of a label element that is set while its activation behavior clicks its labeled control.
@@ -51,11 +51,7 @@ pub(crate) fn is_labelable(element: NodeRef) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#dom-lfe-labels
-pub(crate) fn labels(
-    main_thread: &mut MainThread<'_>,
-    element: NodeRef,
-    make: impl FnOnce(CollectionRecipe) -> NonNull<CollectionCell>,
-) -> Option<NonNull<CollectionCell>> {
+pub(crate) fn labels(main_thread: &mut MainThread<'_>, element: NodeRef) -> Option<NonNull<CollectionCell>> {
     // Labelable elements and all input elements have a live NodeList object associated with them that represents the
     // list of label elements, in tree order, whose labeled control is the element in question. The labels IDL attribute
     // of labelable elements that are not form-associated custom elements, and the labels IDL attribute of input
@@ -65,16 +61,11 @@ pub(crate) fn labels(
     if !is_labelable(element) {
         return None;
     }
-    let filter = CollectionFilter::LabelsOfElement;
-    let recipe = CollectionRecipe {
-        scope: filter.scope_of_cached_collection(),
-        filter,
-        flags: COLLECTION_OF_NODES,
-        names: CollectionNames::default(),
-    };
-    Some(cached_collection_made_by(main_thread, element, filter, |_| {
-        make(recipe)
-    }))
+    Some(cached_collection(
+        main_thread,
+        element,
+        CollectionFilter::LabelsOfElement,
+    ))
 }
 
 /// https://html.spec.whatwg.org/multipage/forms.html#labeled-control
@@ -188,19 +179,25 @@ pub(crate) fn activation_behavior(
         return;
     };
 
-    // NB: C++ ignores a click that ends a drag selection, which it checks as it clicks the control. That check and
-    //     this one read state that neither changes.
     if is_disabled_form_control(main_thread, control) {
         return;
     }
 
-    core.set_class_state(core.class_state() | LABEL_CLICK_IN_PROGRESS);
-    let clicked = hooks::click_labeled_control(main_thread, label, event, control);
-    let core = label.element_core().expect("a label element is an element");
-    core.set_class_state(core.class_state() & !LABEL_CLICK_IN_PROGRESS);
-    if !clicked {
+    // NB: If a click was fired after a drag selection was made on the label element, do not propagate the click
+    //     event to the input element. This allows the user to e.g. copy the label's text.
+    let document = label.document();
+    if mouse_event_facts(main_thread, event).is_some_and(|event| event.detail == 1)
+        && get_selection(document).is_some_and(|selection| !selection.is_composed_collapsed(main_thread))
+        && let Some(handler) = event_handler_of_document(main_thread, document).non_null()
+        && (pointers_hooks(main_thread).is_handling_mouse_selection)(handler)
+    {
         return;
     }
+
+    core.set_class_state(core.class_state() | LABEL_CLICK_IN_PROGRESS);
+    click_labeled_control(main_thread, control, event);
+    let core = label.element_core().expect("a label element is an element");
+    core.set_class_state(core.class_state() & !LABEL_CLICK_IN_PROGRESS);
 
     run_focusing_steps_for(main_thread, control);
 }

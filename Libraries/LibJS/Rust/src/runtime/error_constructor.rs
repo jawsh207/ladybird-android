@@ -6,7 +6,7 @@
 
 use libgc_api::Trace;
 
-use crate::gc::class::{GcCell, define_cell};
+use crate::gc::class::GcCell;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -23,24 +23,12 @@ use crate::runtime::error_prototype::stack_string_of;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
-use crate::runtime::primitive_string::PrimitiveString;
+use crate::runtime::native_function::{NativeFunction, define_constructor, define_native_function_class, raw_native};
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_descriptor::PropertyDescriptor;
 use crate::runtime::realm::Realm;
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct ErrorConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    ErrorConstructor,
-    initialize: ErrorConstructor::initialize,
-    call: ErrorConstructor::call,
-    construct: ErrorConstructor::construct
-);
+define_constructor!(ErrorConstructor, Error);
 
 pub(crate) static IS_ERROR_FUNCTION: RawNativeFunctionPointer = raw_native!(ErrorConstructor::is_error);
 
@@ -61,33 +49,11 @@ pub fn is_error(argument: Value) -> bool {
 }
 
 impl ErrorConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<ErrorConstructor> {
-        realm.create_object(vm, |_| ErrorConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.Error.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         // 20.5.2.1 Error.prototype, https://tc39.es/ecma262/#sec-error.prototype
-        object.define_direct_property(
-            vm,
-            &NAMES.prototype,
-            Value::from_object(realm.intrinsics().error_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().error_prototype(vm));
 
-        object.define_direct_property(
-            vm,
-            &NAMES.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
 
         // NB: Not in the specification, but the other engines have it: how many frames the stack of a new error keeps.
         object.define_direct_property(
@@ -97,16 +63,17 @@ impl ErrorConstructor {
             PropertyAttributes::new(Attribute::WRITABLE | Attribute::ENUMERABLE | Attribute::CONFIGURABLE),
         );
 
-        let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(vm, realm, &NAMES.isError, IS_ERROR_FUNCTION, 1, attributes, None);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &NAMES.captureStackTrace,
-            raw_native!(ErrorConstructor::capture_stack_trace),
-            2,
-            attributes,
-            None,
+            &[
+                (&NAMES.isError, IS_ERROR_FUNCTION, 1),
+                (
+                    &NAMES.captureStackTrace,
+                    raw_native!(ErrorConstructor::capture_stack_trace),
+                    2,
+                ),
+            ],
         );
     }
 
@@ -139,11 +106,7 @@ impl ErrorConstructor {
             let msg = message.to_utf16_string(vm)?;
 
             // b. Perform CreateNonEnumerableDataPropertyOrThrow(O, "message", msg).
-            error.create_non_enumerable_data_property_or_throw(
-                vm,
-                &NAMES.message,
-                Value::from_string(PrimitiveString::create(vm, msg)),
-            );
+            error.create_non_enumerable_data_property_or_throw(vm, &NAMES.message, Value::from_utf16_string(vm, msg));
         }
 
         // 4. Perform ? InstallErrorCause(O, options).
@@ -183,7 +146,7 @@ impl ErrorConstructor {
         // NB: The stack is that of the object's realm, whose script may read it, as for an error of that realm.
         let error_data = ErrorData::new_skipping(vm, Some(object.shape().realm()), skipped_frames);
         let stack = if error_data.has_stack() {
-            Value::from_string(PrimitiveString::create(vm, stack_string_of(vm, &object, &error_data)?))
+            Value::from_utf16_string(vm, stack_string_of(vm, &object, &error_data)?)
         } else {
             Value::UNDEFINED
         };
@@ -236,19 +199,9 @@ macro_rules! define_native_error_constructors {
 
                 fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
                     // 20.5.6.2.1 NativeError.prototype, https://tc39.es/ecma262/#sec-nativeerror.prototype
-                    object.define_direct_property(
-                        vm,
-                        &NAMES.prototype,
-                        Value::from_object(realm.intrinsics().$prototype(vm)),
-                        PropertyAttributes::new(0),
-                    );
+                    object.define_constructor_prototype(vm, realm.intrinsics().$prototype(vm));
 
-                    object.define_direct_property(
-                        vm,
-                        &NAMES.length,
-                        Value::from_i32(1),
-                        PropertyAttributes::new(Attribute::CONFIGURABLE),
-                    );
+                    object.define_function_length(vm, 1);
                 }
 
                 // 20.5.6.1.1 NativeError ( message [ , options ] ), https://tc39.es/ecma262/#sec-nativeerror
@@ -285,7 +238,7 @@ macro_rules! define_native_error_constructors {
                         error.create_non_enumerable_data_property_or_throw(
                             vm,
                             &NAMES.message,
-                            Value::from_string(PrimitiveString::create(vm, msg)),
+                            Value::from_utf16_string(vm, msg),
                         );
                     }
 

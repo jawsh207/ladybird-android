@@ -4,10 +4,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
 use libjs_abi::Builtin;
 
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
@@ -21,7 +19,7 @@ use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
 use crate::runtime::intrinsics::Intrinsics;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::primitive_string::PrimitiveString;
 use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
@@ -31,53 +29,17 @@ use crate::runtime::symbol_prototype::SymbolPrototype;
 use crate::runtime::value::PreferredType;
 use crate::utf16::{Utf16StringBuilder, Utf16View};
 
-#[repr(C)]
-#[derive(Trace)]
-pub struct StringConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    StringConstructor,
-    initialize: StringConstructor::initialize,
-    call: StringConstructor::call,
-    construct: StringConstructor::construct
-);
+define_constructor!(StringConstructor, String);
 
 impl StringConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<StringConstructor> {
-        realm.create_object(vm, |_| StringConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.String.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 22.1.2.3 String.prototype, https://tc39.es/ecma262/#sec-string.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().string_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().string_prototype(vm));
 
         let attributes = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
-            vm,
-            realm,
-            &names.raw,
-            raw_native!(StringConstructor::raw),
-            1,
-            attributes,
-            None,
-        );
+        object.define_native_functions(vm, realm, &[(&names.raw, raw_native!(StringConstructor::raw), 1)]);
         object.define_native_function(
             vm,
             realm,
@@ -97,12 +59,7 @@ impl StringConstructor {
             Some(Builtin::StringFromCodePoint),
         );
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(1),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 1);
     }
 
     // 22.1.1.1 String ( value ), https://tc39.es/ecma262/#sec-string-constructor-string-value
@@ -174,10 +131,7 @@ impl StringConstructor {
         }
 
         // 3. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 22.1.2.2 String.fromCodePoint ( ...codePoints ), https://tc39.es/ecma262/#sec-string.fromcodepoint
@@ -212,10 +166,7 @@ impl StringConstructor {
         }
 
         // 4. Return result.
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 
     // 22.1.2.4 String.raw ( template, ...substitutions ), https://tc39.es/ecma262/#sec-string.raw
@@ -299,10 +250,7 @@ impl StringConstructor {
         if pending_undefined != 0 {
             builder.append_repeated(Utf16View::Ascii(b"undefined"), pending_undefined);
         }
-        Ok(Value::from_string(PrimitiveString::create(
-            vm,
-            builder.to_utf16_string(),
-        )))
+        Ok(Value::from_string(PrimitiveString::create_from_builder(vm, builder)))
     }
 }
 

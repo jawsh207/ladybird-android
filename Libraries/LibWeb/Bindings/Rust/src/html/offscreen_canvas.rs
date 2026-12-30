@@ -17,7 +17,7 @@ use libgfx_rust::image_frame::ImageFrameHandle;
 use libjs_rust::api::{Gc, Realm, RecordedCell, Trace, Vm};
 
 use crate::bindings::environment_settings_object::{CppEnvironmentSettingsObject, settings_object_of_realm};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::global_object::{dedicated_worker_global_scope_from_global_object, global_object_is_window};
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::promise::{TaskSource, deferred_invoke, queue_a_global_task};
@@ -71,20 +71,24 @@ unsafe extern "C" {
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#a-serialisation-of-the-bitmap-as-a-file
-/// What read_file returns for the bytes of the file, which it borrows from the encoder, and the MIME type of the file,
-/// or None if the serialization failed.
-pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
+/// Lends the encoded file and its MIME type to read_file, or returns None if the serialization failed.
+pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8], &'static str) -> R>(
     frame: &ImageFrameHandle,
     r#type: &Utf16String,
     quality: Option<f64>,
     read_file: F,
-) -> Option<(R, &'static str)> {
+) -> Option<R> {
     struct Receiver<R, F> {
+        mime_type: &'static str,
         read_file: Option<F>,
         result: Option<R>,
     }
 
-    unsafe extern "C" fn receive<R, F: FnOnce(&[u8]) -> R>(receiver: *mut c_void, data: *const u8, length: usize) {
+    unsafe extern "C" fn receive<R, F: FnOnce(&[u8], &'static str) -> R>(
+        receiver: *mut c_void,
+        data: *const u8,
+        length: usize,
+    ) {
         // SAFETY: The receiver is the one below, and the data is lent for the call.
         let (receiver, file) = unsafe {
             (
@@ -93,7 +97,7 @@ pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
             )
         };
         if let Some(read_file) = receiver.read_file.take() {
-            receiver.result = Some(read_file(file));
+            receiver.result = Some(read_file(file, receiver.mime_type));
         }
     }
 
@@ -115,6 +119,7 @@ pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
     let as_jpeg = type_is_jpeg(r#type);
 
     let mut receiver = Receiver {
+        mime_type: if as_jpeg { "image/jpeg" } else { "image/png" },
         read_file: Some(read_file),
         result: None,
     };
@@ -132,9 +137,7 @@ pub(crate) fn serialize_bitmap<R, F: FnOnce(&[u8]) -> R>(
     if !encoded {
         return None;
     }
-    receiver
-        .result
-        .map(|result| (result, if as_jpeg { "image/jpeg" } else { "image/png" }))
+    receiver.result
 }
 
 /// https://html.spec.whatwg.org/multipage/canvas.html#offscreenrenderingcontextid
@@ -204,16 +207,6 @@ impl Wrappable for OffscreenCanvas {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
     }
-}
-
-impl GetTheParent for OffscreenCanvas {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
-
-fn invalid_state_error(message: &str) -> Exception {
-    Exception::Dom("InvalidStateError", Utf16String::from_utf8(message))
 }
 
 impl OffscreenCanvas {
@@ -292,7 +285,7 @@ impl OffscreenCanvas {
 
     fn throw_if_detached(&self) -> WebIdlResult<()> {
         if self.detached.get() {
-            return Err(invalid_state_error("OffscreenCanvas is detached"));
+            return Err(Exception::dom("InvalidStateError", "OffscreenCanvas is detached"));
         }
         Ok(())
     }
@@ -489,7 +482,7 @@ impl OffscreenCanvas {
         // 1. If the value of this's [[Detached]] internal slot is true, then return a promise rejected with an
         //    "InvalidStateError" DOMException.
         if self.detached.get() {
-            result.reject_with_exception(vm, invalid_state_error("OffscreenCanvas is detached"));
+            result.reject_with_exception(vm, Exception::dom("InvalidStateError", "OffscreenCanvas is detached"));
             return result;
         }
 
@@ -499,10 +492,7 @@ impl OffscreenCanvas {
         if !self.is_origin_clean() {
             result.reject_with_exception(
                 vm,
-                Exception::Dom(
-                    "SecurityError",
-                    Utf16String::from_utf8("OffscreenCanvas is not origin-clean"),
-                ),
+                Exception::dom("SecurityError", "OffscreenCanvas is not origin-clean"),
             );
             return result;
         }
@@ -512,9 +502,9 @@ impl OffscreenCanvas {
         if self.has_zero_dimension() {
             result.reject_with_exception(
                 vm,
-                Exception::Dom(
+                Exception::dom(
                     "IndexSizeError",
-                    Utf16String::from_utf8("OffscreenCanvas has invalid dimensions. The bitmap has no pixels"),
+                    "OffscreenCanvas has invalid dimensions. The bitmap has no pixels",
                 ),
             );
             return result;
@@ -545,7 +535,12 @@ impl OffscreenCanvas {
         deferred_invoke(vm, request, |vm, request| {
             // 1. Let file be a serialization of bitmap as a file, with options's type and quality if present.
             let file = request.bitmap.as_ref().and_then(|bitmap| {
-                serialize_bitmap(bitmap, &request.options.r#type, request.options.quality, <[u8]>::to_vec)
+                serialize_bitmap(
+                    bitmap,
+                    &request.options.r#type,
+                    request.options.quality,
+                    |bytes, mime_type| (bytes.to_vec(), mime_type),
+                )
             });
 
             // 2. Queue a global task on the canvas blob serialization task source given global to run these steps:
@@ -564,10 +559,7 @@ impl OffscreenCanvas {
                             // 1. If file is null, then reject result with an "EncodingError" DOMException.
                             None => blob_result.result.reject_with_exception(
                                 vm,
-                                Exception::Dom(
-                                    "EncodingError",
-                                    Utf16String::from_utf8("Failed to convert OffscreenCanvas to Blob"),
-                                ),
+                                Exception::dom("EncodingError", "Failed to convert OffscreenCanvas to Blob"),
                             ),
                             // 2. Otherwise, resolve result with a new Blob object, created in global's relevant
                             //    realm, representing file. [FILEAPI]
@@ -597,7 +589,7 @@ impl OffscreenCanvas {
         // 2. If this OffscreenCanvas object's context mode is set to none, then throw an "InvalidStateError"
         //    DOMException.
         let Some(context) = self.context.get() else {
-            return Err(invalid_state_error("OffscreenCanvas has no context"));
+            return Err(Exception::dom("InvalidStateError", "OffscreenCanvas has no context"));
         };
 
         // 3. Let image be a newly created ImageBitmap object that references the same underlying bitmap data as this
@@ -746,7 +738,8 @@ impl Transferable for OffscreenCanvas {
     ) -> WebIdlResult<()> {
         // 1. If value's context mode is not equal to none, then throw an "InvalidStateError" DOMException.
         if this.context.get().is_some() {
-            return Err(invalid_state_error(
+            return Err(Exception::dom(
+                "InvalidStateError",
                 "Cannot transfer an OffscreenCanvas that has a rendering context",
             ));
         }

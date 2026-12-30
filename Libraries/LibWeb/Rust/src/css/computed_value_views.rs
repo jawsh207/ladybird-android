@@ -944,6 +944,14 @@ impl<'a> ComputedValuesView<'a> {
         is_none(&content.counter_increment) && is_none(&content.counter_reset) && is_none(&content.counter_set)
     }
 
+    pub(crate) fn defines_list_item_counter(self) -> bool {
+        self.content().defines_list_item_counter()
+    }
+
+    pub(crate) fn shows_list_item_counter(self) -> bool {
+        self.content().shows_list_item_counter()
+    }
+
     /// Whether `content` is a bare keyword, which is what `normal` and `none` both spell.
     pub(crate) fn content_is_keyword(self) -> bool {
         matches!(
@@ -1023,17 +1031,7 @@ impl<'a> ComputedValuesView<'a> {
             return false;
         };
         let values = values.as_slice();
-        values.len() == 1
-            && matches!(
-                values[0].optional_data(),
-                Some(
-                    StyleValueData::Image { .. }
-                        | StyleValueData::ImageSet { .. }
-                        | StyleValueData::LinearGradient { .. }
-                        | StyleValueData::ConicGradient { .. }
-                        | StyleValueData::RadialGradient { .. }
-                )
-            )
+        values.len() == 1 && values[0].optional_data().is_some_and(StyleValueData::is_image)
     }
 
     #[inline]
@@ -1280,22 +1278,16 @@ impl<'a> ComputedValuesView<'a> {
     }
 
     /// Whether the style names an image its box paints only once the host loads it: one in its background, mask, border
-    /// image or list marker, but a gradient, which paints from the style alone.
+    /// image or list marker, but a gradient or a color, which paint from the style alone.
     pub(crate) fn names_loaded_images(self) -> bool {
         fn names_loaded_image(value: Option<&StyleValueData>) -> bool {
             match value {
-                None
-                | Some(
-                    StyleValueData::Keyword { .. }
-                    | StyleValueData::LinearGradient { .. }
-                    | StyleValueData::ConicGradient { .. }
-                    | StyleValueData::RadialGradient { .. },
-                ) => false,
+                None | Some(StyleValueData::Keyword { .. }) => false,
                 Some(StyleValueData::ValueList { values, .. }) => values
                     .as_slice()
                     .iter()
                     .any(|value| names_loaded_image(value.optional_data())),
-                Some(_) => true,
+                Some(value) => !value.is_generated_image(),
             }
         }
         [
@@ -1312,16 +1304,10 @@ impl<'a> ComputedValuesView<'a> {
     /// Whether `list-style-image` names an image, which a list marker then shows instead of its
     /// marker string.
     pub(crate) fn list_style_image_is_set(self) -> bool {
-        matches!(
-            self.inherited_list().list_style_image.data(),
-            Some(
-                StyleValueData::Image { .. }
-                    | StyleValueData::ImageSet { .. }
-                    | StyleValueData::LinearGradient { .. }
-                    | StyleValueData::ConicGradient { .. }
-                    | StyleValueData::RadialGradient { .. }
-            )
-        )
+        self.inherited_list()
+            .list_style_image
+            .data()
+            .is_some_and(StyleValueData::is_image)
     }
 
     #[inline]
@@ -1618,6 +1604,17 @@ impl<'a> ComputedValuesView<'a> {
         self.font()
             .first_available_font()
             .expect("layout read a font group that never received a frozen font list")
+            .clone()
+    }
+
+    /// The first available font when `font_fill` was the last font fill. Painting asks for this one: a load can fill
+    /// a font in while a frame laid out without it is painted.
+    pub(crate) fn first_available_font_as_of(self, font_fill: u64) -> libgfx_rust::font::FontHandle {
+        self.font()
+            .frozen_font_list
+            .list()
+            .expect("painting read a font group that never received a frozen font list")
+            .first_available_font_as_of(font_fill)
             .clone()
     }
 

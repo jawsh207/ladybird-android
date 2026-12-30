@@ -8,13 +8,13 @@
 //! ancestors in the flat tree, from which the highlight pseudo-elements inherit. The style engine keeps the styles of
 //! the highlight pseudo-elements of those elements only.
 
-use crate::dom::entry_node::EntryNode;
 use std::collections::{HashMap, HashSet};
 
 use super::document_highlights::{
     find_in_page_active_match, for_each_custom_highlight, for_each_find_in_page_highlighted_match, has_flag,
     highlights_of, range_is_paintable, set_flag,
 };
+use super::flat_tree::{Document, FlatRange};
 use super::highlight_states::child_at_index;
 use super::node_core::{
     DOCUMENT_EDITING_RUNNING_COMMAND_ACTION, DOCUMENT_HIGHLIGHT_ALL_STYLES_NEED_UPDATE,
@@ -40,13 +40,18 @@ use crate::layout::node_data::{
     SEARCH_TEXT_CURRENT_PSEUDO_KIND, SEARCH_TEXT_PSEUDO_KIND, SELECTION_PSEUDO_KIND, SPELLING_ERROR_PSEUDO_KIND,
 };
 use crate::render_state::DocumentHost;
-use crate::selection::core::selection_range_of;
+use crate::selection::core::get_selection;
 use crate::stage::MainThread;
 
 /// What a highlight covers: the subtree of `root`, or what `range`, whose common ancestor is `root`, intersects of it.
 struct Covered<'a> {
     root: NodeRef,
-    range: Option<&'a RangeCell>,
+    range: Option<CoveredRange<'a>>,
+}
+
+enum CoveredRange<'a> {
+    Dom(&'a RangeCell),
+    Selection(FlatRange),
 }
 
 /// The elements a highlight affects the style of, as the style engine names them, in the order they were found.
@@ -123,6 +128,30 @@ impl ObservingElements<'_, '_> {
         self.record_siblings_until(first_child_between_paths, child_after_children_between_paths);
     }
 
+    fn record_node_and_its_internal_shadow_tree(&mut self, node: NodeRef) {
+        self.record(node);
+        if let Some(shadow_root) = node.shadow_root().filter(NodeRef::is_user_agent_internal_shadow_root) {
+            self.record_shadow_including_inclusive_descendants(shadow_root);
+        }
+    }
+
+    /// Records the elements that `range` intersects.
+    fn record_elements_intersecting_selection(&mut self, range: &FlatRange) {
+        self.record_node_and_its_internal_shadow_tree(range.common_ancestor());
+        let start_path = range.start_path_below_common_ancestor().iter().copied();
+        let end = range.end.container;
+        let empty_end = end.first_child().is_none().then_some(end);
+        for node in start_path.chain(range.nodes()).chain(empty_end) {
+            self.record_node_and_its_internal_shadow_tree(node);
+            // A range of the DOM leaves out the slots that its nodes inherit highlight styles through.
+            if range.tree == Document::Dom && node.assigned_slot().is_some() {
+                core::iter::successors(flat_tree_parent(node), |&ancestor| flat_tree_parent(ancestor))
+                    .take_while(|&ancestor| ancestor != range.common_ancestor())
+                    .for_each(|ancestor| self.record(ancestor));
+            }
+        }
+    }
+
     fn record_covered(&mut self, covered: &Covered<'_>) {
         // NB: Ancestors supply inherited highlight styles, and text controls paint through
         //     their internal shadow trees. Neither requires visiting unrelated subtrees.
@@ -131,8 +160,9 @@ impl ObservingElements<'_, '_> {
             self.record(current);
             ancestor = flat_tree_parent(current);
         }
-        match covered.range {
-            Some(range) => self.record_elements_intersecting_range(covered.root, range),
+        match &covered.range {
+            Some(CoveredRange::Dom(range)) => self.record_elements_intersecting_range(covered.root, range),
+            Some(CoveredRange::Selection(range)) => self.record_elements_intersecting_selection(range),
             None => self.record_shadow_including_inclusive_descendants(covered.root),
         }
     }
@@ -153,12 +183,12 @@ fn is_inside_one_of(node: NodeRef, roots: &HashSet<NodeRef>) -> bool {
 
 fn covered_by_selection<'a>(main_thread: &MainThread<'_>, document: NodeRef) -> Vec<Covered<'a>> {
     let mut covered = Vec::new();
-    // SAFETY: The selection keeps its range alive, and nothing changes it while the elements are collected.
-    let range = selection_range_of(document).map(|range| unsafe { &*range.as_ptr().cast_const() });
-    if let Some(range) = range.filter(|range| !is_collapsed(main_thread, range)) {
+    if let Some((start, end)) = get_selection(document).and_then(|selection| selection.composed_points(main_thread))
+        && let Some(range) = FlatRange::between(main_thread, start, end)
+    {
         covered.push(Covered {
-            root: range_common_ancestor(main_thread, range).into(),
-            range: Some(range),
+            root: range.common_ancestor(),
+            range: Some(CoveredRange::Selection(range)),
         });
     }
     if let Some(text_control) = focused_area(document).filter(is_text_control) {
@@ -180,7 +210,7 @@ fn covered_by_search_text<'a>(main_thread: &MainThread<'_>, document: NodeRef) -
     if let Some(range) = active_match.filter(|range| !is_collapsed(main_thread, range)) {
         covered.push(Covered {
             root: range_common_ancestor(main_thread, range).into(),
-            range: Some(range),
+            range: Some(CoveredRange::Dom(range)),
         });
     }
     let mut highlighted_roots = HashSet::new();
@@ -246,7 +276,7 @@ fn update_custom_highlight_styles(main_thread: &MainThread<'_>, host: Option<&Do
                     index.insert(covered.len());
                     covered.push(Covered {
                         root,
-                        range: Some(range),
+                        range: Some(CoveredRange::Dom(range)),
                     });
                 }
             }
@@ -354,9 +384,7 @@ fn highlight_styles_that_need_update(document: NodeRef) -> u16 {
 }
 
 /// Whether a style update of `document` has highlight styles to bring up to date.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_needs_highlight_style_update(document: EntryNode<'_>) -> bool {
-    let (_, document) = document.enter();
+pub(crate) fn needs_highlight_style_update(document: NodeRef) -> bool {
     let core = document.document_core();
     // NB: An editing command's action leaves the selection's highlight style for after it, so no read in the action
     //     waits for it.
@@ -369,10 +397,7 @@ pub extern "C" fn rust_dom_needs_highlight_style_update(document: EntryNode<'_>)
 
 /// Finds the elements whose style each highlight of `document` that moved since the last call affects, and hands them to
 /// the style engine.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_update_highlight_styles(document: EntryNode<'_>) {
-    let (main_thread, document) = document.enter();
-    let main_thread = &main_thread;
+pub(crate) fn update_styles_of_moved_highlights(main_thread: &MainThread<'_>, document: NodeRef) {
     let core = document.document_core();
     let host = core.style_engine_host();
 

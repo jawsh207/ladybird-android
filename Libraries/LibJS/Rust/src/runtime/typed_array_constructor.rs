@@ -4,14 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use libgc_api::Trace;
-
-use crate::gc::class::{GcCell, define_cell};
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
 use crate::layout::object::Object;
 use crate::layout::value::Value;
-use crate::runtime::abstract_operations::{SYMBOL_SPECIES_GETTER, call_function_object, length_of_array_like};
+use crate::runtime::abstract_operations::{call_function_object, length_of_array_like};
 use crate::runtime::array::Array;
 use crate::runtime::canonical_index::{CanonicalIndex, CanonicalIndexType};
 use crate::runtime::common_property_names::NAMES;
@@ -19,88 +16,36 @@ use crate::runtime::completion::{Must, ThrowCompletionOr};
 use crate::runtime::error::ErrorKind;
 use crate::runtime::error_types::ErrorType;
 use crate::runtime::function_object::FunctionObject;
-use crate::runtime::native_function::{NativeFunction, define_native_function_class, raw_native};
+use crate::runtime::native_function::{NativeFunction, define_constructor, raw_native};
 use crate::runtime::object::ShouldThrowExceptions;
-use crate::runtime::property_attributes::{Attribute, PropertyAttributes};
 use crate::runtime::property_key::PropertyKey;
 use crate::runtime::realm::Realm;
 use crate::runtime::typed_array::{
     iterable_to_list, set_elements_to_numbers_if_unobservable, typed_array_create, typed_array_set_element,
 };
 
-/// %TypedArray%.
-#[repr(C)]
-#[derive(Trace)]
-pub struct TypedArrayConstructor {
-    base: NativeFunction,
-}
-
-define_native_function_class!(
-    TypedArrayConstructor,
-    initialize: TypedArrayConstructor::initialize,
-    call: TypedArrayConstructor::call,
-    construct: TypedArrayConstructor::construct
-);
+// %TypedArray%
+define_constructor!(TypedArrayConstructor, TypedArray);
 
 impl TypedArrayConstructor {
-    pub fn create(vm: &Vm, realm: Gc<Realm>) -> Gc<TypedArrayConstructor> {
-        realm.create_object(vm, |_| TypedArrayConstructor {
-            base: NativeFunction::new_with_prototype(
-                vm,
-                Self::CLASS,
-                realm,
-                realm.function_prototype(),
-                Some(NAMES.TypedArray.as_string().clone()),
-            ),
-        })
-    }
-
     fn initialize(object: &Object, vm: &Vm, realm: Gc<Realm>) {
         let names = &NAMES;
 
         // 23.2.2.3 %TypedArray%.prototype, https://tc39.es/ecma262/#sec-%typedarray%.prototype
-        object.define_direct_property(
-            vm,
-            &names.prototype,
-            Value::from_object(realm.intrinsics().typed_array_prototype(vm)),
-            PropertyAttributes::new(0),
-        );
+        object.define_constructor_prototype(vm, realm.intrinsics().typed_array_prototype(vm));
 
-        let attr = PropertyAttributes::new(Attribute::WRITABLE | Attribute::CONFIGURABLE);
-        object.define_native_function(
+        object.define_native_functions(
             vm,
             realm,
-            &names.from,
-            raw_native!(TypedArrayConstructor::from),
-            1,
-            attr,
-            None,
-        );
-        object.define_native_function(
-            vm,
-            realm,
-            &names.of,
-            raw_native!(TypedArrayConstructor::of),
-            0,
-            attr,
-            None,
+            &[
+                (&names.from, raw_native!(TypedArrayConstructor::from), 1),
+                (&names.of, raw_native!(TypedArrayConstructor::of), 0),
+            ],
         );
 
-        object.define_native_accessor(
-            vm,
-            realm,
-            &PropertyKey::from(vm.well_known_symbols().species),
-            SYMBOL_SPECIES_GETTER,
-            None,
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_species_getter(vm, realm);
 
-        object.define_direct_property(
-            vm,
-            &names.length,
-            Value::from_i32(0),
-            PropertyAttributes::new(Attribute::CONFIGURABLE),
-        );
+        object.define_function_length(vm, 0);
     }
 
     // 23.2.1.1 %TypedArray% ( ), https://tc39.es/ecma262/#sec-%typedarray%

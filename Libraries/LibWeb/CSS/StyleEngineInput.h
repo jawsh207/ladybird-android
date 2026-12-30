@@ -7,7 +7,6 @@
 #pragma once
 
 #include <AK/Function.h>
-#include <LibWeb/CSS/ElementBoxKind.h>
 #include <LibWeb/CSS/PresentationalHint.h>
 #include <LibWeb/CSS/PseudoClass.h>
 #include <LibWeb/Export.h>
@@ -52,8 +51,6 @@ WEB_API void record_document_tree_tracked(DOM::Document&);
 
 // The hover moves to the element `node` is, or is inside of, or off the document for none.
 
-WEB_API void publish_withheld_element_features(StyleEngine&, StyleComputer&, Layout::BegunRead const&);
-
 // Called once every element of a shadow tree has recorded its own removal, so nothing still names
 // the root as a parent. A shadow root's identity follows its host's lifetime: keeping it across a
 // move to another document would name an identity that document's engine never minted.
@@ -85,8 +82,6 @@ WEB_API bool non_author_stylesheets_are_recorded(DOM::Document const&);
 // Called once a document knows its mode, ahead of its first style flush: records its user-agent and user sheets, and
 // has the render owner take their rules in beside the caller.
 WEB_API void prepare_non_author_stylesheets(DOM::Document&);
-
-WEB_API TreeScopeID style_engine_tree_scope_for(DOM::Node&);
 
 WEB_API void record_element_attribute_changed(DOM::Element&, Utf16FlyString const& name, Optional<Utf16FlyString> const& namespace_uri, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value);
 

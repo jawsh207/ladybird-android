@@ -26,7 +26,7 @@ use crate::css::style_value::{
     RadialSizePayload, RayPayload, RectPayload, ShorthandPayload, StyleValueBox,
 };
 use crate::css::style_value::{
-    BasicShapeData, CssString, OwnedBasicShapeData, RetainedPropertyIdList, RetainedShapePoint, RetainedShapePointList,
+    BasicShapeData, CssString, RetainedPropertyIdList, RetainedShapePoint, RetainedShapePointList,
     RetainedStyleValueData, RetainedStyleValueDataList, StyleValueData,
 };
 use crate::css::style_value_arc::StyleValueArc;
@@ -795,8 +795,7 @@ fn basic_shape(
     let mut values = values.into_iter().map(retained).collect::<Vec<_>>();
     values.resize_with(5, RetainedStyleValueData::none);
     StyleValueData::BasicShape {
-        shape: OwnedBasicShapeData::new(BasicShapeData {
-            kind,
+        shape: StyleValueBox::new(BasicShapeData {
             v0: values.remove(0),
             v1: values.remove(0),
             v2: values.remove(0),
@@ -805,7 +804,7 @@ fn basic_shape(
             fill_rule,
             points: RetainedShapePointList::from_vec(points),
             path,
-            commands: crate::css::style_value::ShapeCommands::default(),
+            ..BasicShapeData::empty(kind)
         }),
     }
 }
@@ -989,17 +988,10 @@ fn parse_circle_or_ellipse(
         return None;
     }
     Some(StyleValueData::BasicShape {
-        shape: OwnedBasicShapeData::new(BasicShapeData {
-            kind: if ellipse { 4 } else { 3 },
+        shape: StyleValueBox::new(BasicShapeData {
             v0: retained(radius?),
             v1: parsed_position.map_or_else(RetainedStyleValueData::none, retained),
-            v2: RetainedStyleValueData::none(),
-            v3: RetainedStyleValueData::none(),
-            v4: RetainedStyleValueData::none(),
-            fill_rule: 0,
-            points: RetainedShapePointList::from_vec(vec![]),
-            path: CssPath::none(),
-            commands: crate::css::style_value::ShapeCommands::default(),
+            ..BasicShapeData::empty(if ellipse { 4 } else { 3 })
         }),
     })
 }
@@ -1406,17 +1398,11 @@ fn parse_shape(context: &ParseContext, property: u16, arguments: &[ComponentValu
     }
 
     Some(StyleValueData::BasicShape {
-        shape: OwnedBasicShapeData::new(BasicShapeData {
-            kind: 7,
-            v0: RetainedStyleValueData::none(),
-            v1: RetainedStyleValueData::none(),
-            v2: RetainedStyleValueData::none(),
-            v3: RetainedStyleValueData::none(),
-            v4: RetainedStyleValueData::none(),
+        shape: StyleValueBox::new(BasicShapeData {
             fill_rule,
             points: RetainedShapePointList::from_vec(points),
-            path: CssPath::none(),
             commands: ShapeCommands::from_vec(commands),
+            ..BasicShapeData::empty(7)
         }),
     })
 }
@@ -1519,8 +1505,8 @@ fn parse_border_shape(context: &ParseContext, property: u16, values: &[Component
     })
 }
 
-/// Whether `name` names a gradient function, an image that needs no fetching.
-fn is_gradient_function_name(name: &[u16]) -> bool {
+/// Whether `name` names a gradient function or image(), an image that needs no fetching.
+fn is_generated_image_function_name(name: &[u16]) -> bool {
     super::images_gradients_parser::is_image_function_name(name)
         && !equals_ascii_case_insensitive(name, b"image-set")
         && !equals_ascii_case_insensitive(name, b"-webkit-image-set")
@@ -1536,9 +1522,9 @@ fn parse_shape_outside(context: &ParseContext, property: u16, values: &[Componen
         .collect::<Vec<_>>()
         .as_slice()
         && let Some((name, arguments)) = value.function()
-        && is_gradient_function_name(name)
+        && is_generated_image_function_name(name)
     {
-        return super::images_gradients_parser::parse_gradient(context, property, name, arguments);
+        return super::images_gradients_parser::parse_generated_image(context, property, name, arguments);
     }
     if let Some(value) = values
         .iter()
@@ -2387,7 +2373,7 @@ pub(crate) fn parse_geometry_property(
                 ["inset", "xywh", "rect", "circle", "ellipse", "polygon", "path", "shape"]
                     .iter()
                     .any(|expected| equals_ascii_case_insensitive(name, expected.as_bytes()))
-                    || is_gradient_function_name(name)
+                    || is_generated_image_function_name(name)
             })
         });
         if !is_shape_outside_value {
@@ -2606,7 +2592,7 @@ mod tests {
             let ParseOutcome::Parsed(value) = parse_geometry(property_id::CLIP_PATH, source) else {
                 panic!("basic shape should parse: {source}");
             };
-            assert!(matches!(&*value, StyleValueData::BasicShape { shape } if shape.as_ref().kind == expected_kind));
+            assert!(matches!(&*value, StyleValueData::BasicShape { shape } if shape.kind == expected_kind));
         }
         assert!(matches!(
             parse_geometry(property_id::CLIP_PATH, "shape(from 0 0)"),

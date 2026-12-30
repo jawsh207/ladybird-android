@@ -22,7 +22,7 @@ namespace {
 class Resources final : public Compositor::PainterResources {
 public:
     RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context() const override { return skia_backend_context_of_canvas; }
-    Gfx::Font const* font(Compositing::FontResourceId) const override { return nullptr; }
+    Gfx::FFI::FontFacts const* font(Compositing::FontResourceId) const override { return nullptr; }
     Optional<Compositor::DrawnImageFrame> image_frame(Compositing::ImageFrameResourceId) const override { return drawn_image_frame; }
     sk_sp<SkImage> image_of_image_frame(Gfx::DecodedImageFrame const& frame, Compositing::ImageFrameResourceId) const override
     {
@@ -47,7 +47,7 @@ void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImage
     draw.src_rect = src_rect;
     draw.dst_rect = dst_rect;
     draw.scaling_mode = scaling_mode;
-    draw.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::SourceOver;
+    draw.blend.compositing_and_blending_operator = Gfx::CompositingAndBlendingOperator::SourceOver;
     draw.opacity = 1;
     auto raster_painter = painter.raster_painter();
     auto draw_found_image = [&](void const* image) { raster_painter.draw_image(raster_painter.context, image, &draw); };
@@ -57,7 +57,7 @@ void draw_image(Compositor::SkiaPainter& painter, Compositing::RustFFI::FfiImage
 struct CanvasPainting {
     CanvasPainting(Resources const& resources, Gfx::IntSize size)
         : surface(MUST(Gfx::PaintingSurface::try_create_with_size(size, Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, resources.skia_backend_context())))
-        , painter(*surface, { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface->rect(), .allows_lcd_text = false }, resources, { .colors_are_in_surface_color_space = true, .draws_text_unhinted_and_uncached = true })
+        , painter(*surface, { .matrix = Gfx::FloatMatrix4x4::identity(), .clip_bounds = surface->rect(), .shown_rect = surface->rect(), .allows_lcd_text = false }, resources, { .colors_are_in_surface_color_space = true, .draws_text_unhinted_and_uncached = true })
     {
     }
 

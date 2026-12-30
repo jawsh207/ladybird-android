@@ -25,10 +25,11 @@ pub mod face_font;
 pub mod filter;
 pub mod font;
 mod font_capitals;
+pub mod font_data;
 pub mod font_database;
 mod font_metrics;
 #[cfg(feature = "fontconfig")]
-mod fontconfig;
+pub mod fontconfig;
 pub mod geometry;
 mod glyph_ink;
 mod harfbuzz;
@@ -50,7 +51,7 @@ mod simd;
     target_os = "android",
     test
 ))]
-mod system_fonts;
+pub mod system_fonts;
 pub mod text_layout;
 mod text_shaping;
 pub mod trigonometry;

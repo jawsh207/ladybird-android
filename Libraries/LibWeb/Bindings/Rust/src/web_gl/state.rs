@@ -12,7 +12,6 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 use std::collections::HashMap;
 
-use ak::Utf16String;
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{DeferGc, ForeignCellSlot, Gc, GcRefCell, Realm, RecordedCell, Trace, Visitor, Vm};
 
@@ -667,10 +666,10 @@ impl ContextState {
 
     pub(crate) fn set_current_program(&self, program: Option<Ref<WebGLProgram>>) {
         if let Some(program) = program {
-            program.parent().did_attach();
+            program.did_attach();
         }
         if let Some(previous_program) = self.current_program.replace(program)
-            && let Some(handle) = previous_program.parent().did_detach()
+            && let Some(handle) = previous_program.did_detach()
         {
             self.delete_program_in_gl(previous_program, handle);
         }
@@ -687,7 +686,7 @@ impl ContextState {
     }
 
     pub(crate) fn did_detach_shader(&self, shader: Ref<WebGLShader>) {
-        if let Some(handle) = shader.parent().did_detach() {
+        if let Some(handle) = shader.did_detach() {
             self.proxy.delete_shader(handle);
         }
     }
@@ -810,8 +809,10 @@ impl ContextState {
         true
     }
 
-    pub(crate) fn uniform_location_handle(&self, location: Ref<WebGLUniformLocation>) -> Option<i32> {
-        let handle = location.handle(self.current_program.get()).ok();
+    /// The handle of a uniform location, or None if there is none to set: silently where the location is null, and with
+    /// an error where it is not one of the current program.
+    pub(crate) fn uniform_location_handle(&self, location: Option<Ref<WebGLUniformLocation>>) -> Option<i32> {
+        let handle = location?.handle(self.current_program.get()).ok();
         if handle.is_none() {
             self.set_error(GL_INVALID_OPERATION);
         }
@@ -827,9 +828,6 @@ impl ContextState {
         group_size: usize,
         send: impl FnOnce(&Proxy<RemoteContext>, i32, i32, &[u8]),
     ) {
-        let Some(location) = location else {
-            return;
-        };
         let Some(location_handle) = self.uniform_location_handle(location) else {
             return;
         };
@@ -1097,9 +1095,9 @@ impl ContextState {
 // https://registry.khronos.org/webgl/specs/latest/1.0/#ORIGIN_RESTRICTIONS
 fn reject_texture_image_source_that_is_not_origin_clean(source: &TexImageSource) -> WebIdlResult<()> {
     if tex_image_source_is_not_origin_clean(source) {
-        return Err(Exception::Dom(
+        return Err(Exception::dom(
             "SecurityError",
-            Utf16String::from_ascii(b"Cannot upload a texture source that is not origin-clean"),
+            "Cannot upload a texture source that is not origin-clean",
         ));
     }
     Ok(())

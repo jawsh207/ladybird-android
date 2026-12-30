@@ -12,8 +12,9 @@
 #include <LibWeb/CSS/Selector.h>
 #include <LibWeb/CSS/StyleComputer.h>
 #include <LibWeb/CSS/StyleEngineInput.h>
-#include <LibWeb/CSS/StyleValues/StyleValue.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/CSS/Zoom.h>
+#include <LibWeb/ComputedValuesRustFFI.h>
 #include <LibWeb/DOM/AbstractElement.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
@@ -31,6 +32,8 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Layout/RenderDocument.h>
 #include <LibWeb/Namespace.h>
+#include <LibWeb/Page/Page.h>
+#include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/SVG/SVGAnimationElement.h>
 #include <LibWeb/SVG/SVGElement.h>
 
@@ -75,21 +78,8 @@ Optional<CSS::PseudoElement> EffectRef::pseudo_element_type() const
     return static_cast<CSS::PseudoElement>(pseudo_element.kind);
 }
 
-void EffectRef::invalidate() const
-{
-    RustFFI::animations_effect_forget_what_the_host_concluded(&record());
-    if (auto* target = this->target())
-        target->document().set_needs_animated_style_update(*this);
-}
-
 // What the animation records ask of the host.
-extern "C" void web_animation_set_needs_animated_style_update(void const* effect, DOM::Element* target);
 extern "C" RustFFI::FfiTargetFacts web_animation_target_facts(DOM::Element* target, u32 wanted);
-
-void web_animation_set_needs_animated_style_update(void const* effect, DOM::Element* target)
-{
-    target->document().set_needs_animated_style_update(EffectRef { *static_cast<RustFFI::AnimationEffectCell const*>(effect) });
-}
 
 // Whether an SVG element in the target's inclusive subtree can be referenced from boxes elsewhere in the document,
 // which then show its style however its own ancestors hide it.
@@ -273,7 +263,6 @@ enum class StyleUpdateScope : u8 {
     Document,
 };
 void web_animation_update_style_of_element(DOM::Node*, bool has_pseudo_element, u8 pseudo_element, StyleUpdateScope);
-void web_animation_append_pending_playback_event(DOM::Document*, RustFFI::AnimationCell const*, RustFFI::PlaybackEventType, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double unsafe_creation_time);
 }
 
 // NB: Script observes a CSS animation or transition with the style of its owning element computed, and the play state
@@ -322,22 +311,6 @@ void web_animation_update_style_of_element(DOM::Node* node, bool has_pseudo_elem
     node->document().update_style_for_element(owning_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
 }
 
-void web_animation_append_pending_playback_event(DOM::Document* document, RustFFI::AnimationCell const* animation, RustFFI::PlaybackEventType type, RustFFI::OptionalTimeValue current_time, RustFFI::OptionalTimeValue timeline_time, RustFFI::OptionalNumber scheduled_event_time, double unsafe_creation_time)
-{
-    document->append_pending_animation_event(AnimationRef { *animation }, {
-                                                                              .kind = RustFFI::PendingAnimationEventKind::Playback,
-                                                                              .css_event_type = {},
-                                                                              .playback_event_type = type,
-                                                                              .time_event_type = {},
-                                                                              .detail = 0,
-                                                                              .elapsed_time = 0,
-                                                                              .current_time = current_time,
-                                                                              .timeline_time = timeline_time,
-                                                                              .scheduled_event_time = scheduled_event_time,
-                                                                              .unsafe_creation_time = unsafe_creation_time,
-                                                                          });
-}
-
 void AnimationRef::visit_edges(GC::Cell::Visitor& visitor) const
 {
     RustFFI::animations_animation_visit_host_cells(&record(), &visitor, visit_host_cell);
@@ -376,7 +349,7 @@ static void invalidate_effect(AnimationRef const& animation, ChangesPlan changes
         return;
     if (changes_plan == ChangesPlan::Yes)
         note_plan_change(*effect);
-    effect->invalidate();
+    RustFFI::animations_effect_invalidate(&effect->record());
 }
 
 void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect)
@@ -438,7 +411,7 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
             HTML::main_thread_event_loop().observe_intersections_in_layout_in_flight_of(target->document());
         if (keyframe_effect->can_skip_per_frame_style_update()) {
             if (auto* target = keyframe_effect->target())
-                target->document().note_throttled_animation_style_update();
+                RustFFI::animations_document_note_throttled_animation_style_update(&target->document());
         } else if (effect.invalidate) {
             invalidate_effect(animation, ChangesPlan::No);
         }
@@ -474,8 +447,11 @@ void web_animation_perform_host_effect(RustFFI::FfiHostEffect const* host_effect
 // NB: What the timelines associated with a document ask of it and of its layout.
 extern "C" {
 
-// Declared in Rust/src/animations/timeline_host.rs.
+// Declared in Rust/src/animations.
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document*);
+bool web_animation_document_is_in_hidden_navigable(DOM::Document*);
+void web_animation_request_rendering_update(DOM::Document*);
+void web_animation_schedule_wakeup(DOM::Document*, double delay_ms);
 RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document*);
 void web_animation_prepare_to_take_frame_in(DOM::Document*);
 }
@@ -483,6 +459,23 @@ void web_animation_prepare_to_take_frame_in(DOM::Document*);
 RustFFI::DocumentAnimations* web_animation_document_animations(DOM::Document* document)
 {
     return &document->document_animations();
+}
+
+bool web_animation_document_is_in_hidden_navigable(DOM::Document* document)
+{
+    auto navigable = document->navigable();
+    return navigable && navigable->has_inclusive_ancestor_with_visibility_hidden();
+}
+
+void web_animation_request_rendering_update(DOM::Document* document)
+{
+    set_rendering_pending(*document, RenderingPendingReason::NeedsRenderingUpdate, 1);
+    document->page().client().request_frame_for(*document);
+}
+
+void web_animation_schedule_wakeup(DOM::Document* document, double delay_ms)
+{
+    document->schedule_compositor_animation_wakeup(delay_ms);
 }
 
 void web_animation_prepare_to_take_frame_in(DOM::Document* document)
@@ -496,9 +489,7 @@ RustFFI::FfiDocumentClock web_animation_document_clock(DOM::Document* document)
     return {
         .now = HighResolutionTime::relative_high_resolution_time(HighResolutionTime::unsafe_shared_current_time(), settings),
         .task_generation = settings.responsible_event_loop().task_generation(),
-        .timeline_start_time = document->last_animation_frame_timestamp().value_or_lazy_evaluated([&] {
-            return HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings);
-        }),
+        .navigation_start_time = HighResolutionTime::relative_high_resolution_time(document->load_timing_info().navigation_start_time, settings),
     };
 }
 
@@ -547,21 +538,20 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
         // 4. Let targeted properties be the set of physical longhand properties that are a target property for at
         //    least one animation effect associated with animation whose effect target is target.
         HashTable<CSS::PropertyNameAndID> targeted_properties;
-        auto add_longhand = [&](CSS::PropertyID property) {
-            auto physical_property = CSS::map_logical_alias_to_physical_property(property, { computed_style->writing_mode(), computed_style->direction() });
-            targeted_properties.set(CSS::PropertyNameAndID::from_id(physical_property));
+        auto add_longhand = [&](u16 property) {
+            auto physical_property = CSS::ComputedValuesFFI::rust_map_logical_alias_to_physical(property, to_underlying(computed_style->writing_mode()), to_underlying(computed_style->direction()));
+            targeted_properties.set(CSS::PropertyNameAndID::from_id(static_cast<CSS::PropertyID>(physical_property)));
         };
         RustFFI::FfiKeyframeSetFacts facts {};
         if (auto const* keyframe_set = effect->keyframe_set())
             facts = RustFFI::animations_keyframe_set_facts(keyframe_set);
-        for (auto raw_property : ReadonlySpan<u16> { facts.target_properties, facts.target_property_count }) {
-            auto property = static_cast<CSS::PropertyID>(raw_property);
-            if (CSS::property_is_shorthand(property)) {
-                for (auto longhand : CSS::expanded_longhands_for_shorthand(property))
-                    add_longhand(longhand);
-            } else {
+        for (auto property : ReadonlySpan<u16> { facts.target_properties, facts.target_property_count }) {
+            size_t longhand_count = 0;
+            auto const* longhands = CSS::ComputedValuesFFI::rust_expanded_longhands_for_shorthand(property, &longhand_count);
+            if (longhand_count == 0)
                 add_longhand(property);
-            }
+            for (auto longhand : ReadonlySpan<u16> { longhands, longhand_count })
+                add_longhand(longhand);
         }
         for (auto name : ReadonlySpan<FlatPtr> { reinterpret_cast<FlatPtr const*>(facts.target_custom_properties), facts.target_custom_property_count })
             targeted_properties.set(CSS::PropertyNameAndID::from_name(Utf16FlyString::from_raw(name)).release_value());
@@ -598,21 +588,21 @@ extern "C" WEB_API CommitStylesResult web_animation_commit_styles(RustFFI::Anima
             custom_properties = custom_properties->parent();
         for (auto const& property : targeted_properties) {
             if (property.is_custom_property()) {
-                RefPtr<CSS::StyleValue const> value;
+                CSS::RustStyleValueHandle value;
                 if (auto const* animated_value = CSS::ComputedValuesFFI::rust_animation_working_set_animated_custom_property(committed_style.ptr(), property.name().raw_identity()))
-                    value = CSS::wrap_computed_longhand_slot(animated_value);
+                    value = CSS::RustStyleValueHandle::retained(animated_value);
                 else if (custom_properties) {
                     if (auto base_value = custom_properties->get(property.name()); base_value.has_value())
                         value = base_value->value;
                 }
                 if (!value) {
                     if (auto const* initial_value = CSS::StyleEngineFFI::style_engine_registered_custom_property_initial_value(&document, property.name().raw_identity()))
-                        value = CSS::StyleValue::adopt_rust_style_value_data(static_cast<CSS::StyleValueFFI::StyleValueData const*>(initial_value));
+                        value = CSS::RustStyleValueHandle { initial_value };
                 }
                 if (value)
-                    declared_custom_properties.set(property.name(), { .property_id = CSS::PropertyID::Custom, .value = value.release_nonnull() });
+                    declared_custom_properties.set(property.name(), { .property_id = CSS::PropertyID::Custom, .value = move(value) });
             } else {
-                auto value = CSS::wrap_computed_longhand_slot(CSS::ComputedValuesFFI::rust_animation_working_set_effective_value(committed_style.ptr(), to_underlying(property.id())));
+                auto value = CSS::RustStyleValueHandle::retained(CSS::ComputedValuesFFI::rust_animation_working_set_effective_value(committed_style.ptr(), to_underlying(property.id())));
                 declared_properties.append({ .property_id = property.id(), .value = CSS::unscaled_by_zoom(property.id(), move(value), computed_style->effective_zoom()) });
             }
         }

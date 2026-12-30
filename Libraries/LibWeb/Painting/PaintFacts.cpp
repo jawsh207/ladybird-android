@@ -7,7 +7,6 @@
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/HTML/HTMLCanvasElement.h>
 #include <LibWeb/HTML/HTMLImageElement.h>
-#include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLVideoElement.h>
 #include <LibWeb/HTML/LocalNavigable.h>
 #include <LibWeb/HTML/NavigableContainer.h>
@@ -29,20 +28,6 @@ static void queue_element_paint_facts(DOM::Element const& element, Queue queue)
     auto* arena = element.document().layout_node_arena_if_created();
     if (identity && arena)
         queue(arena->host(), identity.style_node().value());
-}
-
-static void queue_form_control_paint_facts(HTML::HTMLInputElement const& input)
-{
-    queue_element_paint_facts(input, [&](auto* host, u32 element) {
-        DOM::RustFFI::rust_html_push_form_control_paint_facts(host, element, &input, input.is_being_activated());
-    });
-}
-
-void push_form_control_paint_facts(HTML::HTMLInputElement& input)
-{
-    using enum HTML::InputTypeState;
-    if (input.has_layout_box() && first_is_one_of(HTML::input_type_state(input), Checkbox, RadioButton))
-        queue_form_control_paint_facts(input);
 }
 
 static void queue_canvas_paint_facts(HTML::HTMLCanvasElement const& canvas)
@@ -113,6 +98,7 @@ bool reconcile_navigable_container_paint_facts(Layout::BegunRead const& read, DO
         if (!layout_node || !is_navigable_container_viewport_paintable(*layout_node))
             continue;
         Layout::RustFFI::FfiNavigableContainerPaintFacts facts {};
+        DOM::RustFFI::rust_html_navigable_container_natural_size_of_shown_content_document(navigable_container.ptr(), &facts.natural_size);
         if (auto context_id = composited_context_id_for_navigable_container(*navigable_container); context_id.has_value()) {
             facts.has_composited_context = true;
             facts.composited_context_id = *context_id;
@@ -154,7 +140,7 @@ static void queue_video_paint_facts(HTML::HTMLVideoElement const& element)
     }
     case DOM::RustFFI::VideoRepresentation::PosterFrame:
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::PosterFrame;
-        facts.poster_frame = HTML::video_poster_frame(video_element);
+        facts.poster_video = &video_element;
         break;
     case DOM::RustFFI::VideoRepresentation::TransparentBlack:
         facts.representation = Layout::RustFFI::FfiVideoRepresentation::TransparentBlack;
@@ -205,7 +191,7 @@ void push_paint_facts_after_style_attach(Layout::NodeWithStyle& layout_node, DOM
     case Layout::RustFFI::NodeKind::CheckBox:
     case Layout::RustFFI::NodeKind::RadioButton:
         if (dom_node)
-            queue_form_control_paint_facts(as<HTML::HTMLInputElement>(*dom_node));
+            DOM::RustFFI::rust_html_queue_form_control_paint_facts(dom_node);
         break;
     case Layout::RustFFI::NodeKind::CanvasBox:
         if (dom_node)

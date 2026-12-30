@@ -75,6 +75,7 @@ pub(crate) mod engine_sample;
 pub mod exact_matcher;
 pub(crate) mod host_atoms;
 pub(crate) mod style_job;
+pub mod style_update;
 pub(crate) use crate::fast_hash;
 mod engine_handle;
 mod flush;
@@ -126,6 +127,7 @@ pub(crate) mod sheet_owners;
 pub(crate) mod style_computer;
 pub(crate) mod style_invalidation;
 pub(crate) mod style_nodes;
+pub(crate) mod transaction;
 pub(crate) use style_invalidation::{SampleBounds, style_value_is_none};
 pub(crate) mod pipeline;
 mod transition_baselines;
@@ -143,6 +145,7 @@ pub mod selector_evaluation;
 mod size_container_invalidation;
 pub(crate) mod slot_assignment;
 mod specified_value;
+mod text_selectors;
 
 pub mod tree;
 mod weak_pool;
@@ -261,6 +264,8 @@ pub struct RetainedState {
     /// publishes them with every transaction, before it asks for any row.
     document_style_computation_inputs: bridge::FfiDocumentStyleComputationInputs,
     document_fonts: pipeline::compute::DocumentFonts,
+    /// The number of the last fill applied to a font cascade of the document.
+    last_font_fill: u64,
     /// The base URLs a `url()` resolves against, copied at the transaction boundary with the inputs.
     document_resource_contexts: resource_contexts::DocumentResourceContexts,
     /// The document's media features, copied from each transaction's inputs.

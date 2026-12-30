@@ -5,7 +5,6 @@
  */
 
 use crate::css::computed_value_views::ComputedValuesView;
-use crate::painting::display_list::recorder::ImageBlend;
 use crate::painting::first_line::{LineStyles, first_line_background_box};
 use crate::painting::paint_read::{GeometryRead, PaintRead};
 use crate::painting::record::trace::{Observer, Operation};
@@ -17,16 +16,16 @@ use crate::layout::node_facts;
 use crate::painting::border_radii::BorderRadii;
 use crate::painting::corner_shape::{CornerShapes, Insets, border_contour_path};
 use crate::painting::display_list::builder::PendingInlineClip;
-use crate::painting::display_list::commands::Repeat;
 use crate::painting::display_list::commands::VISUAL_VIEWPORT_NODE_INDEX;
+use crate::painting::display_list::commands::{Blend, Repeat};
 use crate::painting::display_list::device_pixels::DevicePixelConverter;
 use crate::painting::force_dark::ForceDarkRole;
 use crate::painting::node_painting;
 use crate::painting::paintable_data::FfiPixelBox;
 use crate::painting::record::PaintRecorder;
 use crate::painting::record::paint::background_resolution::{
-    BackgroundPaintInputs, ResolvedBackgroundLayer, operator_erases_destination_outside_the_drawn_geometry,
-    resolve_background_for_paint, resolve_background_layers,
+    BackgroundPaintInputs, ResolvedBackgroundLayer, background_color_animation_effect,
+    operator_erases_destination_outside_the_drawn_geometry, resolve_background_for_paint, resolve_background_layers,
 };
 use crate::painting::record::paint::gradient_resolution::{
     gradient_paint_value, record_gradient_fill, resolve_gradient_paint,
@@ -189,9 +188,9 @@ pub(super) fn paint_background_within<O: Observer>(
     //        background of the box has no such layer.
     // FIXME: Load the images that only a ::first-line names. The box keeps those of its own background under the same
     //        layers, so without an owner such images are left out instead of painting as those.
-    let layer_image_facts_owner = match part {
-        BackgroundPart::FirstLine => NodeSlotId::INVALID,
-        _ => paintable,
+    let (layer_image_facts_owner, color_animation_effect) = match part {
+        BackgroundPart::FirstLine => (NodeSlotId::INVALID, None),
+        _ => (paintable, background_color_animation_effect(recorder, paintable)),
     };
     let resolved = resolve_background_layers(
         recorder,
@@ -206,6 +205,7 @@ pub(super) fn paint_background_within<O: Observer>(
     );
     let inputs = BackgroundPaintInputs {
         resolved,
+        color_animation_effect,
         part,
         border_radii: area.radii,
         image_rendering: style.image_rendering(),
@@ -339,13 +339,6 @@ fn paint_background_layers<O: Observer>(
     let color_box = resolved.color_box;
     let layers = &resolved.layers;
     let is_first_line = matches!(inputs.part, BackgroundPart::FirstLine);
-    let background_color_animation_effect = (!is_first_line
-        && recorder.source.node_has_compositor_animation_frame(
-            paintable,
-            crate::layout::node_data::CompositorAnimationFrameKind::BackgroundColor,
-        ))
-    .then_some(recorder.recorder.accumulated_visual_context().effect)
-    .filter(|frame| !frame.is_none());
 
     let border_box = BackgroundBox {
         rect: background_rect,
@@ -369,7 +362,7 @@ fn paint_background_layers<O: Observer>(
                 converter.enclosing_device_rect(color_box.rect),
                 color,
                 libgfx_rust::CornerRadii::default(),
-                background_color_animation_effect,
+                inputs.color_animation_effect,
                 ForceDarkRole::Background,
             );
         } else if let Some(clip) = contour_clip(color_box.rect) {
@@ -380,7 +373,7 @@ fn paint_background_layers<O: Observer>(
                         converter.rounded_device_rect(color_box.rect),
                         color,
                         libgfx_rust::CornerRadii::default(),
-                        background_color_animation_effect,
+                        inputs.color_animation_effect,
                         ForceDarkRole::Background,
                     );
                 },
@@ -390,7 +383,7 @@ fn paint_background_layers<O: Observer>(
                 converter.rounded_device_rect(color_box.rect),
                 color,
                 color_box.radii.as_corners(&converter),
-                background_color_animation_effect,
+                inputs.color_animation_effect,
                 ForceDarkRole::Background,
             );
         }
@@ -481,11 +474,11 @@ fn paint_background_layers<O: Observer>(
         let text_mask = text_mask_per_part.filter(|_| paint_image && layer.clip == css_enums::background_box::TEXT);
         let blend = if text_mask.is_some() {
             // The masked group applies the layer's operator.
-            ImageBlend::NORMAL
+            Blend::NORMAL
         } else {
-            ImageBlend {
-                operator: compositing_and_blending_operator,
-                isolated_backdrop_color,
+            Blend {
+                compositing_and_blending_operator,
+                isolated_backdrop_color: isolated_backdrop_color.unwrap_or(libgfx_rust::Color::TRANSPARENT),
             }
         };
         if (layer.attachment != css_enums::background_attachment::SCROLL || is_root_element)
@@ -577,7 +570,7 @@ fn paint_background_layers<O: Observer>(
                                 inputs,
                                 css_clip_rect,
                                 clip_rect,
-                                ImageBlend::NORMAL,
+                                Blend::NORMAL,
                                 inputs.visible_device_rect,
                             );
                         } else if let Some(mask_box) = layer.svg_mask {
@@ -716,7 +709,7 @@ pub(crate) fn paint_drawn_image<O: Observer>(
     image: &crate::painting::drawn_image::DrawnImage,
     dest_rect: FloatRect,
     image_rendering: u8,
-    blend: ImageBlend,
+    blend: Blend,
     force_dark_role: ForceDarkRole,
 ) {
     let frame_id = recorder.register_image(image);
@@ -746,7 +739,7 @@ pub(crate) fn paint_image_content<O: Observer>(
     dest_rect: FloatRect,
     object_size: Option<crate::css::css_pixels::CssPixelSize>,
     image_rendering: u8,
-    blend: ImageBlend,
+    blend: Blend,
     force_dark_role: ForceDarkRole,
 ) {
     use crate::painting::image_content::ImageContent;
@@ -771,7 +764,7 @@ fn paint_attached_image_layer<O: Observer>(
     attached: AttachedBackgroundContext,
     css_clip_rect: CssPixelRect,
     clip_rect: IntRect,
-    blend: ImageBlend,
+    blend: Blend,
 ) {
     let own_space = recorder.space_inside(paintable);
     let background_positioning_area = layer
@@ -846,7 +839,7 @@ fn paint_image_layer<O: Observer>(
     inputs: &BackgroundPaintInputs<'_>,
     css_clip_rect: CssPixelRect,
     clip_rect: IntRect,
-    blend: ImageBlend,
+    blend: Blend,
     visible_device_rect: Option<IntRect>,
 ) {
     let converter = recorder.converter;
@@ -1034,12 +1027,12 @@ fn paint_image_layer<O: Observer>(
         if fill_rect.is_empty() {
             return;
         }
-        if blend.operator == CompositingAndBlendingOperator::Normal {
+        if blend.compositing_and_blending_operator == CompositingAndBlendingOperator::Normal {
             recorder
                 .recorder
                 .fill_rect(fill_rect, single_pixel_color, ForceDarkRole::Background);
         } else {
-            let group = blend.isolated_backdrop_color.map(|color| {
+            let group = blend.isolated_backdrop_color().map(|color| {
                 let group = recorder.recorder.begin_isolated_group();
                 recorder.recorder.fill_rect(fill_rect, color, ForceDarkRole::Background);
                 group
@@ -1047,7 +1040,7 @@ fn paint_image_layer<O: Observer>(
             recorder.recorder.fill_rect_with_compositing_and_blending_operator(
                 fill_rect,
                 single_pixel_color,
-                blend.operator,
+                blend.compositing_and_blending_operator,
                 ForceDarkRole::Background,
             );
             if let Some(group) = group {
@@ -1060,7 +1053,7 @@ fn paint_image_layer<O: Observer>(
             }
         }
     } else if facts.content != crate::painting::image_content::ImageContent::None
-        && ((repeat_x || repeat_y) || blend.operator != CompositingAndBlendingOperator::Normal)
+        && ((repeat_x || repeat_y) || blend.compositing_and_blending_operator != CompositingAndBlendingOperator::Normal)
         && !repeat_x_has_gap
         && !repeat_y_has_gap
     {
@@ -1166,11 +1159,13 @@ fn paint_image_layer<O: Observer>(
                 geometry.raster_scale,
                 std::sync::Arc::clone(image),
                 recorder.vector_image_color_scheme(vector_image_source.owner()),
-                recorder.vector_image_classifies_for_force_dark(),
             ));
             // OPTIMIZATION: Paint a single untransformed SVG tile directly to keep filters clipped to the background.
             //               Rasterize other tiles to preserve placement, subpixel opacity and seamless boundaries.
-            if blend.operator == CompositingAndBlendingOperator::Normal && tile_count == 1.0 && is_untransformed {
+            if blend.compositing_and_blending_operator == CompositingAndBlendingOperator::Normal
+                && tile_count == 1.0
+                && is_untransformed
+            {
                 recorder
                     .recorder
                     .paint_vector_image_records(display_list_id, dest_rect.to_float(), tile_size);
@@ -1329,7 +1324,7 @@ fn paint_image_layer<O: Observer>(
                 recorder,
                 &gradient,
                 FloatRect::new(0.0, 0.0, dest_rect.width, dest_rect.height),
-                ImageBlend::NORMAL,
+                Blend::NORMAL,
             );
         });
         recorder.recorder.set_ambient_inline_transform(previous_transform);

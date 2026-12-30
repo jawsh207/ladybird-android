@@ -4,11 +4,11 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-//! A typeface: a face with what its tables say about it, and the fonts that are made of it. A pointer to one is a
-//! `Gfx::Typeface` of C++.
+//! A typeface: a face with what its tables say about it, and the fonts that are made of it.
 
 use crate::face::{self, FfiFaceStyle, FfiFaceVerticalMetrics, HarfBuzzFace, VariationAxis};
 use crate::font::{BoundingBoxInFontUnits, FfiFontRequest, FfiFontSynthesis, FfiVariationAxis, Font, FontHandle};
+use crate::font_data::FontData;
 use crate::harfbuzz::{self, HarfBuzzFont, tag};
 use crate::path::geometry::PathGeometry;
 use ak::{Span, Utf16FlyString};
@@ -16,13 +16,10 @@ use hashbrown::HashTable;
 use libipc_rust::wire::{Decode, Encode};
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::sync::{Arc, Mutex, Weak};
 
 unsafe extern "C" {
-    fn ladybird_gfx_font_data_backing_reference(backing: *const c_void);
-    fn ladybird_gfx_font_data_backing_release(backing: *const c_void);
     fn ladybird_gfx_rasterizer_data_destroy(data: *mut c_void);
 
     // The process-wide state this crate is not allowed to hold; see `LibGfx/RustProcessState.cpp`.
@@ -36,7 +33,7 @@ unsafe extern "C" {
 #[repr(transparent)]
 pub struct TypefaceId(pub u64);
 
-/// A `Gfx::SystemFontIdentifier`.
+/// A font of the font service, which every process with the same generation of fonts has.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct FfiSystemFontIdentifier {
@@ -57,18 +54,6 @@ pub struct FontSynthesisRequest {
     pub allows_weight: bool,
     pub allows_style: bool,
     pub allows_small_caps: bool,
-}
-
-/// What a typeface is made of.
-#[repr(C)]
-pub struct FfiTypefaceRequest<'a> {
-    /// The `Gfx::Typeface::FontDataBacking` that keeps the font data alive, with a reference that the typeface takes
-    /// over.
-    pub backing: *const c_void,
-    /// The font data that has the face.
-    pub font_data: Span<'static, u8>,
-    pub ttc_index: u32,
-    pub system_font_identifier: Option<&'a FfiSystemFontIdentifier>,
 }
 
 /// What a rasterizer keeps with a font or a typeface: a `Gfx::RasterizerData`, which C++ makes on first use and
@@ -92,30 +77,7 @@ impl Drop for RasterizerData {
     }
 }
 
-/// A reference to a `Gfx::Typeface::FontDataBacking`.
-pub(crate) struct FontDataBacking(pub(crate) NonNull<c_void>);
-
-// SAFETY: References to a backing are counted atomically, and nothing changes the font data that it keeps alive.
-unsafe impl Send for FontDataBacking {}
-// SAFETY: See the Send implementation above.
-unsafe impl Sync for FontDataBacking {}
-
-impl Clone for FontDataBacking {
-    fn clone(&self) -> Self {
-        // SAFETY: This has a reference to the backing.
-        unsafe { ladybird_gfx_font_data_backing_reference(self.0.as_ptr()) };
-        Self(self.0)
-    }
-}
-
-impl Drop for FontDataBacking {
-    fn drop(&mut self) {
-        // SAFETY: This owns the reference that it releases.
-        unsafe { ladybird_gfx_font_data_backing_release(self.0.as_ptr()) };
-    }
-}
-
-/// The designs of the system UI font that CSS can name: a `Gfx::SystemUIFontKind`.
+/// The designs of the system UI font that CSS can name.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 pub enum SystemUiFontKind {
@@ -152,20 +114,21 @@ pub(crate) trait PlatformFont: Send + Sync {
 
 /// What a typeface keeps alive for as long as it uses the font data or the HarfBuzz face.
 pub(crate) enum Source {
-    FontData(FontDataBacking),
+    FontData(FontData),
     #[allow(dead_code, reason = "only CoreText gives fonts without their data")]
     Platform(Arc<dyn PlatformFont>),
 }
 
-/// What a typeface answers about itself, which C++ reads in place. Only the data of the rasterizer ever changes.
+/// What a typeface answers about itself, which is all that C++ sees of it. Only the data of the rasterizer ever changes.
 #[repr(C)]
 pub struct TypefaceFacts<'a> {
     pub id: TypefaceId,
-    /// The `Gfx::Typeface::FontDataBacking` of the font data, or the `CTFontRef` of a typeface without font data. The
-    /// typeface owns a reference to it.
-    pub source: *const c_void,
     /// Empty if the platform gives the font without its data.
     pub font_data: Span<'a, u8>,
+    /// What `font_data_rust_ref()` keeps the font data alive with. Null for a typeface without font data.
+    pub font_data_owner: *const c_void,
+    /// The `CTFontRef` of a typeface that CoreText gives without font data. Null for any other typeface.
+    pub core_text_font: *const c_void,
     pub ttc_index: u32,
     pub has_system_font_identifier: bool,
     pub system_font_identifier: FfiSystemFontIdentifier,
@@ -192,6 +155,7 @@ pub struct TypefaceFacts<'a> {
 
 /// A typeface, which is always in an `Arc`.
 /// cbindgen:no-export
+// NB: C++ hands a typeface back by the address of its facts, so they go first.
 #[repr(C)]
 pub struct Typeface {
     /// The font data lives as long as the source.
@@ -226,19 +190,23 @@ impl Drop for Typeface {
 }
 
 impl Typeface {
-    /// # Safety
-    /// The pointers of the request must be what their fields say, and the backing must keep the font data alive and
-    /// unchanged.
-    pub(crate) unsafe fn load(request: &FfiTypefaceRequest) -> Result<Arc<Self>, &'static str> {
-        let backing = FontDataBacking(NonNull::new(request.backing.cast_mut()).expect("font data has a backing"));
-        let face = face::load(request.font_data.as_slice(), request.ttc_index)?;
+    /// The typeface of a face in font data, or why it does not load.
+    pub(crate) fn of_font_data(
+        font_data: FontData,
+        ttc_index: u32,
+        system_font_identifier: Option<FfiSystemFontIdentifier>,
+    ) -> Result<Arc<Self>, &'static str> {
+        let bytes = font_data.bytes();
+        // SAFETY: The typeface keeps the font data alive for as long as it and its face have the bytes.
+        let bytes: &'static [u8] = unsafe { ak::slice_from_raw_parts(bytes.as_ptr(), bytes.len()) };
+        let face = face::load(bytes, ttc_index)?;
         Ok(Self::new(
-            Source::FontData(backing),
-            request.font_data,
-            request.ttc_index,
+            Source::FontData(font_data),
+            Span::new(bytes),
+            ttc_index,
             face,
             None,
-            request.system_font_identifier.copied(),
+            system_font_identifier,
         ))
     }
 
@@ -300,14 +268,16 @@ impl Typeface {
         let bounding_box = face::read_bounding_box(&face, units_per_em);
         let is_symbol_font = face::has_windows_symbol_encoding(face.table(tag(*b"cmap")).reader());
         let has_hvgl_table = face.has_table(tag(*b"hvgl"));
+        let (font_data_owner, core_text_font) = match &source {
+            Source::FontData(font_data) => (font_data.as_raw(), ptr::null()),
+            Source::Platform(font) => (ptr::null(), font.as_raw()),
+        };
         Arc::new(Self {
             facts: TypefaceFacts {
                 id: TypefaceId(ladybird_gfx_process_next_typeface_id()),
-                source: match &source {
-                    Source::FontData(backing) => backing.0.as_ptr(),
-                    Source::Platform(font) => font.as_raw(),
-                },
                 font_data,
+                font_data_owner,
+                core_text_font,
                 ttc_index,
                 has_system_font_identifier: system_font_identifier.is_some(),
                 system_font_identifier: system_font_identifier.unwrap_or_default(),
@@ -332,19 +302,6 @@ impl Typeface {
         })
     }
 
-    /// A reference to a typeface that C++ lends.
-    ///
-    /// # Safety
-    /// `typeface` must be null or a live `Gfx::Typeface`.
-    pub unsafe fn retain(typeface: *const c_void) -> Option<Arc<Self>> {
-        let typeface = typeface.cast::<Self>();
-        // SAFETY: Guaranteed by the caller.
-        (!typeface.is_null()).then(|| unsafe {
-            Arc::increment_strong_count(typeface);
-            Arc::from_raw(typeface)
-        })
-    }
-
     /// The facts, whose font data is lent no longer than the typeface is.
     pub fn facts(&self) -> &TypefaceFacts<'_> {
         &self.facts
@@ -366,11 +323,10 @@ impl Typeface {
         }
     }
 
-    /// What keeps the font data alive, for a typeface that has font data.
     #[cfg(all(feature = "core-text", not(test)))]
-    pub(crate) fn font_data_backing(&self) -> Option<&FontDataBacking> {
+    pub(crate) fn font_data(&self) -> Option<&FontData> {
         match &self.source {
-            Source::FontData(backing) => Some(backing),
+            Source::FontData(font_data) => Some(font_data),
             Source::Platform(_) => None,
         }
     }
@@ -487,49 +443,5 @@ impl Typeface {
     }
 }
 
-/// Makes a typeface, whose reference the caller gets. Returns null if the font data has no face that loads, and then
-/// writes why to `error`.
-///
-/// # Safety
-/// The request must keep the contract of `Typeface::load`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_load(
-    request: &FfiTypefaceRequest,
-    error: &mut Span<'static, u8>,
-) -> *const Typeface {
-    // SAFETY: Guaranteed by the caller.
-    match unsafe { Typeface::load(request) } {
-        Ok(typeface) => Arc::into_raw(typeface),
-        Err(reason) => {
-            *error = Span::new(reason.as_bytes());
-            ptr::null()
-        }
-    }
-}
-
-/// # Safety
-/// `typeface` must be a live typeface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_ref(typeface: *const Typeface) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::increment_strong_count(typeface) };
-}
-
-/// # Safety
-/// The caller must give up a reference to the typeface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_unref(typeface: *const Typeface) {
-    // SAFETY: Guaranteed by the caller.
-    unsafe { Arc::decrement_strong_count(typeface) };
-}
-
-/// The font of the typeface that the request asks for, whose reference the caller gets.
-///
-/// # Safety
-/// `typeface` must be a live typeface.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn typeface_rust_font(typeface: *const Typeface, request: &FfiFontRequest) -> *const Font {
-    // SAFETY: Guaranteed by the caller, whose reference this does not release.
-    let typeface = ManuallyDrop::new(unsafe { Arc::from_raw(typeface) });
-    Arc::into_raw(typeface.font(request))
-}
+#[cfg(test)]
+mod tests;

@@ -12,10 +12,10 @@
 #include <AK/Queue.h>
 #include <Hub/View.h>
 #include <LibIPC/ReplyScope.h>
+#include <LibWebView/BookmarkStore.h>
 #include <LibWebView/ContextMenuRequest.h>
 #include <LibWebView/HistoryStore.h>
 #include <LibWebView/WebCompatReport.h>
-#include <UI/Qt/BookmarkStore.h>
 #include <UI/Qt/HubConnection.h>
 #include <UI/Qt/SessionStore.h>
 
@@ -29,7 +29,7 @@ namespace Ladybird {
 
 // The UI's side of a tab's view. The view itself lives in the Hub. This holds what the UI needs to show it, and offers
 // the rest of the UI the calls and callbacks that it takes to use the view.
-class RemoteView : public BookmarkStoreObserver
+class RemoteView : public WebView::BookmarkStoreObserver
     , public Weakable<RemoteView> {
 public:
     using InputMethodState = WebView::ViewImplementation::InputMethodState;
@@ -395,7 +395,6 @@ private:
     u64 m_next_input_id { 1 };
 
 public:
-    decltype(Hub::View::on_load_start) on_load_start;
     decltype(Hub::View::on_load_finish) on_load_finish;
     Function<void()> on_load_from_user_input;
     decltype(Hub::View::on_ready_to_paint) on_ready_to_paint;

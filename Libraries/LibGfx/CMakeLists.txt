@@ -4,11 +4,9 @@ set(SOURCES
     Color.cpp
     ColorSpace.cpp
     Cursor.cpp
-    Font/Font.cpp
+    EmojiPresentation.cpp
     Font/FontDatabase.cpp
     Font/FontService.cpp
-    Font/Typeface.cpp
-    FontCascadeList.cpp
     GainMap.cpp
     DrmRenderNode.cpp
     GpuDeviceIdentity.cpp
@@ -20,7 +18,9 @@ set(SOURCES
     Palette.cpp
     PathData.cpp
     Point.cpp
+    RasterizerData.cpp
     Rect.cpp
+    RustFFIAssertions.cpp
     SharedImage.cpp
     SharedImageBuffer.cpp
     ShareableBitmap.cpp
@@ -100,8 +100,9 @@ if (HAS_DIRECTX)
 endif()
 
 if (WIN32)
-    target_link_libraries(LibGfx PRIVATE dwrite)
-    ladybird_delay_load(LibGfx dwrite.dll)
+    target_link_libraries(LibGfx PRIVATE dwrite user32)
+    # NB: The sandbox of WebContent keeps user32.dll from loading. Only the font service, outside of it, calls user32.dll.
+    ladybird_delay_load(LibGfx dwrite.dll user32.dll)
 endif()
 
 if (HAS_VULKAN)

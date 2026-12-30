@@ -820,7 +820,7 @@ impl RetainedState {
             }
             for entry in animated_overlay.as_ref().map_or(&[][..], AnimatedOverlay::entries) {
                 if overlay_wins(entry, base.is_important(entry.property)) {
-                    writer.set(entry.property, entry.clone_value());
+                    writer.set(entry.property, entry.value.clone());
                 }
             }
             let (values, ..) = writer.finish(&[]);
@@ -1203,7 +1203,6 @@ impl RetainedState {
                         Some(&input_line_height_metrics),
                         &mut results,
                         &mut effective_color_scheme,
-                        false,
                         false,
                     );
                 }

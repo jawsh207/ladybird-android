@@ -14,10 +14,21 @@ use crate::ffi_bytes::{FfiBytes, OnBytes};
 use crate::rust_panic::abort_on_panic;
 use crate::system_description::{InstallMethod, SystemDescription};
 use crate::system_description_ffi::FfiSystemFacts;
+use crate::update_attestation::check_appimage_attestation;
 use crate::update_check::{
     AvailableUpdate, CountedPeriods, UpdateCheckResultKind, UpdateCheckTrigger, newest_release_for_system,
     release_page_url, result_to_report, update_check_header,
 };
+
+#[repr(C)]
+pub struct FfiReleaseArtifact {
+    pub name: FfiBytes,
+    pub url: FfiBytes,
+    pub size: u64,
+    pub sha256: FfiBytes,
+    /// Empty if the artifact has none.
+    pub attestation: FfiBytes,
+}
 
 #[repr(C)]
 pub struct FfiAvailableUpdate {
@@ -25,6 +36,8 @@ pub struct FfiAvailableUpdate {
     /// Empty if the release names none.
     pub release_notes: FfiBytes,
     pub install_method: InstallMethod,
+    /// Null if the release has no artifact.
+    pub artifact: *const FfiReleaseArtifact,
 }
 
 /// # Safety
@@ -38,6 +51,37 @@ pub unsafe extern "C" fn webview_release_page_url(version: FfiBytes, context: *m
             on_url(context, FfiBytes::from_slice(url.as_bytes()));
         }
     });
+}
+
+/// Whether the attestation proves that the AppImage of the version for this architecture has the SHA-256. Returns false
+/// after a call of `on_error` if it does not. The public key is the base64 of a SubjectPublicKeyInfo.
+///
+/// # Safety
+/// The arguments must lend their bytes for the call, and `on_error` must accept `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn webview_check_appimage_attestation(
+    attestation: FfiBytes,
+    public_key: FfiBytes,
+    version: FfiBytes,
+    sha256: FfiBytes,
+    context: *mut c_void,
+    on_error: OnBytes,
+) -> bool {
+    abort_on_panic(|| {
+        // SAFETY: The caller lends the bytes, and gives a callback that takes the context.
+        unsafe {
+            let result = check_appimage_attestation(
+                attestation.as_slice(),
+                &public_key.to_string_lossy(),
+                &version.to_string_lossy(),
+                &sha256.to_string_lossy(),
+            );
+            if let Err(error) = result {
+                on_error(context, FfiBytes::from_slice(error.as_bytes()));
+            }
+            result.is_ok()
+        }
+    })
 }
 
 /// Hands `on_header` the header that a check sends. A check that `counts_installation` counts it for the periods that
@@ -119,6 +163,16 @@ pub unsafe extern "C" fn webview_update_check_results(
             }
         };
 
+        let artifact = newest.as_ref().and_then(|newest| newest.artifact.as_ref());
+        let attestation = artifact.and_then(|artifact| artifact.attestation.as_ref());
+        let attestation = attestation.map(|url| url.serialize(ExcludeFragment::No));
+        let artifact = artifact.map(|artifact| FfiReleaseArtifact {
+            name: FfiBytes::from_slice(artifact.name.as_bytes()),
+            url: FfiBytes::from_slice(artifact.url.serialize(ExcludeFragment::No).as_bytes()),
+            size: artifact.size,
+            sha256: FfiBytes::from_slice(artifact.sha256.as_bytes()),
+            attestation: FfiBytes::from_slice(attestation.unwrap_or_default().as_bytes()),
+        });
         let update = newest.as_ref().map(|newest: &AvailableUpdate| FfiAvailableUpdate {
             version: FfiBytes::from_slice(newest.version.as_bytes()),
             release_notes: FfiBytes::from_slice(
@@ -129,6 +183,7 @@ pub unsafe extern "C" fn webview_update_check_results(
                     .as_bytes(),
             ),
             install_method: newest.install_method,
+            artifact: artifact.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
         });
         let update = update.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
         for &trigger in triggers {

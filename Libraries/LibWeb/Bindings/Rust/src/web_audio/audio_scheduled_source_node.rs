@@ -6,19 +6,14 @@
  */
 
 use std::cell::Cell;
-use std::ffi::c_void;
-use std::ptr::NonNull;
 
-use ak::Utf16String;
 use libjs_rust::api::DeferGc;
 use libjs_rust::api::Trace;
 use libweb_webaudio::control_message::ControlMessage;
 use libweb_webaudio::rendering::node_message::{NodeMessage, StartSource, StopSource};
 
-use super::audio_node::AudioNode;
+use super::audio_node::{AudioNode, inherits_audio_node};
 use super::base_audio_context::{AnyBaseAudioContext, AudioContextState};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{Inherits, Ref, Wrappable, inherits};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
 
@@ -32,25 +27,7 @@ pub(crate) struct AudioScheduledSourceNode {
     source_started: Cell<bool>,
 }
 
-inherits!(AudioScheduledSourceNode, AudioNode, node);
-
-impl Wrappable for AudioScheduledSourceNode {
-    fn cpp_parent(&self) -> Option<NonNull<c_void>> {
-        self.node.cpp_parent()
-    }
-
-    const FINALIZES: bool = true;
-
-    fn finalize(node: Ref<Self>) {
-        node.node.finalize_node();
-    }
-}
-
-impl GetTheParent for AudioScheduledSourceNode {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
-    }
-}
+inherits_audio_node!(AudioScheduledSourceNode, AudioNode);
 
 impl AudioScheduledSourceNode {
     pub(crate) fn new(defer_gc: &DeferGc<'_>, context: AnyBaseAudioContext) -> Self {
@@ -72,9 +49,9 @@ impl AudioScheduledSourceNode {
     pub(crate) fn start(&self, cx: &BrandedCallContext<'_>, when: f64) -> WebIdlResult<()> {
         // 1. If this AudioScheduledSourceNode internal slot [[source started]] is true, an InvalidStateError exception MUST be thrown.
         if self.source_started() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"AudioScheduledSourceNode source has already started"),
+                "AudioScheduledSourceNode source has already started",
             ));
         }
 
@@ -103,14 +80,14 @@ impl AudioScheduledSourceNode {
         //    3. [[suspended by user]] flag is false.
         // AD-HOC: Sources in an OfflineAudioContext are scheduled by start() and rendered by startRendering().
         if let AnyBaseAudioContext::AudioContext(context) = self.node.context_value()
-            && context.parent().control_state() == AudioContextState::Suspended
+            && context.control_state() == AudioContextState::Suspended
             && context.allowed_to_start()
             && !context.suspended_by_user()
             // AD-HOC: As in resume(), only start rendering while the context's document is fully active.
-            && context.parent().document_is_fully_active()
+            && context.document_is_fully_active()
         {
             // AD-HOC: Record startup now so another source started in the same task cannot request it again.
-            context.parent().set_control_state(AudioContextState::Running);
+            context.set_control_state(AudioContextState::Running);
             context.run_control_message_to_resume(cx.vm(), None);
         }
         Ok(())
@@ -120,9 +97,9 @@ impl AudioScheduledSourceNode {
     pub(crate) fn stop(&self, _: &BrandedCallContext<'_>, when: f64) -> WebIdlResult<()> {
         // 1. If this AudioScheduledSourceNode internal slot [[source started]] is not true, an InvalidStateError exception MUST be thrown.
         if !self.source_started.get() {
-            return Err(Exception::Dom(
+            return Err(Exception::dom(
                 "InvalidStateError",
-                Utf16String::from_ascii(b"AudioScheduledSourceNode source has not been started"),
+                "AudioScheduledSourceNode source has not been started",
             ));
         }
 

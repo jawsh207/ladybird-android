@@ -146,7 +146,8 @@ pub(in super::super) struct Live {
     /// composition the children inherit. The records computed on demand are those of one
     /// generation.
     pub(super) generation: u64,
-    /// What moves whenever the rules do, or what every computation may read of the document.
+    /// What moves whenever the rules do, or what every computation may read of the document besides the size of its
+    /// viewport, which the records reading it name.
     pub(super) rules_generation: u64,
     /// The records computed on demand in the current generation.
     pub(super) demanded: ForkReset<super::demand::DemandOverlay>,
@@ -161,6 +162,9 @@ pub(in super::super) struct Live {
     /// Which records computed for `kept_hidden` still stand, so that an installation computes
     /// only those something could have moved.
     pub(super) kept_hidden_records: ForkReset<super::demand::KeptHiddenRecords>,
+    /// The facts found to be tested by rules none of which may move layout geometry, while those
+    /// rules stand.
+    pub(super) facts_keeping_geometry: ForkReset<crate::fast_hash::FastSet<super::invalidation::Trigger>>,
 }
 
 /// What passes and the invalidation of transactions work in, which holds nothing between them.
@@ -271,7 +275,10 @@ struct InvalidateScratch {
     new_previous_siblings: Vec<(StyleNodeID, [Option<StyleNodeID>; 2])>,
     /// The children of one parent, on one side.
     children: Vec<StyleNodeID>,
-    /// Where each child of one parent stood before, sorted by child.
+    /// The type of each of `children`, where the selectors read positions among those of one type.
+    child_types: Vec<Option<ElementType>>,
+    /// Where each child of one parent stood before, in their order, but for those that may have moved
+    /// among the others, which are sorted by child.
     positions_before: Vec<(StyleNodeID, SiblingPosition)>,
     /// Where each child of one parent stands now, in their order.
     positions: Vec<(StyleNodeID, SiblingPosition)>,
@@ -291,6 +298,7 @@ impl InvalidateScratch {
             + vec_bytes(&self.moves)
             + vec_bytes(&self.new_previous_siblings)
             + vec_bytes(&self.children)
+            + vec_bytes(&self.child_types)
             + vec_bytes(&self.positions_before)
             + vec_bytes(&self.positions)
             + vec_bytes(&self.types)
@@ -304,6 +312,7 @@ impl InvalidateScratch {
         recycle(&mut self.moves);
         recycle(&mut self.new_previous_siblings);
         recycle(&mut self.children);
+        recycle(&mut self.child_types);
         recycle(&mut self.positions_before);
         recycle(&mut self.positions);
         recycle(&mut self.types);
@@ -313,10 +322,10 @@ impl InvalidateScratch {
 }
 
 /// Measure where each of `children` stands among them into `positions`, and among those of its
-/// type where `type_of` tells it, which `types` is room for.
+/// type where `child_types` tells it, which `types` is room for.
 fn measure_sibling_positions(
     children: &[StyleNodeID],
-    type_of: Option<&dyn Fn(StyleNodeID) -> Option<ElementType>>,
+    child_types: Option<&[Option<ElementType>]>,
     types: &mut Vec<(ElementType, usize)>,
     positions: &mut Vec<(StyleNodeID, SiblingPosition)>,
 ) {
@@ -329,15 +338,15 @@ fn measure_sibling_positions(
         };
         (child, position)
     }));
-    let Some(type_of) = type_of else {
+    let Some(child_types) = child_types else {
         return;
     };
     types.clear();
     types.extend(
-        children
+        child_types
             .iter()
             .enumerate()
-            .filter_map(|(index, &child)| Some((type_of(child)?, index))),
+            .filter_map(|(index, &child_type)| Some((child_type?, index))),
     );
     types.sort_unstable();
     for run in types.chunk_by(|a, b| a.0 == b.0) {
@@ -1217,6 +1226,7 @@ impl Live {
             moves,
             new_previous_siblings,
             children: children_scratch,
+            child_types,
             positions_before,
             positions,
             types,
@@ -1319,6 +1329,7 @@ impl Live {
                     }
                 }
                 // An element arriving is restyled with its descendants.
+                ElementChange::Text(argument) => add_trigger(by_element, node, Trigger::Text(argument)),
                 ElementChange::State(fact) => add_trigger(by_element, node, Trigger::State(fact)),
                 ElementChange::Feature(feature) => {
                     match feature {
@@ -1346,7 +1357,7 @@ impl Live {
                         }
                         LocalFeatureKey::Emptiness => add_trigger(by_element, node, Trigger::Emptiness),
                         LocalFeatureKey::Language => {
-                            if cfg!(target_os = "macos") {
+                            if bridge::GenericFontLanguage::CHOOSES_FONTS {
                                 self.hints.add(node, RESTYLE_SELF);
                             }
                             add_trigger(by_element, node, Trigger::Language);
@@ -1474,47 +1485,56 @@ impl Live {
             let before_count = children_scratch.len();
             children_scratch.extend(projection.children(parent));
             let (before, now) = children_scratch.split_at(before_count);
+            child_types.clear();
+            if reads_type_positions {
+                child_types.extend(before.iter().map(|&child| type_before(child)));
+                child_types.extend(now.iter().map(|&child| type_now(child)));
+            }
+            let types_of_children = reads_type_positions.then(|| child_types.split_at(before_count));
             // NB: A child among those both sides start with alike stands where it stood counted
             //     from the start, and one among those they end with alike counted from the end,
             //     among those of its type too where the types are alike. Where every child of one
             //     side is among those, the others arrived, which are restyled whole, or left.
-            let alike = |(&before, &now): (&StyleNodeID, &StyleNodeID)| {
-                before == now && (!reads_type_positions || type_before(before) == type_now(now))
+            let alike = |before_index: usize, now_index: usize| {
+                before[before_index] == now[now_index]
+                    && types_of_children
+                        .is_none_or(|(types_before, types_now)| types_before[before_index] == types_now[now_index])
             };
-            let common_start = before.iter().zip(now).take_while(|&pair| alike(pair)).count();
-            let common_end = before
-                .iter()
-                .rev()
-                .zip(now.iter().rev())
-                .take(before.len().min(now.len()) - common_start)
-                .take_while(|&pair| alike(pair))
+            let shorter = before.len().min(now.len());
+            let common_start = (0..shorter).take_while(|&index| alike(index, index)).count();
+            let common_end = (1..=shorter - common_start)
+                .take_while(|&from_end| alike(before.len() - from_end, now.len() - from_end))
                 .count();
             let may_move = |from_end: bool, index: usize| match from_end {
                 false => index >= common_start,
                 true => index < now.len() - common_end,
             };
             let reads_from = |from_end: bool| reads_position(from_end, false) || reads_position(from_end, true);
-            if !(reads_from(false) && common_start < before.len().min(now.len())
-                || reads_from(true) && common_end < before.len().min(now.len()))
-            {
+            if !(reads_from(false) && common_start < shorter || reads_from(true) && common_end < shorter) {
                 continue;
             }
-            positions_before.clear();
-            if !before.is_empty() {
-                measure_sibling_positions(
-                    before,
-                    reads_type_positions.then_some(&type_before as &dyn Fn(_) -> _),
-                    types,
-                    positions_before,
-                );
-                positions_before.sort_unstable_by_key(|&(child, _)| child);
-            }
             measure_sibling_positions(
-                now,
-                reads_type_positions.then_some(&type_now as &dyn Fn(_) -> _),
+                before,
+                types_of_children.map(|(types_before, _)| types_before),
                 types,
-                positions,
+                positions_before,
             );
+            measure_sibling_positions(now, types_of_children.map(|(_, types_now)| types_now), types, positions);
+            // OPTIMIZATION: The children both sides start or end with alike are found by their index. Only those
+            //               between them, few where a child arrived or left, are searched for.
+            let between = &mut positions_before[common_start..before.len() - common_end];
+            between.sort_unstable_by_key(|&(child, _)| child);
+            let index_before = |child, index| {
+                if index < common_start {
+                    Some(index)
+                } else if index >= now.len() - common_end {
+                    Some(before.len() - (now.len() - index))
+                } else {
+                    let found = positions_before[common_start..before.len() - common_end]
+                        .binary_search_by_key(&child, |&(child, _)| child);
+                    Some(common_start + found.ok()?)
+                }
+            };
             for (index, &(child, position)) in positions.iter().enumerate() {
                 if ![false, true]
                     .into_iter()
@@ -1523,7 +1543,7 @@ impl Live {
                     continue;
                 }
                 // An element that arrived is restyled with its descendants.
-                let Ok(before_index) = positions_before.binary_search_by_key(&child, |&(child, _)| child) else {
+                let Some(before_index) = index_before(child, index) else {
                     continue;
                 };
                 let before_position = positions_before[before_index].1;
@@ -2032,6 +2052,7 @@ impl Live {
             ElementChange::Id(old, new) => [old, new]
                 .into_iter()
                 .all(|id| id.is_none() || untested(Trigger::Id(id))),
+            ElementChange::Text(argument) => untested(Trigger::Text(argument)),
             ElementChange::State(fact) => untested(Trigger::State(fact)),
             ElementChange::Relations { .. } => false,
             ElementChange::Feature(feature) => match feature {
@@ -2047,7 +2068,7 @@ impl Live {
                 }
                 LocalFeatureKey::CustomState(custom_state) => untested(Trigger::CustomState(custom_state)),
                 LocalFeatureKey::Emptiness => untested(Trigger::Emptiness),
-                LocalFeatureKey::Language => !cfg!(target_os = "macos") && untested(Trigger::Language),
+                LocalFeatureKey::Language => !bridge::GenericFontLanguage::CHOOSES_FONTS && untested(Trigger::Language),
                 LocalFeatureKey::Directionality => untested(Trigger::Directionality),
                 LocalFeatureKey::HeadingLevel => untested(Trigger::Heading),
                 LocalFeatureKey::Part(part) => untested(Trigger::Part(part)),
@@ -2309,20 +2330,17 @@ impl Live {
             .style_sheet_resource_contexts_version;
         let base_urls_moved =
             std::mem::replace(&mut self.scratch.base_urls_version, base_urls_version) != base_urls_version;
-        if keyframes_moved.is_some()
-            || base_urls_moved
-            || self
-                .scratch
-                .matched_declarations_inputs
-                .is_none_or(|inputs| !inputs.same_besides_viewport(&matched_declarations_inputs))
-        {
+        let inputs_besides_viewport_moved = self
+            .scratch
+            .matched_declarations_inputs
+            .is_none_or(|inputs| !inputs.same_besides_viewport(&matched_declarations_inputs));
+        if keyframes_moved.is_some() || base_urls_moved || inputs_besides_viewport_moved {
             self.kept_hidden_records.forget();
         }
-        if rebuilds_index
-            || updates_index
-            || base_urls_moved
-            || self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs)
-        {
+        if rebuilds_index || updates_index {
+            self.facts_keeping_geometry.clear();
+        }
+        if rebuilds_index || updates_index || base_urls_moved || inputs_besides_viewport_moved {
             self.rules_generation += 1;
         }
         if self.scratch.matched_declarations_inputs != Some(matched_declarations_inputs) {
@@ -2829,6 +2847,7 @@ fn trigger_order(trigger: Trigger) -> (u8, u32) {
             (12 + kind * 4 + u8::from(of_type) * 2 + u8::from(from_end), atom)
         }
         Trigger::Relative(query) => (28, query),
+        Trigger::Text(argument) => (29, argument.0),
     }
 }
 
@@ -3684,7 +3703,8 @@ impl<'a> Follower<'a> {
                         anchors
                             .chain_keys_carried
                             .entry(reached)
-                            .or_insert_with(|| self.chain_keys_carried(row))[word]
+                            .or_insert_with(|| self.map.queries_with_chain_keys_among(&unordered_triggers_of(row)))
+                            [word]
                             & bit
                             != 0
                     }
@@ -3695,25 +3715,6 @@ impl<'a> Follower<'a> {
                 }
             }
         }
-    }
-
-    /// The queries an element with the facts `row` carries a key of the argument chain of, or that
-    /// name no keys, as bits by query.
-    fn chain_keys_carried(&self, row: ProjectionRow<'_>) -> SmallVec<[u64; 1]> {
-        let triggers = unordered_triggers_of(row);
-        let mut carried: SmallVec<[u64; 1]> = smallvec::smallvec![0; self.map.query_count().div_ceil(64)];
-        for query in self.map.queries() {
-            let entry = self.map.relative(query);
-            let query = self.map.query_slot(query);
-            if entry
-                .chain_keys
-                .as_ref()
-                .is_none_or(|keys| keys.iter().any(|key| triggers.contains(key)))
-            {
-                carried[query / 64] |= 1 << (query % 64);
-            }
-        }
-        carried
     }
 
     /// Test the anchors of the relative query `query` that `element`, on `side`, stands to as the
@@ -4641,6 +4642,7 @@ impl StyleEngine {
                 .filter(|&node| self.retained.keeps_style_in_display_none_subtree(node))
                 .collect(),
             kept_hidden_records: Default::default(),
+            facts_keeping_geometry: Default::default(),
         }));
         let started = Instant::now();
         self.live_pass(root, true);

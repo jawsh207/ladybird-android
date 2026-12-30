@@ -18,7 +18,7 @@ use libweb_rust::crypto::crypto::generate_random_uuid;
 use super::media_stream_track::{AnyMediaStreamTrack, MediaStreamTrackKind};
 use super::media_stream_track_event::MediaStreamTrackEvent;
 use crate::bindings::WebIdlResult;
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
+use crate::bindings::event_target::CppEventTarget;
 use crate::bindings::interface::{InterfaceCell, Ref, Wrappable, allocate, cell_into_abi};
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::event::EventInit;
@@ -41,12 +41,6 @@ pub(crate) struct MediaStream {
 impl Wrappable for MediaStream {
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for MediaStream {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -233,11 +227,7 @@ impl MediaStream {
     }
 
     fn fire_track_event(&self, vm: &Vm, event_name: &str, track: AnyMediaStreamTrack) {
-        let event_init = EventInit {
-            bubbles: false,
-            cancelable: false,
-            composed: false,
-        };
+        let event_init = EventInit::default();
         let event =
             MediaStreamTrackEvent::create(vm, &Utf16String::from_ascii(event_name.as_bytes()), &event_init, track);
         self.event_target.dispatch_event(event);

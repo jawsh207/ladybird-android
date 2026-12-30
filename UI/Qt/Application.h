@@ -12,6 +12,7 @@
 #include <AK/Optional.h>
 #include <AK/Platform.h>
 #include <AK/String.h>
+#include <AK/Time.h>
 #include <LibCore/Forward.h>
 #include <LibCore/Platform/ProcessStatistics.h>
 #include <LibCore/Process.h>
@@ -27,6 +28,7 @@
 #include <LibWebView/UpdateCheck.h>
 #include <UI/Qt/BrowserWindow.h>
 #include <UI/Qt/HubConnection.h>
+#include <UI/Qt/UpdateInstaller.h>
 
 #include <QApplication>
 #include <QPointer>
@@ -81,7 +83,7 @@ public:
     AK_ALLOC_WITH_KMALLOC;
 
     struct BookmarkDialogResult {
-        Variant<BookmarkItem::Bookmark, BookmarkItem::Folder> data;
+        Variant<WebView::BookmarkItem::Bookmark, WebView::BookmarkItem::Folder> data;
         Optional<String> target_folder_id;
     };
     using BookmarkPromise = Core::Promise<BookmarkDialogResult>;
@@ -110,7 +112,7 @@ public:
     static bool has_settings() { return s_the && s_the->m_settings; }
     static Bookmarks& bookmarks() { return *s_the->m_bookmarks; }
     static BackgroundTabLoader& background_tab_loader();
-    static BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
+    static WebView::BookmarkStore& bookmark_store() { return *s_the->m_bookmark_store; }
 
     // The windows and tabs of each kind of window, which this run keeps for the next one unless they are private.
     static SessionStore& session_store(WebView::IsPrivate);
@@ -177,18 +179,23 @@ public:
         Vector<ByteString> arguments;
         Optional<Core::Process> hub;
         bool relaunched_by_updater { false };
+        Optional<RunningUpdateInstaller> installer;
 
         ErrorOr<void> run();
     };
     Function<bool()> is_active = [] { return QGuiApplication::applicationState() == Qt::ApplicationActive; };
     Function<void(QWidget&)> alert = [](QWidget& window) { QApplication::alert(&window); };
+    ErrorOr<RunningUpdateInstaller> (*run_update_installer)(ByteString const&, StringView) = RunningUpdateInstaller::start;
     void offer_restart_after_update(WebView::UpdateCheckTrigger);
     Optional<QString> update_button_label() const;
+    bool is_update_button_enabled() const { return m_restart != Restart::ByInstaller; }
     void show_update_popover(BrowserWindow&);
     void restart();
     Optional<RestartCommand> take_restart_command();
     bool is_finishing_quit() const { return m_quit_is_finishing; }
-    Function<void()> prepare_to_stop_active_downloads(QWidget* parent);
+    bool is_deciding_on_downloads() const { return m_download_prompt; }
+    void last_page_closed_during_download_prompt(Function<void()> on_cancel) { m_download_prompt->on_cancel = move(on_cancel); }
+    Function<void()> prepare_to_stop_active_downloads(HubWindow* = nullptr);
 
     void update_feedback_buttons();
     void report_active_view() const;
@@ -265,7 +272,7 @@ private:
 
     explicit Application();
 
-    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
+    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow, RestoredSessionWindow const* = nullptr);
     ExtensionWindow& open_extension_window(URL::URL const&, String const& extension_name, WindowConfiguration const&);
 
     // The page settings the Hub had in effect when this process started.
@@ -294,7 +301,7 @@ private:
     void cancel_private_session_restart();
 
     void ask_next_window_to_close_for_quit();
-    bool ask_windows_yet_to_agree_to_quit();
+    bool ask_windows_yet_to_agree_to_quit(bool recheck_documents = false);
     void finish_quit();
     void cancel_quit();
 
@@ -319,7 +326,7 @@ private:
     void set_picture_in_picture_video_size(u64 view_id, Gfx::IntSize);
     void close_picture_in_picture_window(u64 view_id);
 
-    Vector<BookmarkItem::Bookmark> bookmarks_for_all_tabs_in_active_window() const;
+    Vector<WebView::BookmarkItem::Bookmark> bookmarks_for_all_tabs_in_active_window() const;
     Tab* activate_tab_with_url(URL::URL const&, URL::ExcludeFragment) const;
     void activate_or_open_tab_with_url(URL::URL const&);
 
@@ -342,7 +349,8 @@ private:
     void display_openssl_mismatch(String const& curl_openssl_version, String const& linked_openssl_version);
     void show_openssl_mismatch_card(BrowserWindow&);
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
-    void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod, WebView::UpdateCheckTrigger);
+    void display_update_check_result(WebView::UpdateCheckResult::Kind, Optional<String> const& version, Optional<URL::URL> const& release_notes, WebView::InstallMethod, bool has_artifact, WebView::UpdateCheckTrigger);
+    void finish_update_download(String const& version, WebView::UpdateDownloadResult, ByteString path);
 #endif
     void open_file(String const& path) const;
 
@@ -357,7 +365,7 @@ private:
     bool supports_vertical_tabs() const { return true; }
     bool supports_client_side_window_decorations() const
     {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
         return false;
 #else
         return true;
@@ -378,12 +386,12 @@ private:
     void update_tabs_display() const;
 
     void rebuild_bookmarks_menu() const;
-    void show_bookmark_context_menu(Gfx::IntPoint, Optional<BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id);
+    void show_bookmark_context_menu(Gfx::IntPoint, Optional<WebView::BookmarkItem const&>, Optional<String const&> target_folder_id, Optional<String const&> parent_folder_id);
     void show_bookmark_context_menu_for_items(Gfx::IntPoint, ReadonlySpan<String> item_ids, Function<void()> on_move, Function<void()> on_delete);
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_dialog(Optional<String const&> target_folder_id = {}) const;
-    NonnullRefPtr<BookmarkPromise> display_edit_bookmark_dialog(BookmarkItem const& current_bookmark, Optional<String const&> parent_folder_id) const;
+    NonnullRefPtr<BookmarkPromise> display_edit_bookmark_dialog(WebView::BookmarkItem const& current_bookmark, Optional<String const&> parent_folder_id) const;
     NonnullRefPtr<BookmarkPromise> display_add_bookmark_folder_dialog(Optional<String const&> default_title = {}, Optional<String const&> target_folder_id = {}) const;
-    NonnullRefPtr<BookmarkPromise> display_edit_bookmark_folder_dialog(BookmarkItem const& current_folder, Optional<String const&> parent_folder_id) const;
+    NonnullRefPtr<BookmarkPromise> display_edit_bookmark_folder_dialog(WebView::BookmarkItem const& current_folder, Optional<String const&> parent_folder_id) const;
 
     void did_enable_devtools(u16 port);
     void did_disable_devtools();
@@ -439,7 +447,7 @@ private:
     OwnPtr<SessionStore> m_private_session_store;
     OwnPtr<WebView::FaviconStore> m_favicon_store;
     OwnPtr<WebView::FaviconStore> m_private_favicon_store;
-    OwnPtr<BookmarkStore> m_bookmark_store;
+    OwnPtr<WebView::BookmarkStore> m_bookmark_store;
     OwnPtr<WebView::HistoryStore> m_history_store;
     OwnPtr<WebView::AutocompleteService> m_autocomplete_service;
     bool m_should_remove_unreferenced_favicons { false };
@@ -536,9 +544,14 @@ private:
     QPointer<WebContentView> m_view_picking_compositor_layer;
 
     bool m_private_session_restart_in_progress { false };
+    struct DownloadPrompt {
+        Function<void()> on_cancel;
+    };
+    DownloadPrompt* m_download_prompt { nullptr };
     bool m_quit_in_progress { false };
     bool m_quit_is_finishing { false };
     Vector<QPointer<QWidget>> m_windows_awaiting_quit_preflight;
+    Function<void()> m_stop_downloads_for_quit;
 
 #if defined(AK_OS_LINUX)
     void watch_for_replaced_installation();
@@ -548,6 +561,7 @@ private:
         None,
         ByLadybird,
         ByUpdater,
+        ByInstaller,
     };
     Restart m_restart { Restart::None };
     bool m_installation_replaced { false };
@@ -555,16 +569,29 @@ private:
     struct UpdateOffer {
         enum class Kind : u8 {
             UpdateAvailable,
+            DownloadingUpdate,
+            RestartToInstallUpdate,
             RestartAfterUpdate,
         };
         Kind kind { Kind::UpdateAvailable };
         String version;
         Optional<URL::URL> release_notes;
-        WebView::InstallMethod install_method { WebView::InstallMethod::Source };
+        WebView::InstallMethod install_method { WebView::InstallMethod::Manual };
+        bool has_artifact { false };
         bool is_debug { false };
+        ByteString artifact_path {};
     };
     void set_update_offer(Optional<UpdateOffer>);
+    void update_update_buttons();
     void show_automatic_update_offer();
+    static MessagePopover::Action go_to_downloads_action();
+#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+    void download_update();
+#endif
+    void restart_to_install_update();
+    void start_update_installer();
+    void wait_for_update_installer(MonotonicTime deadline);
+    void cancel_update_installation(StringView reason);
     Optional<UpdateOffer> m_update_offer;
     bool m_profile_is_temporary { false };
     RestartCommand m_restart_command;

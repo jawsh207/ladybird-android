@@ -7,6 +7,7 @@
 #include <AK/AllOf.h>
 #include <AK/AnyOf.h>
 #include <AK/Base64.h>
+#include <AK/CharacterTypes.h>
 #include <AK/Debug.h>
 #include <AK/Error.h>
 #include <AK/Find.h>
@@ -24,6 +25,7 @@
 #include <LibFetch/HTML/PotentialCORSRequest.h>
 #include <LibFileSystem/FileSystem.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
+#include <LibGfx/Palette.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibIPC/BufferCopiedOnReceipt.h>
@@ -50,6 +52,7 @@
 #include <LibWebView/ExtensionActions.h>
 #include <LibWebView/ExtensionIdentity.h>
 #include <LibWebView/ExtensionMenus.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionRegistry.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/ExtensionWebNavigation.h>
@@ -68,6 +71,7 @@
 #include <LibWebView/ViewImplementation.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/WebDriverBiDi.h>
+#include <LibWebView/WebUI/SettingsUI.h>
 #include <math.h>
 
 namespace WebView {
@@ -202,6 +206,7 @@ ViewImplementation::~ViewImplementation()
     end_discard_request();
     ExtensionActions::view_will_close(*this);
     ExtensionMenus::view_will_close(*this);
+    ExtensionOmnibox::view_will_close(*this);
     ExtensionWebNavigation::view_will_close(*this);
     stop_counting_as_owned_view();
     Application::the().view_will_be_destroyed(view_id());
@@ -239,14 +244,12 @@ ViewImplementation::~ViewImplementation()
     TabPerformanceMonitor::forget_view(view_id());
     // Leave the views before the permission manager hears: a one-time grant that ends with this view has it revoke
     // location in every view that shows the site, and this one is on its way out.
-    all_views().remove(m_view_id);
+    unregister_view();
     session().permission_manager->remove_view(view_id());
     // NB: The view has left the views, so the sharing that ends with the tab is not shown on its way out.
     DisplayCaptureManager::the().tab_will_close(view_id());
-    if (m_top_level_traversable) {
+    if (m_top_level_traversable)
         m_top_level_traversable->clear_ongoing_navigation();
-        update_state_of_discarded_tab();
-    }
     cancel_all_native_geolocation_requests();
 
     if (!m_window_handle.is_empty() && is_exposed_to_webdriver())
@@ -654,7 +657,7 @@ void ViewImplementation::update_displayed_url()
     if (m_top_level_traversable) {
         auto const& current_entry = traversable().session_history().current_entry();
         if (current_entry.url == displayed_url_without_fragment_directive)
-            displayed_url = display_url_for_session_history_entry(current_entry.descriptor(), m_text_fragment_indication_is_visible);
+            displayed_url = display_url_for_session_history_entry(traversable().session_history().entry_descriptor(current_entry), m_text_fragment_indication_is_visible);
     }
 
     if (m_displayed_url == displayed_url)
@@ -955,7 +958,11 @@ DiscardBlockers ViewImplementation::discard_blockers(DiscardReason reason, Monot
         // Other tabs in the group can still address this document through their WindowProxies.
         // A dialog can keep waiting for the user's answer even after the page has saved its state.
         auto group = traversable().active_browsing_context().group();
-        if (!page().is_open() || traversable().has_open_dialog() || (group && group->browsing_context_set().size() > 1))
+        auto const& hosted_state = traversable().hosted_state();
+        auto is_closing = page().detached_close_pending() || (hosted_state.has_value() && hosted_state->is_closing);
+        // The tab has yet to show what it was asked to load.
+        auto is_navigating = traversable().is_checking_if_unloading_is_canceled() || traversable().has_uncommitted_navigation();
+        if (!page().is_open() || is_closing || is_navigating || traversable().has_open_dialog() || (group && group->browsing_context_set().size() > 1))
             blockers |= DiscardBlockers::NotRestorable;
     }
     if (traversable().system_visibility_state() != Web::HTML::VisibilityState::Hidden)
@@ -1136,6 +1143,13 @@ void ViewImplementation::end_discard_request()
         on_complete();
 }
 
+// A traversal or a close waits in the history queue, and would find the page gone if the discard got there first.
+void ViewImplementation::end_extension_discard()
+{
+    if (m_on_extension_discard_complete)
+        end_discard_request();
+}
+
 void ViewImplementation::request_discard(DiscardReason reason)
 {
     // A user request can supersede an extension's request while its pages are saving or the UI is deciding.
@@ -1192,27 +1206,37 @@ void ViewImplementation::did_save_history_for_discard()
     if (m_discard_reason != DiscardReason::Extension || m_history_save_failed)
         return finish_discard_request();
 
-    // An extension discard keeps the traversable. A page may enqueue more history changes while
-    // saving its state or waiting for a child frame to catch up. Let those finish too, within
-    // the original timeout, so a reload never waits for a reply from a discarded page.
-    if (traversable().has_pending_history_steps()) {
-        traversable().append_history_queue_steps([weak_this = make_weak_ptr(), generation = m_discard_generation](NonnullRefPtr<Core::Promise<Empty>> promise) {
-            promise->resolve({});
-            if (weak_this && generation == weak_this->m_discard_generation)
-                weak_this->did_save_history_for_discard();
-        });
-        return;
-    }
-
-    // Take the top-level viewport snapshot last. Commit as soon as it arrives, after
-    // rechecking the documents and the tab's eligibility. All saves share one deadline.
+    // An extension discard keeps the traversable. Let the history changes the pages have made so far finish first, within
+    // the original timeout, so a reload never waits for a reply from a discarded page. Then take the top-level viewport
+    // snapshot last.
     m_pending_history_saves = 1;
-    page().async_save_session_history_entry_states([weak_this = make_weak_ptr(), generation = m_discard_generation](IPC::ReplyOr<void> reply) {
-        if (!weak_this || generation != weak_this->m_discard_generation)
-            return;
-        weak_this->m_pending_history_saves = 0;
-        weak_this->m_history_save_failed = reply.is_error();
-        weak_this->finish_discard_request();
+    run_after_queued_history_steps_of_discard([this] {
+        page().async_save_session_history_entry_states([weak_this = make_weak_ptr(), generation = m_discard_generation](IPC::ReplyOr<void> reply) {
+            if (!weak_this || generation != weak_this->m_discard_generation)
+                return;
+            if (reply.is_error()) {
+                weak_this->m_history_save_failed = true;
+                return weak_this->finish_discard_request();
+            }
+            // The page can go on changing its history until it's closed, so close it from the queue: The changes made
+            // before the snapshot are done by then, and the queue drops the later ones, as their page is gone.
+            weak_this->run_after_queued_history_steps_of_discard([view = weak_this.ptr()] {
+                view->m_pending_history_saves = 0;
+                view->finish_discard_request();
+            });
+        });
+    });
+}
+
+void ViewImplementation::run_after_queued_history_steps_of_discard(Function<void()> steps)
+{
+    traversable().append_history_queue_steps([weak_this = make_weak_ptr(), generation = m_discard_generation, steps = move(steps)](NonnullRefPtr<Core::Promise<Empty>> promise) mutable {
+        // The step ahead can still be on the stack, called by a page that the discard closes.
+        Core::deferred_invoke([weak_this = move(weak_this), generation, steps = move(steps), promise = move(promise)] {
+            if (weak_this && generation == weak_this->m_discard_generation)
+                steps();
+            promise->resolve({});
+        });
     });
 }
 
@@ -1659,6 +1683,7 @@ void ViewImplementation::stop_loading()
     // not stopped, and activates its document.
     auto navigation = traversable().uncommitted_navigation();
     m_last_stopped_navigation = navigation ? navigation_to_retry_for(*navigation) : Optional<NavigationToRetry> {};
+    traversable().drop_queued_script_traversals();
     traversable().stop_loading();
 }
 
@@ -1893,6 +1918,8 @@ void ViewImplementation::update_system_theme(Core::AnonymousBuffer const& theme)
 {
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_update_system_theme(theme);
+        if (auto* settings_ui = as_if<SettingsUI>(page.web_ui().ptr()))
+            settings_ui->update_website_appearance();
     });
 }
 
@@ -2100,7 +2127,7 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
     if (is_paste_shortcut(pending.event))
         pending.paste_shortcut_time = MonotonicTime::now();
     // A focused navigable another page hosts takes key events directly.
-    auto const* key = pending.event.get_pointer<Web::KeyEvent>();
+    auto* key = pending.event.get_pointer<Web::KeyEvent>();
     if (key)
         pending.endpoint = focused_navigable_host();
 
@@ -2115,6 +2142,15 @@ void ViewImplementation::enqueue_input_event(Web::InputEvent event)
         }
     } else if (key && key->type == Web::KeyEvent::Type::KeyDown && Application::has_extension_registry() && !Application::extension_registry().extensions().is_empty()) {
         pending.shortcut_document = extension_command_document(*this);
+
+        // Qt can supply text for an Alt shortcut. Let the page cancel the keydown, but don't
+        // insert the character into an editor before the command gets a chance to run.
+        // Leave Ctrl+Alt (AltGr) and non-ASCII text from alternate layouts alone.
+        using namespace Web::UIEvents;
+        if (key->should_insert_text && (key->modifiers & (Mod_Alt | Mod_Ctrl | Mod_Super)) == Mod_Alt
+            && is_ascii(key->code_point)
+            && ExtensionActions::dispatch_command(*this, ExtensionActions::command_shortcut(*key), ExtensionActions::CommandDispatch::CheckOnly))
+            key->should_insert_text = false;
     }
     send_queued_input_events();
 }
@@ -2732,16 +2768,26 @@ Web::CSS::PreferredColorScheme ViewImplementation::preferred_color_scheme_for_pa
 {
     if (page.client().hosted_web_ui().has_value())
         return Application::the().interface_color_scheme();
-    return m_preferred_color_scheme;
+    return Application::the().website_color_scheme();
 }
 
-void ViewImplementation::set_preferred_color_scheme(Web::CSS::PreferredColorScheme color_scheme)
+bool ViewImplementation::websites_prefer_dark()
 {
-    m_preferred_color_scheme = color_scheme;
+    auto color_scheme = Application::the().website_color_scheme();
+    if (color_scheme != Web::CSS::PreferredColorScheme::Auto)
+        return color_scheme == Web::CSS::PreferredColorScheme::Dark;
+    auto theme = system_theme();
+    return theme.is_valid() && Gfx::PaletteImpl::create_with_anonymous_buffer(move(theme))->flag(Gfx::FlagRole::IsDark);
+}
+
+void ViewImplementation::preferred_color_scheme_changed()
+{
     set_page_background_color(preferred_canvas_background_color());
 
     traversable().for_each_hosting_page([&](WebContentPage& page) {
         page.async_set_preferred_color_scheme(preferred_color_scheme_for_page(page));
+        if (auto* settings_ui = as_if<SettingsUI>(page.web_ui().ptr()))
+            settings_ui->update_website_appearance();
     });
 }
 
@@ -2754,34 +2800,34 @@ void ViewImplementation::update_interface_color_scheme()
 }
 
 // Pages can't read the platform's settings, so Auto reaches them as what the platform asks for.
-static Web::CSS::PreferredContrast contrast_for_pages(Web::CSS::PreferredContrast contrast)
+static Web::CSS::PreferredContrast contrast_for_pages()
 {
+    auto contrast = Application::the().preferred_contrast();
     if (contrast != Web::CSS::PreferredContrast::Auto)
         return contrast;
     return Application::the().platform_prefers_more_contrast() ? Web::CSS::PreferredContrast::More : Web::CSS::PreferredContrast::NoPreference;
 }
 
-void ViewImplementation::set_preferred_contrast(Web::CSS::PreferredContrast contrast)
+void ViewImplementation::preferred_contrast_changed()
 {
-    m_preferred_contrast = contrast;
     traversable().for_each_hosting_page([&](WebContentPage& page) {
-        page.async_set_preferred_contrast(contrast_for_pages(contrast));
+        page.async_set_preferred_contrast(contrast_for_pages());
     });
 }
 
 // Pages can't read the platform's settings, so Auto reaches them as what the platform asks for.
-static Web::CSS::PreferredMotion motion_for_pages(Web::CSS::PreferredMotion motion)
+static Web::CSS::PreferredMotion motion_for_pages()
 {
+    auto motion = Application::the().preferred_motion();
     if (motion != Web::CSS::PreferredMotion::Auto)
         return motion;
     return Application::the().platform_prefers_reduced_motion() ? Web::CSS::PreferredMotion::Reduce : Web::CSS::PreferredMotion::NoPreference;
 }
 
-void ViewImplementation::set_preferred_motion(Web::CSS::PreferredMotion motion)
+void ViewImplementation::preferred_motion_changed()
 {
-    m_preferred_motion = motion;
     traversable().for_each_hosting_page([&](WebContentPage& page) {
-        page.async_set_preferred_motion(motion_for_pages(motion));
+        page.async_set_preferred_motion(motion_for_pages());
     });
 }
 
@@ -2832,8 +2878,8 @@ void ViewImplementation::send_preferences_to_page(WebContentPage& page)
 {
     send_system_theme_to_page(page);
     page.async_set_preferred_color_scheme(preferred_color_scheme_for_page(page));
-    page.async_set_preferred_contrast(contrast_for_pages(m_preferred_contrast));
-    page.async_set_preferred_motion(motion_for_pages(m_preferred_motion));
+    page.async_set_preferred_contrast(contrast_for_pages());
+    page.async_set_preferred_motion(motion_for_pages());
     page.async_set_preferred_languages(Application::settings().languages());
     page.async_set_zoom_level(m_zoom_level);
     send_browsing_behavior(page);
@@ -4806,10 +4852,9 @@ void ViewImplementation::set_page_background_color(Gfx::Color color)
 
 Gfx::Color ViewImplementation::preferred_canvas_background_color() const
 {
-    if (m_preferred_color_scheme == Web::CSS::PreferredColorScheme::Dark)
-        return Web::CSS::SystemColor::canvas(Web::CSS::PreferredColorScheme::Dark);
-    if (m_preferred_color_scheme == Web::CSS::PreferredColorScheme::Light)
-        return Web::CSS::SystemColor::canvas(Web::CSS::PreferredColorScheme::Light);
+    auto color_scheme = Application::the().website_color_scheme();
+    if (color_scheme != Web::CSS::PreferredColorScheme::Auto)
+        return Web::CSS::SystemColor::canvas(color_scheme);
     return m_system_canvas_background_color;
 }
 
@@ -5136,8 +5181,7 @@ void ViewImplementation::set_loading_state(bool is_loading)
     m_is_loading = is_loading;
     if (is_loading) {
         // Don't unload a page that took the place of the one the extension asked about.
-        if (m_on_extension_discard_complete)
-            end_discard_request();
+        end_extension_discard();
         m_finished_loading_time.clear();
     } else {
         m_finished_loading_time = MonotonicTime::now();
@@ -5427,7 +5471,7 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     page.client().authorize_audio_playback(page.id());
     if (Application::browser_options().webdriver_browser_endpoint.has_value())
         Application::the().push_webdriver_session_config(page);
-    Application::the().apply_view_options({}, *this, page);
+    Application::the().apply_view_options({}, page);
     send_force_dark(page);
     send_preferences_to_page(page);
     if (auto screens = screen_rects(); screens.has_value())
@@ -5742,6 +5786,7 @@ void ViewImplementation::close_discarded_tab_for_webdriver(Function<void(Web::We
 void ViewImplementation::finish_closing_browsing_context()
 {
     ExtensionIdentity::view_will_close(*this);
+    ExtensionOmnibox::view_will_close(*this);
     discard_webdriver_input_commands();
 
     // A response can arrive before the UI releases the view. Stop the navigation now so it
@@ -5757,7 +5802,7 @@ void ViewImplementation::finish_closing_browsing_context()
     auto window_handle = move(m_window_handle);
 
     // Both a headless parent and the UI can retain a closed view. Stop routing commands to it immediately.
-    all_views().remove(m_view_id);
+    unregister_view();
     did_unregister_view_id();
     traversable().discard_pending_host();
     traversable().discard_representing_pages();
@@ -5997,9 +6042,23 @@ ErrorOr<void> ViewImplementation::restore_session_history_from_snapshot(SessionH
     return {};
 }
 
+bool ViewImplementation::copy_session_history_from(ViewImplementation const& source)
+{
+    if (source.session().id() != session().id())
+        return false;
+    if (!source.traversable().session_history().current_entry().document_state->ever_populated)
+        return false;
+
+    traversable().copy_session_history_from(source.traversable());
+    reconstruct_current_session_history_entry_with_history_operation("copied-session-history-of-another-tab"sv);
+    update_navigation_action_state();
+    return true;
+}
+
 namespace {
 
 struct DiscardedTabState {
+    IsPrivate is_private;
     // NB: sessionStorage lasts as long as the tab, so a page must find it again when the tab is loaded again.
     NonnullOwnPtr<StorageJar> session_storage;
     Web::HTML::MuteState mute_state { Web::HTML::MuteState::Unmuted };
@@ -6013,6 +6072,36 @@ static HashMap<u64, DiscardedTabState>& discarded_tab_states()
 {
     static NeverDestroyed<HashMap<u64, DiscardedTabState>> states;
     return *states;
+}
+
+// Both the UI's Duplicate Tab and tabs.duplicate() copy the source's state before loading its history.
+// A discarded tab can be duplicated from the tab strip without loading the original.
+void ViewImplementation::copy_tab_state_from(u64 source_id, bool discarded)
+{
+    auto copy = [&](Web::HTML::MuteState mute_state, Optional<String> const& muted_by) {
+        if (mute_state == Web::HTML::MuteState::Muted)
+            set_page_mute_state(mute_state, muted_by.value_or(String {}));
+        // Copy each extension's session values on a best-effort basis. If the copy would exceed
+        // its quota, the tab still opens and the other extensions still get their values.
+        if (Application::has_extension_registry()) {
+            for (auto const& extension : Application::extension_registry().extensions())
+                extension->duplicate_tab_values(source_id, view_id());
+        }
+    };
+    if (discarded) {
+        auto state = discarded_tab_states().get(source_id);
+        if (!state.has_value() || state->is_private != is_private())
+            return;
+        traversable().session_storage().clone_from(*state->session_storage);
+        copy(state->mute_state, state->last_mute_extension_id);
+        return;
+    }
+    auto source = find_view_by_id(source_id);
+    // Resetting private browsing leaves the old views alive while the new session opens.
+    if (!source.has_value() || &*source == this || source->is_private() != is_private() || source->session().id() != session().id())
+        return;
+    traversable().clone_session_storage_from(source->traversable());
+    copy(source->page_mute_state(), source->last_mute_extension_id());
 }
 
 // Keep the tab and its traversable, including the session history and sessionStorage, but
@@ -6053,9 +6142,8 @@ Optional<u64> ViewImplementation::commit_discard()
 {
     // A child frame can finish navigating while the UI decides or the pages save
     // their history, even if the history queue is already empty again.
-    auto history_changed = m_discard_reason == DiscardReason::Extension
-        && (traversable().has_pending_history_steps() || traversable().active_document_ids() != m_documents_to_discard);
-    if (history_changed || discard_blockers(m_discard_reason, MonotonicTime::now()) != DiscardBlockers::None) {
+    auto documents_changed = m_discard_reason == DiscardReason::Extension && traversable().active_document_ids() != m_documents_to_discard;
+    if (documents_changed || discard_blockers(m_discard_reason, MonotonicTime::now()) != DiscardBlockers::None) {
         end_discard_request();
         TabDiscarder::did_hide_a_tab();
         return {};
@@ -6083,6 +6171,7 @@ Optional<u64> ViewImplementation::commit_discard()
     auto session_storage = StorageJar::create();
     session_storage->clone_from(traversable().session_storage());
     DiscardedTabState state {
+        .is_private = is_private(),
         .session_storage = move(session_storage),
         .mute_state = m_mute_state,
         .last_mute_extension_id = m_last_mute_extension_id,
@@ -6095,9 +6184,13 @@ Optional<u64> ViewImplementation::commit_discard()
     return view_id();
 }
 
-// NB: The pages of the tab may still write to its sessionStorage until the view closes, which the state must keep too.
-void ViewImplementation::update_state_of_discarded_tab()
+void ViewImplementation::unregister_view()
 {
+    if (!all_views().remove(m_view_id))
+        return;
+
+    // Pages can write to sessionStorage until they close. Take the final copy while leaving the live views.
+    // A clear after that visits only the saved copy, so the destructor must not overwrite it again.
     if (auto state = discarded_tab_states().get(view_id()); state.has_value())
         state.value().session_storage->clone_from(traversable().session_storage());
 }
@@ -6412,6 +6505,7 @@ void ViewImplementation::retry_navigation(NavigationToRetry retry, Web::Bindings
 
 bool ViewImplementation::ensure_page_for_discarded_tab()
 {
+    end_extension_discard();
     // A history traversal can have nowhere to go. Reuse the stand-in until a
     // document actually becomes active, so selecting the tab can still load it.
     return !m_document_discarded || page().is_open() || create_page_for_lost_document();
@@ -7572,6 +7666,7 @@ void ViewImplementation::request_close()
     }
 
     if (needs_beforeunload_check()) {
+        end_extension_discard();
         m_was_asked_to_close = true;
         did_change_activity();
         page().async_request_close();
@@ -7583,6 +7678,7 @@ void ViewImplementation::request_close()
 
 void ViewImplementation::force_close()
 {
+    end_extension_discard();
     m_was_asked_to_close = true;
     did_change_activity();
     page().async_force_close();

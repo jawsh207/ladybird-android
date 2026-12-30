@@ -22,12 +22,12 @@ use encoding_rs::{EncoderResult, Encoding, UTF_8};
 use libjs_rust::api::{CellRoot, DeferGc, EmbedderCell, Vm};
 use liburl_rust::url::{UrlInput, form_urlencoded};
 use libweb_rust::dom::bindings::{
-    EntryList as EntryListSteps, EntryListOps, EntryListSerialization, InterfaceObjectRef, register_entry_list_ops,
+    EntryList as EntryListSteps, EntryListOps, EntryListSerialization, InterfaceObjectRef,
 };
 use libweb_rust::dom::node::NodeCell;
 
 use crate::bindings::conversions::UsvString;
-use crate::bindings::interface::{Inherits, Ref, Wrapped, allocate, interface_cell, interface_object_ref};
+use crate::bindings::interface::{Ref, Wrapped, allocate, interface_cell, interface_object_ref};
 use crate::file_api::exports::any_blob_from_abi;
 use crate::file_api::file::File;
 use crate::xhr::exports::EntryAbi;
@@ -156,13 +156,11 @@ impl EntryListSteps for EntryList {
     }
 }
 
-/// Registers what these bindings do for form submission, which each agent does as it starts.
-pub(crate) fn register() {
-    register_entry_list_ops(EntryListOps {
-        create,
-        get_an_encoding,
-    });
-}
+/// What libweb_rust has the bindings do for form submission.
+pub(crate) const HOOKS: EntryListOps = EntryListOps {
+    create,
+    get_an_encoding,
+};
 
 /// A new empty entry list, for the construction of an entry list for `form`.
 fn create(form: &NodeCell) -> Box<dyn EntryListSteps> {
@@ -210,11 +208,7 @@ fn encoding_for_byte_serialization(encoding: &Utf16String) -> &'static Encoding 
 
 /// The string of `units`, with U+FFFD in place of every surrogate that is not part of a pair.
 fn to_utf8(units: Utf16StringUnits<'_>) -> String {
-    match units {
-        Utf16StringUnits::Ascii(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Utf16StringUnits::Latin1(bytes) => bytes.iter().map(|&byte| char::from(byte)).collect(),
-        Utf16StringUnits::Utf16(code_units) => String::from_utf16_lossy(code_units),
-    }
+    ak::Utf16View::from(units).to_utf8()
 }
 
 /// `value`, with every occurrence of U+000D (CR) not followed by U+000A (LF), and every occurrence of U+000A (LF) not
@@ -395,15 +389,14 @@ pub(crate) fn multipart_form_data_encode(entry_list: &[Entry], encoding: &'stati
                 // `Content-Type` header specified.
                 // RFC7578: If the contents of a file are to be sent, the file data SHOULD be labeled with an
                 //          appropriate media type, if known, or "application/octet-stream".
-                let blob = file.parent();
                 output.extend_from_slice(b"Content-Type: ");
-                if blob.type_string().is_empty() {
+                if file.type_string().is_empty() {
                     output.extend_from_slice(b"application/octet-stream");
                 } else {
-                    output.extend_from_slice(to_utf8(blob.type_string().as_units()).as_bytes());
+                    output.extend_from_slice(to_utf8(file.type_string().as_units()).as_bytes());
                 }
                 output.extend_from_slice(b"\r\n\r\n");
-                output.extend_from_slice(&blob.raw_bytes());
+                output.extend_from_slice(&file.raw_bytes());
                 output.extend_from_slice(b"\r\n");
             }
             FormDataEntryValue::USVString(string) => {

@@ -176,8 +176,19 @@ void Application::send_extension_shortcuts_to_ui()
     auto* ui = ConnectionFromUI::the();
     if (!ui || !FFI::hub_ui_ready(&ui->service()))
         return;
+    Vector<ExtensionKeyword> keywords;
+    for (auto const& extension : extension_registry().extensions()) {
+        if (extension->is_loaded() && !extension->omnibox_keyword().is_empty()) {
+            keywords.append({
+                .load_serial = extension->load_serial(),
+                .keyword = extension->omnibox_keyword(),
+                .description = extension->omnibox_description(),
+                .runs_in_private_windows = extension->may_run_in(WebView::IsPrivate::Yes),
+            });
+        }
+    }
     auto shortcuts = extension_registry().shortcuts();
-    ui->send<Messages::HubClient::ExtensionShortcutsChanged>(move(shortcuts.normal), move(shortcuts.private_windows));
+    ui->send<Messages::HubClient::ExtensionShortcutsChanged>(move(shortcuts.normal), move(shortcuts.private_windows), move(keywords));
 }
 
 void Application::extensions_did_change()
@@ -264,7 +275,7 @@ void Application::choose_extension_to_install()
 Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Extension const& extension, WebView::ExtensionActionState const& state, HashMap<u64, Gfx::ShareableBitmap>& icons_in_use)
 {
     if (state.icon_serial == 0)
-        return m_extension_toolbar_icons.icon_of(extension);
+        return m_extension_toolbar_icons.icon_of(extension, Web::CSS::PreferredColorScheme::Light);
     if (auto icon = icons_in_use.get(state.icon_serial); icon.has_value())
         return *icon;
     Optional<Gfx::ShareableBitmap> icon;
@@ -275,7 +286,7 @@ Optional<Gfx::ShareableBitmap> Application::extension_action_icon(WebView::Exten
         auto size = Gfx::IntSize { static_cast<int>(state.icon_width), static_cast<int>(state.icon_height) };
         auto bitmap = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Unpremultiplied, size);
         if (bitmap.is_error() || state.icon_rgba.size() != static_cast<size_t>(size.width()) * size.height() * 4)
-            return m_extension_toolbar_icons.icon_of(extension);
+            return m_extension_toolbar_icons.icon_of(extension, Web::CSS::PreferredColorScheme::Light);
         for (int y = 0; y < size.height(); ++y)
             memcpy(bitmap.value()->scanline_u8(y), state.icon_rgba.offset_pointer(y * size.width() * 4), size.width() * 4);
         icon = bitmap.value()->to_shareable_bitmap();
@@ -310,9 +321,13 @@ void Application::send_extension_actions_to_ui()
                         return {};
                     return Gfx::Color((*rgba)[0], (*rgba)[1], (*rgba)[2], (*rgba)[3]);
                 };
+                Optional<Gfx::ShareableBitmap> dark_icon;
+                if (!state->icon_serial)
+                    dark_icon = m_extension_toolbar_icons.icon_of(*extension, Web::CSS::PreferredColorScheme::Dark, sidebar);
                 return ExtensionActionState {
                     .title = move(state->title),
-                    .icon = sidebar && !state->icon_serial ? m_extension_sidebar_icons.icon_of(*extension, true) : extension_action_icon(*extension, *state, action_icons),
+                    .icon = sidebar && !state->icon_serial ? m_extension_toolbar_icons.icon_of(*extension, Web::CSS::PreferredColorScheme::Light, true) : extension_action_icon(*extension, *state, action_icons),
+                    .dark_icon = move(dark_icon),
                     .badge_text = move(state->badge_text),
                     .badge_background_color = color_of(state->badge_background_color),
                     .badge_text_color = color_of(state->badge_text_color),
@@ -344,7 +359,6 @@ void Application::send_extension_actions_to_ui()
             });
         }
     }
-    m_extension_sidebar_icons.keep_only(load_serials);
     m_extension_toolbar_icons.keep_only(load_serials);
     m_extension_action_icons = move(action_icons);
     ui->send<Messages::HubClient::ExtensionActionsChanged>(move(actions), has_loaded_extensions);
@@ -495,6 +509,18 @@ void Application::display_openssl_mismatch(PlatformFeatures::OpenSSLFacts const&
         FFI::hub_display_openssl_mismatch(&ui->service(), facts.curl_version.has_value() ? facts.curl_version->bytes() : ReadonlyBytes {}, facts.linked_version.bytes());
 }
 
+void Application::did_open_system_prompt()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::SystemPromptDidOpen>();
+}
+
+void Application::did_close_system_prompt()
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::SystemPromptDidClose>();
+}
+
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 void Application::display_update_check_result(WebView::UpdateCheckResult const& result, WebView::UpdateCheckTrigger trigger)
 {
@@ -504,13 +530,21 @@ void Application::display_update_check_result(WebView::UpdateCheckResult const& 
 
     Optional<String> version;
     Optional<URL::URL> release_notes;
-    auto install_method = WebView::InstallMethod::Source;
+    auto install_method = WebView::InstallMethod::Manual;
+    auto has_artifact = false;
     if (result.update.has_value()) {
         version = result.update->version;
         release_notes = result.update->release_notes;
         install_method = result.update->install_method;
+        has_artifact = result.update->artifact.has_value();
     }
-    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, trigger);
+    ui->send<Messages::HubClient::AppDisplayUpdateCheckResult>(result.kind, move(version), move(release_notes), install_method, has_artifact, trigger);
+}
+
+void Application::finish_update_download(String const& version, WebView::UpdateDownloadResult result, ByteString path)
+{
+    if (auto* ui = ConnectionFromUI::the())
+        ui->send<Messages::HubClient::AppFinishUpdateDownload>(version, result, move(path));
 }
 #endif
 

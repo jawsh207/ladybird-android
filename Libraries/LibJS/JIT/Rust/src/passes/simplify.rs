@@ -245,9 +245,12 @@ fn dissolvable_checks<'w>(graph: &Graph, work: &'w Zone) -> ZoneBitSet<'w> {
     checks
 }
 
-/// Whether `condition` holds of the tagged constants `input` (and `other`,
+/// Whether `condition` holds of the constants `input` (and `other`,
 /// for comparisons), if they are constants.
 fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, other: Option<NodeId>) -> Option<bool> {
+    if let BranchCondition::Int32(comparison) = condition {
+        return Some(comparison.compare_int32(graph.int32_constant(input)?, graph.int32_constant(other?)?));
+    }
     if graph.node(input).repr != Some(Repr::Tagged) {
         return None;
     }
@@ -286,8 +289,9 @@ fn constant_condition(graph: &Graph, condition: BranchCondition, input: NodeId, 
         BranchCondition::IdentityComparable => unreachable!("either input decides it above"),
         // NB: Constant strings are made as such, but strings may become
         //     resolved when the code runs.
+        BranchCondition::Int32(_) => unreachable!("compared above"),
         BranchCondition::Bool
-        | BranchCondition::Int32(_)
+        | BranchCondition::Int32Test { .. }
         | BranchCondition::Float64(_)
         | BranchCondition::ResolvedString
         | BranchCondition::Builtin(_)
@@ -652,6 +656,21 @@ fn simplify(graph: &mut Graph, dissolve_checks: bool, work: &Zone) {
                 data.op = Op::CheckUint32IsInt32;
                 data.inputs.assign(&[bits]);
                 continue;
+            }
+            // Int32 shifts only read the low five bits of their count.
+            if let Op::Int32Binary { op } | Op::Int32WrappingBinary { op } = graph.node(node).op
+                && matches!(
+                    op,
+                    BinaryOp::LeftShift | BinaryOp::RightShift | BinaryOp::UnsignedRightShift
+                )
+                && let count = graph.node(inputs[1])
+                && let Op::Int32Binary {
+                    op: BinaryOp::BitwiseAnd,
+                } = count.op
+                && int32_of(graph, count.inputs[1]).is_some_and(|mask| mask & 31 == 31)
+            {
+                let unmasked = count.inputs[0];
+                graph.nodes[node.index()].inputs[1] = unmasked;
             }
             // NB: Int32 operations take constant right-hand sides as
             //     immediates, so commutative ones get their constants there.

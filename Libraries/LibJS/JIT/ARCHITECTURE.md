@@ -104,7 +104,8 @@ therefore compute with doubles, unless their feedback also saw operands that are
 Equality feedback records comparisons of two objects separately from other non-numeric operands.
 Loose equality that only saw pairs of objects checks both operands with `CheckObject` and compares
 their identities with `TaggedEquals`. A non-object operand exits before any coercion. Strict
-equality also treats this feedback as identity comparable.
+equality with the same feedback needs only one object. The builder prefers checking the earlier
+definition so a search loop can check its key once on entry.
 
 `GetLength` records whether its receivers have an array's magical length property in a keyed
 feedback slot. A site that only saw arrays uses `CheckArray`, `LoadElementsLength` and
@@ -141,11 +142,11 @@ on. Where there is no such value, as after a merge of paths that established the
 different checks, the check stays. `AddNamed` establishes a shape but has no value, so its object
 stands for it: what it writes keeps the loads that rely on the shape behind it.
 Global value numbering does not look through them, since a node shared with another of a weaker
-refinement would lose its dependency. After the last optimization pass, every use of a refined
-value becomes a use of the value itself (`edit::remove_refinements()`): `Refine` nodes go away,
-checks lose their values, addresses of constants become constants
-(`edit::fold_constant_addresses()`), and a final round of value numbering merges the nodes that
-differed only in their refinements. Register allocation and code generation never see a refinement.
+refinement would lose its dependency. After the last optimization pass, `edit::remove_refinements()`
+replaces each use of a refined value with the value itself. It removes `Refine` nodes, drops the
+results of checks and folds the addresses of embedded cells into constants. A final round of value
+numbering merges the nodes that differed only in their refinements. Register allocation
+and code generation never see a refinement.
 
 ### 3.3 Op reference
 
@@ -175,7 +176,7 @@ names every op.
 | Int32Binary | Int32 arithmetic; exits where the result is no int32 (overflow, -0, a zero divisor). |
 | Uint32ToFloat64 | The float64 of the bits of an int32 as an unsigned integer, like those of `>>>`. |
 | Int32Compare | Int32 comparison as a bool. |
-| Int32WrappingBinary | The low 32 bits of int32 `+`, `-`, `*` (`Math.imul`) and `>>>`; never exits. The truncation pass makes the int32 operations whose users only read the low 32 bits of their results these. |
+| Int32WrappingBinary | The low 32 bits of int32 `+`, `-`, `*` (`Math.imul`) and `>>>`; never exits. The builder uses this for unsigned shifts that clear the sign bit. The truncation pass also uses it where only the low 32 bits of a result matter. |
 | BoolToInt32 | The int32 0 or 1 of a bool, like ToInt32 of a boolean. |
 | TaggedEquals | Bit equality of tagged values, for values where that is strict equality. |
 | SameValue | SameValue of tagged values as a bool. Identical bits suffice even for NaN. |
@@ -249,6 +250,7 @@ names every op.
 | **Strings and for-in** | |
 | StringLength, LoadStringCodeUnit | The length of a string, and a code unit of a readable string at an index in bounds, which the refinements of their branches establish. Strings never change. |
 | SingleCharacterString | The VM's string of an ASCII code unit (refined below 128). |
+| StringOrder | Code unit order of two strings given their cell pointers. Returns -1, 0 or 1. |
 | StringsEqual | Equality or inequality of two strings. May compare their contents out of line through the runtime. |
 | StringEqualsValue | StringsEqual for a string and a value, which need not be a string. |
 | ConcatenateStrings | The concatenation of two strings, a rope or a cached short string, or the empty value where only the slow path makes it. If it is a `key` (`ConcatenateKeyStrings` in dumps), it is the string that the same two strings made when it became a property key before, where the VM remembers that, which the caches of keyed accesses know. |
@@ -263,7 +265,7 @@ names every op.
 | **Allocation** | |
 | AllocateObject, AllocateArray | A new plain object or packed array; nothing can see it before it is stored. |
 | AllocateFunction, AllocateEnvironment | A new closure or lexical environment from its template. |
-| InitializeNamed, InitializeElement | Initializing stores into an object or array nothing else has seen. |
+| InitializeNamed, InitializeElement | Initializing stores into an object or array nothing else has seen. Those that directly follow the allocation need no write barrier, as their values were live while it ran. |
 | VirtualObject | An object escape analysis removed, as frame states need it; in no block, no code. Names the `AllocateObject` it stands for, which is the same object at every site of the code. |
 | **Frames and environments** | |
 | InitializeFrame, EnsureFrameInitialized | The `Enter` bytecode: publishes the frame, empties the registers and locals, copies the constants (the second only if the frame is not initialized yet). |
@@ -294,6 +296,7 @@ names every op.
 | **Control** | |
 | Jump, Branch, BranchTruthy, BranchOnPc | Unconditional and conditional control flow. `Branch` conditions include `ElementsKind` (as `CheckElements` checks), `IndexInBounds` (as `CheckBounds` checks), `IndexInBothBounds` (as `CheckBothBounds` checks), `MagicalLength`, `Extensible`, `ArrayIterator` (whether an object is an array iterator over values), `ProxyObject`, `Date` (as `CheckDate` checks), `DataView` and `TypedArray` (as `CheckTypedArray` checks). Code generation fuses a probe with the branch on its result where the result is not live into the branch's target for failure. |
 | ShapeSwitch | Continues at the case of the object's shape; exits for other shapes. Each case starts with a `Refine` on `Shape` of the object. |
+| Int32Switch | Continues at the case that an int32 equals, or at the default. Only switch formation makes it. Code generation splits the cases until those left are dense enough for a jump table or few enough to compare with. |
 | Return | Returns input 0. |
 | Exit | Exits to the interpreter unconditionally. |
 | Unreachable | Control never reaches the end of the block. |
@@ -465,6 +468,9 @@ a realm for the iterator protocol (`runtime/realm_watchpoints.rs`) or the one of
   path writing the watched state needs first. That place calls `invalidate_dependents()`: the code
   is discarded, so nothing enters it anymore, and invalidated, so frames still running it exit
   where they next rely on it.
+- The snapshot records the stable shapes of object constants from bindings. When the shape matches
+  a property cache entry, the builder can depend on the shape and emit an `AssumeValid` in place
+  of the shape check. Dictionary shapes change in place and are never stable.
 - Code that loses a stable shape was compiled before the objects it uses were complete, which tends
   to happen again. The runtime records that as an exit site (`ExitKind::UnstableShape`), which the
   JIT hints keep for later runs, and recompiles of the function rely on no stable shapes.
@@ -481,6 +487,12 @@ a realm for the iterator protocol (`runtime/realm_watchpoints.rs`) or the one of
   value it holds (CreateGlobalFunctionBinding) is no assignment. Code only depends on this while
   the global object's shape is a dictionary: no other object gets that shape or one it leads to,
   so caches filled by writes to other objects never apply to the global object.
+- A captured binding (`CapturedBindingUnassigned`) stops keeping its value when code links that stores
+  to it from another function than the one that made its environment, or when the runtime stores to it
+  by name. The bytecode compiler sees every other store: outside of loops, code runs each of its
+  instructions at most once for each environment it makes, so a binding with one such store has its
+  final value once that is not undefined. The environment is that of all frames of the code as long as
+  their function has only one closure (`OnlyClosure`).
 - The data of a typed array (`TypedArrayStorage`) stops being at the offset its view caches when its
   buffer is detached, resized or gets other storage. All of these go through
   `ViewWindow::set_cached_data_offset()`, the only writer of the cached offset. Code that knows a
@@ -499,17 +511,17 @@ unreachable. Each one keeps the graph valid (`passes/verify.rs`), and IR tests i
 | Trivial phi removal | Phis whose inputs are all one value (or the phi itself) become that value. |
 | Uint32 conversions | A branch on the sign of an int32 that merges the int32 itself, where it is not negative, with its sum with 2^32, where it is (as compiled C++ converts unsigned integers), becomes the `Uint32ToFloat64` of its bits, or the int32 itself where it is never negative (like elements of a Uint16Array). |
 | Truncation | Int32 additions, subtractions and unsigned right shifts whose users only read the low 32 bits of their results (bitwise operations, shifts, wrapping arithmetic, integer typed array and DataView stores) and no frame state holds become `Int32WrappingBinary`, which never exits. Comparisons of uint32 values (`x >>> 0`, or converted ones), also with int32 values that are never negative, first become unsigned comparisons of their bits. |
-| Simplification | Constant folding and strength reduction; branches on constants become jumps; unboxing a box is the boxed value, and so is an int32 check of the boxed double of an int32; int32 operations that leave their left-hand side as it is, like `x \| 0`, become it; sign tests of int32 values that are never negative become constants, and comparisons of the doubles of int32 values become int32 comparisons. |
+| Simplification | Constant folding and strength reduction; branches on constants become jumps; unboxing a box is the boxed value, and so is an int32 check of the boxed double of an int32; int32 operations that leave their left-hand side as it is, like `x \| 0`, become it; masks that preserve the low five bits of shift counts go away, sign tests of int32 values that are never negative become constants, and comparisons of the doubles of int32 values become int32 comparisons. |
 | Representation selection | Phis of int32, bool or float64 values become unboxed phis, and int32 inputs of float64 phis are converted. Tagged inputs of an int32 phi that the code checks somewhere (or of the phis connected to it) are checked where they enter, exiting to the start of the phi's block, unless such a check exited there before. |
 | Simplification | Again, for what unboxing made foldable. |
 | Global value numbering | A CSE-able node computing what a dominating node computed is replaced by it, so that check elimination sees one value where the builder computed it twice (like the index of `k[Math.abs(j)]` in two expressions). Memory reads are left to check elimination. |
-| Check elimination | A forward dataflow of facts removes checks that passed already, decides branches that a branch on the same values decided before, and reuses loads whose value is known; may turn shape checks into `AssumeValid` plus a stable shape dependency. What used a removed check depends on what established the fact instead (section 3.2). |
+| Check elimination | A forward dataflow of facts removes checks that passed already, decides branches that a branch on the same values decided before, and reuses loads whose value is known. A store to a packed or holey array or an `Int32Array` or `Float64Array` establishes the value of that element until a possible alias is written. Check elimination may turn shape checks into `AssumeValid` plus a stable shape dependency. What used a removed check depends on what established the fact instead (section 3.2). |
 | Simplification | Again, for what the branches that check elimination decided left foldable (like the double path of `Math.abs` of an int32). Int32 checks of boxed doubles become `CheckFloat64Int32` of the doubles. |
 | Global value numbering | Again, for the nodes that check elimination and simplification made the same. |
 | Loop invariant code motion | Gives loops entered from several blocks a merged preheader, then moves effect-free nodes with inputs from outside the loop to it (but calls in cold blocks), and loads of slots nothing writes even where the loop calls; nodes that may exit too, exiting to the loop header, and not where that kind of exit was taken there before. Those from blocks that not every iteration runs, but for cold ones, move speculatively: they exit with `Hoisted`, and stay in the loop where such an exit was taken there before. No other load moves above a check without a value that stays in the loop (section 3.2). |
-| Bounds check elimination | Bounds checks against constant counts go away where the index is known to be in range: induction variables of loops whose back edge compares the grown counter with a constant bound, merges of values from outside a loop, and int32 arithmetic on them that cannot overflow. The counter an on-stack replacement entry brings is checked against the bound once where it enters, unless such a check exited there before. With the same ranges, `((x << k) + c) >> k` becomes `x + (c >> k)` where nothing overflows and `c` is a multiple of 2^k. Int32 additions, subtractions and multiplications become `Int32WrappingBinary` where the ranges of their operands keep the result an int32 (and not -0), with operands also bounded by the masks and shifts of any int32, by the types of 8 and 16-bit typed array elements, and by the dominating bounds checks and in-bounds branches of indices. |
+| Bounds check elimination | Bounds checks against constant counts go away where the index is known to be in range: induction variables of loops whose back edge compares the grown counter with a constant bound, merges of values from outside a loop, and int32 arithmetic on them that cannot overflow. The counter an on-stack replacement entry brings is checked against the bound once where it enters, unless such a check exited there before. In a block, consecutive checks of constant offsets from the same index narrow its range, so checks at both ends of a span cover accesses between them. Checks at both ends of a group that starts at a multiple of its power-of-two size become one check of its start, against the count rounded down to whole groups. With the same ranges, `((x << k) + c) >> k` becomes `x + (c >> k)` where nothing overflows and `c` is a multiple of 2^k. The range of a checked arithmetic result excludes overflowing values because those paths exit. Int32 additions, subtractions and multiplications become `Int32WrappingBinary` where the ranges of their operands keep the result an int32 (and not -0), with operands also bounded by the masks and shifts of any int32, by the types of 8 and 16-bit typed array elements, and by the dominating bounds checks and in-bounds branches of indices. |
 | Interrupt check elimination | Small innermost loops that count towards an end lose their `CheckInterrupt`, if they run under 5000 times or a loop around them keeps its check (section 9, "Interrupts"). |
-| Exit unboxing | Frame states take the unboxed value of an int32, float64 or bool boxing that only frame states use, so that exits box it instead of the fast path. |
+| Exit unboxing | Frame states take the unboxed value of an int32, float64 or bool boxing that only frame states use, so that exits can box it. If an int32 increment or decrement overflows, the exit knows the input exactly. Its frame state can use that constant, except when stress testing can force the exit. |
 | Dead code elimination | Removes nodes without uses and without effects; frame states count as uses. Branches whose edges lead to the same place doing the same thing become jumps. |
 | Escape analysis | Allocations that do not escape become their properties' SSA values; frame states refer to `VirtualObject`s. `AssumeLegacyArgumentsUnread` nodes after calls whose frame states have virtual objects among legacy arguments become `AssumeValid` nodes; the others go away. |
 | Dead code elimination | Again, for what escape analysis left unused. |
@@ -518,7 +530,8 @@ unreachable. Each one keeps the graph valid (`passes/verify.rs`), and IR tests i
 | Refinement removal | Every use of a refined value becomes a use of the value itself; `Refine` nodes go away and checks lose their values; value numbering then merges what differed only in refinements (section 3.2), and dead code elimination removes what only the merged checks' frame states kept alive. |
 | Frame initialization | Moves `InitializeFrame` to the first node that observes the frame's slots on each path, and puts `PublishFrame` before nodes that only need the frame visible (allocations, calls in inlined callees) where it may not be yet. |
 | Frame state cleanup | Drops the frame states no node uses. |
-| Bounds fusion | A check of an index against the smaller of two bounds, which nothing else uses, compares the index with each of them, which takes one comparison less than finding the smaller one. |
+| Instruction fusion | A branch on the result of a bitwise AND tests the bits directly if it is the only use. A check of an index against the smaller of two bounds, which nothing else uses, compares the index with each of them, which takes one comparison less than finding the smaller one. |
+| Switch formation | A chain of blocks that only compare the same int32 with different constants, as the tests of a `switch` do, becomes an `Int32Switch`. |
 | Cold block layout | Moves the cold blocks after all others. |
 
 ## 7. Register allocation
@@ -526,14 +539,16 @@ unreachable. Each one keeps the graph valid (`passes/verify.rs`), and IR tests i
 Every node declares what its lowering needs in `codegen::lowering_info()`, one exhaustive match next
 to the lowerings: where each input must be (a register, a register of the calling convention, a
 register or an immediate constant, the register the target shifts by
-(`RegisterSet::shift_amount_gpr`, RCX on x86-64, any register on AArch64) or an immediate constant,
+(`RegisterSet::shift_amount_gpr`, RCX on x86-64 without BMI2, any register otherwise) or an immediate constant,
 or anywhere, its stack slot included), where its output goes (a register or the return register),
 how many temps it takes (with a comment saying what each is for), what its code clobbers beyond
 those (nothing; the caller-saved registers that hold no value living across it, for nodes whose out
 of line code calls the runtime saving the registers of both classes that do; or every caller-saved
 register, for calls), whether its output may take the register of its first input, or of either
 operand, where that dies, and which parts of the JIT frame it uses (the saves area, the operand
-record). The register allocator, its verifier and the frame layout read it instead of keeping lists
+record). The backwards liveness walk marks the frame state before the inputs and records which
+inputs die without being needed by an exit. Only those can give up their register for the output.
+The register allocator, its verifier and the frame layout read the lowering information instead of keeping lists
 of ops of their own. In debug builds and with `verify-ir`, code generation checks the lowerings
 against it: each lowering takes exactly the temps it declares (through `Codegen::temp()`, also on
 paths that do not use them), and only nodes that declare it use the saves area. The verifier of the
@@ -622,6 +637,8 @@ nodes that rely on its state still take the values of their own checks. Where th
 before, loads of the binding stay plain loads; for a captured binding, that holds at all of its
 loads. Closures are counted where they are created (`SharedFunctionInstanceData::closure_count()`),
 so compiled code only copies closure templates of functions that have several closures already.
+Captured bindings that keep their value for good (`ExecutableSnapshot::final_bindings`) are constants
+without a check, whatever they hold (section 5).
 
 **Imports.** An executable belongs to one module, whose imports name the same bindings for good once
 the module is linked, as do the exports of a module namespace object. The snapshot records what each
@@ -678,6 +695,11 @@ speculated on records how many entries the cache had when the code was compiled.
 the exit out of the sites they avoid once the cache has more (`Executable::jit_exit_sites_for_recompile()`),
 since the interpreter added the shapes the code did not know. Each such exit needs a larger cache,
 and caches stop growing once megamorphic, so this ends.
+
+**One closure, then several.** Code for a call that saw one closure checks for that closure, and
+code for a call that saw several closures of one function checks for any of them (`CheckClosure`).
+The checks exit with kinds of their own, `BadCallTarget` and `BadClosure`, so a call where the first
+failed because of another closure of the function still inlines the function in the next compile.
 
 **Interrupts.** Another thread can stop script on a VM (`Vm::request_interrupt()`). It cannot patch
 compiled code the VM's thread is running, so it raises `Vm::jit_native_stack_limit` above every
@@ -777,13 +799,19 @@ LIBJS_JIT=threshold=100,help ./Build/release/bin/js script.js
 | `sync`                  | off     | Compile on the main thread when a function gets hot, at the same points in every run, instead of on a compile thread. |
 | `compile-threads=N`     | 0       | How many threads compile hot functions; 0 starts one per processor core but one, up to 8.                         |
 | `callee-boost=N`        | 16      | How many invocations a call from compiled code into a function the interpreter runs counts as; 1 for one.          |
-| `inline-budget=N`       | 250     | How many bytecode instructions the inlined callees of one compile may have together.                               |
-| `inline-max-size=N`     | 30      | How many bytecode instructions one inlined callee may have.                                                        |
+| `inline-budget=N`       | 250     | How many bytecode instructions the inlined callees of one compile may have together (see below).                   |
+| `inline-max-size=N`     | 30      | How many bytecode instructions one inlined callee may have (see below).                                            |
 | `inline-depth=N`        | 5       | How deeply inlined calls may nest; 0 turns inlining off.                                                           |
 | `no-hints`              | off     | Do not keep what the JIT learned about the functions of cached scripts, nor use it when they run again. |
 
 The thresholds are the knobs for tuning: `threshold=0,warmup=0` compiles every function at its first
 call (without feedback), and larger values compile less and later.
+
+The limits on inlining count instructions of callees that mostly compute with int32 values by what
+they cost (`bytecode::InliningCost`): conversions to int32 values, moves and reads of captured
+variables count for nothing, and operations with int32 values for a quarter or half of an
+instruction, but every eight instructions for one at least. Callees that got other values than
+numbers in their arithmetic count with all of their instructions.
 
 Unless `no-hints` is given, the JIT keeps what it learned about the functions of scripts that the
 embedder gives a hint key, as the browser does for scripts in its cache of compiled scripts, in one

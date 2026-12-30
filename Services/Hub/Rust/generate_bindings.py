@@ -111,9 +111,13 @@ DOWNLOAD_METHODS = {
 }
 
 EXTENSION_PLACES_METHODS = {
+    "bookmark_changed",
     "history_page_visited",
+    "history_title_changed",
     "history_pages_removed",
     "closed_tabs_changed",
+    "extension_keep_session_values",
+    "extension_release_session_values",
 }
 
 CUSTOM_VIEW_CALLS = {
@@ -136,6 +140,9 @@ CUSTOM_VIEW_CALLS = {
     "prefer_higher_quality_translation",
     "click_extension_menu_item",
     "hide_extension_menu",
+    "extension_omnibox_query",
+    "delete_extension_suggestion",
+    "extension_omnibox_entered",
     "dump_gc_graph",
     "paste",
 }

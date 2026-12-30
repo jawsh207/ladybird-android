@@ -793,7 +793,7 @@ void EventHandler::show_context_menu(ContextMenu const& menu, unsigned modifiers
         if (link_url.has_value()) {
             auto navigation = HTML::prepare_navigation_from_document(*document, link_url.release_value(), link->hyperlink_referrer_policy());
             Utf16String selected_text;
-            if (text.selected_range)
+            if (text.has_selection)
                 selected_text = m_navigable->selected_text();
             m_navigable->page().record_context_menu_request({}, { .kind = Page::ContextMenuRequest::Kind::Link, .target = *link, .position = page_viewport_position });
             m_navigable->page().client().page_did_request_link_context_menu(local_root_id, m_navigable->id(), page_viewport_position, move(navigation), move(link_text), modifiers, move(selected_text), text_range_for(text), move(link_download_filename), move(extension_options));
@@ -921,7 +921,7 @@ bool web_page_show_image_cursor(DOM::Document* document, CSS::ComputedValuesFFI:
     if (!cursor_style_value)
         cursor_style_value = CSS::ComputedValues::InheritedUIValues::cursor_style_value(*cursor);
     VERIFY(cursor_style_value);
-    auto image = Layout::RustFFI::layout_style_cursor_image(arena.host(), owner_slot, index, cursor_style_value->rust_style_value_data());
+    auto image = Layout::RustFFI::layout_style_cursor_image(arena.host(), owner_slot, index, cursor_style_value->value().data());
     auto image_cursor = cursor_style_value->make_image_cursor(layout_node, image);
     if (!image_cursor.has_value())
         return false;

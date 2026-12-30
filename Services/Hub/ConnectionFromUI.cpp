@@ -10,6 +10,7 @@
 #include <Hub/HubRustFFI.h>
 #include <Hub/Proxies.h>
 #include <LibWebView/ExtensionIdle.h>
+#include <LibWebView/ExtensionOmnibox.h>
 #include <LibWebView/ExtensionPlaces.h>
 #include <LibWebView/ExtensionTabs.h>
 #include <LibWebView/GamepadManager.h>
@@ -37,9 +38,16 @@ ConnectionFromUI::ConnectionFromUI(FFI::Service const& service)
         send<Messages::HubClient::ViewSetTabSuccessor>(tab_id, successor_id);
     });
     WebView::ExtensionIdle::set_ui([this](auto on_done) { FFI::async_extension_idle_time(m_service, m_extension_requests.track(move(on_done))); });
+    WebView::ExtensionOmnibox::set_ui({
+        .set_default_suggestion = [this](u64 serial, String const& description) { send<Messages::HubClient::ExtensionDefaultSuggestionChanged>(serial, description); },
+        .show_suggestions = [this](u64 view_id, u64 serial, u64 query_id, auto suggestions) { send<Messages::HubClient::ExtensionSuggestionsChanged>(view_id, serial, query_id, move(suggestions)); },
+    });
     WebView::ExtensionPlaces::set_ui({
         .search_history = [this](auto const& search, auto on_done) { FFI::async_extension_history_search(m_service, search, m_extension_requests.track(move(on_done))); },
+        .add_history_visit = [this](auto const& visit, auto on_done) { FFI::async_extension_add_history_visit(m_service, visit, m_extension_requests.track(move(on_done))); },
+        .remove_history_entry = [this](auto const& url, auto on_done) { FFI::async_extension_remove_history_entry(m_service, url, m_extension_requests.track(move(on_done))); },
         .read_bookmarks = [this](auto on_done) { FFI::async_extension_bookmarks_read(m_service, m_extension_requests.track(move(on_done))); },
+        .edit_bookmarks = [this](auto const& edit, auto on_done) { FFI::async_extension_bookmarks_edit(m_service, edit, m_extension_requests.track(move(on_done))); },
         .read_closed_tabs = [this](auto on_done) { FFI::async_extension_read_closed_tabs(m_service, m_extension_requests.track(move(on_done))); },
         .restore_closed_tab = [this](auto closed_tab_id, auto on_done) { FFI::async_extension_restore_closed_tab(m_service, closed_tab_id, m_extension_requests.track([on_done = move(on_done)](IPC::ReplyOr<Messages::HubClient::ExtensionRestoreClosedTabResponse> reply) {
                                                                              if (reply.is_error())
@@ -80,6 +88,7 @@ ConnectionFromUI::~ConnectionFromUI()
     WebView::ExtensionTabs::set_ui_tab_successor_handler({});
     WebView::ExtensionTabs::set_ui_window_request_handler({});
     WebView::ExtensionIdle::set_ui({});
+    WebView::ExtensionOmnibox::set_ui({});
     WebView::ExtensionPlaces::set_ui({});
     m_extension_requests.cancel_all();
     s_the = nullptr;

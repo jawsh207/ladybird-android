@@ -10,6 +10,7 @@
 //! The legacy-pre-activation and legacy-canceled-activation behaviors are in radio_button_group.rs. Firing events and
 //! asking the page to show pickers stay in C++, which the steps here reach through hooks::input_step().
 
+use crate::dom::dispatch::mouse_event_facts;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
 use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
@@ -23,9 +24,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::event::EventRef;
-use crate::dom::hooks;
-use crate::dom::hooks::InputPicker;
-use crate::dom::hooks::SelectStep;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::strings::equals_ignoring_ascii_case;
 use crate::html::button::popover_target_attribute_activation_behavior;
@@ -54,6 +52,8 @@ use crate::html::select_rendering::ShowPickerException;
 use crate::html::text_control::INPUT_CHECKED_BEFORE_LEGACY_PRE_ACTIVATION_BEHAVIOR;
 use crate::html::text_control::set_user_validity;
 use crate::html::text_control::text_control_core;
+use crate::html::window_hooks;
+use crate::page::{self, InputPicker};
 use crate::stage::MainThread;
 use ak::Utf16StringUnits;
 use core::ffi::c_void;
@@ -178,15 +178,12 @@ fn run_input_activation_behavior(main_thread: &mut MainThread<'_>, input: NodeRe
 
             // 3. If the user activated the control while explicitly selecting a coordinate, then set the element's
             //    selected coordinate to that coordinate.
-            if event.is_trusted() {
-                let facts = hooks::hyperlink_activation_facts(main_thread, input, event);
-                if facts.is_mouse_event {
-                    // NB: The offsets are CSS pixels in fixed point, which are truncated to integers.
-                    let coordinate = (facts.offset_x / 64, facts.offset_y / 64);
-                    ensure_input_extras(main_thread, input)
-                        .selected_coordinate
-                        .set(coordinate);
-                }
+            if event.is_trusted()
+                && let Some(mouse_event) = mouse_event_facts(main_thread, event)
+            {
+                ensure_input_extras(main_thread, input)
+                    .selected_coordinate
+                    .set((mouse_event.offset_x as i32, mouse_event.offset_y as i32));
             }
 
             // 4. Submit the element's form owner from the element with userInvolvement set to event's user navigation
@@ -225,7 +222,7 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
     // To show the picker, if applicable for an input element element:
 
     // 1. If element's relevant global object does not have transient activation, then return.
-    if !hooks::select_step(main_thread, input, SelectStep::HasTransientActivation) {
+    if !window_hooks::has_transient_activation(main_thread, input) {
         return;
     }
 
@@ -236,7 +233,7 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
     }
 
     // 3. Consume user activation given element's relevant global object.
-    hooks::select_step(main_thread, input, SelectStep::ConsumeUserActivation);
+    window_hooks::consume_user_activation(main_thread, input);
 
     // 4. If element does not support a picker, then return.
     if !supports_a_picker(main_thread, input) {
@@ -264,7 +261,7 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
         // 5. Otherwise, update the file selection for element.
         // NB: The page runs the steps after the prompt once it closes, see HTML::did_select_files().
         set_is_open(input, true);
-        if !hooks::show_picker(main_thread, input, InputPicker::File) {
+        if !(page::hooks().show_picker)(input.cell(), InputPicker::File) {
             set_is_open(input, false);
         }
     }
@@ -277,10 +274,10 @@ pub(crate) fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, in
     //    (If this closes a file selection picker, then per the above that will lead to firing either input and change
     //    events, or a cancel event.)
     else if type_state(input) == INPUT_TYPE_STATE_COLOR {
-        let shows = hooks::show_picker(main_thread, input, InputPicker::Color);
+        let shows = (page::hooks().show_picker)(input.cell(), InputPicker::Color);
         set_is_open(input, shows);
     } else if facts & INPUT_FACT_HAS_DATE_PICKER != 0 {
-        let shows = hooks::show_picker(main_thread, input, InputPicker::Date);
+        let shows = (page::hooks().show_picker)(input.cell(), InputPicker::Date);
         set_is_open(input, shows);
     } else {
         focus(
@@ -313,7 +310,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef) -> R
     //       also shows their pickers, and has never been guarded by an origin check.
     if type_state != INPUT_TYPE_STATE_FILE_UPLOAD
         && type_state != INPUT_TYPE_STATE_COLOR
-        && !hooks::select_step(main_thread, input, SelectStep::IsSameOriginWithTopLevelOrigin)
+        && !window_hooks::is_same_origin_with_top_level_origin(main_thread, input)
     {
         return Err(ShowPickerException {
             name: "SecurityError",
@@ -323,7 +320,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, input: NodeRef) -> R
 
     // 3. If this's relevant global object does not have transient activation, then throw a "NotAllowedError"
     //    DOMException.
-    if !hooks::select_step(main_thread, input, SelectStep::HasTransientActivation) {
+    if !window_hooks::has_transient_activation(main_thread, input) {
         return Err(ShowPickerException {
             name: "NotAllowedError",
             message: "Too long since user activation to show picker",

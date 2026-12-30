@@ -22,7 +22,6 @@ use super::element_core::{
     ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION, ELEMENT_STYLE_USES_CUSTOM_FUNCTION, ELEMENT_STYLE_USES_IF_CSS_FUNCTION,
     ELEMENT_STYLE_USES_TREE_COUNTING_FUNCTION, InstalledStyleField,
 };
-use super::element_steps::run_class_computed_properties_change_steps;
 use super::entry_node::EntryNode;
 use super::layout_invalidation::{
     LayoutTreeUpdateReason, UPDATE_LAYOUT_DEBUG, has_display_contents, may_have_layout_box,
@@ -52,7 +51,6 @@ use crate::css::style::custom_property_environments::environment_identity;
 use crate::css::style::engine_calls::{
     held_environment, set_element_custom_property_data, set_pseudo_element_custom_property_data,
 };
-use crate::css::style::font_computer::has_flown_style_update;
 use crate::css::style::input_types::{STYLE_REACTION_PUBLISHED_STYLE, STYLE_REACTION_RECOMPUTE_STYLE};
 use crate::css::style::pipeline::Record;
 use crate::css::style::reaction_application::Application;
@@ -397,8 +395,8 @@ fn may_name_svg_resource(record: Option<&Arc<Record>>) -> bool {
     record.is_some_and(|record| style_references::may_name_svg_resource(record.computed_values().mask()))
 }
 
-fn host_with_layout_arena<'a>(main_thread: &'a MainThread<'_>, element: NodeRef) -> Option<&'a DocumentHost> {
-    host_of(main_thread, element).filter(|host| host.host_tables().has_layout_arena())
+pub(super) fn host_with_layout_arena<'a>(main_thread: &'a MainThread<'_>, node: NodeRef) -> Option<&'a DocumentHost> {
+    host_of(main_thread, node).filter(|host| host.host_tables().has_layout_arena())
 }
 
 fn has_layout_node(main_thread: &MainThread<'_>, element: NodeRef, read: &BegunRead) -> bool {
@@ -693,7 +691,7 @@ pub(super) fn invalidate_style_after_children_changed(main_thread: &MainThread<'
     // NB: The style update that flew counted the children as they were when it was sealed, and a child whose
     //     style it found to read its place among them is known to only once its drain installs that style.
     let document = element.document();
-    if has_flown_style_update(document)
+    if document.document_core().has_flown_style_update()
         && let Some(style_node) = element.style_node_id()
     {
         sheet_input::host_of(document)
@@ -724,16 +722,14 @@ fn restyle_children_reading_sibling_position(main_thread: &MainThread<'_>, paren
 }
 
 /// Counts the children again that changed beside the transaction that flew, behind the writes made beside it.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_restyle_children_changed_beside_flown_transaction(document: EntryNode<'_>) {
-    let (main_thread, document) = document.enter();
+pub(crate) fn restyle_children_changed_beside_flown_transaction(main_thread: &MainThread<'_>, document: NodeRef) {
     let parents = sheet_input::host_of(document)
         .engine_memo()
         .parents_whose_children_changed_beside_flown_transaction
         .take();
     for parent in parents {
         if let Some(parent) = node_for_style_node(document, parent.raw()) {
-            restyle_children_reading_sibling_position(&main_thread, parent);
+            restyle_children_reading_sibling_position(main_thread, parent);
         }
     }
 }
@@ -1062,10 +1058,6 @@ pub(crate) fn apply_style_main_effects(
         unsafe { web_dom_document_did_change_timeline_declarations(document) };
     }
 
-    if effects.intersects(MainEffects::FORM_CONTROL) && element.class_id().is_a(NodeClassId::HTMLElement) {
-        run_class_computed_properties_change_steps(main_thread, element);
-    }
-
     // The host styles the boxes of the element and its pseudo-elements the render side left to it.
     if effects.intersects(MainEffects::HOST_BOX_FACTS) {
         apply_computed_style_to_layout_node_if_needed(main_thread, read, element, invalidation);
@@ -1207,10 +1199,11 @@ pub(crate) fn cancel_animations_of_hidden_flat_tree_descendants(main_thread: &mu
 
 /// Terminates or resumes the animations of the element and of what is below it in the flat tree, for a subtree that may
 /// have entered the flat tree, whose animations a record that did not move has yet to plan.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_element_settle_animations_of_flat_tree_subtree(element: EntryNode<'_>, read: &BegunRead) {
-    let (mut main_thread, element) = element.enter();
-    let main_thread = &mut main_thread;
+pub(crate) fn settle_animations_of_flat_tree_subtree(
+    main_thread: &mut MainThread<'_>,
+    read: &BegunRead,
+    element: NodeRef,
+) {
     for_each_inclusive_descendant_element_in_flat_tree(element, &mut |element| {
         play_or_cancel_animations_after_display_property_change(main_thread, element);
         if AbstractElement::of_element(element)

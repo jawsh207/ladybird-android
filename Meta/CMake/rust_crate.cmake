@@ -321,16 +321,12 @@ function(_cargo_replay_generate)
         message(FATAL_ERROR "Generating the commands of the recorded cargo builds failed")
     endif()
 
-    # Changes to what was recorded need recording again: to the manifests, and to a build script beside one, which
-    # cargo finds there.
+    # Changes to what was recorded need recording again. A build script that is added or removed without a change to its
+    # manifest is only noticed when something else configures the build again. Noticing it sooner would take a glob,
+    # which every build would have to check first, or a dependency on each script, which would record again for each
+    # edit to one.
     file(STRINGS "${records}.manifests" manifests)
     file(GLOB scripts "${script_dir}/*.py" "${script_dir}/*.rs")
-    set(build_script_globs)
-    foreach (manifest IN LISTS manifests)
-        get_filename_component(manifest_dir "${manifest}" DIRECTORY)
-        list(APPEND build_script_globs "${manifest_dir}/build.rs")
-    endforeach()
-    file(GLOB build_scripts CONFIGURE_DEPENDS ${build_script_globs})
     set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         ${manifests} ${scripts} "${CMAKE_SOURCE_DIR}/Cargo.lock" "${CMAKE_SOURCE_DIR}/rust-toolchain.toml")
 
@@ -381,7 +377,7 @@ endfunction()
 # What whatever links a Rust static library links with it.
 function(_rust_crate_link_runtime_libraries target)
     # Rust allocations go through AK so allocator overrides also apply across the FFI boundary.
-    target_link_libraries(${target} INTERFACE AK)
+    target_link_libraries(${target} INTERFACE AK simdutf::simdutf)
     _rust_crate_link_system_libraries(${target})
 endfunction()
 
@@ -514,6 +510,9 @@ function(build_rust_binary)
         list(TRANSFORM cargo_env APPEND " -Clink-arg=/FORCE:UNRESOLVED" REGEX "^CARGO_TARGET_.*_RUSTFLAGS=")
     endif()
 
+    if (NOT WIN32)
+        list(APPEND cargo_common_flags "-Clink-arg=-Wl,-rpath,${rust_simdutf_directory}")
+    endif()
     set(cargo_binary "${cargo_output_dir}/${ARG_BINARY_NAME}${CMAKE_EXECUTABLE_SUFFIX}")
     set(depfile "${cargo_output_dir}/${ARG_BINARY_NAME}.d")
     set(output_binary "${CMAKE_BINARY_DIR}/bin/${ARG_OUTPUT_NAME}${CMAKE_EXECUTABLE_SUFFIX}")
@@ -571,9 +570,10 @@ function(build_rust_binary)
 endfunction()
 
 # test_rust_crate(MANIFEST_PATH path/to/Cargo.toml CRATE_NAME name [IN crate] [LINKS_AK] [FEATURES feature...]
-#                 [ENVIRONMENT VARIABLE=value...] [DEPENDS target...])
+#                 [ENVIRONMENT VARIABLE=value...] [DEPENDS target...] [TESTS name...] [EXAMPLES name...])
 #
-# Builds the unit tests of the crate, and the tests and examples of its package, and has ctest run the tests. They are
+# Builds the unit tests of the crate, and the tests and examples of its package, and has ctest run the tests. TESTS and
+# EXAMPLES name the latter, which are the files of tests/ and examples/ that cargo finds, without their .rs. They are
 # built in the target directory, and with the environment and the features, that import_rust_crate() builds the crate
 # with, or the crate IN names, whose graph holds this one. cargo then builds no crate for the tests that the library
 # built already, but the test binaries themselves: a test build of the whole workspace, as `cargo test` makes, builds
@@ -589,7 +589,7 @@ endfunction()
 # with RUSTC_BOOTSTRAP for that one rustc: unwinding would build each crate below them again. They have debug
 # assertions where the libraries don't, which only the test binaries get.
 function(test_rust_crate)
-    cmake_parse_arguments(PARSE_ARGV 0 ARG "LINKS_AK" "MANIFEST_PATH;CRATE_NAME;IN" "FEATURES;ENVIRONMENT;DEPENDS")
+    cmake_parse_arguments(PARSE_ARGV 0 ARG "LINKS_AK" "MANIFEST_PATH;CRATE_NAME;IN" "FEATURES;ENVIRONMENT;DEPENDS;TESTS;EXAMPLES")
     if (ARG_LINKS_AK AND NOT RUST_TESTS_CAN_LINK_CXX_LIBRARIES)
         return()
     endif()
@@ -618,7 +618,8 @@ function(test_rust_crate)
     set_property(GLOBAL PROPERTY ${prefix}_LINKS_AK ${ARG_LINKS_AK})
     set_property(GLOBAL PROPERTY ${prefix}_ENVIRONMENT ${ARG_ENVIRONMENT})
     set_property(GLOBAL APPEND PROPERTY ${prefix}_DEPENDS ${ARG_DEPENDS})
-
+    set_property(GLOBAL PROPERTY ${prefix}_TESTS ${ARG_TESTS})
+    set_property(GLOBAL PROPERTY ${prefix}_EXAMPLES ${ARG_EXAMPLES})
 endfunction()
 
 # add_rust_test_dependencies(crate target...)
@@ -649,6 +650,13 @@ function(_rust_crate_library_file target out_var)
     endif()
     set(${out_var} "${file}" PARENT_SCOPE)
 endfunction()
+
+if (WIN32)
+    set(rust_simdutf_library "$<TARGET_LINKER_FILE:simdutf::simdutf>")
+else()
+    _rust_crate_library_file(simdutf::simdutf rust_simdutf_library)
+    get_filename_component(rust_simdutf_directory "${rust_simdutf_library}" DIRECTORY)
+endif()
 
 # Saves how import_rust_crate() builds the crate, for test_rust_crate().
 function(_rust_crate_save_test_host crate)
@@ -740,10 +748,12 @@ function(_rust_crate_add_tests)
         endif()
         list(APPEND rpaths "-Clink-arg=-Wl,-rpath,${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/lib")
     endif()
+    list(APPEND rpaths "-Clink-arg=-Wl,-rpath,${rust_simdutf_directory}")
+    list(REMOVE_DUPLICATES rpaths)
 
     foreach(crate IN LISTS crates)
         set(prefix RUST_TEST_${crate})
-        foreach(field MANIFEST HOST FEATURES ENVIRONMENT DEPENDS LINKS_AK)
+        foreach(field MANIFEST HOST FEATURES ENVIRONMENT DEPENDS LINKS_AK TESTS EXAMPLES)
             get_property(${field} GLOBAL PROPERTY ${prefix}_${field})
         endforeach()
         get_property(imported GLOBAL PROPERTY RUST_TEST_HOST_${HOST}_TARGET_DIR SET)
@@ -784,7 +794,8 @@ function(_rust_crate_add_tests)
         set(link_ak "")
         if ("LADYBIRD_LINKS_AK=1" IN_LIST cargo_env OR LINKS_AK)
             get_target_property(ak_name AK OUTPUT_NAME)
-            set(link_ak "-Clink-arg=-L${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" "-Clink-arg=-l${ak_name}")
+            set(link_ak "-Clink-arg=-L${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" "-Clink-arg=-l${ak_name}"
+                "-Clink-arg=${rust_simdutf_library}")
         endif()
         if (FEATURES)
             list(JOIN FEATURES "," features)
@@ -800,20 +811,10 @@ function(_rust_crate_add_tests)
             set(workspace_dir "${parent}")
         endwhile()
 
-        # The unit tests, the tests of tests/, which cargo finds as these, and the examples, which are only built.
-        set(targets "lib:${crate}")
-        file(GLOB integration_tests LIST_DIRECTORIES false CONFIGURE_DEPENDS
-            "${package_dir}/tests/*.rs" "${package_dir}/tests/*/main.rs")
-        foreach(test IN LISTS integration_tests)
-            string(REGEX REPLACE "^.*/tests/([^/]+)(\\.rs|/main\\.rs)$" "\\1" name "${test}")
-            list(APPEND targets "test:${name}")
-        endforeach()
-        file(GLOB examples LIST_DIRECTORIES false CONFIGURE_DEPENDS
-            "${package_dir}/examples/*.rs" "${package_dir}/examples/*/main.rs")
-        foreach(example IN LISTS examples)
-            string(REGEX REPLACE "^.*/examples/([^/]+)(\\.rs|/main\\.rs)$" "\\1" name "${example}")
-            list(APPEND targets "example:${name}")
-        endforeach()
+        # The unit tests, the tests of tests/, and the examples, which are only built.
+        list(TRANSFORM TESTS PREPEND "test:")
+        list(TRANSFORM EXAMPLES PREPEND "example:")
+        set(targets "lib:${crate}" ${TESTS} ${EXAMPLES})
 
         set(binaries "")
         set(tests "")
@@ -1073,6 +1074,9 @@ function(_rust_crate_common_setup)
         )
     endif()
 
+    if (ARG_TARGET_DIR)
+        list(APPEND cargo_env "LADYBIRD_SIMDUTF_LIBRARY=${rust_simdutf_library}")
+    endif()
     if (ARG_NO_AK)
         # A crate linked into AK must not call back into the process heap.
         list(APPEND cargo_env --unset=LADYBIRD_LINKS_AK)

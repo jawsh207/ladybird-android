@@ -304,6 +304,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
             let inputs = BackgroundPaintInputs {
                 part,
                 resolved: resolve_mask_layers(self, paintable, style, area.rect),
+                color_animation_effect: None,
                 // https://drafts.csswg.org/css-backgrounds-3/#corner-clipping
                 // Although border images are not affected by border-radius, other effects that clip painting or event
                 // handling to the border, padding, or content edge must clip to their respective curves.
@@ -436,7 +437,7 @@ impl<O: Observer> PaintRecorder<'_, O> {
     /// Records the document of an SVG image, whose viewport is `viewport`, as the content of an SVG resource is
     /// recorded: under no visual context, with the transforms, clips and effects of its boxes in the records.
     pub(crate) fn record_svg_image_document(&mut self, viewport: NodeSlotId) {
-        let consumer_clip_rect = self.inputs.bitmap_rect.to_float();
+        let consumer_clip_rect = self.inputs.bitmap_rect().to_float();
         let walk = SvgResourceWalk {
             enclosing_context: self.recorder.accumulated_visual_context(),
             draws_clip_path_geometry: false,

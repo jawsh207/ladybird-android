@@ -606,7 +606,6 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
     /// x0-x15 and x19-x28.
     const ALLOCATABLE_GPRS: GprSet = GprSet(0x1ff8_ffff);
     const ALLOCATABLE_FPRS: FprSet = FprSet(0x7fff_ffff);
-    const SHIFT_AMOUNT_GPR: Option<Gpr> = None;
     const STACK_POINTER: Gpr = SP;
     const FRAME_POINTER: Gpr = FP;
 
@@ -1167,10 +1166,25 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
         self.assembler.b_cond(condition_code(condition), target);
     }
 
-    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, target: Label) {
+    fn branch_test8_memory(&mut self, condition: Condition, address: &Address, mask: u8, target: Label) {
         debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
         self.load8(ADDRESS_SCRATCH, address);
-        self.branch32_imm(condition, ADDRESS_SCRATCH, 0, target);
+        if mask == u8::MAX {
+            self.branch32_imm(condition, ADDRESS_SCRATCH, 0, target);
+        } else {
+            self.branch_test32(condition, ADDRESS_SCRATCH, u32::from(mask), target);
+        }
+    }
+
+    fn branch_test16_memory(&mut self, condition: Condition, address: &Address, mask: u16, target: Label) {
+        debug_assert!(matches!(condition, Condition::Zero | Condition::NonZero));
+        self.load16(ADDRESS_SCRATCH, address);
+        self.branch_test32(condition, ADDRESS_SCRATCH, u32::from(mask), target);
+    }
+
+    fn branch8_memory_imm(&mut self, condition: Condition, address: &Address, imm: u8, target: Label) {
+        self.load8(ADDRESS_SCRATCH, address);
+        self.branch_compare_imm(W32, condition, ADDRESS_SCRATCH, i64::from(imm), target);
     }
 
     fn branch16_memory_imm(&mut self, condition: Condition, address: &Address, imm: u16, target: Label) {
@@ -1197,6 +1211,11 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn branch_test32(&mut self, condition: Condition, value: Gpr, mask: u32, target: Label) {
         self.branch_test(W32, condition, value, u64::from(mask), target);
+    }
+
+    fn branch_test32_register(&mut self, condition: Condition, value: Gpr, mask: Gpr, target: Label) {
+        self.assembler.tst(W32, value, mask);
+        self.assembler.b_cond(condition_code(condition), target);
     }
 
     fn branch_test64(&mut self, condition: Condition, value: Gpr, mask: u64, target: Label) {
@@ -1231,6 +1250,28 @@ impl PortableMacroAssembler for MacroAssembler<'_> {
 
     fn jump(&mut self, target: Label) {
         self.assembler.b_unless_next(target);
+    }
+
+    fn jump_through_table(&mut self, value: Gpr, first: i32, targets: &[Label], otherwise: Label) {
+        let table = self.pool.jump_table(self.assembler.buffer_mut(), targets);
+        self.add32_imm(VALUE_SCRATCH, value, first.wrapping_neg());
+        self.assembler.mov_imm(W32, ADDRESS_SCRATCH, targets.len() as u64);
+        self.assembler.cmp(W32, VALUE_SCRATCH, ADDRESS_SCRATCH);
+        self.assembler.b_cond(Cond::Hs, otherwise);
+        self.assembler.adr(ADDRESS_SCRATCH, table);
+        self.assembler.ldr(
+            W32,
+            VALUE_SCRATCH,
+            MemOperand::Register {
+                base: ADDRESS_SCRATCH,
+                index: VALUE_SCRATCH,
+                extend: Extend::Uxtw,
+                shifted: true,
+            },
+        );
+        self.assembler
+            .sub(W64, ADDRESS_SCRATCH, ADDRESS_SCRATCH, VALUE_SCRATCH, Shift::Lsl, 0);
+        self.assembler.br(ADDRESS_SCRATCH);
     }
 
     fn jump_passing_index(&mut self, index: u32, target: Label) {

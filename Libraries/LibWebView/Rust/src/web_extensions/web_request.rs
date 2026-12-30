@@ -154,6 +154,28 @@ struct Listener {
     with_request_body: bool,
 }
 
+/// The tab and the window of a request, and whether it's of a private window.
+#[derive(Clone, Copy)]
+pub struct RequestPlace {
+    pub tab_id: i64,
+    pub window_id: i64,
+    pub incognito: bool,
+}
+
+impl Listener {
+    /// Whether the event of the request goes to the listener, of an extension that may see the request.
+    fn matches(&self, event: &str, url: &Url, resource_type: &str, place: RequestPlace) -> bool {
+        self.event == event
+            && self.urls.matches(url)
+            && self
+                .types
+                .is_none_or(|types| resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0))
+            && self.tab_id.is_none_or(|tab_id| tab_id == place.tab_id)
+            && self.window_id.is_none_or(|window_id| window_id == place.window_id)
+            && self.incognito.is_none_or(|incognito| incognito == place.incognito)
+    }
+}
+
 /// A request that the extension may see, as RequestServer described it.
 pub struct RequestInfo<'a> {
     pub web_request_id: u64,
@@ -767,6 +789,28 @@ impl WebRequestListeners {
             && self.may_see_request(&url, document_url.as_ref(), normalized_resource_type(resource_type))
     }
 
+    /// Whether the event of the request goes to any listener.
+    pub fn has_recipients(
+        &self,
+        event: &str,
+        url: &str,
+        resource_type: &str,
+        document_url: Option<&str>,
+        place: RequestPlace,
+    ) -> bool {
+        let Some(url) = parse_url(url) else {
+            return false;
+        };
+        let document_url = document_url.and_then(parse_url);
+        let resource_type = normalized_resource_type(resource_type);
+        self.may_see_request(&url, document_url.as_ref(), resource_type)
+            && self
+                .listeners
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|listener| listener.matches(event, &url, resource_type, place))
+    }
+
     /// The listeners that the event of the request goes to, by document.
     pub fn recipients(&self, event: &str, request: &RequestInfo) -> Vec<Recipient> {
         let Some(url) = parse_url(request.url) else {
@@ -884,6 +928,11 @@ impl WebRequestListeners {
                 details
             });
 
+        let place = RequestPlace {
+            tab_id: request.tab_id,
+            window_id: request.window_id,
+            incognito: request.incognito,
+        };
         let mut recipients = Vec::new();
         for (document, listeners) in &self.listeners {
             for (blocking, with_headers, with_request_body) in [
@@ -897,21 +946,10 @@ impl WebRequestListeners {
                 let ids: Vec<u64> = listeners
                     .iter()
                     .filter(|(_, listener)| {
-                        listener.event == event
-                            && listener.blocking == blocking
+                        listener.blocking == blocking
                             && listener.with_headers == with_headers
                             && (listener.with_request_body && details_with_request_body.is_some()) == with_request_body
-                            && listener.urls.matches(&url)
-                            && listener.types.is_none_or(|types| {
-                                resource_type_bit(resource_type).is_some_and(|bit| types & bit != 0)
-                            })
-                            && listener.tab_id.is_none_or(|tab_id| tab_id == request.tab_id)
-                            && listener
-                                .window_id
-                                .is_none_or(|window_id| window_id == request.window_id)
-                            && listener
-                                .incognito
-                                .is_none_or(|incognito| incognito == request.incognito)
+                            && listener.matches(event, &url, resource_type, place)
                     })
                     .map(|(id, _)| *id)
                     .collect();
@@ -968,7 +1006,7 @@ fn challenge_of(headers: &[Header], is_proxy: bool) -> (String, Option<String>) 
 /// The requestBody of the details of onBeforeRequest, with the bytes of a body that is not a form in base64, which the
 /// pages of the extension decode to an ArrayBuffer.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webRequest/onBeforeRequest#requestbody
-pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8]) -> String) -> Value {
+pub fn request_body_json(request_body: &RequestBody) -> Value {
     match request_body {
         RequestBody::FormData(pairs) => {
             let mut form_data = Map::new();
@@ -980,7 +1018,8 @@ pub fn request_body_json(request_body: &RequestBody, encode_base64: &dyn Fn(&[u8
             json!({ "formData": form_data })
         }
         RequestBody::Raw { bytes, original_size } => {
-            let mut chunk = json!({ "bytes": encode_base64(bytes) });
+            let mut chunk =
+                json!({ "bytes": ak::base64::encode_to_string(bytes, ak::base64::Alphabet::Standard, false) });
             // INTEROP: A body over the limit is cut, and says so, as other browsers do.
             if *original_size > bytes.len() as u64
                 && let Value::Object(chunk) = &mut chunk
@@ -1249,8 +1288,21 @@ mod tests {
     }
 
     fn recipient_ids(listeners: &WebRequestListeners, request: &RequestInfo) -> Vec<(bool, Value)> {
-        listeners
-            .recipients("onBeforeRequest", request)
+        let recipients = listeners.recipients("onBeforeRequest", request);
+        let place = RequestPlace {
+            tab_id: request.tab_id,
+            window_id: request.window_id,
+            incognito: request.incognito,
+        };
+        let has_recipients = listeners.has_recipients(
+            "onBeforeRequest",
+            request.url,
+            request.resource_type,
+            request.document_url,
+            place,
+        );
+        assert_eq!(has_recipients, !recipients.is_empty());
+        recipients
             .into_iter()
             .map(|recipient| {
                 let arguments: Value = serde_json::from_str(&recipient.arguments_json).unwrap();
@@ -2117,10 +2169,10 @@ mod tests {
         }
         assert_eq!(listeners.request_body_url_patterns(), ["*://a.example.com/form"]);
 
-        let body = request_body_json(
-            &RequestBody::FormData(vec![("a".into(), "1".into()), ("a".into(), "2".into())]),
-            &|_| unreachable!(),
-        );
+        let body = request_body_json(&RequestBody::FormData(vec![
+            ("a".into(), "1".into()),
+            ("a".into(), "2".into()),
+        ]));
         assert_eq!(body, json!({ "formData": { "a": ["1", "2"] } }));
         let details_of = |request: &RequestInfo| -> Vec<(Value, Option<Value>)> {
             listeners
@@ -2167,29 +2219,22 @@ mod tests {
 
     #[test]
     fn raw_request_bodies_say_whether_they_were_cut() {
-        let encode = |bytes: &[u8]| format!("<{}>", bytes.len());
         assert_eq!(
-            request_body_json(
-                &RequestBody::Raw {
-                    bytes: vec![1, 2],
-                    original_size: 2
-                },
-                &encode
-            ),
-            json!({ "raw": [{ "bytes": "<2>" }] })
+            request_body_json(&RequestBody::Raw {
+                bytes: vec![1, 2],
+                original_size: 2,
+            }),
+            json!({ "raw": [{ "bytes": "AQI=" }] })
         );
         assert_eq!(
-            request_body_json(
-                &RequestBody::Raw {
-                    bytes: vec![1, 2],
-                    original_size: 9
-                },
-                &encode
-            ),
-            json!({ "raw": [{ "bytes": "<2>", "truncated": true, "originalSize": 9 }] })
+            request_body_json(&RequestBody::Raw {
+                bytes: vec![1, 2],
+                original_size: 9,
+            }),
+            json!({ "raw": [{ "bytes": "AQI=", "truncated": true, "originalSize": 9 }] })
         );
         assert_eq!(
-            request_body_json(&RequestBody::Error("Form data is too large"), &encode),
+            request_body_json(&RequestBody::Error("Form data is too large")),
             json!({ "error": "Form data is too large" })
         );
     }

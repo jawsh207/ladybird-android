@@ -9,9 +9,7 @@
 
 use std::collections::HashSet;
 
-use crate::css::element_states::element_matches_state;
-use crate::css::state_invalidation::invalidate_after_read_write_state_change;
-use crate::css::style::input_types::StateFact;
+use crate::css::style::scope_sheets::has_content_blocker_sheet;
 use crate::dom::document_highlights;
 use crate::dom::element::as_element;
 use crate::dom::element_core::ELEMENT_IS_INERT;
@@ -48,12 +46,39 @@ fn has_inert_attribute(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
 }
 
 /// https://html.spec.whatwg.org/multipage/interactive-elements.html#blocked-by-a-modal-dialog
-/// NB: A document is blocked by the topmost modal dialog in its top layer.
+// AD-HOC: HTML lets the topmost modal dialog block the document even when it isn't rendered. Skip one the
+//         content blocker hides, since the user can't interact with it to get back to the page.
 pub(crate) fn blocking_modal_dialog(document: NodeRef) -> Option<NodeRef> {
-    (0..top_layer::top_layer_len(document)).rev().find_map(|index| {
-        let element = top_layer::top_layer_element(document, index);
-        (element.class_id().is_a(NodeClassId::HTMLDialogElement) && dialog::is_modal(element)).then_some(element)
-    })
+    modal_dialogs(document)
+        .rev()
+        .find(|&dialog| !dialog::hidden_by_content_blocker(dialog))
+}
+
+/// The modal dialogs in the top layer of `document`, with the topmost one last.
+pub(super) fn modal_dialogs(document: NodeRef) -> impl DoubleEndedIterator<Item = NodeRef> {
+    (0..top_layer::top_layer_len(document))
+        .map(move |index| top_layer::top_layer_element(document, index))
+        .filter(|&element| element.class_id().is_a(NodeClassId::HTMLDialogElement) && dialog::is_modal(element))
+}
+
+pub(super) fn content_blocker_may_change_visibility(dialog: NodeRef) -> bool {
+    has_content_blocker_sheet(dialog.document())
+        || dialog::hidden_by_content_blocker(dialog)
+        || dialog.document().document_core().changed_by_content_blocker.get()
+}
+
+pub(crate) fn update_modal_visibility(main_thread: &mut MainThread<'_>, document: NodeRef) {
+    if !modal_dialogs(document).any(content_blocker_may_change_visibility) {
+        return;
+    }
+    let previous = blocking_modal_dialog(document);
+    for dialog in modal_dialogs(document) {
+        dialog::update_hidden_by_content_blocker(main_thread, dialog);
+    }
+    let current = blocking_modal_dialog(document);
+    if current != previous {
+        update_inertness(main_thread, document, current);
+    }
 }
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#inert-subtrees
@@ -118,6 +143,8 @@ pub(crate) fn update_inertness_after_assigned_slot_change(
     old_slot: Option<NodeRef>,
     new_slot: Option<NodeRef>,
 ) {
+    update_modal_visibility(main_thread, slottable.document());
+
     // NB: Inertness passes down the flat tree, so a slottable takes the inertness of the slot it is assigned to, or of
     //     its host where it has none. The children of a slot are its fallback content, which is in the flat tree below
     //     the slot only while no slottable is assigned to it, so their inertness follows its assignment too.
@@ -153,64 +180,49 @@ fn update_inertness_where_stale(
 }
 
 fn update_inertness(main_thread: &mut MainThread<'_>, root: NodeRef, blocking_modal_dialog: Option<NodeRef>) {
-    with_rooted_nodes(main_thread, |main_thread, elements| {
-        // NB: An inert element behaves as if it were not editable, which :read-write and :read-only tell.
-        let mut previous_read_write_states = Vec::new();
+    // NB: The nodes assigned to a slot in the walk are in the flat tree below it, but outside the walk where the
+    //     walk starts in the shadow tree, so they are updated once the slot is. The walk visits them itself where it
+    //     visits the slot's host.
+    with_rooted_nodes(main_thread, |main_thread, hosts_outside_walk| {
+        let mut any_changed = false;
+        let mut walked_slots = HashSet::new();
+        let mut seen_shadow_roots = HashSet::new();
         for_each_shadow_including_inclusive_descendant(root, &mut |node| {
-            if node.is_element() {
-                elements.push(node);
-                previous_read_write_states.push(element_matches_state(main_thread, node, StateFact::ReadWrite));
+            if !is_html_element(node) {
+                hooks::inertness_step(main_thread, node, InertnessStep::PublishDomPaintFacts);
+                return;
+            }
+            if node.class_id().is_a(NodeClassId::HTMLSlotElement) {
+                walked_slots.insert(node);
+                let shadow_root = node.root();
+                if shadow_root.is_shadow_root()
+                    && let Some(host) = shadow_root.host()
+                    && seen_shadow_roots.insert(shadow_root)
+                    && !is_shadow_including_inclusive_descendant_of(host, root)
+                {
+                    hosts_outside_walk.push(host);
+                }
+            }
+            let is_inert_now = should_be_inert(main_thread, node, blocking_modal_dialog);
+            if is_inert(node) != is_inert_now {
+                node.element_core()
+                    .expect("an HTML element is an element")
+                    .set_flag(ELEMENT_IS_INERT, is_inert_now);
+                any_changed = true;
+                hooks::inertness_step(main_thread, node, InertnessStep::PublishDomPaintFacts);
             }
         });
-
-        // NB: The nodes assigned to a slot in the walk are in the flat tree below it, but outside the walk where the
-        //     walk starts in the shadow tree, so they are updated once the slot is. The walk visits them itself where it
-        //     visits the slot's host.
-        with_rooted_nodes(main_thread, |main_thread, hosts_outside_walk| {
-            let mut any_changed = false;
-            let mut walked_slots = HashSet::new();
-            let mut seen_shadow_roots = HashSet::new();
-            for_each_shadow_including_inclusive_descendant(root, &mut |node| {
-                if !is_html_element(node) {
-                    hooks::inertness_step(main_thread, node, InertnessStep::PublishDomPaintFacts);
-                    return;
+        if any_changed {
+            document_highlights::inertness_changed(main_thread, root.document());
+        }
+        for index in 0..hosts_outside_walk.len() {
+            let mut child = hosts_outside_walk.get(index).first_child();
+            while let Some(current) = child {
+                if current.assigned_slot().is_some_and(|slot| walked_slots.contains(&slot)) {
+                    update_inertness_where_stale(main_thread, current, blocking_modal_dialog);
                 }
-                if node.class_id().is_a(NodeClassId::HTMLSlotElement) {
-                    walked_slots.insert(node);
-                    let shadow_root = node.root();
-                    if shadow_root.is_shadow_root()
-                        && let Some(host) = shadow_root.host()
-                        && seen_shadow_roots.insert(shadow_root)
-                        && !is_shadow_including_inclusive_descendant_of(host, root)
-                    {
-                        hosts_outside_walk.push(host);
-                    }
-                }
-                let is_inert_now = should_be_inert(main_thread, node, blocking_modal_dialog);
-                if is_inert(node) != is_inert_now {
-                    node.element_core()
-                        .expect("an HTML element is an element")
-                        .set_flag(ELEMENT_IS_INERT, is_inert_now);
-                    any_changed = true;
-                    hooks::inertness_step(main_thread, node, InertnessStep::PublishDomPaintFacts);
-                }
-            });
-            if any_changed {
-                document_highlights::inertness_changed(main_thread, root.document());
+                child = current.next_sibling();
             }
-            for index in 0..hosts_outside_walk.len() {
-                let mut child = hosts_outside_walk.get(index).first_child();
-                while let Some(current) = child {
-                    if current.assigned_slot().is_some_and(|slot| walked_slots.contains(&slot)) {
-                        update_inertness_where_stale(main_thread, current, blocking_modal_dialog);
-                    }
-                    child = current.next_sibling();
-                }
-            }
-        });
-
-        for (&element, &was_read_write) in elements.as_slice().iter().zip(&previous_read_write_states) {
-            invalidate_after_read_write_state_change(main_thread, element, was_read_write);
         }
     });
     let document = root.document();

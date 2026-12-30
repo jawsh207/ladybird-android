@@ -5128,13 +5128,13 @@ asm_handler_GetByValue:
     ldr w2, [x1, #4]
     cmp x2, x0
     b.ls .Lasm_GetByValue.ssa_block_7
-    ldr w2, [x1, #16]
-    tbz x2, #0, .Lasm_GetByValue.ssa_block_61
-    add x1, x1, #24
+    ldr w2, [x1, #12]
+    tbz x2, #0, .Lasm_GetByValue.ssa_block_64
+    add x1, x1, #16
     ldrh w1, [x1, x0, lsl #1]
     b .Lasm_GetByValue.ssa_block_46
-.Lasm_GetByValue.ssa_block_61:
-    add x1, x1, #24
+.Lasm_GetByValue.ssa_block_64:
+    add x1, x1, #16
     ldrb w1, [x1, x0]
     b .Lasm_GetByValue.ssa_block_46
 .Lasm_GetByValue.ssa_block_52:
@@ -5146,19 +5146,25 @@ asm_handler_GetByValue:
     ldr w2, [x1, #4]
     cmp x2, x0
     b.ls .Lasm_GetByValue.ssa_block_7
-    ldr w2, [x1, #16]
-    tbz x2, #0, .Lasm_GetByValue.ssa_block_66
-    add x1, x1, #24
+    ldr w2, [x1, #12]
+    tbz x2, #0, .Lasm_GetByValue.ssa_block_69
+    add x1, x1, #16
     ldrh w1, [x1, x0, lsl #1]
     b .Lasm_GetByValue.ssa_block_46
-.Lasm_GetByValue.ssa_block_66:
-    add x1, x1, #24
+.Lasm_GetByValue.ssa_block_69:
+    add x1, x1, #16
     ldrb w1, [x1, x0]
     b .Lasm_GetByValue.ssa_block_46
 .Lasm_GetByValue.ssa_block_55:
-    lsr w3, w3, #2
-    cmp x0, x3
+    and w1, w3, #0x1c
+    lsr w1, w1, #2
+    cmp x0, x1
     b.hs .Lasm_GetByValue.ssa_block_7
+    tbz x3, #6, .Lasm_GetByValue.ssa_block_59
+    add x1, x2, #2
+    ldrh w1, [x1, x0, lsl #1]
+    b .Lasm_GetByValue.ssa_block_46
+.Lasm_GetByValue.ssa_block_59:
     add x1, x2, #1
     ldrb w1, [x1, x0]
 .Lasm_GetByValue.ssa_block_46:

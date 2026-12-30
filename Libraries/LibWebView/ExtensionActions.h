@@ -15,7 +15,7 @@
 #include <LibWebView/Export.h>
 #include <LibWebView/Forward.h>
 
-// The Hub's side of the action API of extensions, which Manifest V2 calls browserAction, or pageAction.
+// The Hub's side of the action, browserAction and pageAction APIs.
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/action
 //
 // The Hub keeps what the toolbar button of each extension shows, globally and for each tab, see
@@ -35,6 +35,9 @@ enum class CommandDispatch {
     CheckOnly,
 };
 WEBVIEW_API bool dispatch_command(ViewImplementation&, StringView shortcut, CommandDispatch = CommandDispatch::Execute);
+
+// Whether the extension ran its action. An ordinary command, which only a shortcut can run, returns no value.
+Optional<bool> dispatch_action_command(ViewImplementation& tab, Extension const&, StringView name);
 
 WEBVIEW_API ErrorOr<void, String> toggle_sidebar(ViewImplementation&, StringView extension_id);
 

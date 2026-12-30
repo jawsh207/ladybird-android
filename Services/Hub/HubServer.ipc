@@ -103,6 +103,11 @@ struct WebView::ProcessSnapshot {
     Vector<WebView::ProcessFrameSnapshot> frames;
 }
 
+struct Hub::TabToDuplicate {
+    u64 view_id;
+    bool discarded;
+}
+
 // What it takes to make a view, which the UI asks for when the user opens a tab.
 struct Hub::NewViewRequest {
     WebView::IsPrivate is_private;
@@ -116,6 +121,8 @@ struct Hub::NewViewRequest {
     Optional<u64> page_host_id;
     bool websites_prefer_dark;
     bool is_tab;
+    Optional<u64> restore_extension_values_from;
+    Optional<Hub::TabToDuplicate> duplicate;
 }
 
 struct Hub::RequestResponse {
@@ -141,6 +148,7 @@ endpoint HubServer
     toggle_devtools_enabled() =|
     check_for_updates(WebView::UpdateCheckTrigger trigger) =|
     skip_update_version(String version) =|
+    download_update(String version) =|
     set_preferred_contrast(Web::CSS::PreferredContrast contrast) =|
     set_preferred_motion(Web::CSS::PreferredMotion motion) =|
     set_user_agent_string(String user_agent) =|
@@ -195,6 +203,7 @@ endpoint HubServer
     view_copy_context_menu_image(u64 view_id) =|
     view_bookmark_menu_items(u64 view_id, u64 request_id, String bookmark_id) => (Vector<WebView::ExtensionMenu> menus)
     view_tab_menu_items(u64 view_id, u64 request_id) => (Vector<WebView::ExtensionMenu> menus)
+    view_tools_menu_items(u64 view_id, u64 request_id) => (Vector<WebView::ExtensionMenu> menus)
     view_click_extension_menu_item(u64 view_id, u64 item_id, u32 modifiers) =|
     view_hide_extension_menu(u64 view_id, u64 request_id) =|
     view_set_context_menu_media_playback_rate(u64 view_id, double playback_rate) =|
@@ -217,6 +226,9 @@ endpoint HubServer
     pip_did_close(u64 view_id, bool video_keeps_playing) =|
     extension_sidebar_opened(u64 view_id) =|
     extension_command_activated(u64 view_id, String shortcut) =|
+    view_extension_omnibox_query(u64 view_id, u64 load_serial, u64 query_id, String query) =|
+    view_delete_extension_suggestion(u64 view_id, u64 load_serial, u64 suggestion_id) =|
+    view_extension_omnibox_entered(u64 view_id, u64 load_serial, u64 suggestion_id, String query, String disposition) =|
     extension_action_clicked(u64 owner_view_id, String extension_id, bool sidebar) =|
     // The items of the extension for the menu of its toolbar button, which a click names as those of a context menu.
     extension_button_menu_items(u64 owner_view_id, u64 request_id, String extension_id) => (Vector<WebView::ExtensionMenu> menus)
@@ -251,9 +263,13 @@ endpoint HubServer
     active_view_changed(Optional<u64> view_id) =|
     // A complete report of a window, at each change of it. See LibWebView/ExtensionTabs.h.
     window_did_report(WebView::WindowReport report) =|
-    history_page_visited(WebView::ExtensionHistoryPage page) =|
+    bookmark_changed(String change_json) =|
+    history_page_visited(WebView::ExtensionHistoryPage page, bool title_changed) =|
+    history_title_changed(String url, String title) =|
     history_pages_removed(bool all_history, Vector<String> urls) =|
     closed_tabs_changed() =|
+    extension_keep_session_values(u64 source, bool is_window) =|
+    extension_release_session_values(u64 source, bool is_window, Optional<u64> destination) =|
     update_settings(u64 change_id, ByteString changes_json) =|
     set_private_force_dark_for_host(String host, Optional<bool> enabled) =|
     destroy_view(u64 view_id) =|

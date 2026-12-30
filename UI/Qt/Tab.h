@@ -77,6 +77,12 @@ struct DeferredTab {
     // A tab that the user just opened has no history yet, so it goes to its URL, or starts the navigation that opened
     // it, instead.
     Variant<Empty, URL::URL, Web::HTML::PreparedNavigationDescriptor> first_load;
+    RefPtr<SavedSessionValues> extension_values {};
+};
+
+struct InitialTabState {
+    RefPtr<SavedSessionValues> extension_values {};
+    Optional<Hub::TabToDuplicate> duplicate {};
 };
 
 class Popover;
@@ -89,7 +95,7 @@ class Tab final
 public:
     AK_ALLOC_WITH_KMALLOC;
 
-    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {});
+    Tab(BrowserWindow* window, Optional<u64> hub_view_id = {}, InitialTabState = {});
     Tab(BrowserWindow* window, DeferredTab);
     virtual ~Tab() override;
 
@@ -105,12 +111,14 @@ public:
     }
 
     bool is_loaded() const { return m_view != nullptr; }
+    RefPtr<SavedSessionValues> deferred_extension_values() const { return m_deferred_tab.has_value() ? m_deferred_tab->extension_values : m_extension_values_for_retry; }
     bool is_pointer_over_link() const { return !m_hover_text.isEmpty(); }
     // Builds the tab's view and toolbar, and restores its history, if it hasn't loaded yet.
     void ensure_loaded();
 
     URL::URL url() const;
     bool is_new_tab_page() const;
+    bool is_new_tab_page_url(URL::URL const&) const;
 
     // The Hub keeps a discarded tab's state under the ID of its last view.
     Optional<u64> last_view_id() const { return is_loaded() ? Optional<u64> { view().view_id() } : m_deferred_tab->discarded_tab_state_id; }
@@ -123,6 +131,10 @@ public:
     // geometry. Once it has had one, it keeps its size while hidden and takes the window's when it is shown again.
     bool has_had_real_size() const { return m_has_had_real_size; }
     void did_get_real_size() { m_has_had_real_size = true; }
+
+    // The address that the hidden page was laid out for. The view reports it only once its load has started.
+    Optional<URL::URL> const& hidden_page_destination() const { return m_hidden_page_destination; }
+    void set_hidden_page_destination(URL::URL destination) { m_hidden_page_destination = AK::move(destination); }
 
     void navigate(URL::URL const&);
 
@@ -224,7 +236,7 @@ signals:
 private:
     void create_tab_shell();
     void create_tab_context_menu();
-    void initialize(Optional<u64> hub_view_id);
+    void initialize(Optional<u64> hub_view_id, InitialTabState);
     FindInPageWidget& ensure_find_in_page();
 
     void did_start_user_navigation();
@@ -297,8 +309,6 @@ private:
     // Whether the view stacks the hover text above the page itself, in place of the hover label.
     bool m_hover_text_is_over_page { false };
     QIcon m_favicon;
-    bool m_has_started_first_load { false };
-    bool m_checking_initial_document { false };
     bool m_is_loading { false };
     bool m_needs_attention { false };
     bool m_is_waiting_for_response { false };
@@ -308,6 +318,7 @@ private:
     QElapsedTimer m_load_started_clock;
     QElapsedTimer m_load_finished_clock;
     bool m_has_had_real_size { false };
+    Optional<URL::URL> m_hidden_page_destination;
     bool m_is_updating_chrome_style { false };
 
     QMenu* m_context_menu { nullptr };
@@ -327,6 +338,7 @@ private:
 
     Optional<SessionTabId> m_session_tab_id;
     Optional<DeferredTab> m_deferred_tab;
+    RefPtr<SavedSessionValues> m_extension_values_for_retry;
 };
 
 }

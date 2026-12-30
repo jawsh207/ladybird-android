@@ -25,18 +25,84 @@ use crate::ir::value;
 impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Deferred strings use the storage word for their parts until they resolve.
     pub(in crate::codegen) fn branch_if_string_is_deferred(&mut self, string: Gpr, slow: Label) {
-        let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
-        self.masm.load8(
-            scratch,
-            &Address::new(string, layout.primitive_string_is_interned as i32),
-        );
-        self.masm.branch_test32(
+        self.masm.branch_test8_memory(
             Condition::NonZero,
-            scratch,
-            u32::from(layout.primitive_string_deferred_kind_mask),
+            &Address::new(string, layout.primitive_string_is_interned as i32),
+            layout.primitive_string_deferred_kind_mask,
             slow,
         );
+    }
+
+    /// Map an inline ASCII word and return the input for unchanged text.
+    /// A changed word probes the same cache as short concatenations.
+    /// Keep the boxed receiver in the second argument register so the
+    /// runtime can handle every miss, including deferred strings.
+    pub(super) fn emit_short_ascii_case(&mut self, node: NodeId, uppercase: bool, helper: u64) {
+        let layout = self.runtime.layout;
+        let done = self.masm.new_label();
+        let fallback = self.masm.new_label();
+        let changed = self.masm.new_label();
+        let receiver = M::ARGUMENT_GPRS[1];
+        // A CallIntrinsic clobbers the argument registers on all targets.
+        let word = M::ARGUMENT_GPRS[0];
+        let first = M::ARGUMENT_GPRS[2];
+        let last = M::ARGUMENT_GPRS[3];
+        let result = self.output(node);
+        self.emit_unbox_cell(word, receiver);
+        self.masm.branch32_memory_imm(
+            Condition::AboveOrEqual,
+            &Address::new(word, layout.primitive_string_length as i32),
+            size_of::<usize>() as i32,
+            fallback,
+        );
+        self.branch_if_string_is_deferred(word, fallback);
+        self.masm
+            .load64(word, &Address::new(word, layout.primitive_string_storage as i32));
+        let mask = ak::STATIC_STRING_TAG | ak::SHORT_UTF16_FLAG | ak::SHORT_LATIN1_FLAG;
+        self.masm.and32_imm(first, word, mask as u32);
+        self.masm
+            .branch32_imm(Condition::NotEqual, first, ak::SHORT_STRING_FLAG as i32, fallback);
+
+        // Like AK's change_short_ascii_case(). No byte can carry into its
+        // neighbor. The two high bits differ exactly for letters to flip.
+        let start = if uppercase { b'a' } else { b'A' };
+        let threshold = |byte: u8| i64::from_ne_bytes([0x80 - byte; 8]);
+        self.masm.add64_imm(first, word, threshold(start));
+        self.masm.add64_imm(last, word, threshold(start + 26));
+        self.masm.xor64(first, first, last);
+        self.masm.and64_imm(first, first, 0x8080_8080_8080_8080);
+        self.masm.branch_test64(Condition::NonZero, first, u64::MAX, changed);
+        self.masm.move64(result, receiver);
+        self.masm.jump(done);
+        self.masm.bind(changed);
+        self.masm.shr64_imm(first, first, 2);
+        self.masm.xor64(word, word, first);
+        // Single ASCII characters have their own cache.
+        if layout.single_ascii_character_strings != 0 {
+            let multiple = self.masm.new_label();
+            self.masm.and32_imm(first, word, ak::SHORT_STRING_LENGTH_MASK as u32);
+            self.masm
+                .branch32_imm(Condition::NotEqual, first, 1 << ak::SHORT_STRING_LENGTH_SHIFT, multiple);
+            self.masm.shr64_imm(first, word, 8);
+            self.masm.and32_imm(first, first, 0x7f);
+            self.load_single_character_string(first, result);
+            self.masm.jump(done);
+            self.masm.bind(multiple);
+        }
+        let miss = self.masm.new_label();
+        self.emit_cached_fly_string(node, [word, first, last], miss, done);
+        // Keep the mapped word on a cache miss. The runtime can use
+        // it directly without converting the input again.
+        self.masm.bind(miss);
+        self.masm.move64(receiver, word);
+        self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
+        self.masm.call_absolute(self.runtime.short_string_cache_miss);
+        self.masm.jump(done);
+        self.masm.bind(fallback);
+        self.masm.move64(M::ARGUMENT_GPRS[0], self.pinned.vm);
+        self.masm.call_absolute(helper);
+        self.masm.bind(done);
     }
 
     /// Strings with the same bits are equal. Other strings are unequal if both
@@ -68,33 +134,41 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
         let is_interned = layout.primitive_string_is_interned as i32;
-        let interned_mask = u32::from(layout.primitive_string_interned_mask);
+        let interned_mask = layout.primitive_string_interned_mask;
         let contents = self.masm.new_label();
         if !lhs_is_interned {
             self.emit_unbox_cell(left, lhs);
         }
         self.emit_unbox_cell(right, rhs);
         if !lhs_is_interned {
-            self.masm.load8(scratch, &Address::new(left, is_interned));
-            self.masm
-                .branch_test32(Condition::Zero, scratch, interned_mask, contents);
+            self.masm.branch_test8_memory(
+                Condition::Zero,
+                &Address::new(left, is_interned),
+                interned_mask,
+                contents,
+            );
         }
-        self.masm.load8(scratch, &Address::new(right, is_interned));
-        self.masm
-            .branch_test32(Condition::NonZero, scratch, interned_mask, different);
+        self.masm.branch_test8_memory(
+            Condition::NonZero,
+            &Address::new(right, is_interned),
+            interned_mask,
+            different,
+        );
 
         self.masm.bind(contents);
         if lhs_is_interned {
-            // NB: Interned strings are never deferred.
             self.emit_unbox_cell(left, lhs);
-        } else {
-            self.branch_if_string_is_deferred(left, slow);
         }
-        self.branch_if_string_is_deferred(right, slow);
+        // NB: Deferred strings know their lengths too, so this comes before the calls for them.
         let length = layout.primitive_string_length as i32;
         self.masm.load32(scratch, &Address::new(left, length));
         self.masm
             .branch32_memory(Condition::NotEqual, &Address::new(right, length), scratch, different);
+        // NB: Interned strings are never deferred.
+        if !lhs_is_interned {
+            self.branch_if_string_is_deferred(left, slow);
+        }
+        self.branch_if_string_is_deferred(right, slow);
         let long = self.masm.new_label();
         let storage = layout.primitive_string_storage as i32;
         let short_flag = u32::from(layout.utf16_short_string_flag);
@@ -162,8 +236,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.branch64(Condition::Equal, lhs, rhs, same);
         self.branch_on_tag(Condition::NotEqual, rhs, value::STRING_TAG, string, different);
         self.emit_unbox_cell(string, rhs);
-        // NB: The code units of short strings are bytes. Deferred strings have their length too.
-        let length = (short_string & 0xFF) >> layout.utf16_short_string_byte_count_shift;
+        let length = (short_string & ak::SHORT_STRING_LENGTH_MASK as u64) >> layout.utf16_short_string_length_shift;
         self.masm.branch32_memory_imm(
             Condition::NotEqual,
             &Address::new(string, layout.primitive_string_length as i32),
@@ -190,18 +263,6 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             ComparisonUse::Branch { if_true, if_false } => self.jump_to(if equal { if_false } else { if_true }),
         }
         self.deferred_equality_calls.push((node, slow, comparison_use));
-    }
-
-    /// What the comparison being emitted does with its result, and the
-    /// labels it goes to where it is true and where it is false.
-    fn comparison_use(&mut self) -> (ComparisonUse, Label, Label) {
-        if let Some((if_true, if_false)) = self.fused_comparison.take() {
-            let branch = ComparisonUse::Branch { if_true, if_false };
-            return (branch, self.label(if_true), self.label(if_false));
-        }
-        let done = self.masm.new_label();
-        let (if_true, if_false) = (self.masm.new_label(), self.masm.new_label());
-        (ComparisonUse::Value { done }, if_true, if_false)
     }
 
     /// Object.is of unchanged values needs only a bit comparison. Different objects and
@@ -238,7 +299,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             match self.graph.node(node).op {
                 // Loosely equal strings are strictly equal too.
                 Op::StringsEqual { equal } | Op::StringEqualsValue { equal, .. } => {
-                    self.emit_strictly_equals(node, equal);
+                    self.emit_comparison_call(node, self.runtime.strictly_equals, !equal);
                 }
                 _ => self.emit_same_value_call(node),
             }
@@ -272,7 +333,7 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Strict equality cannot run JavaScript or collect.
-    pub(super) fn emit_strictly_equals(&mut self, node: NodeId, equal: bool) {
+    pub(super) fn emit_comparison_call(&mut self, node: NodeId, helper: u64, invert: bool) {
         let output = self.output(node);
         let saved = self.registers_live_across_call(node);
         self.emit_save_across_call(node, &saved);
@@ -281,11 +342,11 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
         self.masm.move64(self.pinned.scratch, self.input(node, 1));
         self.masm.move64(args[0], self.input(node, 0));
         self.masm.move64(args[1], self.pinned.scratch);
-        self.masm.call_absolute(self.runtime.strictly_equals);
-        if equal {
-            self.masm.move32(output, M::RETURN_GPRS[0]);
-        } else {
+        self.masm.call_absolute(helper);
+        if invert {
             self.masm.xor32_imm(output, M::RETURN_GPRS[0], 1);
+        } else {
+            self.masm.move32(output, M::RETURN_GPRS[0]);
         }
         self.emit_restore_after_call(node, &saved);
     }
@@ -293,9 +354,9 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Loads the code unit at `index` (an int32 in bounds) of the string at
     /// `string` (a `PrimitiveString` pointer), whose characters are
     /// readable, into `code_unit`, like the interpreter's
-    /// `load_primitive_string_utf16_code_unit()`: from the bytes of an inline
-    /// or a short string, or the ASCII or UTF-16 storage of a long or a
-    /// static one.
+    /// `load_primitive_string_utf16_code_unit()`. The characters can be
+    /// inline in the cell or in the storage word, or in a long or static
+    /// allocation.
     fn emit_string_code_unit(&mut self, string: Gpr, index: Gpr, code_unit: Gpr) {
         let scratch = self.pinned.scratch;
         let layout = self.runtime.layout;
@@ -374,9 +435,16 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
             self.masm.bind(not_static);
         }
 
-        // The bytes of short strings follow their count in the storage word.
+        // A short string holds its first unit at the next aligned byte or u16 after the tag.
+        let short_wide = self.masm.new_label();
+        self.masm
+            .branch_test32(Condition::NonZero, code_unit, ak::SHORT_UTF16_FLAG as u32, short_wide);
         let unit = M::address_with_extended_index32(string, index, Scale::One, storage + 1);
         self.masm.load8(code_unit, &unit);
+        self.masm.jump(done);
+        self.masm.bind(short_wide);
+        let unit = M::address_with_extended_index32(string, index, Scale::Two, storage + 2);
+        self.masm.load16(code_unit, &unit);
         self.masm.bind(done);
     }
 
@@ -413,23 +481,18 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     /// Jumps to `yes` if `value` is the function object of `builtin`, like
     /// `validate_builtin` checks it. Other values branch to `no` or fall through.
     pub(super) fn emit_builtin_test(&mut self, node: NodeId, value: Gpr, builtin: Builtin, yes: Label, no: Label) {
-        let (scratch, function) = (self.pinned.scratch, self.temp(node, 0));
+        let function = self.temp(node, 0);
         let layout = self.runtime.layout;
         self.unbox_object_or_branch(function, value, no);
-        self.masm.load16(
-            scratch,
-            &Address::new(function, self.runtime.offsets.object_flags as i32),
+        self.branch_on_object_flags(Condition::Zero, function, self.runtime.object_flag_is_function, no);
+        // The builtin byte reserves zero for functions without a builtin.
+        const { assert!(Builtin::ALL.len() <= u8::MAX as usize) };
+        self.masm.branch8_memory_imm(
+            Condition::Equal,
+            &Address::new(function, layout.function_object_builtin as i32),
+            builtin as u8 + 1,
+            yes,
         );
-        self.masm.branch_test32(
-            Condition::Zero,
-            scratch,
-            u32::from(self.runtime.object_flag_is_function),
-            no,
-        );
-        self.masm
-            .load8(scratch, &Address::new(function, layout.function_object_builtin as i32));
-        self.masm
-            .branch32_imm(Condition::Equal, scratch, i32::from(builtin as u8) + 1, yes);
     }
 
     /// `StringLength`: the length of a string.
@@ -450,7 +513,10 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
 
     /// `SingleCharacterString`: the VM's string of an ASCII code unit.
     pub(super) fn emit_single_character_string(&mut self, node: NodeId) {
-        let (code_unit, output) = (self.input(node, 0), self.output(node));
+        self.load_single_character_string(self.input(node, 0), self.output(node));
+    }
+
+    fn load_single_character_string(&mut self, code_unit: Gpr, output: Gpr) {
         let scratch = self.pinned.scratch;
         self.masm
             .move_imm64(scratch, self.runtime.layout.single_ascii_character_strings);
@@ -523,80 +589,60 @@ impl<M: PortableMacroAssembler> Codegen<'_, '_, M> {
     }
 
     /// Whether `typeof` of input 0 of `node` is the string of `kind` (or
-    /// not, if not `equal`), as a `Repr::Bool`, like `emit_typeof()` but
-    /// without making the string.
+    /// not, if not `equal`), without making the string.
     pub(super) fn emit_typeof_is(&mut self, node: NodeId, kind: TypeofKind, equal: bool) {
         let scratch = self.pinned.scratch;
         let value = self.input(node, 0);
         let output = self.output(node);
-        let (is, is_not, done) = (self.masm.new_label(), self.masm.new_label(), self.masm.new_label());
-        self.extract_tag(scratch, value);
-        let tag = |kind| match kind {
+        let (comparison_use, if_true, if_false) = self.comparison_use();
+        let (is, is_not) = if equal {
+            (if_true, if_false)
+        } else {
+            (if_false, if_true)
+        };
+        let tag = match kind {
             TypeofKind::String => Some(value::STRING_TAG),
             TypeofKind::Symbol => Some(value::SYMBOL_TAG),
             TypeofKind::Bigint => Some(value::BIGINT_TAG),
-            TypeofKind::Boolean => Some(crate::ir::value::BOOLEAN_TAG),
+            TypeofKind::Boolean => Some(value::BOOLEAN_TAG),
+            TypeofKind::Undefined if !self.htmldda_objects_may_exist() => Some(value::UNDEFINED_TAG),
             _ => None,
         };
-        if let Some(tag) = tag(kind) {
-            self.branch_on_extracted_tag(Condition::Equal, scratch, tag, is);
-            self.masm.jump(is_not);
+        if let Some(tag) = tag {
+            self.branch_on_tag(Condition::Equal, value, tag, scratch, is);
         } else if kind == TypeofKind::Number {
+            self.extract_tag(scratch, value);
             self.branch_on_extracted_tag(Condition::Equal, scratch, value::INT32_TAG, is);
             // NB: Canonical NaN has the tag bits other values have set.
             self.branch_on_extracted_tag(Condition::Equal, scratch, value::BASE_TAG, is);
             self.branch_on_base_tag_bits(Condition::NotEqual, scratch, is);
-            self.masm.jump(is_not);
         } else {
-            // Undefined, null and objects, by their flags.
-            let (undefined_is, null_is) = match kind {
-                TypeofKind::Undefined => (is, is_not),
-                TypeofKind::Object => (is_not, is),
-                _ => (is_not, is_not),
-            };
-            self.branch_on_extracted_tag(Condition::Equal, scratch, value::UNDEFINED_TAG, undefined_is);
-            self.branch_on_extracted_tag(Condition::Equal, scratch, value::NULL_TAG, null_is);
-            self.branch_on_extracted_tag(Condition::NotEqual, scratch, value::OBJECT_TAG, is_not);
-            if kind == TypeofKind::Undefined && !self.htmldda_objects_may_exist() {
-                // NB: Without `[[IsHTMLDDA]]` objects, no object is "undefined".
-                self.masm.jump(is_not);
+            // Only test the non-object that can match. The object tag
+            // check below already rejects every other non-object.
+            match kind {
+                TypeofKind::Undefined => self.branch_on_tag(Condition::Equal, value, value::UNDEFINED_TAG, scratch, is),
+                TypeofKind::Object => self.branch_on_tag(Condition::Equal, value, value::NULL_TAG, scratch, is),
+                _ => {}
+            }
+            self.unbox_object_or_branch(scratch, value, is_not);
+            let htmldda = if self.htmldda_objects_may_exist() {
+                self.runtime.layout.object_flag_is_htmldda
             } else {
-                self.emit_unbox_cell(scratch, value);
-                self.masm.load16(
-                    scratch,
-                    &Address::new(scratch, self.runtime.offsets.object_flags as i32),
-                );
-                let htmldda = if self.htmldda_objects_may_exist() {
-                    u32::from(self.runtime.layout.object_flag_is_htmldda)
-                } else {
-                    0
-                };
-                let function = u32::from(self.runtime.object_flag_is_function);
-                match kind {
-                    TypeofKind::Undefined => {
-                        self.masm.branch_test32(Condition::NonZero, scratch, htmldda, is);
-                        self.masm.jump(is_not);
+                0
+            };
+            let function = self.runtime.object_flag_is_function;
+            match kind {
+                TypeofKind::Undefined => self.branch_on_object_flags(Condition::NonZero, scratch, htmldda, is),
+                TypeofKind::Function => {
+                    if htmldda != 0 {
+                        self.branch_on_object_flags(Condition::NonZero, scratch, htmldda, is_not);
                     }
-                    TypeofKind::Function => {
-                        if htmldda != 0 {
-                            self.masm.branch_test32(Condition::NonZero, scratch, htmldda, is_not);
-                        }
-                        self.masm.branch_test32(Condition::NonZero, scratch, function, is);
-                        self.masm.jump(is_not);
-                    }
-                    _ => {
-                        self.masm
-                            .branch_test32(Condition::NonZero, scratch, htmldda | function, is_not);
-                        self.masm.jump(is);
-                    }
+                    self.branch_on_object_flags(Condition::NonZero, scratch, function, is);
                 }
+                _ => self.branch_on_object_flags(Condition::Zero, scratch, htmldda | function, is),
             }
         }
-        self.masm.bind(is);
-        self.masm.move_imm32(output, u32::from(equal));
-        self.masm.jump(done);
-        self.masm.bind(is_not);
-        self.masm.move_imm32(output, u32::from(!equal));
-        self.masm.bind(done);
+        self.masm.jump(is_not);
+        self.emit_comparison_result(comparison_use, output, if_true, if_false);
     }
 }

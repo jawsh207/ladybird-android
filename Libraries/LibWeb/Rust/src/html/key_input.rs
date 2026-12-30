@@ -27,17 +27,19 @@ use crate::css::css_enums::keyword;
 use crate::css::property_metadata::property_id;
 use crate::dom::bindings;
 use crate::dom::cssom_view::document_element;
+use crate::dom::dispatch;
 use crate::dom::dispatch::{
     DispatchOutcome, PlatformInputEvent, PlatformKeyboardEvent, UserInputEventType, create_beforeinput_event,
-    create_keyboard_event, create_text_input_event, fire_user_input_event,
+    create_keyboard_event, create_text_input_event, fire_user_input_event, window_of_document,
 };
 use crate::dom::document::is_fully_active;
 use crate::dom::editability::{editing_host, is_editable_or_editing_host};
 use crate::dom::element_core::{
     INPUT_TYPE_STATE_NUMBER, INPUT_TYPE_STATE_PASSWORD, INPUT_TYPE_STATE_RADIO_BUTTON, INPUT_TYPE_STATE_RANGE,
 };
+use crate::dom::event_handlers::WindowOfDocument;
 use crate::dom::fullscreen::fullscreen_element;
-use crate::dom::hooks::{self, DIRECTIONALITY_LTR, FocusStep, SelectStep};
+use crate::dom::hooks::{self, DIRECTIONALITY_LTR, SelectStep};
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE, DOCUMENT_STYLE_EDITING_FOLLOWS_CARET};
@@ -62,17 +64,23 @@ use crate::html::focus::{
 };
 use crate::html::input_activation;
 use crate::html::input_interaction::{self, step_for_range_key, step_for_user_interaction};
-use crate::html::input_state::{self, INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR, INPUT_FACT_HAS_DATE_PICKER};
+use crate::html::input_state::{self, INPUT_FACT_HAS_DATE_PICKER, INPUT_FACT_HAS_SELECTABLE_TEXT};
+use crate::html::key_input_hooks::{active_document, clipboard_hooks, pointers_hooks, pressed_activation_target};
 use crate::html::media_controls;
+use crate::html::navigable_container::container_of_node_navigable;
 use crate::html::select_rendering::{self, DropDownKey, ListBoxKey};
 use crate::html::text_control::{self, SELECTION_DIRECTION_NONE, SelectionSource, is_text_control, text_control_core};
 use crate::html::text_control_editing;
+use crate::html::window_hooks;
+use crate::page;
 use crate::selection::caret_navigation::{
     CharacterArrowStep, SelectionAlteration, SelectionDirection, SelectionGranularity, character_arrow_origin,
     character_arrow_step, grapheme_boundary, selection_runs_opposite,
 };
 use crate::selection::core::{BoundaryPoint, get_selection};
-use crate::selection::modifier::{collapsed_deletion_target, modify, move_editing_host_cursor, select_all};
+use crate::selection::modifier::{
+    collapsed_deletion_target, modify, move_editing_host_cursor, select_all_in_editing_host,
+};
 use crate::stage::{MainThread, OnMainThread};
 
 crate::stage::main_thread_ffi_entries!(without_host);
@@ -111,11 +119,19 @@ pub struct EventHandlerRef(*mut c_void);
 impl EventHandlerRef {
     pub const NULL: Self = Self(core::ptr::null_mut());
 
-    pub fn new(pointers: NonNull<c_void>) -> Self {
+    /// # Safety
+    ///
+    /// `pointers` must be the start of the cell of the live pointers of a navigable.
+    pub unsafe fn from_cell(pointers: NonNull<c_void>) -> Self {
         Self(pointers.as_ptr())
     }
 
-    fn non_null(self) -> Option<Self> {
+    /// The start of the cell of the live pointers.
+    pub fn cell(self) -> NonNull<c_void> {
+        NonNull::new(self.0).expect("the steps only use the event handler of a navigable of this process")
+    }
+
+    pub(super) fn non_null(self) -> Option<Self> {
         (!self.0.is_null()).then_some(self)
     }
 }
@@ -144,12 +160,18 @@ impl Drop for UserKeyPressOrPaste {
     }
 }
 
+/// Whether script may write to the clipboard, which it may do while the window of `document` has transient activation.
+fn script_may_access_clipboard(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
+    window_of_document(main_thread, document, WindowOfDocument::Any)
+        .is_some_and(|window| (window_hooks::hooks(main_thread).has_transient_activation)(window.cell()))
+}
+
 /// Whether a script that edits `document` now edits for the user, such as with execCommand("insertText") from a keydown
 /// handler, or from the click handler of a toolbar button, which gives the window transient activation. That edit is the
 /// user's, unlike one a script makes on its own.
 pub(crate) fn script_edits_for_the_user(main_thread: &mut MainThread<'_>, document: NodeRef) -> bool {
     // NB: Script may access the clipboard while the window has transient activation.
-    HANDLES_KEY_PRESS_OR_PASTE_OF_USER.get() || hooks::script_may_access_clipboard(main_thread, document)
+    HANDLES_KEY_PRESS_OR_PASTE_OF_USER.get() || script_may_access_clipboard(main_thread, document)
 }
 
 /// What handling an input event answers to the UI process, as Web::EventResult does, in its order.
@@ -250,12 +272,11 @@ pub(crate) struct InputEventsTarget {
     pub(crate) node: NodeRef,
 }
 
-/// Whether `focused_area`, a text control, edits its own value: whether it is no input element, or one with a text
-/// editing cursor.
+/// Whether `focused_area` is a text control that edits its own value: a textarea, or an input with text to select.
 pub(crate) fn is_text_entry_control(focused_area: NodeRef) -> bool {
     is_text_control(&focused_area)
         && (!focused_area.class_id().is_a(NodeClassId::HTMLInputElement)
-            || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_CAN_HAVE_TEXT_EDITING_CURSOR != 0)
+            || input_state::facts(input_state::type_state(focused_area)) & INPUT_FACT_HAS_SELECTABLE_TEXT != 0)
 }
 
 impl KeyInputState {
@@ -267,30 +288,25 @@ impl KeyInputState {
         self.focused_area
     }
 
-    /// The InputEventsTarget of the active document, as Document::active_input_events_target() gives it for no node.
+    /// The InputEventsTarget of the active document that the keys and the clipboard act on.
     fn input_events_target(&self, main_thread: &MainThread<'_>) -> Option<InputEventsTarget> {
         let document = self.active_document()?;
         let focused_area = self.focused_area()?;
-        let is_form_text_element = is_text_control(&focused_area);
 
         // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
         //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
-        //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-        let text_control = InputEventsTarget {
-            kind: InputEventsTargetKind::TextControl,
-            node: focused_area,
-        };
-        if is_text_entry_control(focused_area) {
-            return Some(text_control);
-        }
-
-        if is_editable_or_editing_host(main_thread, focused_area) {
-            return Some(InputEventsTarget {
-                kind: InputEventsTargetKind::EditingHost,
-                node: document,
+        //     without text to select (such as checkboxes) edit nothing there either.
+        if is_text_control(&focused_area) {
+            return is_text_entry_control(focused_area).then_some(InputEventsTarget {
+                kind: InputEventsTargetKind::TextControl,
+                node: focused_area,
             });
         }
-        is_form_text_element.then_some(text_control)
+
+        selection_is_in_active_editing_host(main_thread, document).then_some(InputEventsTarget {
+            kind: InputEventsTargetKind::EditingHost,
+            node: document,
+        })
     }
 
     /// Whether `document` is still the active document, and it is fully active.
@@ -324,7 +340,7 @@ impl KeyEventDescription {
     /// https://html.spec.whatwg.org/multipage/webappapis.html#fire-a-click-event
     fn fire_a_click_event(&self, main_thread: &mut MainThread<'_>, target: NodeRef) {
         // Firing a click event at target means firing a synthetic pointer event named click at target.
-        hooks::fire_a_synthetic_pointer_event_at(
+        dispatch::fire_a_synthetic_pointer_event_at(
             main_thread,
             target,
             ak::fly_string_raw!("click"),
@@ -515,18 +531,6 @@ pub enum EventHandlerStep {
     DismissTextFragmentIndication,
 }
 
-/// What the hook of the keyboard activation target of an event handler does.
-#[repr(u8)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum KeyboardActivationStep {
-    /// Gives the target.
-    Get,
-    /// Sets the target to the element, which is being activated.
-    Set,
-    /// Gives the target, and unsets it, which stops it from being activated.
-    Take,
-}
-
 /// A command of the platform's text editing key bindings, as Web::TextEditingCommand, which this type is laid out as.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -659,7 +663,7 @@ fn collapse_unless_shift(modifiers: u32) -> bool {
 }
 
 fn key_input_state(main_thread: &mut MainThread<'_>, handler: EventHandlerRef) -> KeyInputState {
-    let active_document = hooks::active_document_of_event_handler(main_thread, handler);
+    let active_document = active_document(main_thread, handler);
     let mut facts = KeyInputFacts { focused_navigable: 0 };
     let focused_event_handler = active_document.map_or(EventHandlerRef::NULL, |document| {
         hooks::key_input_facts(main_thread, document, &mut facts)
@@ -751,7 +755,7 @@ impl InputEventsTarget {
             && active_input_events_target(main_thread, self.node.document(), None)
                 .is_some_and(|target| target.node == self.node)
         {
-            hooks::replace_word_after_typing(main_thread, self.node, typed_code_point);
+            (page::hooks().replace_word_after_typing)(self.node.cell(), typed_code_point);
         }
     }
 
@@ -940,7 +944,7 @@ impl InputEventsTarget {
     ) -> Option<(BoundaryPoint, BoundaryPoint)> {
         let document = self.node;
         let (start, end) = get_selection(document).and_then(|selection| selection.points(main_thread))?;
-        let host = document.document_core().active_editing_host()?;
+        let host = active_editing_host(main_thread, document)?;
         if !host.is_connected()
             || editing_host(main_thread, start.0) != Some(host)
             || editing_host(main_thread, end.0) != Some(host)
@@ -1023,19 +1027,18 @@ impl InputEventsTarget {
 
     /// The node that mouse-driven selection through the target is constrained to: the text node inside a text control,
     /// or the active editing host. Dragging outside it snaps the selection focus to its closest position.
-    pub(crate) fn mouse_selection_scope(self) -> Option<NodeRef> {
+    pub(crate) fn mouse_selection_scope(self, main_thread: &MainThread<'_>) -> Option<NodeRef> {
         match self.kind {
-            InputEventsTargetKind::EditingHost => self.node.document_core().active_editing_host(),
+            InputEventsTargetKind::EditingHost => active_editing_host(main_thread, self.node),
             InputEventsTargetKind::TextControl => text_control::text_node(&self.node),
         }
     }
 
     pub(crate) fn select_all(self, main_thread: &mut MainThread<'_>) {
         if self.kind == InputEventsTargetKind::EditingHost {
-            if self.node.document_core().active_editing_host().is_none() || get_selection(self.node).is_none() {
-                return;
+            if let Some(host) = active_editing_host(main_thread, self.node) {
+                select_all_in_editing_host(main_thread, host);
             }
-            select_all(main_thread, self.node);
             return;
         }
         let Some(text) = text_control::text_node(&self.node) else {
@@ -1143,11 +1146,7 @@ fn set_editing_host_selection_focus(
     offset: u32,
     affinity_is_upstream: bool,
 ) {
-    if !document
-        .document_core()
-        .active_editing_host()
-        .is_some_and(|host| host.is_ancestor_of(node))
-    {
+    if !active_editing_host(main_thread, document).is_some_and(|host| host.is_ancestor_of(node)) {
         return;
     }
     let selection = get_selection(document).expect("a document with an input events target has a selection");
@@ -1161,6 +1160,21 @@ fn set_editing_host_selection_focus(
     document.document_core().reset_cursor_blink_cycle();
 }
 
+/// The editing host of the focused area of `document`, whose selection the user edits.
+fn active_editing_host(main_thread: &MainThread<'_>, document: NodeRef) -> Option<NodeRef> {
+    editing_host(main_thread, focused_area(document)?)
+}
+
+/// Whether the selection of `document` is in the text of its active editing host. It can be elsewhere, since an element
+/// inside an editing host can get the focus without the selection.
+fn selection_is_in_active_editing_host(main_thread: &MainThread<'_>, document: NodeRef) -> bool {
+    active_editing_host(main_thread, document).is_some_and(|host| {
+        get_selection(document)
+            .and_then(|selection| selection.points(main_thread))
+            .is_some_and(|(start, end)| [start.0, end.0].map(|node| editing_host(main_thread, node)) == [Some(host); 2])
+    })
+}
+
 /// The InputEventsTarget of `document` for `for_node`, or for no node, as C++'s Document::active_input_events_target()
 /// gave it.
 pub(crate) fn active_input_events_target(
@@ -1171,21 +1185,18 @@ pub(crate) fn active_input_events_target(
     let focused_area = focused_area(document)?;
     let is_within_focused_area =
         for_node.is_none_or(|for_node| is_shadow_including_inclusive_descendant_of(for_node, focused_area));
-    let text_control = InputEventsTarget {
-        kind: InputEventsTargetKind::TextControl,
-        node: focused_area,
-    };
     // NB: A focused text control edits its own value, even when it is also editable or an editing host (for example
     //     <input contenteditable> or an <input> inside a contenteditable element). So we check for it first. Inputs
-    //     without a text editing cursor (such as checkboxes) leave editing to the editing host.
-    if is_text_entry_control(focused_area) && is_within_focused_area {
-        return Some(text_control);
+    //     without text to select (such as checkboxes) edit nothing there either.
+    if is_text_control(&focused_area) && is_within_focused_area {
+        return is_text_entry_control(focused_area).then_some(InputEventsTarget {
+            kind: InputEventsTargetKind::TextControl,
+            node: focused_area,
+        });
     }
     if is_editable_or_editing_host(main_thread, focused_area)
         && for_node.is_none_or(|for_node| {
-            document
-                .document_core()
-                .active_editing_host()
+            active_editing_host(main_thread, document)
                 .is_some_and(|active| is_shadow_including_inclusive_descendant_of(for_node, active))
         })
     {
@@ -1194,7 +1205,7 @@ pub(crate) fn active_input_events_target(
             node: document,
         });
     }
-    (is_text_control(&focused_area) && is_within_focused_area).then_some(text_control)
+    None
 }
 
 /// The node of the InputEventsTarget of `document` for `for_node`, if not null: the document itself where it edits
@@ -1222,9 +1233,11 @@ pub extern "C" fn rust_html_note_keyboard_scroll_state_taken(document: EntryNode
         .set_open_flag(DOCUMENT_OPEN_HAS_HAD_KEYBOARD_SCROLL_STATE, true);
 }
 
-/// Notes that `element` received the focus, where `focused`, or lost it, which makes it the active editing host of its
-/// document, or no longer, where it is a contenteditable element.
+/// Places the cursor in `element`, where it is a contenteditable element that received the focus, as `focused` says.
 pub(crate) fn editing_host_focus_changed(main_thread: &mut MainThread<'_>, element: NodeRef, focused: bool) {
+    if !focused {
+        return;
+    }
     let Some(prefix) = element.html_element_prefix() else {
         return;
     };
@@ -1233,11 +1246,6 @@ pub(crate) fn editing_host_focus_changed(main_thread: &mut MainThread<'_>, eleme
         return;
     }
     let document = element.document();
-    if !focused {
-        document.document_core().set_active_editing_host(None);
-        return;
-    }
-    document.document_core().set_active_editing_host(Some(element));
 
     // Don't update the selection if we're already part of the active range.
     if let Some((start, end)) = get_selection(document).and_then(|selection| selection.points(main_thread))
@@ -1424,6 +1432,15 @@ fn has_selected_password_input(focused_area: Option<NodeRef>) -> bool {
     })
 }
 
+/// The local navigable that a focused navigable container shows, as Ok of its event handler, or Err where the
+/// container has a content navigable that another process hosts. None where it has none, or `node` is no container.
+fn content_navigable_of(main_thread: &mut MainThread<'_>, node: NodeRef) -> Option<Result<EventHandlerRef, ()>> {
+    node.class_id()
+        .is_a(NodeClassId::NavigableContainer)
+        .then(|| (pointers_hooks(main_thread).content_navigable)(node.cell()))
+        .flatten()
+}
+
 /// The steps of an EventHandler, for one key or command at a time.
 struct KeyInput<'a, 'b> {
     main_thread: &'a mut MainThread<'b>,
@@ -1479,16 +1496,12 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             return not_cancelled;
         }
 
-        let activation_target = |main_thread: &mut MainThread<'_>, step| {
-            hooks::keyboard_activation_target(main_thread, handler, step, None)
-        };
-
         if is_key(key, KeyCode::Key_Space) && name == KeyEventName::Keypress {
             if cancelled {
                 return EventResult::Cancelled;
             }
             // NB: An activation keypress must not also insert text into an input button or checkbox.
-            return if activation_target(self.main_thread, KeyboardActivationStep::Get).is_some() {
+            return if pressed_activation_target(self.main_thread, handler).is_some() {
                 EventResult::Handled
             } else {
                 EventResult::Accepted
@@ -1501,7 +1514,8 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             |input: &mut Self| key_input_state_of(input, handler).is_active_and_fully_active(target_document);
 
         if is_key(key, KeyCode::Key_Space) && name == KeyEventName::Keyup {
-            let activation_target = activation_target(self.main_thread, KeyboardActivationStep::Take);
+            let activation_target = pressed_activation_target(self.main_thread, handler);
+            (pointers_hooks(self.main_thread).set_keyboard_activation_target)(handler, None);
             if !cancelled
                 && target_document_is_active(self)
                 && let Some(activation_target) = activation_target
@@ -1515,7 +1529,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         }
 
         if is_key(key, KeyCode::Key_Space) && name == KeyEventName::Keydown && !event.repeat {
-            activation_target(self.main_thread, KeyboardActivationStep::Take);
+            (pointers_hooks(self.main_thread).set_keyboard_activation_target)(handler, None);
         }
 
         if cancelled {
@@ -1537,12 +1551,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         // INTEROP: Buttons, checkboxes, radios, and summaries activate on Space release. Remember the press so that a
         //          canceled keydown or a focus change cannot cause a click on release, and key repeat only clicks once.
         if is_key(key, KeyCode::Key_Space) && name == KeyEventName::Keydown {
-            hooks::keyboard_activation_target(
-                main_thread,
-                handler,
-                KeyboardActivationStep::Set,
-                Some(activation_target),
-            );
+            (pointers_hooks(main_thread).set_keyboard_activation_target)(handler, Some(activation_target.cell()));
         }
 
         // INTEROP: Like Blink and WebKit, hyperlinks activate on Enter keydown. Other controls activate on keypress,
@@ -1562,19 +1571,6 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         }
 
         EventResult::Accepted
-    }
-
-    /// The local navigable that a focused navigable container shows, as Ok of its event handler, or Err where the
-    /// container has a content navigable that another process hosts. None where it has none, or `node` is no container.
-    fn content_navigable_of(&mut self, node: NodeRef) -> Option<Result<EventHandlerRef, ()>> {
-        if !node.class_id().is_a(NodeClassId::NavigableContainer) {
-            return None;
-        }
-        let mut handler = EventHandlerRef::NULL;
-        if !hooks::content_navigable_event_handler(self.main_thread, node, &mut handler) {
-            return None;
-        }
-        Some(handler.non_null().ok_or(()))
     }
 
     fn fire_keyboard_event(&mut self, handler: EventHandlerRef, event: &KeyEventDescription) -> EventResult {
@@ -1598,7 +1594,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
 
         let target = match state.focused_area() {
             Some(focused_area) => {
-                match self.content_navigable_of(focused_area) {
+                match content_navigable_of(self.main_thread, focused_area) {
                     // FIXME: Route keyboard input to a navigable hosted by another process.
                     Some(Err(())) => return (EventResult::Dropped, None),
                     Some(Ok(content_handler)) => {
@@ -1658,11 +1654,11 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         } else {
             event.physical_key
         };
-        let was_kept = hooks::take_key_kept_by_media_controls(self.main_thread, handler, key);
+        let was_kept = (pointers_hooks(self.main_thread).take_key_kept_by_media_controls)(handler, key);
         let is_on_controls = media_controls::keep_press_on(self.main_thread, target);
         if event.name == KeyEventName::Keydown {
             if is_on_controls && (was_kept || !event.repeat) {
-                hooks::add_key_kept_by_media_controls(self.main_thread, handler, key);
+                (pointers_hooks(self.main_thread).add_key_kept_by_media_controls)(handler, key);
             }
             return Some(target);
         }
@@ -1683,7 +1679,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         }
 
         if let Some(focused_area) = state.focused_area() {
-            match self.content_navigable_of(focused_area) {
+            match content_navigable_of(self.main_thread, focused_area) {
                 // FIXME: Route text input to a navigable hosted by another process.
                 Some(Err(())) => return EventResult::Dropped,
                 Some(Ok(content_handler)) => return self.fire_text_input_event(content_handler, data),
@@ -1759,10 +1755,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let mut target_range = self.target_range_for_input_event(document, input_type);
         if let Some(deletion_range) = deletion_range {
             target_range = TargetRange::none();
-            if !state
-                .focused_area()
-                .is_some_and(|focused_area| is_text_control(&focused_area))
-            {
+            if !state.focused_area().is_some_and(is_text_entry_control) {
                 target_range = deletion_range;
             }
         }
@@ -1796,7 +1789,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let state = self.state;
         let beforeinput_target = match state.active_document() {
             Some(document) if state.fully_active => match state.focused_area() {
-                Some(focused_area) => match self.content_navigable_of(focused_area) {
+                Some(focused_area) => match content_navigable_of(self.main_thread, focused_area) {
                     None => Some((document, focused_area)),
                     Some(_) => None,
                 },
@@ -1823,7 +1816,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             && let Some(focused_area) = self.state.focused_area()
         {
             // NB: The textInput event of a navigable container with a content navigable goes to its document.
-            if self.content_navigable_of(focused_area).is_some() {
+            if content_navigable_of(self.main_thread, focused_area).is_some() {
                 fire!(self.fire_text_input_event(self.handler, text_input_data));
                 target.edit(self.main_thread, edit, input_type, data, typed_code_point);
                 return EventResult::Handled;
@@ -1864,7 +1857,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         };
 
         let keypress_target = match self.state.focused_area() {
-            Some(focused_area) if self.content_navigable_of(focused_area).is_some() => {
+            Some(focused_area) if content_navigable_of(self.main_thread, focused_area).is_some() => {
                 return KeyEventOutcome::NotCanceled;
             }
             Some(focused_area) => focused_area,
@@ -1947,7 +1940,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let data = event.data;
 
         let target = match state.focused_area() {
-            Some(focused_area) => match self.content_navigable_of(focused_area) {
+            Some(focused_area) => match content_navigable_of(self.main_thread, focused_area) {
                 // FIXME: Route input to a navigable hosted by another process.
                 Some(Err(())) => return EventResult::Dropped,
                 Some(Ok(content_handler)) => {
@@ -1967,7 +1960,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
 
     /// Whether the focused text control, or else the document, has a selection that isn't collapsed.
     fn has_selected_content(&mut self, document: NodeRef) -> bool {
-        match self.state.focused_area().filter(is_text_control) {
+        match self.state.focused_area().filter(|area| is_text_entry_control(*area)) {
             Some(control) => {
                 let core = text_control_core(&control);
                 core.selection_start() != core.selection_end()
@@ -1986,8 +1979,11 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let Some(target) = self.state.input_events_target(self.main_thread) else {
             return EventResult::Accepted;
         };
-        let Some(scope) = target.mouse_selection_scope().filter(|scope| scope.is_connected()) else {
-            return EventResult::Handled;
+        let Some(scope) = target
+            .mouse_selection_scope(self.main_thread)
+            .filter(|scope| scope.is_connected())
+        else {
+            return EventResult::Accepted;
         };
         let collapse = !command.extend_selection;
         use InputEventsTargetMovement as Movement;
@@ -2055,7 +2051,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         if !self.state.is_active_and_fully_active(document)
             || self.state.input_events_target(self.main_thread) != Some(target)
             || !scope.is_connected()
-            || target.mouse_selection_scope() != Some(scope)
+            || target.mouse_selection_scope(self.main_thread) != Some(scope)
         {
             return EventResult::Handled;
         }
@@ -2073,7 +2069,10 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             if is_key(key, KeyCode::Key_Delete) {
                 return Some(EventResult::Handled);
             }
-            let Some(scope) = target.mouse_selection_scope().filter(|scope| scope.is_connected()) else {
+            let Some(scope) = target
+                .mouse_selection_scope(self.main_thread)
+                .filter(|scope| scope.is_connected())
+            else {
                 return Some(EventResult::Handled);
             };
             return Some(self.delete_with_input_type(
@@ -2148,8 +2147,12 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let Some(target) = clipboard_event_target(self.main_thread, document, self.state.focused_area()) else {
             return true;
         };
-        let event_was_not_canceled =
-            hooks::fire_clipboard_event(self.main_thread, target, document, action, may_access_clipboard);
+        let event_was_not_canceled = (clipboard_hooks(self.main_thread).fire_copy_or_cut_event)(
+            target.cell(),
+            document.cell(),
+            action,
+            may_access_clipboard,
+        );
         self.refresh_state();
         event_was_not_canceled
     }
@@ -2165,7 +2168,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         if leave_selected_contents {
             return SelectedContentsCopy::Left;
         }
-        hooks::write_selected_contents_to_clipboard(self.main_thread, document, &html, &text);
+        (clipboard_hooks(self.main_thread).write_selected_contents)(document.cell(), &html, &text);
         SelectedContentsCopy::Copied
     }
 
@@ -2184,7 +2187,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         // INTEROP: Browsers fire the copy event before they check whether script may access the clipboard, so that web
         //          apps can implement their own editor. They do not change the clipboard in that case.
         let may_access_clipboard =
-            trigger == ClipboardActionTrigger::User || hooks::script_may_access_clipboard(self.main_thread, document);
+            trigger == ClipboardActionTrigger::User || script_may_access_clipboard(self.main_thread, document);
 
         // INTEROP: With clipboard access, a script clipboard command on a selected password input is a successful no-op.
         if trigger == ClipboardActionTrigger::Script
@@ -2239,7 +2242,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         // INTEROP: Browsers fire the cut event before they check whether script may access the clipboard, so that web
         //          apps can implement their own editor. They do not change the clipboard or the document in that case.
         let may_access_clipboard =
-            trigger == ClipboardActionTrigger::User || hooks::script_may_access_clipboard(self.main_thread, document);
+            trigger == ClipboardActionTrigger::User || script_may_access_clipboard(self.main_thread, document);
 
         // INTEROP: With clipboard access, a script clipboard command on a selected password input is a successful no-op.
         if trigger == ClipboardActionTrigger::Script
@@ -2268,7 +2271,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             let read_only = self.state.focused_area().is_some_and(|focused_area| {
                 is_text_control(&focused_area) && !is_mutable(self.main_thread, focused_area)
             });
-            let scope = target.mouse_selection_scope();
+            let scope = target.mouse_selection_scope(self.main_thread);
             let scope_is_gone = trigger == ClipboardActionTrigger::User && !scope.is_some_and(NodeRef::is_connected);
 
             // 1. Copy the selected contents, if any, to the clipboard. Implementations should create alternate
@@ -2299,7 +2302,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                 };
                 if current_target.node != target.node
                     || !scope.is_some_and(NodeRef::is_connected)
-                    || current_target.mouse_selection_scope() != scope
+                    || current_target.mouse_selection_scope(self.main_thread) != scope
                 {
                     return false;
                 }
@@ -2431,7 +2434,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             //         element of its own. So check the topmost ancestor document in this process instead — otherwise a
             //         page that cancels Escape in a focused iframe keeps the user in fullscreen.
             let mut topmost_document = document;
-            while let Some(container_document) = container_document(self.main_thread, topmost_document) {
+            while let Some(container_document) = container_document(topmost_document) {
                 topmost_document = container_document;
             }
 
@@ -2469,6 +2472,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             && !should_ignore_keydown_event(code_point, modifiers, input.should_insert_text))
             || is_enter_key_or_interoperable_enter_key_combo(key, modifiers);
 
+        let mut focused_area_before_keypress = None;
         let mut event = self.key_event(KeyEventName::Keydown, input, None);
         // NB: The hook that fires the keydown event fires the keypress event right after it where nothing below stands
         //     between them, which leaves out the keys that activate or open something.
@@ -2497,6 +2501,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         {
             return result;
         } else if fires_keypress {
+            focused_area_before_keypress = self.state.focused_area();
             let event = KeyEventDescription {
                 name: KeyEventName::Keypress,
                 then_keypress: false,
@@ -2509,6 +2514,9 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         }
 
         if let Some(native_command_document) = native_command_document {
+            // NB: A binding that finds no text to edit, or that has no command that we support, leaves the key to the
+            //     browser, which may have a shortcut for it.
+            let mut binding_result = EventResult::Accepted;
             for command in editing_commands {
                 if !self.state.is_active_and_fully_active(native_command_document) {
                     return EventResult::Dropped;
@@ -2523,12 +2531,14 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                     state,
                 };
                 let result = command_input.handle_text_editing_command(*command);
-                if result != EventResult::Handled && result != EventResult::Accepted {
-                    return result;
+                match result {
+                    EventResult::Handled => binding_result = result,
+                    EventResult::Accepted => {}
+                    _ => return result,
                 }
                 self.refresh_state();
             }
-            return EventResult::Handled;
+            return binding_result;
         }
 
         // The compositor already performed this key's default action. Do not scroll twice, or insert text if focus has
@@ -2618,9 +2628,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
                 0 if is_key(key, KeyCode::Key_Return) => {
                     data_list_suggestions::accept_highlighted_suggestion(self.main_thread, element)
                 }
-                0 if is_key(key, KeyCode::Key_Escape) => {
-                    data_list_suggestions::close_data_list_suggestions(self.main_thread, element)
-                }
+                0 if is_key(key, KeyCode::Key_Escape) => data_list_suggestions::close_data_list_suggestions(element),
                 _ => false,
             };
             if handled {
@@ -2807,12 +2815,24 @@ impl<'a, 'b> KeyInput<'a, 'b> {
             return EventResult::Handled;
         }
 
+        // NB: Enter submits the form of an input without text to edit as well, such as a checkbox, but not if the input
+        //     only got the focus from a listener of the keypress event.
+        if is_key(key, KeyCode::Key_Return)
+            && modifiers & !(MOD_KEYPAD | MOD_SHIFT) == 0
+            && let Some(input_element) = is_input(self.state.focused_area())
+            && !is_text_entry_control(input_element)
+            && Some(input_element) == focused_area_before_keypress
+        {
+            input_interaction::handle_return_key(self.main_thread, input_element, modifiers);
+            return EventResult::Handled;
+        }
+
         if let Some(target) = self.state.input_events_target(self.main_thread) {
             return self.handle_key_for_input_events_target(target, document, input, &mut modifiers);
         }
 
         if let Some(selection) = get_selection(document)
-            && !selection.is_collapsed_steps(self.main_thread)
+            && !selection.is_composed_collapsed(self.main_thread)
             && modifiers & MOD_SHIFT != 0
         {
             let granularity = if modifiers & MOD_PLATFORM_WORD_JUMP != 0 {
@@ -3047,6 +3067,8 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         };
         if let Some(target) = self.state.input_events_target(self.main_thread) {
             target.select_all(self.main_thread);
+        } else if let Some(host) = active_editing_host(self.main_thread, document) {
+            select_all_in_editing_host(self.main_thread, host);
         } else if let Some(body) = body_element(document) {
             let _ = selection.select_all_children(self.main_thread, body);
         }
@@ -3062,7 +3084,7 @@ impl<'a, 'b> KeyInput<'a, 'b> {
         let Some(scroll) = key_scroll(key, modifiers, focused_area) else {
             return EventResult::Accepted;
         };
-        hooks::scroll_for_key(self.main_thread, self.handler, document, key, scroll);
+        (pointers_hooks(self.main_thread).scroll_for_key)(self.handler, document.cell(), key, scroll);
         EventResult::Handled
     }
 
@@ -3146,9 +3168,8 @@ pub(crate) fn body_or_root(document: NodeRef) -> NodeRef {
 
 /// The container document of `document`: the node document of the container of its node navigable, if that is in this
 /// process. https://html.spec.whatwg.org/multipage/document-sequences.html#doc-container-document
-fn container_document(main_thread: &mut MainThread<'_>, document: NodeRef) -> Option<NodeRef> {
-    let (_, container) = hooks::focus_step(main_thread, document, FocusStep::ParentNavigableContainer);
-    container.map(NodeRef::document)
+fn container_document(document: NodeRef) -> Option<NodeRef> {
+    container_of_node_navigable(document).map(NodeRef::document)
 }
 
 /// Handles a key that the user pressed in the navigable of `handler`. The editing commands are those that the platform's key

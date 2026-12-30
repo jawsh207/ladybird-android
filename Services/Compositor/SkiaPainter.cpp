@@ -46,7 +46,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ColorSpace.h>
 #include <LibGfx/DecodedImageFrame.h>
-#include <LibGfx/Font/Font.h>
+#include <LibGfx/RustFFI.h>
 #include <private/SkGainmapShader.h>
 
 namespace Compositor {
@@ -81,7 +81,7 @@ DisplayListPainterResources::DisplayListPainterResources(RefPtr<Gfx::SkiaBackend
 {
 }
 
-Gfx::Font const* DisplayListPainterResources::font(FontResourceId id) const
+Gfx::FFI::FontFacts const* DisplayListPainterResources::font(FontResourceId id) const
 {
     return m_drawn_resources.font(id);
 }
@@ -178,6 +178,7 @@ struct SkiaPainter::PainterCallbacks {
             .draw_image = [](void* context, void const* image, RustFFI::ImageDraw const* draw) { PainterCallbacks::painter(context).draw_image(*static_cast<FoundImage const*>(image), *draw); },
             .make_raster = [](void* context, Gfx::IntSize size, RustFFI::CanvasAtStart const* canvas_at_start, void (*paint)(void*, RustFFI::FfiRasterPainter*), void* paint_context) -> void* { return PainterCallbacks::painter(context).make_raster(size, *canvas_at_start, { paint, paint_context }).release(); },
             .draw_raster = [](void* context, void* raster, RustFFI::RasterDraw const* draw) { PainterCallbacks::painter(context).draw_raster(*static_cast<SkImage*>(raster), *draw); },
+            .paint_image_frame = [](void* context, Gfx::IntSize size, RustFFI::CanvasAtStart const* canvas_at_start, void (*paint)(void*, RustFFI::FfiRasterPainter*), void* paint_context) -> void* { return PainterCallbacks::painter(context).paint_image_frame(size, *canvas_at_start, { paint, paint_context }).leak_ptr(); },
             .fill = [](void* context, RustFFI::FfiShape const* shape, RustFFI::FfiPaint const* paint) { PainterCallbacks::painter(context).fill(*shape, *paint); },
             .stroke = [](void* context, RustFFI::FfiShape const* shape, RustFFI::Stroke const* stroke, RustFFI::FfiPaint const* paint) { PainterCallbacks::painter(context).stroke(*shape, *stroke, *paint); },
             .release_raster = [](void* raster) { static_cast<SkImage*>(raster)->unref(); },
@@ -231,13 +232,18 @@ static void apply_compositing_and_blending_operator(SkPaint& paint, Gfx::Composi
         paint.setBlender(Gfx::to_skia_blender(compositing_and_blending_operator));
 }
 
-static void set_blended_shader(SkPaint& paint, sk_sp<SkShader> shader, auto const& command)
+static bool blends_with_backdrop_of_its_own(Blend const& blend)
 {
-    if (command.isolated_backdrop_color.has_value()) {
-        auto backdrop_shader = SkShaders::Color(to_skia_color(command.isolated_backdrop_color.value()));
-        shader = SkShaders::Blend(Gfx::to_skia_blender(command.compositing_and_blending_operator), move(backdrop_shader), move(shader));
+    return blend.isolated_backdrop_color.alpha() != 0;
+}
+
+static void set_blended_shader(SkPaint& paint, sk_sp<SkShader> shader, Blend const& blend)
+{
+    if (blends_with_backdrop_of_its_own(blend)) {
+        auto backdrop_shader = SkShaders::Color(to_skia_color(blend.isolated_backdrop_color));
+        shader = SkShaders::Blend(Gfx::to_skia_blender(blend.compositing_and_blending_operator), move(backdrop_shader), move(shader));
     } else {
-        apply_compositing_and_blending_operator(paint, command.compositing_and_blending_operator);
+        apply_compositing_and_blending_operator(paint, blend.compositing_and_blending_operator);
     }
     paint.setShader(move(shader));
 }
@@ -446,7 +452,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
     paint.setAlphaf(draw.opacity);
     if (!draw.filter_bytes.is_empty())
         paint.setImageFilter(image_filter_from_bytes(draw.filter_bytes));
-    if (draw.isolated_backdrop_color.has_value()) {
+    if (blends_with_backdrop_of_its_own(draw.blend)) {
         auto image_shader = move(gain_map_shader);
         if (!image_shader) {
             SkMatrix matrix;
@@ -458,7 +464,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
         // blended result would run the backdrop through the image transform on top of its own.
         if (should_force_dark)
             image_shader = image_shader->makeWithColorFilter(force_dark_image_color_filter(source.image_frame.force_dark_as_fill));
-        set_blended_shader(paint, move(image_shader), draw);
+        set_blended_shader(paint, move(image_shader), draw.blend);
         canvas.drawRect(dst_rect, paint);
         return;
     }
@@ -467,7 +473,7 @@ void SkiaPainter::draw_image(FoundImage const& found_image, RustFFI::ImageDraw c
         paint.setColorFilter(force_dark_image_color_filter(source.image_frame.force_dark_as_fill));
     if (m_single_image_filter)
         paint.setColorFilter(m_single_image_filter->makeComposed(paint.refColorFilter()));
-    apply_compositing_and_blending_operator(paint, draw.compositing_and_blending_operator);
+    apply_compositing_and_blending_operator(paint, draw.blend.compositing_and_blending_operator);
     if (gain_map_shader) {
         paint.setShader(move(gain_map_shader));
         canvas.drawRect(dst_rect, paint);
@@ -505,6 +511,28 @@ void SkiaPainter::draw_raster(SkImage& raster, RustFFI::RasterDraw const& draw)
     canvas.setMatrix(SkMatrix::I());
     canvas.drawImageRect(&raster, to_skia_rect(draw.source_rect), to_skia_rect(draw.destination_rect), sampling, &paint, SkCanvas::kStrict_SrcRectConstraint);
     canvas.restore();
+}
+
+OwnPtr<Gfx::DecodedImageFrame> SkiaPainter::paint_image_frame(Gfx::IntSize size, RustFFI::CanvasAtStart const& canvas_at_start, RasterContent content)
+{
+    auto const* drawn_resources = m_resources.drawn_resources();
+    if (!drawn_resources)
+        return {};
+    auto bitmap = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, size);
+    if (bitmap.is_error())
+        return {};
+    {
+        auto surface = Gfx::PaintingSurface::wrap_bitmap(*bitmap.value());
+        DisplayListRasterCache raster_cache;
+        DisplayListPainterResources resources_on_cpu { {}, *drawn_resources, raster_cache };
+        SkiaPainter painter_of_frame { *surface, canvas_at_start, resources_on_cpu, {} };
+        auto raster_painter = painter_of_frame.raster_painter();
+        content.paint(content.context, &raster_painter);
+    }
+    auto frame = Gfx::DecodedImageFrame::create(*bitmap.value());
+    if (frame.is_error())
+        return {};
+    return make<Gfx::DecodedImageFrame>(frame.release_value());
 }
 
 static SkGradient::Interpolation to_skia_interpolation(Gfx::GradientInterpolationMethod interpolation_method)
@@ -610,9 +638,7 @@ static sk_sp<SkShader> gradient_shader(RustFFI::Gradient const& gradient, sk_sp<
     auto colors = to_skia_gradient_colors(gradient.colors);
     auto interpolation = gradient.interpolates_with_method ? to_skia_interpolation(gradient.interpolation_method) : SkGradient::Interpolation {};
     SkGradient skia_gradient { SkGradient::Colors { { colors.data(), colors.size() }, { gradient.positions.data(), gradient.positions.size() }, to_skia_tile_mode(gradient.spread_method), move(color_space) }, interpolation };
-    SkMatrix matrix;
-    if (gradient.transform.has_value())
-        matrix = to_skia_matrix(gradient.transform.value());
+    auto matrix = to_skia_matrix(gradient.transform);
     auto start = to_skia_point(gradient.start_point);
     auto end = to_skia_point(gradient.end_point);
     switch (gradient.kind) {
@@ -640,8 +666,7 @@ static sk_sp<SkShader> image_pattern_shader(SkImage& image, RustFFI::ImagePatter
     SkMatrix matrix;
     matrix.setTranslate(tile_rect.x(), tile_rect.y());
     matrix.preScale(scale_x, scale_y);
-    if (pattern.transform.has_value())
-        matrix.postConcat(to_skia_matrix(pattern.transform.value()));
+    matrix.postConcat(to_skia_matrix(pattern.transform));
     auto tile_mode_x = pattern.repeat.x ? SkTileMode::kRepeat : SkTileMode::kDecal;
     auto tile_mode_y = pattern.repeat.y ? SkTileMode::kRepeat : SkTileMode::kDecal;
     auto scaling_mode = image_frame.has_value() ? scaling_mode_for_frame(*image_frame, pattern.scaling_mode, source_rect.size(), tile_rect.size()) : pattern.scaling_mode;
@@ -699,7 +724,7 @@ Optional<SkPaint> SkiaPainter::skia_paint_of(RustFFI::FfiPaint const& fill_paint
         break;
     }
     paint.setAlphaf(paint.getAlphaf() * fill_paint.opacity);
-    set_blended_shader(paint, move(shader), fill_paint);
+    set_blended_shader(paint, move(shader), fill_paint.blend);
     if (!fill_paint.filter_bytes.is_empty())
         paint.setImageFilter(image_filter_from_bytes(fill_paint.filter_bytes));
     return paint;
@@ -738,15 +763,15 @@ struct UncachedGlyphRun {
 
 }
 
-static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::Font const& font, RustFFI::GlyphRunDraw const& draw, bool is_canvas_text)
+static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::FFI::FontFacts const& font, RustFFI::GlyphRunDraw const& draw, bool is_canvas_text)
 {
-    if (font.is_invisible())
+    if (font.request.is_invisible)
         return {};
     auto sk_font = skia_font(font, draw.scale, !is_canvas_text && draw.lcd_antialiased);
     if (!sk_font.has_value())
         return {};
     if (!is_canvas_text)
-        apply_font_smoothing(*sk_font, static_cast<FontSmoothing>(draw.font_smoothing));
+        apply_font_smoothing(*sk_font, draw.font_smoothing);
     // NB: Preserve canvas text's fractional baseline and unhinted outline geometry.
     sk_font->setHinting(SkFontHinting::kNone);
     sk_font->setForceAutoHinting(false);
@@ -758,7 +783,7 @@ static Optional<UncachedGlyphRun> uncached_glyph_run(Gfx::Font const& font, Rust
     UncachedGlyphRun run { .font = sk_font.release_value(), .glyph_ids = {}, .positions = {} };
     run.glyph_ids.ensure_capacity(draw.glyphs.size());
     run.positions.ensure_capacity(draw.glyphs.size());
-    auto font_ascent = font.pixel_metrics().ascent;
+    auto font_ascent = font.metrics.ascent;
     for (auto const& glyph : draw.glyphs) {
         run.glyph_ids.unchecked_append(static_cast<SkGlyphID>(glyph.glyph_id));
         run.positions.unchecked_append({ glyph.position.x() * draw.horizontal_scale * draw.scale, (glyph.position.y() + font_ascent) * draw.scale });

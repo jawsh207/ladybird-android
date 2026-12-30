@@ -54,6 +54,7 @@ use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::is_value;
 use crate::html::custom_element_registry::keep_custom_element_registry_null;
 use crate::html::custom_element_registry::look_up_a_custom_element_registry;
+use crate::html::custom_element_registry::set_custom_element_registry_of_document;
 use crate::html::custom_element_registry::set_keep_custom_element_registry_null;
 use crate::html::html_or_svg_element;
 use crate::namespace;
@@ -172,14 +173,23 @@ fn clone_single_element(
 fn clone_single_document(_: &mut MainThread<'_>, document: NodeRef, node: NodeRef) -> NodeRef {
     // SAFETY: The documents are live.
     let copy: Option<NodeRef> = unsafe { web_dom_document_clone_single_document(document, node) }.into();
-    copy.expect("a document was made")
+    let copy = copy.expect("a document was made");
+
+    // 5.3. If node's custom element registry's is scoped is true, then set copy's custom element registry to node's
+    //      custom element registry.
+    if let Some(registry) = CustomElementRegistry::of_document(node)
+        && registry.is_scoped()
+    {
+        set_custom_element_registry_of_document(copy, Some(registry));
+    }
+    copy
 }
 
 /// What every step of one clone works with: the slot of the DOMException a step throws, the fallback
 /// registry, and the document it clones into.
 pub(crate) struct Cloning<'a> {
     pub(super) exception: &'a mut HookException,
-    pub(super) fallback_registry: RawCustomElementRegistry,
+    pub(super) fallback_registry: Option<CustomElementRegistry>,
     pub(super) document: NodeRef,
 }
 
@@ -188,7 +198,7 @@ impl<'a> Cloning<'a> {
     pub(crate) fn new(exception: &'a mut HookException, document: NodeRef) -> Self {
         Self {
             exception,
-            fallback_registry: RawCustomElementRegistry::null(),
+            fallback_registry: None,
             document,
         }
     }
@@ -207,12 +217,7 @@ impl Cloning<'_> {
 
     /// The fallback registry a copy is made with, which is null where `uses_fallback_registry` says so.
     fn fallback_registry(&self, uses_fallback_registry: bool) -> Option<CustomElementRegistry> {
-        // SAFETY: The caller of the clone keeps the fallback registry alive.
-        if uses_fallback_registry {
-            unsafe { self.fallback_registry.get() }
-        } else {
-            None
-        }
+        self.fallback_registry.filter(|_| uses_fallback_registry)
     }
 }
 
@@ -563,6 +568,8 @@ pub unsafe extern "C" fn rust_dom_clone_a_node(
     let document = document.hold(&main_thread);
     // SAFETY: The list lives for the call, and only this code uses it.
     let mut copies = unsafe { RootedNodes::from_core(copies) };
+    // SAFETY: Guaranteed by the caller.
+    let fallback_registry = unsafe { fallback_registry.get() };
     match clone_a_node(
         &mut main_thread,
         &mut Cloning {
@@ -573,7 +580,7 @@ pub unsafe extern "C" fn rust_dom_clone_a_node(
         node,
         subtree,
         parent.into(),
-        !fallback_registry.is_null(),
+        fallback_registry.is_some(),
         &mut copies,
     ) {
         Ok(node_copy) => {

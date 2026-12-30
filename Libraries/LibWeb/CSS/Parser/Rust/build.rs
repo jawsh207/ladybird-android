@@ -615,6 +615,7 @@ pub fn generate_selector_pseudo_types(manifest_dir: &Path, out_dir: &Path) -> Re
             "<forgiving-selector-list>" => "ForgivingSelectorList",
             "<forgiving-relative-selector-list>" => "ForgivingRelativeSelectorList",
             "<ident>" => "Ident",
+            "<string>" => "String",
             "<language-ranges>" => "LanguageRanges",
             "<level>#" => "LevelList",
             "<relative-selector-list>" => "RelativeSelectorList",
@@ -755,8 +756,8 @@ pub fn generate_selector_pseudo_types(manifest_dir: &Path, out_dir: &Path) -> Re
 // Generates the property metadata tables for the Rust style computation core from
 // Properties.json, replicating the C++ generator's identifier assignment exactly:
 // Custom is 0, then shorthands, inherited longhands and non-inherited longhands in
-// JSON order, skipping legacy aliases. A C++ unit test compares the tables against
-// the C++-generated equivalents so the two generators cannot drift.
+// JSON order, skipping legacy aliases. C++ passes these identifiers, so both
+// generators have to assign the same ones.
 fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let properties_path = manifest_dir.join("../../Properties.json");
     println!("cargo:rerun-if-changed={}", properties_path.display());
@@ -1169,6 +1170,26 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
     const WRITING_MODE_COUNT: usize = 5;
     const DIRECTION_COUNT: usize = 2;
     const LOGICAL_CONTEXT_COUNT: usize = WRITING_MODE_COUNT * DIRECTION_COUNT;
+    // The physical sides at the block start and at the line left of each writing mode. The line left is the inline start
+    // if the direction is ltr.
+    const WRITING_MODE_SIDES: [(&str, &str); WRITING_MODE_COUNT] = [
+        ("top", "left"),    // horizontal-tb
+        ("right", "top"),   // vertical-rl
+        ("left", "top"),    // vertical-lr
+        ("right", "top"),   // sideways-rl
+        ("left", "bottom"), // sideways-lr
+    ];
+    let opposite_side = |side: &str| match side {
+        "top" => "bottom",
+        "bottom" => "top",
+        "left" => "right",
+        _ => "left",
+    };
+    // NB: The name of a corner has its vertical side first.
+    let corner = |block_side: &str, inline_side: &str| match block_side {
+        "top" | "bottom" => format!("{block_side}-{inline_side}"),
+        _ => format!("{inline_side}-{block_side}"),
+    };
     let mut logical_alias_to_physical = vec![0u16; longhand_names.len() * LOGICAL_CONTEXT_COUNT];
     for (longhand_index, name) in longhand_names.iter().enumerate() {
         let Some(alias) = properties[*name]
@@ -1180,217 +1201,35 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         let group_name = alias["group"].as_str().unwrap();
         let mapping = alias["mapping"].as_str().unwrap();
         let physical = groups[group_name]["physical"].as_object().unwrap();
-        for writing_mode in 0..WRITING_MODE_COUNT {
+        for (writing_mode, (block_start, line_left)) in WRITING_MODE_SIDES.into_iter().enumerate() {
+            let is_horizontal = block_start == "top";
             for direction in 0..DIRECTION_COUNT {
-                let ltr = direction == 0;
+                // https://drafts.csswg.org/css-writing-modes-4/#logical-to-physical
+                // FIXME: Note: The used direction depends on the computed writing-mode and text-orientation: in vertical
+                //              writing modes, a text-orientation value of upright forces the used direction to ltr.
+                let inline_start = if direction == 0 {
+                    line_left
+                } else {
+                    opposite_side(line_left)
+                };
+                let block_end = opposite_side(block_start);
+                let inline_end = opposite_side(inline_start);
                 let physical_name = match mapping {
-                    "block-end" => match writing_mode {
-                        0 => "bottom",
-                        1 | 3 => "left",
-                        _ => "right",
-                    },
-                    "block-size" => {
-                        if writing_mode == 0 {
-                            "height"
-                        } else {
-                            "width"
-                        }
-                    }
-                    "block-start" => match writing_mode {
-                        0 => "top",
-                        1 | 3 => "right",
-                        _ => "left",
-                    },
-                    "block-xy" => {
-                        if writing_mode == 0 {
-                            "y"
-                        } else {
-                            "x"
-                        }
-                    }
-                    "end-end" => match writing_mode {
-                        0 => {
-                            if ltr {
-                                "bottom-right"
-                            } else {
-                                "bottom-left"
-                            }
-                        }
-                        1 | 3 => {
-                            if ltr {
-                                "bottom-left"
-                            } else {
-                                "top-left"
-                            }
-                        }
-                        2 => {
-                            if ltr {
-                                "bottom-right"
-                            } else {
-                                "top-right"
-                            }
-                        }
-                        _ => {
-                            if ltr {
-                                "top-right"
-                            } else {
-                                "bottom-right"
-                            }
-                        }
-                    },
-                    "end-start" => match writing_mode {
-                        0 => {
-                            if ltr {
-                                "bottom-left"
-                            } else {
-                                "bottom-right"
-                            }
-                        }
-                        1 | 3 => {
-                            if ltr {
-                                "top-left"
-                            } else {
-                                "bottom-left"
-                            }
-                        }
-                        2 => {
-                            if ltr {
-                                "top-right"
-                            } else {
-                                "bottom-right"
-                            }
-                        }
-                        _ => {
-                            if ltr {
-                                "bottom-right"
-                            } else {
-                                "top-right"
-                            }
-                        }
-                    },
-                    "inline-end" => match writing_mode {
-                        0 => {
-                            if ltr {
-                                "right"
-                            } else {
-                                "left"
-                            }
-                        }
-                        1..=3 => {
-                            if ltr {
-                                "bottom"
-                            } else {
-                                "top"
-                            }
-                        }
-                        _ => {
-                            if ltr {
-                                "top"
-                            } else {
-                                "bottom"
-                            }
-                        }
-                    },
-                    "inline-size" => {
-                        if writing_mode == 0 {
-                            "width"
-                        } else {
-                            "height"
-                        }
-                    }
-                    "inline-start" => match writing_mode {
-                        0 => {
-                            if ltr {
-                                "left"
-                            } else {
-                                "right"
-                            }
-                        }
-                        1..=3 => {
-                            if ltr {
-                                "top"
-                            } else {
-                                "bottom"
-                            }
-                        }
-                        _ => {
-                            if ltr {
-                                "bottom"
-                            } else {
-                                "top"
-                            }
-                        }
-                    },
-                    "inline-xy" => {
-                        if writing_mode == 0 {
-                            "x"
-                        } else {
-                            "y"
-                        }
-                    }
-                    "start-end" => match writing_mode {
-                        0 => {
-                            if ltr {
-                                "top-right"
-                            } else {
-                                "top-left"
-                            }
-                        }
-                        1 | 3 => {
-                            if ltr {
-                                "bottom-right"
-                            } else {
-                                "top-right"
-                            }
-                        }
-                        2 => {
-                            if ltr {
-                                "bottom-left"
-                            } else {
-                                "top-left"
-                            }
-                        }
-                        _ => {
-                            if ltr {
-                                "top-left"
-                            } else {
-                                "bottom-left"
-                            }
-                        }
-                    },
-                    "start-start" => match writing_mode {
-                        0 => {
-                            if ltr {
-                                "top-left"
-                            } else {
-                                "top-right"
-                            }
-                        }
-                        1 | 3 => {
-                            if ltr {
-                                "top-right"
-                            } else {
-                                "bottom-right"
-                            }
-                        }
-                        2 => {
-                            if ltr {
-                                "top-left"
-                            } else {
-                                "bottom-left"
-                            }
-                        }
-                        _ => {
-                            if ltr {
-                                "bottom-left"
-                            } else {
-                                "top-left"
-                            }
-                        }
-                    },
+                    "block-start" => block_start.into(),
+                    "block-end" => block_end.into(),
+                    "inline-start" => inline_start.into(),
+                    "inline-end" => inline_end.into(),
+                    "start-start" => corner(block_start, inline_start),
+                    "start-end" => corner(block_start, inline_end),
+                    "end-start" => corner(block_end, inline_start),
+                    "end-end" => corner(block_end, inline_end),
+                    "block-size" => (if is_horizontal { "height" } else { "width" }).into(),
+                    "inline-size" => (if is_horizontal { "width" } else { "height" }).into(),
+                    "block-xy" => (if is_horizontal { "y" } else { "x" }).into(),
+                    "inline-xy" => (if is_horizontal { "x" } else { "y" }).into(),
                     _ => return Err(format!("unknown logical property mapping '{mapping}'").into()),
                 };
-                let property_name = physical[physical_name].as_str().unwrap();
+                let property_name = physical[&physical_name].as_str().unwrap();
                 let index = (longhand_index * WRITING_MODE_COUNT + writing_mode) * DIRECTION_COUNT + direction;
                 logical_alias_to_physical[index] = ids[property_name];
             }
@@ -1709,7 +1548,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
                     _ => format!("{bound}.0"),
                 };
                 ranges.push(format!(
-                    "FfiPropertyNumericRange {{ value_type: {value_type}, min: {}, max: {} }}",
+                    "PropertyNumericRange {{ value_type: {value_type}, min: {}, max: {} }}",
                     format_bound(min),
                     format_bound(max)
                 ));
@@ -1942,7 +1781,7 @@ fn generate_property_metadata(manifest_dir: &Path, out_dir: &Path) -> Result<(),
         initial_values
     ));
     output.push_str(&format!(
-        "pub static PROPERTY_NUMERIC_RANGES: [&[FfiPropertyNumericRange]; {}] = [\n{}\n];\n",
+        "pub static PROPERTY_NUMERIC_RANGES: [&[PropertyNumericRange]; {}] = [\n{}\n];\n",
         numeric_range_rows.len(),
         numeric_range_rows
             .iter()

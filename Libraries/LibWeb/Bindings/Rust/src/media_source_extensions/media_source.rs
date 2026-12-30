@@ -39,11 +39,9 @@ use libwebcommon_rust::mime_sniff::mime_type::MimeType;
 
 use crate::bindings::conversions::ToJs;
 use crate::bindings::cpp_cell::CppCell;
-use crate::bindings::dom_node::{DomNode, dom_exception};
-use crate::bindings::event_target::{CppEventTarget, GetTheParent};
-use crate::bindings::interface::{
-    Inherits, InterfaceCell, Ref, Wrappable, allocate, cell_if_abi, cell_into_abi, interface_cell,
-};
+use crate::bindings::dom_node::DomNode;
+use crate::bindings::event_target::CppEventTarget;
+use crate::bindings::interface::{Ref, Wrappable, allocate, cell_if_abi, cell_into_abi, interface_cell};
 use crate::bindings::promise::{pending_steps, run_pending_steps};
 use crate::bindings::world::BrandedCallContext;
 use crate::bindings::{Exception, WebIdlResult};
@@ -116,7 +114,7 @@ impl Deref for AnyMediaSource {
             Self::MediaSource(media_source) => media_source,
             Self::ManagedMediaSource(media_source) => {
                 let media_source: &ManagedMediaSource = media_source;
-                media_source.parent()
+                media_source
             }
         }
     }
@@ -172,8 +170,8 @@ pub(crate) fn attached_media_source(media_element: *mut c_void) -> Option<AnyMed
             MediaObject::AttachedMediaSource,
         )
     };
-    // SAFETY: The object is the live cell of a MediaSource.
-    media_source.map(|media_source| unsafe { AnyMediaSource::from_abi(media_source.as_ptr()) })
+    // SAFETY: The object is a live MediaSource.
+    media_source.map(|media_source| unsafe { AnyMediaSource::from_abi(media_source.cell().as_ptr()) })
 }
 
 pub(crate) fn codecs_parameter_of(mime_type: &MimeType) -> Option<&str> {
@@ -287,7 +285,7 @@ fn set_live_seekable_range_of_media_element(media_element: *mut c_void, range: O
 }
 
 /// The list of tracks of the kind of the media element.
-pub(crate) fn media_element_track_list(media_element: *mut c_void, kind: TrackListKind) -> *mut c_void {
+pub(crate) fn media_element_track_list(media_element: *mut c_void, kind: TrackListKind) -> InterfaceObjectRef {
     let list = match kind {
         TrackListKind::Audio => MediaObject::AudioTracks,
         TrackListKind::Video => MediaObject::VideoTracks,
@@ -296,7 +294,6 @@ pub(crate) fn media_element_track_list(media_element: *mut c_void, kind: TrackLi
     // SAFETY: The media element is live, and the bindings run on the main thread.
     unsafe { media_object(OnMainThreadByContract::new(), &*media_element.cast::<NodeCell>(), list) }
         .expect("a media element has its lists of tracks once it is created")
-        .as_ptr()
 }
 
 // https://w3c.github.io/media-source/#dom-mediasource
@@ -337,12 +334,6 @@ impl Wrappable for MediaSource {
 
     fn cpp_parent(&self) -> Option<NonNull<c_void>> {
         self.event_target.as_cpp_parent()
-    }
-}
-
-impl GetTheParent for MediaSource {
-    fn get_the_parent(&self) -> Option<CppEventTarget> {
-        None
     }
 }
 
@@ -651,16 +642,14 @@ impl MediaSource {
 
         // 1. If type is an empty string then throw a TypeError exception and abort these steps.
         if r#type.is_empty() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"SourceBuffer type must not be empty",
-            )));
+            return Err(Exception::type_error("SourceBuffer type must not be empty"));
         }
 
         // 2. If type contains a MIME type that is not supported or contains a MIME type that is not
         //    supported with the types specified for the other SourceBuffer objects in sourceBuffers,
         //    then throw a NotSupportedError exception and abort these steps.
         if !type_is_supported(&r#type) {
-            return Err(dom_exception("NotSupportedError", "Unsupported MIME type"));
+            return Err(Exception::dom("NotSupportedError", "Unsupported MIME type"));
         }
 
         // 3. If the user agent can't handle any more SourceBuffer objects or if creating a SourceBuffer based on type
@@ -674,7 +663,7 @@ impl MediaSource {
 
         // 4. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception and abort these steps.
         if self.ready_state.get() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 5. Let buffer be a new instance of a ManagedSourceBuffer if this is a ManagedMediaSource, or
@@ -725,20 +714,11 @@ impl MediaSource {
             return;
         }
         let list = media_element_track_list(media_element, kind);
-        // SAFETY: The cell is the live cell of a list of the kind.
+        let list = interface_cell(&list);
         let list_event_target = match kind {
-            TrackListKind::Audio => unsafe { InterfaceCell::from_raw(list) }
-                .implementation::<AudioTrackList>()
-                .event_target()
-                .as_ptr(),
-            TrackListKind::Video => unsafe { InterfaceCell::from_raw(list) }
-                .implementation::<VideoTrackList>()
-                .event_target()
-                .as_ptr(),
-            TrackListKind::Text => unsafe { InterfaceCell::from_raw(list) }
-                .implementation::<TextTrackList>()
-                .event_target()
-                .as_ptr(),
+            TrackListKind::Audio => list.implementation::<AudioTrackList>().event_target().as_ptr(),
+            TrackListKind::Video => list.implementation::<VideoTrackList>().event_target().as_ptr(),
+            TrackListKind::Text => list.implementation::<TextTrackList>().event_target().as_ptr(),
         };
         // SAFETY: The media element and the list are live.
         unsafe { web_html_media_element_queue_track_list_change_event(media_element, list_event_target) };
@@ -755,7 +735,7 @@ impl MediaSource {
         // 1. If sourceBuffer specifies an object that is not in sourceBuffers then throw a NotFoundError exception and
         //    abort these steps.
         let Some(source_buffer) = self.source_buffers.find(&source_buffer) else {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "NotFoundError",
                 "SourceBuffer is not in this MediaSource",
             ));
@@ -883,10 +863,8 @@ impl MediaSource {
         // NB: The media element from step 3.2 is reused.
         //        3. Let HTMLMediaElement textTracks list equal the TextTrackList object returned by the textTracks
         //           attribute on media element.
-        // SAFETY: The media element returns the live cell of its list of text tracks.
         let media_element_text_tracks =
-            unsafe { InterfaceCell::from_raw(media_element_track_list(media_element, TrackListKind::Text)) }
-                .object::<TextTrackList>();
+            interface_cell(&media_element_track_list(media_element, TrackListKind::Text)).object::<TextTrackList>();
 
         //        4. For each text track in the SourceBuffer textTracks list, run the following steps:
         while let Some(text_track) = source_buffer_text_tracks.first_track() {
@@ -961,13 +939,13 @@ impl MediaSource {
         // 1. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception
         //    and abort these steps.
         if self.ready_state.get() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 2. If the updating attribute equals true on any SourceBuffer in sourceBuffers, then throw an
         //    InvalidStateError exception and abort these steps.
         if self.any_source_buffer_is_updating() {
-            return Err(dom_exception("InvalidStateError", "A SourceBuffer is still updating"));
+            return Err(Exception::dom("InvalidStateError", "A SourceBuffer is still updating"));
         }
 
         // 3. Run the end of stream algorithm with the error parameter set to error.
@@ -1077,21 +1055,19 @@ impl MediaSource {
     pub(crate) fn set_duration(&self, _: &BrandedCallContext<'_>, new_duration: f64) -> WebIdlResult<()> {
         // 1. If the value being set is negative or NaN then throw a TypeError exception and abort these steps.
         if new_duration < 0.0 || new_duration.is_nan() {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"duration must not be negative or NaN",
-            )));
+            return Err(Exception::type_error("duration must not be negative or NaN"));
         }
 
         // 2. If the readyState attribute is not in the "open" state then throw an InvalidStateError exception
         //    and abort these steps.
         if self.ready_state.get() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 3. If the updating attribute equals true on any SourceBuffer in sourceBuffers, then throw an
         //    InvalidStateError exception and abort these steps.
         if self.any_source_buffer_is_updating() {
-            return Err(dom_exception("InvalidStateError", "A SourceBuffer is still updating"));
+            return Err(Exception::dom("InvalidStateError", "A SourceBuffer is still updating"));
         }
 
         // 4. Run the duration change algorithm with new duration set to the value being assigned to this attribute.
@@ -1119,7 +1095,7 @@ impl MediaSource {
         // NOTE: Duration reductions that would truncate currently buffered media are disallowed. When truncation is
         //       necessary, use remove() to reduce the buffered range before updating duration.
         if new_duration < highest_presentation_timestamp {
-            return Err(dom_exception(
+            return Err(Exception::dom(
                 "InvalidStateError",
                 "Duration would truncate buffered coded frames",
             ));
@@ -1164,14 +1140,12 @@ impl MediaSource {
     pub(crate) fn set_live_seekable_range(&self, _: &BrandedCallContext<'_>, start: f64, end: f64) -> WebIdlResult<()> {
         // 1. If the readyState attribute is not "open" then throw an InvalidStateError exception and abort these steps.
         if self.ready_state.get() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 2. If start is negative or greater than end, then throw a TypeError exception and abort these steps.
         if start < 0.0 || start > end {
-            return Err(Exception::TypeError(Utf16String::from_ascii(
-                b"start must not be negative or greater than end",
-            )));
+            return Err(Exception::type_error("start must not be negative or greater than end"));
         }
 
         // 3. Set [[live seekable range]] to be a new normalized TimeRanges object containing a single range whose start
@@ -1185,7 +1159,7 @@ impl MediaSource {
     pub(crate) fn clear_live_seekable_range(&self, _: &BrandedCallContext<'_>) -> WebIdlResult<()> {
         // 1. If the readyState attribute is not "open" then throw an InvalidStateError exception and abort these steps.
         if self.ready_state.get() != ReadyState::Open {
-            return Err(dom_exception("InvalidStateError", "MediaSource is not open"));
+            return Err(Exception::dom("InvalidStateError", "MediaSource is not open"));
         }
 
         // 2. If [[live seekable range]] contains a range, then set [[live seekable range]] to be a new empty TimeRanges
@@ -1207,7 +1181,7 @@ fn media_source_of(media_source: &InterfaceObjectRef) -> &MediaSource {
     if let Some(media_source) = media_source.implementation_if::<MediaSource>() {
         return media_source;
     }
-    media_source.implementation::<ManagedMediaSource>().parent()
+    media_source.implementation::<ManagedMediaSource>()
 }
 
 pub(crate) fn media_source_ready_state_is_closed(media_source: InterfaceObjectRef) -> bool {

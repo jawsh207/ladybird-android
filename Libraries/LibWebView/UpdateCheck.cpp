@@ -4,14 +4,24 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/ByteBuffer.h>
+#include <AK/Hex.h>
 #include <AK/JsonObject.h>
+#include <AK/LexicalPath.h>
 #include <LibCore/BrowserVersion.h>
+#include <LibCore/DirIterator.h>
+#include <LibCore/Directory.h>
 #include <LibCore/EventLoop.h>
+#include <LibCore/File.h>
+#include <LibCore/System.h>
 #include <LibCore/Timer.h>
+#include <LibCrypto/Hash/Hash.h>
+#include <LibFileSystem/FileSystem.h>
 #include <LibHTTP/HeaderList.h>
 #include <LibRequests/NetworkError.h>
 #include <LibRequests/Request.h>
 #include <LibRequests/RequestClient.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibURL/Parser.h>
 #include <LibWebCommon/Loader/UserAgent.h>
 #include <LibWebView/Application.h>
@@ -29,7 +39,13 @@ namespace WebView {
 #if defined(LADYBIRD_HAS_UPDATE_CHECK)
 
 static constexpr size_t maximum_feed_size = 4 * MiB;
+static constexpr size_t maximum_attestation_size = 1 * MiB;
 static constexpr auto request_timeout = AK::Duration::from_seconds(30);
+// The downloader waits up to a minute before it retries a request, and reports nothing meanwhile.
+static constexpr auto longest_wait_for_data = AK::Duration::from_seconds(120);
+
+// Younger files are kept: another instance of Ladybird may still be downloading or installing one.
+static constexpr auto age_of_old_artifact = AK::Duration::from_seconds(24 * 60 * 60);
 
 // A timer waits at most this long, and then works out again how long until the next check is due.
 static constexpr auto longest_timer_wait = AK::Duration::from_seconds(24 * 60 * 60);
@@ -47,9 +63,7 @@ static constexpr auto FIRST_START_KEY = "firstStart"sv;
 static constexpr auto LAST_CHECK_KEY = "lastCheck"sv;
 static constexpr auto SKIPPED_VERSION_KEY = "skippedVersion"sv;
 
-#endif
-
-#if defined(AK_OS_WINDOWS) && defined(LADYBIRD_HAS_UPDATE_CHECK)
+#    if defined(AK_OS_WINDOWS)
 // GetVersionEx reports an older version of Windows to an application that does not declare in its manifest that it
 // supports the newer one. RtlGetVersion always reports the version that runs.
 static Optional<String> current_windows_version()
@@ -59,10 +73,10 @@ static Optional<String> current_windows_version()
     auto* ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll)
         return {};
-#    pragma clang diagnostic push
-#    pragma clang diagnostic ignored "-Wcast-function-type-mismatch"
+#        pragma clang diagnostic push
+#        pragma clang diagnostic ignored "-Wcast-function-type-mismatch"
     auto rtl_get_version = reinterpret_cast<RtlGetVersionFunction>(GetProcAddress(ntdll, "RtlGetVersion"));
-#    pragma clang diagnostic pop
+#        pragma clang diagnostic pop
     if (!rtl_get_version)
         return {};
 
@@ -72,9 +86,7 @@ static Optional<String> current_windows_version()
         return {};
     return MUST(String::formatted("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber));
 }
-#endif
-
-#if defined(LADYBIRD_HAS_UPDATE_CHECK)
+#    endif
 
 AK::Duration time_until_next_update_check(UnixDateTime last_check, UnixDateTime now, AK::Duration interval)
 {
@@ -167,6 +179,7 @@ void UpdateChecker::start()
     if (!BROWSER_IS_RELEASE_BUILD)
         return;
     m_started = true;
+    remove_old_artifacts(artifact_directory(), UnixDateTime::now());
 
     if (auto state = read_state(); !state.first_start.has_value() && !state.last_check.has_value()) {
         state.first_start = m_first_start = UnixDateTime::now();
@@ -342,8 +355,8 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
     // A check that failed is tried again once the interval has passed, like one that succeeded. A check took place when
     // it started, as that is when it counted the installation. Later checks wait from it alone, as a first start that the
     // clock was turned back past would otherwise make every check due at once.
+    auto state = read_state();
     if (BROWSER_IS_RELEASE_BUILD) {
-        auto state = read_state();
         state.first_start = m_first_start = {};
         state.last_check = m_last_check = m_check_started;
         write_state(state);
@@ -360,7 +373,7 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
         for (auto trigger : triggers)
             ffi_triggers.append(static_cast<FFI::UpdateCheckTrigger>(trigger));
         succeeded = FFI::webview_update_check_results(
-            ffi_bytes(payload.value()), &SystemDescriptionFacts {}.ffi(), ffi_bytes(BROWSER_VERSION ""sv), ffi_bytes(read_state().skipped_version.value_or({})),
+            ffi_bytes(payload.value()), &SystemDescriptionFacts {}.ffi(), ffi_bytes(BROWSER_VERSION ""sv), ffi_bytes(state.skipped_version.value_or({})),
             ffi_triggers.data(), ffi_triggers.size(), &reports,
             [](void* context, FFI::UpdateCheckResultKind kind, FFI::FfiAvailableUpdate const* update, FFI::UpdateCheckTrigger trigger) {
                 UpdateCheckResult result { .kind = static_cast<UpdateCheckResult::Kind>(kind), .update = {} };
@@ -369,7 +382,19 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
                         .version = MUST(String::from_utf8(string_view(update->version))),
                         .release_notes = URL::Parser::basic_parse(string_view(update->release_notes)),
                         .install_method = static_cast<InstallMethod>(update->install_method),
+                        .artifact = {},
                     };
+                    if (auto const* artifact = update->artifact) {
+                        result.update->artifact = ReleaseArtifact {
+                            .name = MUST(String::from_utf8(string_view(artifact->name))),
+                            .url = URL::Parser::basic_parse(string_view(artifact->url)).release_value(),
+                            .size = artifact->size,
+                            .sha256 = string_view(artifact->sha256),
+                            .attestation = URL::Parser::basic_parse(string_view(artifact->attestation)),
+                        };
+                    }
+                    if (result.update->install_method == InstallMethod::AppImage && !path_of_replaceable_appimage().has_value())
+                        result.update->artifact.clear();
                 }
                 static_cast<Vector<Report>*>(context)->append({ move(result), static_cast<UpdateCheckTrigger>(trigger) });
             },
@@ -382,6 +407,8 @@ void UpdateChecker::finish(ErrorOr<StringView> payload)
         }
     }
     for (auto const& [result, trigger] : reports) {
+        if (result.update.has_value())
+            m_newest_update = result.update;
         if (on_result)
             on_result(result, trigger);
     }
@@ -393,6 +420,235 @@ void UpdateChecker::skip_version(String const& version)
     auto state = read_state();
     state.skipped_version = version;
     write_state(state);
+}
+
+static ErrorOr<ByteString> sha256_of(Core::File& file)
+{
+    Crypto::Hash::Hasher hasher { Crypto::Hash::HashKind::SHA256 };
+    auto buffer = TRY(ByteBuffer::create_uninitialized(1 * MiB));
+    while (!file.is_eof())
+        hasher.update(TRY(file.read_some(buffer)));
+    return encode_hex(hasher.finish().bytes());
+}
+
+ErrorOr<void> check_downloaded_artifact(ByteString const& path, u64 expected_size, StringView expected_sha256)
+{
+    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+    if (TRY(file->size()) != expected_size)
+        return Error::from_string_literal("The download has another size than releases.json gives");
+    if (!TRY(sha256_of(*file)).equals_ignoring_ascii_case(expected_sha256))
+        return Error::from_string_literal("The download has another SHA-256 than releases.json gives");
+    return {};
+}
+
+ByteString attestation_path(ByteString const& artifact_path)
+{
+    return ByteString::formatted("{}.sigstore.json", artifact_path);
+}
+
+// An attestation that cannot be read is an error. It tells nothing about the AppImage.
+static ErrorOr<bool> is_appimage_attested(ByteString const& attestation_path, StringView version, StringView sha256)
+{
+    auto file = TRY(Core::File::open(attestation_path, Core::File::OpenMode::Read));
+    if (TRY(file->size()) > maximum_attestation_size) {
+        warnln("Unable to verify Ladybird {}: The attestation is too large", version);
+        return false;
+    }
+    auto attestation = TRY(file->read_until_eof());
+
+    ByteString error;
+    auto is_attested = FFI::webview_check_appimage_attestation(ffi_bytes(StringView { attestation.bytes() }), ffi_bytes(LADYBIRD_ATTESTATION_PUBLIC_KEY ""sv), ffi_bytes(version), ffi_bytes(sha256), &error, set_byte_string);
+    if (!is_attested)
+        warnln("Unable to verify Ladybird {}: {}", version, error);
+    return is_attested;
+}
+
+ErrorOr<void> check_appimage(ByteString const& path, ByteString const& attestation_path, StringView version)
+{
+    auto file = TRY(Core::File::open(path, Core::File::OpenMode::Read));
+    if (!TRY(is_appimage_attested(attestation_path, version, TRY(sha256_of(*file)))))
+        return Error::from_string_literal("The attestation does not prove that the AppImage is a release of Ladybird");
+    return {};
+}
+
+void remove_old_artifacts(ByteString const& directory, UnixDateTime now)
+{
+    Core::DirIterator iterator { directory, Core::DirIterator::SkipParentAndBaseDir };
+    while (iterator.has_next()) {
+        auto path = iterator.next_full_path();
+        auto stat = Core::File::stat(path);
+        if (stat.is_error() || now - UnixDateTime::from_seconds_since_epoch(stat.value().st_mtime) < age_of_old_artifact)
+            continue;
+        (void)FileSystem::remove(path, FileSystem::RecursionMode::Disallowed);
+    }
+}
+
+class UpdateChecker::DownloadObserver final : public FileDownloaderObserver {
+    AK_ALLOC_WITH_KMALLOC;
+
+public:
+    explicit DownloadObserver(UpdateChecker& update_checker)
+        : FileDownloaderObserver(update_checker.m_downloader)
+        , m_update_checker(update_checker)
+    {
+    }
+
+private:
+    virtual void download_updated(FileDownloader::Download const& download) override
+    {
+        m_update_checker.download_did_update(download);
+    }
+
+    UpdateChecker& m_update_checker;
+};
+
+ByteString UpdateChecker::artifact_directory() const
+{
+    return LexicalPath { m_state_path }.parent().append("Updates"sv).string();
+}
+
+void UpdateChecker::download_update(String const& version)
+{
+    // A download that lost its connection is paused. It resumes from where it stopped.
+    if (m_download.has_value() && m_download->version == version) {
+        m_downloader.resume_download(m_download->id);
+        return;
+    }
+    if (auto previous_download = exchange(m_download, {}); previous_download.has_value())
+        m_downloader.cancel_download(previous_download->id);
+    m_downloader.prune_inactive_downloads(IsPrivate::No);
+
+    if (!m_newest_update.has_value() || m_newest_update->version != version || !m_newest_update->artifact.has_value()) {
+        finish_download(version, Error::from_string_literal("The last check found no download of this version"));
+        return;
+    }
+    auto const& artifact = *m_newest_update->artifact;
+
+    auto directory = artifact_directory();
+    if (auto result = Core::Directory::create(directory, Core::Directory::CreateDirectories::Yes); result.is_error()) {
+        finish_download(version, result.release_error());
+        return;
+    }
+
+    // Instances of Ladybird with different profiles share the directory. The process ID keeps their files apart.
+    auto filename = ByteString::formatted("{}-{}", Core::System::getpid(), artifact.name);
+    start_download({
+        .version = version,
+        .artifact = artifact,
+        .path = LexicalPath::join(directory, filename.view()).string(),
+        .is_attestation = artifact.attestation.has_value(),
+    });
+}
+
+// The attestation comes before its artifact, so that the user does not wait for an artifact that cannot be verified.
+void UpdateChecker::start_download(UpdateDownload download)
+{
+    if (!m_download_observer)
+        m_download_observer = make<DownloadObserver>(*this);
+    if (!m_download_timeout) {
+        m_download_timeout = Core::Timer::create_single_shot(longest_wait_for_data, [this] {
+            if (m_download.has_value())
+                m_downloader.cancel_download(m_download->id);
+        });
+    }
+
+    auto const& url = download.is_attestation ? *download.artifact.attestation : download.artifact.url;
+    auto destination = download.is_attestation ? attestation_path(download.path) : download.path;
+    auto id = m_downloader.download_file(IsPrivate::No, url, LexicalPath { move(destination) },
+        FileDownloader::MayReplaceDestination::Yes, FileDownloader::HTTPResponsePolicy::Default, {},
+        FileDownloader::RequestCredentials::Omit);
+    download.id = id;
+    m_download = move(download);
+
+    // A download can fail before download_file() returns its ID, so its first state is handled here.
+    download_did_update(*m_downloader.download(id));
+}
+
+void UpdateChecker::download_did_update(FileDownloader::Download const& download)
+{
+    if (!m_download.has_value() || m_download->id != download.id)
+        return;
+
+    if (download.status == FileDownloader::DownloadStatus::InProgress) {
+        m_download_timeout->restart();
+        return;
+    }
+    m_download_timeout->stop();
+
+    auto version = m_download->version;
+    switch (download.status) {
+    case FileDownloader::DownloadStatus::InProgress:
+        VERIFY_NOT_REACHED();
+    case FileDownloader::DownloadStatus::Paused:
+        // The downloader pauses a failed download first, and reports the error in a later update.
+        if (!download.error.has_value())
+            return;
+        [[fallthrough]];
+    case FileDownloader::DownloadStatus::Canceled:
+    case FileDownloader::DownloadStatus::Failed:
+        warnln("Unable to download the update: {}", download.error.value_or("The server stopped sending it"_string));
+        if (download.status != FileDownloader::DownloadStatus::Paused)
+            m_download.clear();
+        if (on_download_finished)
+            on_download_finished(version, UpdateDownloadResult::Failed, {});
+        return;
+    case FileDownloader::DownloadStatus::Completed:
+        break;
+    }
+
+    if (m_download->is_attestation) {
+        // The downloader is still telling its observers, so the next download has to wait.
+        Core::deferred_invoke([weak_this = make_weak_ptr(), id = download.id] {
+            if (weak_this && weak_this->m_download.has_value() && weak_this->m_download->id == id)
+                weak_this->attestation_did_download();
+        });
+        return;
+    }
+
+    Threading::ThreadPool::the().submit([version, path = download.destination.string(), size = m_download->artifact.size, sha256 = m_download->artifact.sha256, event_loop = Core::EventLoop::current_weak()] {
+        auto result = check_downloaded_artifact(path, size, sha256);
+        if (result.is_error())
+            (void)FileSystem::remove(path, FileSystem::RecursionMode::Disallowed);
+
+        auto strong_event_loop = event_loop->take();
+        if (!strong_event_loop)
+            return;
+        strong_event_loop->deferred_invoke([version, path, result = move(result)] mutable {
+            auto* update_checker = Application::the().update_checker();
+            if (!update_checker)
+                return;
+            if (result.is_error())
+                update_checker->finish_download(version, result.release_error());
+            else
+                update_checker->finish_download(version, path);
+        });
+    });
+}
+
+void UpdateChecker::attestation_did_download()
+{
+    auto download = m_download.release_value();
+    auto is_attested = is_appimage_attested(attestation_path(download.path), download.version, download.artifact.sha256);
+    if (is_attested.is_error()) {
+        finish_download(download.version, is_attested.release_error());
+        return;
+    }
+    if (!is_attested.value()) {
+        finish_download(download.version, Error::from_string_literal("The attestation does not prove that the AppImage is a release of Ladybird"), UpdateDownloadResult::NotVerified);
+        return;
+    }
+    download.is_attestation = false;
+    start_download(move(download));
+}
+
+void UpdateChecker::finish_download(String const& version, ErrorOr<ByteString> path, UpdateDownloadResult result_of_error)
+{
+    if (m_download.has_value() && m_download->version == version)
+        m_download.clear();
+    if (path.is_error())
+        warnln("Unable to download the update: {}", path.error());
+    if (on_download_finished)
+        on_download_finished(version, path.is_error() ? result_of_error : UpdateDownloadResult::Ready, path.is_error() ? ByteString {} : path.release_value());
 }
 
 #endif

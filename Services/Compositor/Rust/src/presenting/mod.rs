@@ -906,12 +906,13 @@ impl ContextPresenting {
         } else {
             self.pending_stack.plan.take()
         };
-        let (list, wanted) = wanted?;
+        let wanted = wanted?;
         let had_result = completed.is_some();
-        let reuse = || scene.reuse_layer_plan(&list, &wanted);
+        let reuse = || scene.reuse_layer_plan(&wanted);
         let adopt = || {
-            let (planned_for, prepared) = completed?.take();
-            (std::rc::Weak::ptr_eq(&list, &planned_for) && wanted.matches(&prepared.plan.inputs))
+            let prepared = completed?.take();
+            wanted
+                .matches(&prepared.plan.inputs)
                 .then(|| prepared.into_plan("taken"))
         };
         let prefer_held = matches!(request, LayerPlanRequest::PaintByParent)
@@ -926,13 +927,13 @@ impl ContextPresenting {
             (None, LayerPlanRequest::Present(_)) if had_result => ContextScene::make_layer_plan(wanted),
             (None, LayerPlanRequest::PaintByParent) => ContextScene::make_layer_plan(wanted),
             (None, LayerPlanRequest::Early(submit) | LayerPlanRequest::Present(submit)) => {
-                let (pending, task) = PendingLayerPlan::new(list, wanted);
+                let (pending, task) = PendingLayerPlan::new(wanted);
                 self.pending_stack.plan = Some(pending);
                 submit(task);
                 return Some(LayerPlanForFrame::Pending);
             }
         };
-        scene.hold_layer_plan(list, plan.clone());
+        scene.hold_layer_plan(plan.clone());
         Some(LayerPlanForFrame::Held(plan))
     }
 
@@ -1577,11 +1578,18 @@ impl ContextPresenting {
     fn allows_lcd_text(&self, env: &PresentingEnvironment<'_>, frame_inputs: &FrameInputs) -> bool {
         let tree = &frame_inputs.visual_context_tree;
         // LCD coverage follows the physical pixel grid.
-        self.backing_stores.publication() == StorePublication::Published
+        let frame_is_shown_on_physical_pixel_grid = match self.backing_stores.publication() {
+            StorePublication::Unpublished => false,
+            // The UI can resample a frame that it draws at a fractional scale.
+            StorePublication::Published => self.device_pixel_ratio.fract() == 0.0,
+            // DirectComposition shows each pixel of a frame as one pixel of the display, at any scale. The remote layers
+            // of macOS, which has no LCD text, never get here with a pixel order.
+            StorePublication::ShownInRemoteLayer => cfg!(windows),
+        };
+        frame_is_shown_on_physical_pixel_grid
             && !env.scales_frames_to_fit
             // A pinch from zoom 1 keeps the tiles it starts with, scaled, until it rasters at another scale.
             && frame_inputs.raster_scale == 1
-            && self.device_pixel_ratio.fract() == 0.0
             // A blend or backdrop filter that reads the root group needs its original isolation from the canvas fill.
             && !tree.blend_mode_or_backdrop_filter_reads_root_group()
     }

@@ -71,6 +71,21 @@ impl<'w, T: Copy> Part<'w, T> {
         }
     }
 
+    /// Insert while copying a shared list, so the copy has room for
+    /// the new entry and its tail moves only once.
+    fn insert(&mut self, zone: &'w Zone, index: usize, value: T) {
+        match self {
+            Part::Owned(values) => values.insert(index, value),
+            Part::Frozen(values) => {
+                let mut copy = ZoneVec::with_capacity_in(values.len() + 1, zone);
+                copy.extend_from_slice(&values[..index]);
+                copy.push(value);
+                copy.extend_from_slice(&values[index..]);
+                *self = Part::Owned(copy);
+            }
+        }
+    }
+
     /// Freezes the list, and returns another handle of it.
     fn share(&mut self) -> Self {
         let values: &'w [T] = match core::mem::replace(self, Part::new()) {
@@ -175,7 +190,7 @@ pub(super) struct Moved<'n> {
     cells: MovedLists<'n, CellId>,
     contents: MovedLists<'n, (Location, NodeId)>,
     anchors: MovedLists<'n, ((NodeId, Established), NodeId)>,
-    branch_outcomes: MovedLists<'n, (BranchKey, bool)>,
+    branch_outcomes: MovedLists<'n, (BranchKeyId, bool)>,
 }
 
 impl<'n> Moved<'n> {
@@ -235,7 +250,7 @@ impl<'w, K: Ord + Copy, V: Copy> FactMap<'w, K, V> {
         match self.find(&key) {
             Ok(index) if self.as_slice()[index].1 == value => {}
             Ok(index) => self.0.make_mut(zone)[index].1 = value,
-            Err(index) => self.0.make_mut(zone).insert(index, (key, value)),
+            Err(index) => self.0.insert(zone, index, (key, value)),
         }
     }
 
@@ -318,7 +333,7 @@ impl<'w, K: Ord + Copy> FactSet<'w, K> {
 
     fn insert(&mut self, zone: &'w Zone, key: K) {
         if let Err(index) = self.as_slice().binary_search(&key) {
-            self.0.make_mut(zone).insert(index, key);
+            self.0.insert(zone, index, key);
         }
     }
 
@@ -363,17 +378,38 @@ impl<K: PartialEq + Copy> PartialEq for FactSet<'_, K> {
 /// A branch on a condition that tests nothing but the values of its inputs,
 /// which never change, so that a branch decides every later one on the same
 /// values: the condition, and the inputs, where constants are their values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BranchKey {
     condition: u64,
     inputs: [BranchInput; 2],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BranchInput {
     Absent,
     Value(NodeId),
     Constant(u64),
+}
+
+/// The number of a `BranchKey` in `BranchKeys`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BranchKeyId(u32);
+
+/// Numbers for the branch keys of a function.
+// OPTIMIZATION: Facts remember the outcome of every branch on the way to a point, and both edges of each branch copy
+//               that list. So the lists hold these numbers instead of the keys, which are several times as large.
+pub struct BranchKeys<'w>(ZoneMap<'w, BranchKey, BranchKeyId>);
+
+impl<'w> BranchKeys<'w> {
+    pub fn new_in(zone: &'w Zone) -> Self {
+        Self(ZoneMap::new_in(zone))
+    }
+
+    /// The number of `key`, which stays the same from now on.
+    pub fn id(&mut self, key: BranchKey) -> BranchKeyId {
+        let next = BranchKeyId(u32::try_from(self.0.len()).expect("the branches of a graph fit in 2^32"));
+        *self.0.entry(key).or_insert(next)
+    }
 }
 
 impl BranchKey {
@@ -646,7 +682,7 @@ pub(super) struct Facts<'w> {
     anchors: FactMap<'w, (NodeId, Established), NodeId>,
     /// Whether branches on conditions of the values they test alone (see
     /// `BranchKey`) held, where they went the same way on every path here.
-    branch_outcomes: FactMap<'w, BranchKey, bool>,
+    branch_outcomes: FactMap<'w, BranchKeyId, bool>,
 }
 
 impl PartialEq for Facts<'_> {
@@ -806,7 +842,7 @@ impl<'w> Facts<'w> {
 
     /// If this branch already went the same way on every path here, return its outcome.
     /// Otherwise split the facts at the branch, keeping the false edge here and returning the true edge.
-    pub fn split_on_branch(&mut self, key: BranchKey) -> ControlFlow<bool, Self> {
+    pub fn split_on_branch(&mut self, key: BranchKeyId) -> ControlFlow<bool, Self> {
         let index = match self.branch_outcomes.find(&key) {
             Ok(index) => return ControlFlow::Break(self.branch_outcomes.as_slice()[index].1),
             Err(index) => index,
@@ -814,8 +850,8 @@ impl<'w> Facts<'w> {
 
         // Both edges insert the same key into the same sorted list.
         let mut passed = self.share();
-        passed.branch_outcomes.0.make_mut(self.zone).insert(index, (key, true));
-        self.branch_outcomes.0.make_mut(self.zone).insert(index, (key, false));
+        passed.branch_outcomes.0.insert(self.zone, index, (key, true));
+        self.branch_outcomes.0.insert(self.zone, index, (key, false));
         ControlFlow::Continue(passed)
     }
 
@@ -968,10 +1004,15 @@ impl<'w> Facts<'w> {
         self.contents.insert(self.zone, location, value);
     }
 
-    /// `object` gets a new shape: the values that may be it, which are those
-    /// that may have a shape it may have, may have the new shape too.
+    /// Forget the shapes of the object and its possible aliases. Until
+    /// the object is exposed no other value can be the same object.
     pub fn forget_shapes_of(&mut self, object: NodeId) {
         if self.shapes.is_empty() {
+            return;
+        }
+        if self.unexposed.contains(&object) {
+            self.shapes.remove(self.zone, &object);
+            self.anchors.remove(self.zone, &(object, Established::Shapes));
             return;
         }
         match self.shapes(object) {
@@ -984,8 +1025,14 @@ impl<'w> Facts<'w> {
         self.forget_anchors_of_killed_facts();
     }
 
-    /// A store to `offset` of some object, which may alias any object.
-    pub fn forget_named_properties_at(&mut self, offset: u32) {
+    pub fn store_named(&mut self, object: NodeId, offset: u32, value: NodeId) {
+        if !self.unexposed.contains(&object) {
+            self.forget_named_properties_at(offset);
+        }
+        self.set_contents(Location::Named { object, offset }, value);
+    }
+
+    fn forget_named_properties_at(&mut self, offset: u32) {
         if !self
             .contents
             .keys()
@@ -1227,10 +1274,14 @@ mod tests {
 
     #[test]
     fn both_edges_remember_the_outcome_of_a_branch() {
-        let key = |value| BranchKey {
-            condition: 0,
-            inputs: [BranchInput::Value(NodeId(value)), BranchInput::Absent],
+        let mut keys = BranchKeys::new_in(crate::test_zone());
+        let mut key = |value| {
+            keys.id(BranchKey {
+                condition: 0,
+                inputs: [BranchInput::Value(NodeId(value)), BranchInput::Absent],
+            })
         };
+        assert!(key(1) < key(2) && key(2) < key(3));
         let mut failed = facts();
         // Insert between two outcomes that the edges have in common.
         let _ = failed.split_on_branch(key(1));
@@ -1355,6 +1406,32 @@ mod tests {
         };
         facts.apply(&write, &[]);
         assert!(!facts.is_unvalidated(value));
+    }
+
+    #[test]
+    fn stores_to_an_unexposed_object_leave_other_objects_alone() {
+        let (a, b, value) = (NodeId(1), NodeId(2), NodeId(3));
+        let mut facts = facts();
+        facts.set_unexposed(a);
+        facts.set_shapes(b, &[shape(1)]);
+        facts.set_anchor(b, Established::Shapes, b);
+        facts.set_contents(named(b, 0), b);
+
+        for exposed in [false, true] {
+            if exposed {
+                facts.expose(a);
+            }
+            facts.set_shapes(a, &[shape(1)]);
+            facts.set_anchor(a, Established::Shapes, a);
+            facts.store_named(a, 0, value);
+            facts.forget_shapes_of(a);
+            assert_eq!(facts.contents(named(a, 0)), Some(value));
+            assert_eq!(facts.anchor(a, Established::Shapes), None);
+            assert_eq!(facts.shapes(a), None);
+            assert_eq!(facts.contents(named(b, 0)), (!exposed).then_some(b));
+            assert_eq!(facts.anchor(b, Established::Shapes), (!exposed).then_some(b));
+            assert_eq!(facts.shapes(b).is_some(), !exposed);
+        }
     }
 
     #[test]
