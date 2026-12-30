@@ -17,7 +17,6 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URLDecoder
@@ -46,21 +45,12 @@ class Downloads(private val context: Context) {
     data class Status(val state: State, val bytesSoFar: Long, val totalBytes: Long)
 
     private val manager = context.getSystemService(DownloadManager::class.java)
-    private val file = File(context.filesDir, "downloads.json")
+    private val file = JsonFile(File(context.filesDir, "downloads.json"))
     val entries = mutableListOf<Entry>()
 
     init {
-        try {
-            if (file.exists()) {
-                val array = JSONArray(file.readText())
-                for (i in 0 until array.length()) {
-                    val o = array.getJSONObject(i)
-                    entries.add(Entry(o.getLong("id"), o.getString("fileName"), o.getString("url"), o.optString("mimeType"), o.optLong("started"), o.optString("contentUri").ifEmpty { null }))
-                }
-            }
-        } catch (e: Exception) {
-            entries.clear()
-        }
+        file.read { Entry(it.getLong("id"), it.getString("fileName"), it.getString("url"), it.optString("mimeType"), it.optLong("started"), it.optString("contentUri").ifEmpty { null }) }
+            .let(entries::addAll)
     }
 
     /** Starts a download and returns its entry, or throws with a message suitable for the user. */
@@ -201,14 +191,10 @@ class Downloads(private val context: Context) {
     }
 
     private fun save() {
-        val array = JSONArray()
-        entries.filter { !it.isPrivate }.take(MAX_ENTRIES).forEach {
-            array.put(JSONObject().put("id", it.id).put("fileName", it.fileName).put("url", it.url).put("mimeType", it.mimeType)
-                .put("started", it.started).put("contentUri", it.contentUri ?: ""))
-        }
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(array.toString())
-        tmp.renameTo(file)
+        file.write(entries.filter { !it.isPrivate }.take(MAX_ENTRIES).map {
+            JSONObject().put("id", it.id).put("fileName", it.fileName).put("url", it.url).put("mimeType", it.mimeType)
+                .put("started", it.started).put("contentUri", it.contentUri ?: "")
+        })
     }
 
     companion object {

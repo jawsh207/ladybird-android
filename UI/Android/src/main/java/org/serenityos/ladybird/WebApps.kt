@@ -14,7 +14,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -69,29 +68,19 @@ data class WebApp(
 
 /** The apps installed from sites, and their icons, kept in the app's private storage. */
 class WebApps(context: Context) {
-    private val file = File(context.filesDir, "web-apps.json")
+    private val file = JsonFile(File(context.filesDir, "web-apps.json"), isPrecious = true)
     private val iconDirectory = File(context.filesDir, "web-app-icons")
     private val apps = mutableMapOf<String, WebApp>()
 
     init {
-        runCatching {
-            if (file.exists()) {
-                val array = JSONArray(file.readText())
-                for (i in 0 until array.length())
-                    WebApp.fromJson(array.getJSONObject(i))?.let { apps[it.id] = it }
-            }
-        }
+        file.read(WebApp::fromJson).forEach { apps[it.id] = it }
     }
 
     operator fun get(id: String): WebApp? = apps[id]
 
     fun add(app: WebApp, icon: Bitmap?) {
         apps[app.id] = app
-        val array = JSONArray()
-        apps.values.forEach { array.put(it.toJson()) }
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(array.toString())
-        tmp.renameTo(file)
+        file.write(apps.values.map { it.toJson() })
         if (icon != null) {
             iconDirectory.mkdirs()
             runCatching { File(iconDirectory, iconFileName(app.id)).outputStream().use { icon.compress(Bitmap.CompressFormat.PNG, 100, it) } }

@@ -9,6 +9,8 @@ explains how releases are made.
 
 ### Fixed
 - A page's other videos no longer stop when the phone's decoder fails at the end of an H.264 or H.265 video.
+- The app no longer crashes when the phone's storage is full.
+- Bookmarks and installed sites are no longer lost if the phone turns off just as the app saves them.
 
 ## 0.4.5.2 (2026-12-30)
 
