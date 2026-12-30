@@ -29,6 +29,11 @@ Utf16FlyString input_type_keyword(HTMLInputElement const& input)
     return Utf16FlyString::adopt_raw(DOM::RustFFI::rust_html_input_type_keyword(&input));
 }
 
+static HTMLFormElement* form_owner(HTMLInputElement const& input)
+{
+    return static_cast<HTMLFormElement*>(const_cast<DOM::Node*>(DOM::RustFFI::rust_html_input_form_owner(&input)));
+}
+
 static bool is_autofill_field(HTMLInputElement const& input)
 {
     using enum InputTypeState;
