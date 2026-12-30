@@ -46,6 +46,13 @@ void View::forward_android_callbacks_to_ui()
         if (auto* ui = ConnectionFromUI::the())
             ui->send<Messages::HubClient::ViewScrolledToTopChange>(view_id(), scrolled_to_top);
     };
+
+    on_external_url_failure = [this](URL::URL const& url) {
+        if (auto* ui = ConnectionFromUI::the())
+            ui->send<Messages::HubClient::ViewExternalUrlFailed>(view_id(), url);
+    };
+}
+
 }
 
 void View::allow_host_without_https(String host)
