@@ -4490,7 +4490,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             Thread {
                 val manifest = WebApps.fetchManifest(manifestUrl, content.url)
-                val icon = manifest?.let { WebApps.fetchIcon(it, content.url) }
+                val icon = manifest?.let { WebApps.fetchIcon(this, it, content.url) }
                 runOnUiThread {
                     if (isDestroyed)
                         return@runOnUiThread

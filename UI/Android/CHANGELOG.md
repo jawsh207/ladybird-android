@@ -18,6 +18,7 @@ explains how releases are made.
 - Bookmarks and installed sites are no longer lost if the phone turns off just as the app saves them.
 - Files that a page makes itself, such as pictures, are no longer damaged when you download them from a `data:` address.
 - A site no longer gets a new passkey that the phone couldn't save.
+- Installing a site no longer closes the browser if its icon is a very long image.
 
 ## 0.4.5.2 (2026-12-30)
 

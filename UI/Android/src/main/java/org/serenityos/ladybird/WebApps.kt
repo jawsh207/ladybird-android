@@ -293,27 +293,16 @@ class WebApps(context: Context) {
          * The app's icon, drawn for the launcher to cut to its shape: a maskable icon fills it, and another icon is
          * put on the app's background color. Null if no icon could be fetched. Call off the main thread.
          */
-        fun fetchIcon(manifest: Manifest, documentUrl: String): Bitmap? {
+        fun fetchIcon(context: Context, manifest: Manifest, documentUrl: String): Bitmap? {
             // The smallest icon that is big enough, else the biggest. Maskable icons are made to be cut to a shape.
             fun best(icons: List<Icon>) = icons.filter { it.size >= 192 }.minByOrNull { it.size } ?: icons.maxByOrNull { it.size }
             val candidates = listOfNotNull(best(manifest.icons.filter { it.isMaskable }), best(manifest.icons.filter { it.isAny }))
             for (icon in candidates) {
                 val bytes = download(icon.url, documentUrl, MAXIMUM_ICON_BYTES, "image/png, image/webp, image/*") ?: continue
-                val bitmap = decode(bytes) ?: continue
+                val bitmap = IconDecoder.decode(context, bytes, ICON_SIZE) ?: continue
                 return compose(bitmap, icon.isMaskable, manifest.app.backgroundColor)
             }
             return null
-        }
-
-        private fun decode(bytes: ByteArray): Bitmap? {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
-                return null
-            var sample = 1
-            while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= ICON_SIZE)
-                sample *= 2
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
         }
 
         private fun compose(icon: Bitmap, isMaskable: Boolean, backgroundColor: Int?): Bitmap {
