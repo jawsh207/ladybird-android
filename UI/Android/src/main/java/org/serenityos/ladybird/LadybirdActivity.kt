@@ -1807,17 +1807,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val url = tab.url
             binding.urlField.setText(when {
                 url == Tab.NEW_TAB_URL -> ""
-                tab.isReaderView -> displayUrl(tab.pageUrl)
-                webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) -> webApp.name
-                customTab != null -> displayUrl(Regex("^https?://[^/?#]*", RegexOption.IGNORE_CASE).find(url)?.value ?: url)
-                else -> displayUrl(url)
+                tab.isReaderView -> displayUrl(tab.pageUrl, tab.pageUrl.startsWith("https://"))
+                webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) && (tab.isConnectionSecure || !url.startsWith("https://")) -> webApp.name
+                customTab != null -> displayUrl(Regex("^https?://[^/?#]*", RegexOption.IGNORE_CASE).find(url)?.value ?: url, tab.isConnectionSecure)
+                else -> displayUrl(url, tab.isConnectionSecure)
             })
             binding.securityIcon.setImageResource(
                 when {
                     url == Tab.NEW_TAB_URL -> if (tab.isIncognito) R.drawable.ic_incognito else R.drawable.ic_search
                     tab.isReaderView -> R.drawable.ic_list
                     tab.isErrorPage -> R.drawable.ic_info
-                    url.startsWith("https://") -> R.drawable.ic_lock
+                    tab.isConnectionSecure -> R.drawable.ic_lock
                     else -> R.drawable.ic_info
                 }
             )
@@ -1836,12 +1836,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * The address as the address bar shows it. The end of the host tells whose site it is, so a host that doesn't fit
      * loses its start, and the user name that can come before the host, which can look like another site, is left out.
      */
-    private fun displayUrl(url: String): CharSequence {
+    private fun displayUrl(url: String, isSecure: Boolean): CharSequence {
         val match = Regex("^(https?://)([^/?#]*)(.*)$", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).find(url)
             ?: return url.removeSuffix("/")
-        val (scheme, authority, rest) = match.destructured
+        val (_, authority, rest) = match.destructured
         val host = authority.substringAfterLast('@')
-        val isSecure = scheme.equals("https://", ignoreCase = true)
         val prefix = if (isSecure) "" else getString(R.string.not_secure) + "  "
         val field = binding.urlField
         val room = field.width - field.paddingStart - field.paddingEnd - field.paint.measureText(prefix)
@@ -3800,7 +3799,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab ?: return
         if (tab.url == Tab.NEW_TAB_URL)
             return
-        val secure = tab.url.startsWith("https://")
+        val secure = tab.isConnectionSecure
         val host = BrowserStore.hostOf(tab.url)
         val origin = BrowserStore.originOf(tab.url)
         val (rows, refresh) = SettingsPage.rows(this) {

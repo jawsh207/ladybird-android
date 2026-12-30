@@ -58,6 +58,9 @@ class WebViewImplementation(private val view: WebView) {
     /** The ID of the view in the Hub, which extensions know the tab by. */
     val viewId: Long get() = nativeViewId(nativeInstance)
 
+    /** Whether the user chose to trust a certificate of the page's site that failed. The site can be anyone's then. */
+    val hasCertificateException: Boolean get() = isInitialized && nativeHasCertificateException(nativeInstance)
+
     fun loadURL(url: String) {
         view.autofill.cancel()
         nativeLoadURL(nativeInstance, url)
@@ -370,6 +373,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeObjectInit(isPrivate: Boolean, existingViewId: Long, devicePixelRatio: Float, refreshRate: Float): Long
     private external fun nativeObjectDispose(instance: Long)
     private external fun nativeViewId(instance: Long): Long
+    private external fun nativeHasCertificateException(instance: Long): Boolean
 
     private external fun nativeDrawIntoBitmap(instance: Long, bitmap: Bitmap)
     private external fun nativeSetSurface(instance: Long, surface: android.view.Surface?)
