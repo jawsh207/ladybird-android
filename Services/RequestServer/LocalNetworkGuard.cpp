@@ -6,6 +6,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
@@ -30,6 +31,11 @@ bool LocalNetworkGuard::remember_host(String const&, HostLocation) { return fals
 
 static constexpr size_t maximum_remembered_hosts = 16384;
 
+// Once this many hosts of a registrable domain had an address on the internet, all of its hosts are taken to have had one.
+// This is remembered as the domain with a dot before it. One site with names without end can't fill the memory this way,
+// which would keep the user from every device of the local network that has a name.
+static constexpr size_t maximum_remembered_hosts_per_domain = 64;
+
 // The registrable domains of hosts with a local address that the user navigated to. The hosts of one belong together, such
 // as those of services on the same network that share a login.
 static HashTable<String>& navigated_local_domains()
@@ -45,6 +51,22 @@ static HashTable<String>& public_hosts()
     return hosts;
 }
 
+static String registrable_domain_of(String const& host)
+{
+    return URL::Host { String { host } }.registrable_domain().value_or(host);
+}
+
+static HashMap<String, size_t>& public_hosts_per_domain()
+{
+    static auto& counts = *new HashMap<String, size_t>;
+    return counts;
+}
+
+static String whole_domain(String const& domain)
+{
+    return MUST(String::formatted(".{}", domain));
+}
+
 bool LocalNetworkGuard::remember_host(String const& host, HostLocation location)
 {
     auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_domains();
@@ -58,6 +80,8 @@ bool LocalNetworkGuard::remember_host(String const& host, HostLocation location)
         hosts.clear();
     }
     hosts.set(host);
+    if (location == HostLocation::Internet && !host.bytes_as_string_view().starts_with('.'))
+        ++public_hosts_per_domain().ensure(registrable_domain_of(host));
     return true;
 }
 
@@ -66,7 +90,9 @@ void LocalNetworkGuard::did_reach_host(HostLocation location) const
     // Addresses stay what they are.
     if (!m_is_domain)
         return;
-    auto const& host = location == HostLocation::Internet ? m_host : m_domain;
+    auto host = location == HostLocation::Internet ? m_host : m_domain;
+    if (location == HostLocation::Internet && public_hosts_per_domain().get(m_domain).value_or(0) >= maximum_remembered_hosts_per_domain)
+        host = whole_domain(m_domain);
     if (!remember_host(host, location))
         return;
     // The service tells the UI process, which passes it on to the other RequestServers of the session.
@@ -164,7 +190,7 @@ static bool names_a_local_host(URL::Host const& host)
 
 static bool was_on_internet(String const& host)
 {
-    if (public_hosts().contains(host))
+    if (public_hosts().contains(host) || public_hosts().contains(whole_domain(registrable_domain_of(host))))
         return true;
     return public_hosts().size() >= maximum_remembered_hosts && !names_a_local_host(URL::Host { String { host } });
 }
