@@ -4280,13 +4280,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 when (which) {
                     0 -> settings.setDnsServer(null)
                     labels.size - 1 -> {
-                        promptForText(getString(R.string.custom_dns_title), getString(R.string.custom_dns_hint), current?.let { "${it.server}:${it.port}" } ?: "") { text ->
-                            val server = text.trim().substringBeforeLast(':').ifEmpty { text.trim() }
-                            val port = text.trim().substringAfterLast(':', "").toIntOrNull()
-                            if (server.isNotEmpty()) {
-                                val overTls = port == null || port == 853
-                                settings.setDnsServer(EngineSettings.DnsServer(server, port ?: 853, overTls, current?.dnssec ?: false))
-                            }
+                        promptForText(getString(R.string.custom_dns_title), getString(R.string.custom_dns_hint), current?.address ?: "") { text ->
+                            EngineSettings.DnsServer.parse(text, current?.dnssec ?: false)?.let { settings.setDnsServer(it) }
                             refreshSettingsPages()
                         }
                         return@setSingleChoiceItems

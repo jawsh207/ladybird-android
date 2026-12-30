@@ -141,7 +141,37 @@ class EngineSettings(private val readJson: () -> String, private val sendChanges
 
     fun setGlobalPrivacyControl(enabled: Boolean) = set("globalPrivacyControl", enabled)
 
-    data class DnsServer(val server: String, val port: Int, val overTls: Boolean, val dnssec: Boolean)
+    data class DnsServer(val server: String, val port: Int, val overTls: Boolean, val dnssec: Boolean) {
+        /** What the user types for it, which [parse] reads. */
+        val address get() = if (':' in server) "[$server]:$port" else "$server:$port"
+
+        companion object {
+            private const val TLS_PORT = 853
+
+            /**
+             * The server at an address that the user typed, or null if it isn't one: a name or an IP address, and a port
+             * after a colon. An IPv6 address, which has colons itself, needs brackets if there's a port. Without a port,
+             * the server is asked over TLS.
+             */
+            fun parse(text: String, dnssec: Boolean): DnsServer? {
+                val address = text.trim()
+                val (server, port) = when {
+                    address.startsWith("[") -> {
+                        val rest = address.substringAfter(']', "?")
+                        if (rest.isNotEmpty() && !rest.startsWith(":"))
+                            return null
+                        address.substring(1).substringBefore(']') to rest.ifEmpty { null }?.drop(1)
+                    }
+                    address.count { it == ':' } == 1 -> address.substringBefore(':') to address.substringAfter(':')
+                    else -> address to null
+                }
+                if (server.isEmpty() || server.any { it.isWhitespace() || it in "[]/" })
+                    return null
+                val number = if (port == null) TLS_PORT else port.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+                return DnsServer(server, number, number == TLS_PORT, dnssec)
+            }
+        }
+    }
 
     /** The DNS server to resolve with, or none to use the system's. */
     val dnsServer: DnsServer?
