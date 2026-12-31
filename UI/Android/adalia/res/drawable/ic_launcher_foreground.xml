@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The two spots of Adalia bipunctata, and the line where its wings meet. A launcher that tints icons shows only these. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#1E1310" android:pathData="M52.7,0h2.6v108h-2.6z" />
+    <path android:fillColor="#1E1310" android:pathData="M30.1,54a8.4,8.4 0,1 1,16.8 0a8.4,8.4 0,1 1,-16.8 0z" />
+    <path android:fillColor="#1E1310" android:pathData="M61.1,54a8.4,8.4 0,1 1,16.8 0a8.4,8.4 0,1 1,-16.8 0z" />
+</vector>
