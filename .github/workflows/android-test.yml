@@ -27,7 +27,6 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
     name: Build for ${{ matrix.abi }}
     runs-on: ubuntu-24.04
     # A build with nothing cached takes hours on the runner's 4 cores.
