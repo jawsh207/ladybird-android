@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- On phones with one or more cores much faster than the others, such as the Pixel 10 Pro XL, the page on screen stays on
+  those, which makes it faster.
+
 ## 0.4.5.2 (2026-12-30)
 
 ### Added
