@@ -7,6 +7,7 @@
 # It stops with an error when something that it expects to replace is gone, rather than build an app that is half
 # Vedalia.
 
+import os
 import pathlib
 import re
 import shutil
@@ -101,6 +102,12 @@ def rename(text):
 def main():
     if 'applicationId = "org.unllock.ladybird"' not in (ANDROID / "build.gradle.kts").read_text(encoding="utf-8"):
         sys.exit("build.gradle.kts doesn't have Vedalia's app ID. Was this run before?")
+
+    # A build without a version of its own has Vedalia's.
+    if version_name := os.environ.get("ADALIA_VERSION_NAME"):
+        version_code = int(os.environ["ADALIA_VERSION_CODE"])
+        replace_once(ANDROID / "build.gradle.kts", "versionCode = appVersionCode", f"versionCode = {version_code}")
+        replace_once(ANDROID / "build.gradle.kts", "versionName = appVersion\n", f'versionName = "{version_name}"\n')
 
     # The links in the "About" text are found by these addresses. Ours is added to them.
     replace_once(
