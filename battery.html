@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Battery test</title>
+<style>
+body { margin: 0; font: 16px/1.5 sans-serif; background: #fff; color: #222; }
+#bar { position: fixed; z-index: 9; left: 0; right: 0; top: 0; padding: 10px 14px; background: #fff; border-bottom: 1px solid #999; font: bold 15px/1.4 sans-serif; white-space: pre-line; }
+#page { padding: 80px 14px 40px; }
+button { font: bold 20px sans-serif; padding: 14px 22px; margin: 8px 0; }
+.card { border: 1px solid #ccc; border-radius: 10px; padding: 10px; margin: 10px 0; box-shadow: 0 1px 4px rgba(0, 0, 0, .2); }
+.row { display: flex; gap: 8px; align-items: center; }
+.row span { flex: 1; }
+.dot { width: 36px; height: 36px; border-radius: 50%; }
+.match { background: #ffe9a8; }
+</style>
+<div id="bar">Battery test</div>
+<div id="page">
+<p>Does the same work on a fixed schedule: opens an article, scrolls it, searches it and pauses to read.</p>
+<button id="start">Start</button>
+</div>
+<script>
+const MINUTES = Number(new URLSearchParams(location.search).get("minutes")) || 45;
+const CYCLE = 15000;
+const CYCLES = Math.max(1, Math.round(MINUTES * 60000 / CYCLE));
+const WORDS = "river stone market window garden letter morning engine paper winter coffee bridge harbor music simple number valley silver candle forest".split(" ");
+const bar = document.getElementById("bar");
+const page = document.getElementById("page");
+let seed = 1, busy = 0, left = 0, lateFrames = 0, frames = 0, started, lock, lockNote = "";
+const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+const word = () => WORDS[Math.floor(random() * WORDS.length)];
+const words = count => Array.from({ length: count }, word).join(" ");
+const until = time => new Promise(done => setTimeout(done, Math.max(0, time - performance.now())));
+
+function work(task) {
+    const before = performance.now();
+    task();
+    document.body.offsetHeight;
+    busy += performance.now() - before;
+}
+
+function openArticle() {
+    const parts = [];
+    for (let i = 0; i < 120; ++i) {
+        parts.push(`<div class="card"><h3>${words(5)}</h3><div class="row"><div class="dot" style="background:hsl(${Math.floor(random() * 360)},60%,60%)"></div><span>${words(8)}</span><b>${i}</b></div><p>${words(45)}</p></div>`);
+    }
+    page.innerHTML = parts.join("");
+    scrollTo(0, 0);
+}
+
+function search(term) {
+    for (const card of page.children)
+        card.classList.toggle("match", card.textContent.includes(term));
+}
+
+function flick(distance, duration) {
+    return new Promise(done => {
+        const from = scrollY;
+        let begin, last;
+        requestAnimationFrame(function step(now) {
+            begin ??= now;
+            if (last !== undefined) {
+                ++frames;
+                if (now - last > 25)
+                    ++lateFrames;
+            }
+            last = now;
+            const progress = Math.min(1, (now - begin) / duration);
+            scrollTo(0, from + distance * (1 - (1 - progress) ** 3));
+            progress < 1 ? requestAnimationFrame(step) : done();
+        });
+    });
+}
+
+async function keepScreenOn() {
+    try {
+        lock = await navigator.wakeLock.request("screen");
+        lockNote = "";
+    } catch (error) {
+        lockNote = "\nCould not keep the screen on: set the screen timeout to 30 minutes and touch it now and then.";
+    }
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (!started)
+        return;
+    if (document.hidden)
+        ++left;
+    else
+        keepScreenOn();
+});
+
+async function run() {
+    await keepScreenOn();
+    started = new Date();
+    const begin = performance.now();
+    for (let cycle = 0; cycle < CYCLES; ++cycle) {
+        const at = begin + cycle * CYCLE;
+        await until(at);
+        bar.textContent = `Running, ${Math.ceil((CYCLES - cycle) * CYCLE / 60000)} min left${lockNote}`;
+        work(openArticle);
+        for (let i = 0; i < 4; ++i) {
+            await until(at + 1500 + i * 2500);
+            await flick(1400, 900);
+        }
+        for (let i = 0; i < 6; ++i) {
+            await until(at + 11500 + i * 200);
+            work(() => search(word()));
+        }
+        await until(at + 13000);
+        await flick(-3000, 900);
+    }
+    await until(begin + CYCLES * CYCLE);
+    const minutes = (performance.now() - begin) / 60000;
+    started = started.toLocaleTimeString();
+    page.innerHTML = "<p>Write down the battery percentage now.</p>";
+    scrollTo(0, 0);
+    bar.textContent = `Done: ${CYCLES} rounds in ${minutes.toFixed(1)} min\nStarted ${started}, ended ${new Date().toLocaleTimeString()}\nPage work: ${(busy / CYCLES).toFixed(0)} ms a round\nLate frames: ${lateFrames} of ${frames}${left ? `\nNot valid: the page was left ${left} times` : ""}`;
+    started = undefined;
+    lock?.release();
+}
+document.getElementById("start").onclick = run;
+</script>
