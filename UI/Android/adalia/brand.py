@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Turns the sources of Vedalia into those of Adalia, in place: its name, app ID, icon, links and "About" text.
+# Turns the sources of Vedalia into those of Adalia, in place: its name, app ID, icon, colors, links and "About" text.
 #
 # Builds run it on a fresh checkout, and what it changes is never committed. So the branch only adds files to
 # Vedalia's, and merging a new version of Vedalia doesn't conflict with its new name in every language.
@@ -31,6 +31,36 @@ ABOUT_TEXT = (
     f"ladybird.org · github.com/{UPSTREAM_REPOSITORY} · github.com/{REPOSITORY}"
 )
 
+# The colors of the brand: the red of a two-spot ladybird's wings around the page, which is darker in the dark theme,
+# and for what can be pressed. Text passes WCAG's 4.5:1 on each. Vedalia's names for them stay, as layouts use them.
+COLORS = {
+    "values": {
+        "brand_indigo": "#FFB12D0F",
+        "brand_indigo_900": "#FF4A1306",
+        "brand_violet_100": "#FFFFB59E",
+        "brand_violet_10": "#FFFFD9CC",
+        "accent": "#FFC0330F",
+        "accent_tint": "#14C0330F",
+        "ntp_hero_bottom": "#FF3A0D04",
+        "ntp_hero_light": "#40FF8A5C",
+        "ntp_card": "#FFFFF1EC",
+        "tile_1": "#FFB12D0F",
+        "tile_2": "#FF8F2A12",
+        "tile_3": "#FFD0431C",
+        "tile_4": "#FF7A3B1E",
+        "tile_5": "#FFA8481F",
+        "tile_6": "#FF5E2A1C",
+        "incognito_toolbar": "#FF1F1F22",
+        "incognito_omnibox": "#FF2D2D31",
+        "incognito_border": "#FF424247",
+        "incognito_text_secondary": "#FFD3D3D8",
+    },
+    "values-night": {
+        "accent": "#FFFF9A7A",
+        "accent_tint": "#24FF9A7A",
+    },
+}
+
 
 def edit(path, change):
     text = path.read_text(encoding="utf-8")
@@ -52,6 +82,14 @@ def replace_string(path, name, value):
     if len(pattern.findall(text)) != 1:
         sys.exit(f"{path}: expected the string {name} once")
     path.write_text(pattern.sub(lambda match: match[1] + value + match[2], text), encoding="utf-8")
+
+
+def replace_color(path, name, value):
+    text = path.read_text(encoding="utf-8")
+    new_text, count = re.subn(rf'(<color name="{name}">)[^<]*(</color>)', rf"\g<1>{value}\g<2>", text)
+    if count != 1:
+        sys.exit(f"{path}: expected the color {name} once, but it's there {count} times")
+    path.write_text(new_text, encoding="utf-8")
 
 
 def rename(text):
@@ -90,6 +128,11 @@ def main():
     )
     replace_string(RESOURCES / "values/strings.xml", "app_label", "Adalia")
     replace_string(RESOURCES / "values/strings.xml", "app_name_subtitle", "based on Ladybird")
+
+    for directory, colors in COLORS.items():
+        for name, value in colors.items():
+            replace_color(RESOURCES / directory / "colors.xml", name, value)
+    replace_once(RESOURCES / "drawable/bg_frame_rate.xml", "#B3190C4A", "#B34A1306")
 
     # A debug build has the same icon. Its label tells it apart.
     (ANDROID / "src/debug/res/drawable/ic_launcher_background.xml").unlink(missing_ok=True)
