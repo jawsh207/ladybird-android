@@ -8,6 +8,8 @@ explains how releases are made.
 ## Unreleased
 
 ### Fixed
+- The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
+  storage.
 - A page's other videos no longer stop when the phone's decoder fails at the end of an H.264 or H.265 video.
 - The app no longer freezes for a while when a large download is done.
 - A finished download is no longer lost if the app closes while it copies the file into the Downloads folder.
@@ -52,6 +54,8 @@ explains how releases are made.
 ### Fixed
 - On some phones, such as a Poco F5 with Android 17, pages crashed or the app didn't start, as its sandbox stopped a
   step that the phone's system takes to look up a file.
+- When the phone was locked just after the app was opened, the app could stop with "Vedalia couldn't start its browser
+  process" once the phone was unlocked. The time that the phone keeps the app frozen no longer counts as time to answer.
 
 ## 0.4.5.1 (2026-12-28)
 
