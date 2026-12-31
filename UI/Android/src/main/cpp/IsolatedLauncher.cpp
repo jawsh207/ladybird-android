@@ -62,6 +62,7 @@ cpu_set_t s_all_cores;
 // How often it looked for them since the pages came to the foreground.
 int s_looks_at_cores = 0;
 
+#if defined(__aarch64__)
 // Whether a kind of core is one of ARM's Cortex-X, from the register that says what a core is.
 bool is_fastest_kind_of_core(uint64_t kind)
 {
@@ -80,6 +81,7 @@ bool is_fastest_kind_of_core(uint64_t kind)
         return false;
     }
 }
+#endif
 
 // Moves the calling thread to each core to see what it is, as Android may not let the process read the list of them.
 void find_fastest_cores()
