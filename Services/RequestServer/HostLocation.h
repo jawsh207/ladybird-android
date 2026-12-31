@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <AK/StringView.h>
 #include <AK/Types.h>
 
 namespace RequestServer {
@@ -17,5 +18,11 @@ enum class HostLocation : u8 {
     // A host of this registrable domain had an address on the local network, and the user navigated to it.
     NavigatedLocalNetwork,
 };
+
+// Whether the host is one of those that a domain with a dot before it stands for: the domain and everything below it.
+inline bool is_among_hosts(StringView host, StringView domain_with_dot)
+{
+    return host.ends_with(domain_with_dot) || host == domain_with_dot.substring_view(1);
+}
 
 }

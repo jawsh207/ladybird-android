@@ -14,7 +14,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -22,6 +21,7 @@ import java.net.HttpURLConnection
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URL
+import java.security.MessageDigest
 
 /** A site installed as an app, from its web app manifest (https://w3c.github.io/manifest/). */
 data class WebApp(
@@ -69,17 +69,17 @@ data class WebApp(
 
 /** The apps installed from sites, and their icons, kept in the app's private storage. */
 class WebApps(context: Context) {
-    private val file = File(context.filesDir, "web-apps.json")
+    private val file = JsonFile(File(context.filesDir, "web-apps.json"), isPrecious = true)
     private val iconDirectory = File(context.filesDir, "web-app-icons")
     private val apps = mutableMapOf<String, WebApp>()
 
     init {
-        runCatching {
-            if (file.exists()) {
-                val array = JSONArray(file.readText())
-                for (i in 0 until array.length())
-                    WebApp.fromJson(array.getJSONObject(i))?.let { apps[it.id] = it }
-            }
+        file.read(WebApp::fromJson).forEach { apps[it.id] = it }
+        // The icons had names that two apps could share.
+        for (id in apps.keys) {
+            val oldIcon = File(iconDirectory, "%08x.png".format(id.hashCode()))
+            if (oldIcon.exists())
+                oldIcon.renameTo(iconFile(id))
         }
     }
 
@@ -87,21 +87,17 @@ class WebApps(context: Context) {
 
     fun add(app: WebApp, icon: Bitmap?) {
         apps[app.id] = app
-        val array = JSONArray()
-        apps.values.forEach { array.put(it.toJson()) }
-        val tmp = File(file.path + ".tmp")
-        tmp.writeText(array.toString())
-        tmp.renameTo(file)
+        file.write(apps.values.map { it.toJson() })
         if (icon != null) {
             iconDirectory.mkdirs()
-            runCatching { File(iconDirectory, iconFileName(app.id)).outputStream().use { icon.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+            runCatching { iconFile(app.id).outputStream().use { icon.compress(Bitmap.CompressFormat.PNG, 100, it) } }
         }
     }
 
     /** The icon that Android shows for the app among recent apps. */
-    fun icon(id: String): Bitmap? = runCatching { BitmapFactory.decodeFile(File(iconDirectory, iconFileName(id)).path) }.getOrNull()
+    fun icon(id: String): Bitmap? = runCatching { BitmapFactory.decodeFile(iconFile(id).path) }.getOrNull()
 
-    private fun iconFileName(id: String) = "%08x.png".format(id.hashCode())
+    private fun iconFile(id: String) = File(iconDirectory, "${keyOf(id)}.png")
 
     /** What a manifest says about the app, with its icons still to be fetched. */
     class Manifest(val app: WebApp, val icons: List<Icon>)
@@ -113,6 +109,10 @@ class WebApps(context: Context) {
         private const val MAXIMUM_ICON_BYTES = 4 * 1024 * 1024
         /** Adaptive icons are 108 dp, of which the launcher shows the middle 72 dp or less. */
         const val ICON_SIZE = 432
+
+        /** A short name for the app with this id. No site can make up an id that has the name of another's. */
+        fun keyOf(id: String): String =
+            MessageDigest.getInstance("SHA-256").digest(id.toByteArray()).joinToString("") { "%02x".format(it) }
 
         /** Whether the page's connection is secure, as only such sites may be installed. The device itself counts. */
         fun isSecure(url: String): Boolean {
@@ -293,27 +293,16 @@ class WebApps(context: Context) {
          * The app's icon, drawn for the launcher to cut to its shape: a maskable icon fills it, and another icon is
          * put on the app's background color. Null if no icon could be fetched. Call off the main thread.
          */
-        fun fetchIcon(manifest: Manifest, documentUrl: String): Bitmap? {
+        fun fetchIcon(context: Context, manifest: Manifest, documentUrl: String): Bitmap? {
             // The smallest icon that is big enough, else the biggest. Maskable icons are made to be cut to a shape.
             fun best(icons: List<Icon>) = icons.filter { it.size >= 192 }.minByOrNull { it.size } ?: icons.maxByOrNull { it.size }
             val candidates = listOfNotNull(best(manifest.icons.filter { it.isMaskable }), best(manifest.icons.filter { it.isAny }))
             for (icon in candidates) {
                 val bytes = download(icon.url, documentUrl, MAXIMUM_ICON_BYTES, "image/png, image/webp, image/*") ?: continue
-                val bitmap = decode(bytes) ?: continue
+                val bitmap = IconDecoder.decode(context, bytes, ICON_SIZE) ?: continue
                 return compose(bitmap, icon.isMaskable, manifest.app.backgroundColor)
             }
             return null
-        }
-
-        private fun decode(bytes: ByteArray): Bitmap? {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0)
-                return null
-            var sample = 1
-            while (minOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= ICON_SIZE)
-                sample *= 2
-            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
         }
 
         private fun compose(icon: Bitmap, isMaskable: Boolean, backgroundColor: Int?): Bitmap {

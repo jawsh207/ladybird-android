@@ -7,7 +7,6 @@
 package org.serenityos.ladybird
 
 import android.content.Context
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
@@ -26,25 +25,19 @@ class BrowserStore(context: Context) {
     /** The tabs the user closed, most recent first, for reopening them later. Incognito tabs never go here. */
     val closedTabs = mutableListOf<ClosedTabEntry>()
 
+    private val historyFile = JsonFile(File(dir, "history.json"))
+    private val bookmarksFile = JsonFile(File(dir, "bookmarks.json"), isPrecious = true)
+    private val closedTabsFile = JsonFile(File(dir, "closed_tabs.json"))
+    private val tabsFile = JsonFile(File(dir, "tabs.json"))
+    private val tabGroupsFile = JsonFile(File(dir, "tab_groups.json"))
+
     init {
-        readArray("history.json")?.let { array ->
-            for (i in 0 until array.length()) {
-                val o = array.getJSONObject(i)
-                history.add(HistoryEntry(o.getString("url"), o.optString("title"), o.optLong("lastVisit"), o.optInt("visitCount", 1)))
-            }
-        }
-        readArray("bookmarks.json")?.let { array ->
-            for (i in 0 until array.length()) {
-                val o = array.getJSONObject(i)
-                bookmarks.add(Bookmark(o.getString("url"), o.optString("title"), o.optLong("added")))
-            }
-        }
-        readArray("closed_tabs.json")?.let { array ->
-            for (i in 0 until array.length()) {
-                val o = array.getJSONObject(i)
-                closedTabs.add(ClosedTabEntry(o.getString("url"), o.optString("title"), o.optLong("closed"), o.optLong("tabId", -1)))
-            }
-        }
+        historyFile.read { HistoryEntry(it.getString("url"), it.optString("title"), it.optLong("lastVisit"), it.optInt("visitCount", 1)) }
+            .let(history::addAll)
+        bookmarksFile.read { Bookmark(it.getString("url"), it.optString("title"), it.optLong("added")) }
+            .let(bookmarks::addAll)
+        closedTabsFile.read { ClosedTabEntry(it.getString("url"), it.optString("title"), it.optLong("closed"), it.optLong("tabId", -1)) }
+            .let(closedTabs::addAll)
     }
 
     // --- Settings ---
@@ -205,19 +198,19 @@ class BrowserStore(context: Context) {
 
     fun removeHistory(entry: HistoryEntry) {
         history.remove(entry)
-        saveHistory()
+        saveHistory(forgets = true)
     }
 
     fun clearHistory() {
         history.clear()
-        saveHistory()
+        saveHistory(forgets = true)
         forgetClosedTabs { true }
     }
 
     /** Forgets the pages last visited at or after [since], in milliseconds since the epoch. */
     fun clearHistorySince(since: Long) {
         history.removeAll { it.lastVisit >= since }
-        saveHistory()
+        saveHistory(forgets = true)
         forgetClosedTabs { it.closed >= since }
     }
 
@@ -245,19 +238,18 @@ class BrowserStore(context: Context) {
     /** Forgets the tabs that came back, by undoing their closing or reopening them from the list. */
     fun forgetClosedTabs(predicate: (ClosedTabEntry) -> Boolean) {
         if (closedTabs.removeAll(predicate))
-            saveClosedTabs()
+            saveClosedTabs(forgets = true)
     }
 
-    private fun saveClosedTabs() {
-        val array = JSONArray()
-        closedTabs.forEach { array.put(JSONObject().put("url", it.url).put("title", it.title).put("closed", it.closed).put("tabId", it.tabId)) }
-        writeArray("closed_tabs.json", array)
+    private fun saveClosedTabs(forgets: Boolean = false) {
+        closedTabsFile.save(forgets, closedTabs.map { JSONObject().put("url", it.url).put("title", it.title).put("closed", it.closed).put("tabId", it.tabId) })
     }
 
-    private fun saveHistory() {
-        val array = JSONArray()
-        history.forEach { array.put(JSONObject().put("url", it.url).put("title", it.title).put("lastVisit", it.lastVisit).put("visitCount", it.visitCount)) }
-        writeArray("history.json", array)
+    /** Saves a list, whose old one mustn't stay behind if the user had something in it forgotten. */
+    private fun JsonFile.save(forgets: Boolean, records: List<JSONObject>) = if (forgets) writeWithout(records) else write(records)
+
+    private fun saveHistory(forgets: Boolean = false) {
+        historyFile.save(forgets, history.map { JSONObject().put("url", it.url).put("title", it.title).put("lastVisit", it.lastVisit).put("visitCount", it.visitCount) })
     }
 
     // --- Bookmarks ---
@@ -304,9 +296,7 @@ class BrowserStore(context: Context) {
     }
 
     private fun saveBookmarks() {
-        val array = JSONArray()
-        bookmarks.forEach { array.put(JSONObject().put("url", it.url).put("title", it.title).put("added", it.added)) }
-        writeArray("bookmarks.json", array)
+        bookmarksFile.write(bookmarks.map { JSONObject().put("url", it.url).put("title", it.title).put("added", it.added) })
     }
 
     // --- Suggestions ---
@@ -333,49 +323,25 @@ class BrowserStore(context: Context) {
     data class SavedTabGroup(val id: Long, val name: String, val color: Int)
 
     fun saveTabs(tabs: List<SavedTab>, activeIndex: Int, groups: List<SavedTabGroup>) {
-        val array = JSONArray()
-        tabs.forEach { tab ->
-            array.put(JSONObject().put("url", tab.url).put("title", tab.title).apply {
+        tabsFile.write(tabs.map { tab ->
+            JSONObject().put("url", tab.url).put("title", tab.title).apply {
                 tab.webAppId?.let { put("webApp", it) }
                 tab.groupId?.let { put("group", it) }
-            })
-        }
-        writeArray("tabs.json", array)
-        val groupArray = JSONArray()
-        groups.forEach { groupArray.put(JSONObject().put("id", it.id).put("name", it.name).put("color", it.color)) }
-        writeArray("tab_groups.json", groupArray)
+            }
+        })
+        tabGroupsFile.write(groups.map { JSONObject().put("id", it.id).put("name", it.name).put("color", it.color) })
         prefs.edit().putInt("activeTab", activeIndex).apply()
     }
 
     fun loadTabs(): Pair<List<SavedTab>, Int> {
-        val array = readArray("tabs.json") ?: return Pair(emptyList(), 0)
-        val tabs = (0 until array.length()).map {
-            array.getJSONObject(it).let { o ->
-                SavedTab(o.getString("url"), o.optString("title"), o.optString("webApp").ifEmpty { null }, if (o.has("group")) o.optLong("group") else null)
-            }
+        val tabs = tabsFile.read {
+            SavedTab(it.getString("url"), it.optString("title"), it.optString("webApp").ifEmpty { null }, if (it.has("group")) it.optLong("group") else null)
         }
         return Pair(tabs, prefs.getInt("activeTab", 0))
     }
 
-    fun loadTabGroups(): List<SavedTabGroup> {
-        val array = readArray("tab_groups.json") ?: return emptyList()
-        return (0 until array.length()).mapNotNull {
-            array.optJSONObject(it)?.let { o -> SavedTabGroup(o.getLong("id"), o.optString("name"), o.optInt("color")) }
-        }
-    }
-
-    private fun readArray(name: String): JSONArray? = try {
-        val file = File(dir, name)
-        if (file.exists()) JSONArray(file.readText()) else null
-    } catch (e: Exception) {
-        null
-    }
-
-    private fun writeArray(name: String, array: JSONArray) {
-        val tmp = File(dir, "$name.tmp")
-        tmp.writeText(array.toString())
-        tmp.renameTo(File(dir, name))
-    }
+    fun loadTabGroups(): List<SavedTabGroup> =
+        tabGroupsFile.read { SavedTabGroup(it.getLong("id"), it.optString("name"), it.optInt("color")) }
 
     companion object {
         private const val MAX_HISTORY = 2000

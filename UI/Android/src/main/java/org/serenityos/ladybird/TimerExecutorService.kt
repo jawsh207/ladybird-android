@@ -23,6 +23,8 @@ class TimerExecutorService {
         var id: Long = 0
     }
 
+    // Each thread with an event loop has timers.
+    @Synchronized
     fun registerTimer(timer: Timer, singleShot: Boolean, milliseconds: Long): Long {
         val id = ++nextId
         timer.id = id
@@ -40,8 +42,9 @@ class TimerExecutorService {
         return id
     }
 
+    @Synchronized
     fun unregisterTimer(id: Long) {
-        val timer = timers[id] ?: return
+        val timer = timers.remove(id) ?: return
         timer.cancel(false)
     }
 

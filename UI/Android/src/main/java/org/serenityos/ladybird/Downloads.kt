@@ -17,9 +17,10 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
-import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.OutputStream
 import java.net.URLDecoder
 
 /**
@@ -46,21 +47,13 @@ class Downloads(private val context: Context) {
     data class Status(val state: State, val bytesSoFar: Long, val totalBytes: Long)
 
     private val manager = context.getSystemService(DownloadManager::class.java)
-    private val file = File(context.filesDir, "downloads.json")
+    private val file = JsonFile(File(context.filesDir, "downloads.json"))
+    private val unfinishedImports = unfinishedImports(context)
     val entries = mutableListOf<Entry>()
 
     init {
-        try {
-            if (file.exists()) {
-                val array = JSONArray(file.readText())
-                for (i in 0 until array.length()) {
-                    val o = array.getJSONObject(i)
-                    entries.add(Entry(o.getLong("id"), o.getString("fileName"), o.getString("url"), o.optString("mimeType"), o.optLong("started"), o.optString("contentUri").ifEmpty { null }))
-                }
-            }
-        } catch (e: Exception) {
-            entries.clear()
-        }
+        file.read { Entry(it.getLong("id"), it.getString("fileName"), it.getString("url"), it.optString("mimeType"), it.optLong("started"), it.optString("contentUri").ifEmpty { null }) }
+            .let(entries::addAll)
     }
 
     /** Starts a download and returns its entry, or throws with a message suitable for the user. */
@@ -155,10 +148,51 @@ class Downloads(private val context: Context) {
             entry.contentUri?.let { runCatching { context.contentResolver.delete(Uri.parse(it), null, null) } }
     }
 
-    /** Moves a file that the Hub downloaded into the public Downloads folder and records it. */
-    fun importFile(source: File, url: String, isPrivate: Boolean): Entry {
-        val name = sanitize(source.name)
-        val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
+    /** Has [importFile] still to move this file that the Hub downloaded, even if the app ends before it did. */
+    fun startImport(source: File, url: String, isPrivate: Boolean) =
+        UnfinishedImports.Import(source, url, isPrivate).also(unfinishedImports::add)
+
+    /** The files that [importFile] was still moving when the app last ended. Only the first call returns them. */
+    fun takeImportsLeftByLastRun(): List<UnfinishedImports.Import> = unfinishedImports.takeLeftByLastRun()
+
+    /**
+     * Moves a file that the Hub downloaded into the public Downloads folder, and returns its entry for [add]. This takes a
+     * while for a large file, so call it off the main thread.
+     */
+    fun importFile(import: UnfinishedImports.Import): Entry {
+        try {
+            val source = import.source
+            val name = sanitize(source.name)
+            val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
+            // The app may have ended after it copied some of the file, or all of it.
+            val lastCopy = import.contentUri?.let(Uri::parse)
+            val uri = if (lastCopy != null && isComplete(lastCopy)) {
+                lastCopy
+            } else {
+                lastCopy?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                createFile(name, type, { unfinishedImports.setContentUri(import, it.toString()) }) { output ->
+                    source.inputStream().use { it.copyTo(output) }
+                }
+            }
+            source.delete()
+            return Entry(-1, name, import.url, type, System.currentTimeMillis(), uri.toString(), import.isPrivate)
+        } finally {
+            unfinishedImports.remove(import)
+        }
+    }
+
+    /** Records a file that [importFile] moved. */
+    fun add(entry: Entry) {
+        entries.add(0, entry)
+        save()
+    }
+
+    private fun isComplete(uri: Uri) = runCatching {
+        context.contentResolver.query(uri, arrayOf(MediaStore.Downloads.IS_PENDING), null, null, null)?.use { it.moveToFirst() && it.getInt(0) == 0 }
+    }.getOrNull() ?: false
+
+    /** Writes a file into the public Downloads folder, where others see it once it's complete. */
+    private fun createFile(name: String, type: String, onCreated: (Uri) -> Unit = {}, write: (OutputStream) -> Unit): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             if (type.isNotEmpty())
@@ -167,13 +201,16 @@ class Downloads(private val context: Context) {
         }
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error(context.getString(R.string.file_create_failed))
-        resolver.openOutputStream(uri)?.use { output -> source.inputStream().use { it.copyTo(output) } } ?: error(context.getString(R.string.file_write_failed))
-        resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-        source.delete()
-        val entry = Entry(-1, name, url, type, System.currentTimeMillis(), uri.toString(), isPrivate)
-        entries.add(0, entry)
-        save()
-        return entry
+        try {
+            onCreated(uri)
+            resolver.openOutputStream(uri)?.use(write) ?: error(context.getString(R.string.file_write_failed))
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        } catch (e: Exception) {
+            // Half a file would only take up the space that there may be too little of.
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
+        return uri
     }
 
     private fun saveDataUrl(url: String, name: String, type: String, isPrivate: Boolean): Entry {
@@ -181,38 +218,30 @@ class Downloads(private val context: Context) {
         val comma = url.indexOf(',')
         require(comma > 0) { "This data: URL is malformed" }
         val header = url.substring(5, comma)
-        val payload = url.substring(comma + 1)
-        val bytes = if (header.endsWith(";base64", ignoreCase = true))
-            Base64.decode(payload, Base64.DEFAULT)
-        else
-            URLDecoder.decode(payload.replace("+", "%2B"), "UTF-8").toByteArray()
+        val payload = percentDecode(url.substring(comma + 1))
+        val bytes = if (header.endsWith(";base64", ignoreCase = true)) Base64.decode(payload, Base64.DEFAULT) else payload
 
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, name)
-            if (type.isNotEmpty())
-                put(MediaStore.Downloads.MIME_TYPE, type)
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error(context.getString(R.string.file_create_failed))
-        resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error(context.getString(R.string.file_write_failed))
-        resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+        val uri = createFile(name, type) { it.write(bytes) }
         return Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString(), isPrivate)
     }
 
     private fun save() {
-        val array = JSONArray()
-        entries.filter { !it.isPrivate }.take(MAX_ENTRIES).forEach {
-            array.put(JSONObject().put("id", it.id).put("fileName", it.fileName).put("url", it.url).put("mimeType", it.mimeType)
-                .put("started", it.started).put("contentUri", it.contentUri ?: ""))
-        }
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(array.toString())
-        tmp.renameTo(file)
+        file.write(entries.filter { !it.isPrivate }.take(MAX_ENTRIES).map {
+            JSONObject().put("id", it.id).put("fileName", it.fileName).put("url", it.url).put("mimeType", it.mimeType)
+                .put("started", it.started).put("contentUri", it.contentUri ?: "")
+        })
     }
 
     companion object {
         private const val MAX_ENTRIES = 200
+
+        private var unfinishedImports: UnfinishedImports? = null
+
+        @Synchronized
+        private fun unfinishedImports(context: Context) = unfinishedImports
+            ?: UnfinishedImports(File(context.filesDir, UNFINISHED_IMPORTS_FILE)).also { unfinishedImports = it }
+
+        internal const val UNFINISHED_IMPORTS_FILE = "unfinished-imports.json"
 
         /** The name that [start] gives the file. */
         fun fileNameFor(url: String, contentDisposition: String, mimeType: String) =
@@ -248,6 +277,25 @@ class Downloads(private val context: Context) {
             if (!isSameOrigin)
                 return origin
             return origin + from.encodedPath.orEmpty().removePrefix("/") + (from.encodedQuery?.let { "?$it" } ?: "")
+        }
+
+        /** The bytes that a part of an address stands for, which needn't be text. A "%" without two digits is itself. */
+        fun percentDecode(text: String): ByteArray {
+            val bytes = text.toByteArray()
+            val decoded = ByteArrayOutputStream(bytes.size)
+            var i = 0
+            while (i < bytes.size) {
+                val high = if (bytes[i] == '%'.code.toByte() && i + 2 < bytes.size) Character.digit(bytes[i + 1].toInt(), 16) else -1
+                val low = if (high >= 0) Character.digit(bytes[i + 2].toInt(), 16) else -1
+                if (low >= 0) {
+                    decoded.write(high * 16 + low)
+                    i += 3
+                } else {
+                    decoded.write(bytes[i].toInt())
+                    i++
+                }
+            }
+            return decoded.toByteArray()
         }
 
         private fun fileNameFromDisposition(contentDisposition: String): String? {

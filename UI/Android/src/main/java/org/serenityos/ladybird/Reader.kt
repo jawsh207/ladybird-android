@@ -19,15 +19,20 @@ import java.security.SecureRandom
 object Reader {
     private var readability: String? = null
 
+    /**
+     * [text] as a string in an inline script. No "<" stays in it: "</script" would end the script, and after "<!--" and
+     * "<script" even its own end tag wouldn't.
+     */
+    internal fun quote(text: String): String = JSONObject.quote(text).replace("<", "\\u003c")
+
     fun page(context: Context, content: Tab.PageContent): String {
         val script = readability ?: context.resources.openRawResource(R.raw.readability).use { it.readBytes().toString(Charsets.UTF_8) }.also { readability = it }
         val nonce = ByteArray(18).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
-        // JSONObject.quote escapes "</", so neither string can end the script early.
-        val source = JSONObject.quote(content.html)
-        val url = JSONObject.quote(content.url)
-        val title = JSONObject.quote(content.title)
+        val source = quote(content.html)
+        val url = quote(content.url)
+        val title = quote(content.title)
         val readerTitle = context.getString(R.string.reader_view)
-        val noArticle = JSONObject.quote(context.getString(R.string.reader_no_article))
+        val noArticle = quote(context.getString(R.string.reader_no_article))
         return """<!DOCTYPE html>
 <html>
 <head>
@@ -70,7 +75,13 @@ $script
     const parsed = new DOMParser().parseFromString($source, "text/html");
     // Addresses in the article are relative to the page's, not to this one's.
     let base = parsed.querySelector("base[href]");
-    const baseUrl = base ? new URL(base.getAttribute("href"), url).href : url;
+    let baseUrl = url;
+    try {
+        if (base)
+            baseUrl = new URL(base.getAttribute("href"), url).href;
+    } catch (e) {
+        // A base that isn't an address counts for nothing.
+    }
     if (!base) {
         base = parsed.createElement("base");
         parsed.head.prepend(base);
@@ -88,7 +99,7 @@ $script
         empty.className = "empty";
         empty.textContent = $noArticle;
         document.querySelector("main").replaceWith(empty);
-        document.title = pageTitle || ${JSONObject.quote(readerTitle)};
+        document.title = pageTitle || ${quote(readerTitle)};
         return;
     }
     document.title = article.title || pageTitle;

@@ -232,6 +232,8 @@ leaked:
     recommend that for Android 12 and earlier, which the app supports, and a phone that hasn't updated yet still trusts
     the old key. `release.sh` would have to learn it, as it refuses an APK that another key signed.
 
+  `fdroid-repo.sh` has the key's certificate too, in `CERTIFICATE`, and refuses the APKs of any other.
+
 ### The F-Droid repository
 
 The project's own F-Droid repository, https://kleops9.github.io/ladybird-android-fdroid/repo, offers the APKs of the

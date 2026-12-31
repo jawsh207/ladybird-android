@@ -226,6 +226,11 @@ LADYBIRD_JNI(jboolean, nativeConfirmExtensionClose, JNIEnv*, jobject, jlong inst
     return view_from(instance).confirm_extension_close();
 }
 
+LADYBIRD_JNI(jboolean, nativeHasCertificateException, JNIEnv*, jobject, jlong instance)
+{
+    return view_from(instance).state().has_certificate_exception;
+}
+
 // What a page names a tab by when it opens a view in it, which here is the view's ID in the Hub.
 LADYBIRD_JNI(jlong, nativeViewId, JNIEnv*, jobject, jlong instance)
 {

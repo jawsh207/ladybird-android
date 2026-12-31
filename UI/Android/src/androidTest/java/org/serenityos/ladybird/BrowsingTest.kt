@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.os.SystemClock
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import androidx.recyclerview.widget.RecyclerView
@@ -29,6 +31,7 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.LargeTest
+import java.net.URLEncoder
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.not
 import org.junit.Assert.assertEquals
@@ -115,6 +118,64 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** As a keyboard with keys sends them, which type nothing with Ctrl held. */
+    @Test
+    fun editsWithTheKeyboardsShortcuts() = PageServer().use { server ->
+        server.servePage("/field", "Field", body = """
+            <input id="field" value="Vedalia" style="display: block; width: 100%; height: 100vh; box-sizing: border-box; border: none; background: rgb(200, 230, 200)">
+            <script>
+                field.onkeydown = event => report("key", (event.ctrlKey ? "Ctrl+" : "") + event.key);
+                field.oninput = () => report("value", "[" + field.value + "]");
+            </script>
+        """)
+        browse(server.url("/field")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            assertTrue("Touching the field didn't focus it", waitUntil { onPageView(scenario) { it.isFocusedEditable } })
+            fun pressWithCtrl(keyCode: Int) = onPageView(scenario) { view ->
+                val time = SystemClock.uptimeMillis()
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
+                    view.dispatchKeyEvent(KeyEvent(time, time, action, keyCode, 0, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON))
+            }
+            pressWithCtrl(KeyEvent.KEYCODE_A)
+            server.waitForReport("key", "Ctrl+a")
+            pressWithCtrl(KeyEvent.KEYCODE_X)
+            server.waitForReport("value", "[]")
+            var copied: String? = null
+            assertTrue("The clipboard has '$copied' after cutting", waitUntil {
+                scenario.onActivity { copied = it.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() }
+                copied == "Vedalia"
+            })
+            pressWithCtrl(KeyEvent.KEYCODE_V)
+            server.waitForReport("value", "[Vedalia]")
+            pressWithCtrl(KeyEvent.KEYCODE_Z)
+            server.waitForReport("value", "[]")
+        }
+    }
+
+    /** The other tab is on screen by the time that the link turns out to be of an app that the phone doesn't have. */
+    @Test
+    fun opensAnAppLinksFallbackInItsOwnTab() = PageServer().use { server ->
+        val fallback = URLEncoder.encode(server.url("/fallback"), "UTF-8")
+        server.servePage("/link", "Link", body = """
+            <button id="link" style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)"></button>
+            <script>
+                link.onclick = () => {
+                    window.open("/other");
+                    setTimeout(() => location.href = "intent://open#Intent;scheme=vedalia-test;S.browser_fallback_url=$fallback;end", 1000);
+                };
+            </script>
+        """)
+        server.servePage("/fallback", "Fallback", color = "rgb(250, 200, 200)")
+        server.servePage("/other", "Other", color = "rgb(200, 200, 250)")
+        browse(server.url("/link")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 230, 200))
+            touchPage(scenario)
+            server.waitForReport("shown", "/fallback")
+            waitForPageColor(scenario, Color.rgb(200, 200, 250))
+        }
+    }
+
     @Test
     fun selectsAndCopiesText() = PageServer().use { server ->
         server.servePage("/text", "Text", color = "rgb(250, 240, 200)", body = """
@@ -163,6 +224,35 @@ internal class BrowsingTest : BrowserTest() {
             server.waitForReport("accepted", "true")
             server.waitForReport("refused", "false")
             server.waitForReport("prompt", "Grüße 🐞")
+        }
+    }
+
+    /** The frame is of another site than the page, and the other frame of none. */
+    @Test
+    fun namesTheSiteOfADialog() = PageServer().use { server ->
+        val button = """<body style="margin: 0"><button style="display: block; width: 100%; height: 100vh; border: none; background: rgb(200, 230, 200)" onclick="alert('A frame')"></button>"""
+        server.serve("/frame", "text/html; charset=utf-8", "<!DOCTYPE html>$button".toByteArray())
+        val style = "display: block; width: 100%; height: 100%; border: none"
+        val frame = server.url("/frame")
+        server.servePage("/own", "Own", body = """<iframe src="/frame" style="$style"></iframe>""")
+        server.servePage("/other", "Other", body = """<iframe src="$frame" style="$style"></iframe>""")
+        server.servePage("/none", "None", body = """<iframe src="/frame" sandbox="allow-scripts allow-modals" style="$style"></iframe>""")
+        val page = server.url("").replace("127.0.0.1", "localhost")
+        browse("$page/other") { scenario ->
+            for ((path, title) in listOf(
+                "/other" to string(R.string.page_dialog_title).format("127.0.0.1"),
+                "/own" to string(R.string.page_dialog_title).format("localhost"),
+                "/none" to string(R.string.unnamed_page_dialog_title),
+            )) {
+                if (path != "/other")
+                    onPageView(scenario) { it.loadURL("$page$path") }
+                server.waitForReport("shown", path)
+                waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                touchPage(scenario)
+                assertTrue("No dialog has the title '$title'", waitUntil(timeoutSeconds = 40) { isOnScreen(title) })
+                pressButtonUnder("A frame", string(android.R.string.ok))
+                assertTrue("The dialog stayed open", waitUntil { !isOnScreen("A frame") })
+            }
         }
     }
 

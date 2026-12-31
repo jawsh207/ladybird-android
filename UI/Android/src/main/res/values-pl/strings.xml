@@ -119,6 +119,7 @@
     <string name="action_switch">Przejdź</string>
     <string name="block_more_dialogs">Nie pozwalaj tej stronie wyświetlać kolejnych okien</string>
     <string name="page_dialog_title">%1$s – komunikat</string>
+    <string name="unnamed_page_dialog_title">Komunikat strony</string>
     <string name="no_file_picker">Żadna aplikacja nie może wybierać plików</string>
     <string name="file_open_failed">Nie udało się otworzyć pliku</string>
     <string name="color_red">Czerwony</string>

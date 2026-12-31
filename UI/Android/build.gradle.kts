@@ -138,6 +138,11 @@ android {
         }
     }
 
+    testOptions {
+        // Logging does nothing in unit tests, rather than throw.
+        unitTests.isReturnDefaultValues = true
+    }
+
     buildFeatures {
         buildConfig = true
         viewBinding = true
@@ -165,6 +170,8 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.browser:browser:1.8.0")
     testImplementation("junit:junit:4.13.2")
+    // The Android SDK that unit tests run with has only the outlines of its classes, those of org.json too.
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test.ext:junit-ktx:1.3.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")

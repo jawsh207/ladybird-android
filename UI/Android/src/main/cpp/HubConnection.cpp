@@ -253,12 +253,18 @@ void HubConnection::app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemCli
     reply(item);
 }
 
-// Of what the browser copies, the UI only takes the images it asked for, which have a PNG.
+// A page's copy or cut comes here with its text. Of images, which have a PNG, Kotlin only takes those it asked for.
 void HubConnection::app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {
     for (auto const& representation : item.system_clipboard_representations) {
         if (representation.name == "image/png"sv && representation.data.has<ByteString>()) {
             AndroidApplication::did_copy_image(representation.data.get<ByteString>().bytes());
+            return;
+        }
+    }
+    for (auto const& representation : item.system_clipboard_representations) {
+        if (representation.name == "text/plain"sv && representation.data.has<ByteString>()) {
+            AndroidApplication::did_copy_text(String::from_utf8_with_replacement_character(representation.data.get<ByteString>()));
             return;
         }
     }
@@ -475,6 +481,11 @@ void HubConnection::view_scrolled_to_top_change(u64 view_id, bool scrolled_to_to
     FOR_VIEW(view_id, did_change_scrolled_to_top(scrolled_to_top));
 }
 
+void HubConnection::view_external_url_failed(u64 view_id, URL::URL url)
+{
+    FOR_VIEW(view_id, did_fail_to_open_external_url(url));
+}
+
 // Only the answers to touches matter here, which tell whether the page took the finger's drag.
 void HubConnection::view_finish_handling_mouse_event(u64 view_id, u64 input_id, Web::MouseEvent event, Web::EventResult result)
 {
@@ -522,26 +533,26 @@ void HubConnection::view_request_context_menu(u64 view_id, WebView::ContextMenuR
     FOR_VIEW(view_id, did_request_context_menu(request));
 }
 
-void HubConnection::view_request_alert(u64 view_id, URL::Origin, Utf16String message, IPC::Reply<> reply)
+void HubConnection::view_request_alert(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<> reply)
 {
     if (auto* view = RemoteViewAndroid::find(view_id))
-        view->did_request_alert(message, move(reply));
+        view->did_request_alert(origin, message, move(reply));
     else
         reply();
 }
 
-void HubConnection::view_request_confirm(u64 view_id, URL::Origin, Utf16String message, IPC::Reply<bool> reply)
+void HubConnection::view_request_confirm(u64 view_id, URL::Origin origin, Utf16String message, IPC::Reply<bool> reply)
 {
     if (auto* view = RemoteViewAndroid::find(view_id))
-        view->did_request_confirm(message, move(reply));
+        view->did_request_confirm(origin, message, move(reply));
     else
         reply(false);
 }
 
-void HubConnection::view_request_prompt(u64 view_id, URL::Origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply)
+void HubConnection::view_request_prompt(u64 view_id, URL::Origin origin, Utf16String message, Utf16String default_value, IPC::Reply<Optional<Utf16String>> reply)
 {
     if (auto* view = RemoteViewAndroid::find(view_id))
-        view->did_request_prompt(message, default_value, move(reply));
+        view->did_request_prompt(origin, message, default_value, move(reply));
     else
         reply({});
 }

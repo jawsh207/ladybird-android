@@ -119,6 +119,7 @@
     <string name="action_switch">Vai</string>
     <string name="block_more_dialogs">Impedisci a questa pagina di mostrare altre finestre di dialogo</string>
     <string name="page_dialog_title">%1$s dice</string>
+    <string name="unnamed_page_dialog_title">Una pagina dice</string>
     <string name="no_file_picker">Nessuna app può scegliere file</string>
     <string name="file_open_failed">Impossibile aprire un file</string>
     <string name="color_red">Rosso</string>

@@ -294,15 +294,14 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
         env->ExceptionClear();
     auto pid = spawn(payload, descriptors);
     close_all(descriptors);
-    if (pid > 0) {
-        s_child = pid;
-        pthread_t waiter;
-        pthread_create(&waiter, nullptr, wait_for_child, nullptr);
-    } else {
+    if (pid <= 0)
         LOG("Could not start a helper: %s", strerror(-pid));
-    }
     if (!write_message(Spawned, pid) || pid <= 0)
         _exit(0);
+    // Only now, as the Hub takes the first message for the answer to its request, and the helper may have ended already.
+    s_child = pid;
+    pthread_t waiter;
+    pthread_create(&waiter, nullptr, wait_for_child, nullptr);
 
     // The Hub asks for signals for the helper and tells when it is in the background. The launcher ends with the
     // connection.

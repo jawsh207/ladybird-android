@@ -28,7 +28,8 @@ public:
     // The UI tells whether the device can verify its user, and gives the credentials that it keeps, or nothing when
     // it could not read them. Credentials that the Hub has are not replaced, as they can be newer than the UI's.
     static void set_state(bool can_verify_user, Optional<ByteString> credentials_json);
-    void did_verify_user(u64 verification_id, bool is_verified);
+    // The UI also tells whether it can save credentials now, as it only gets a new one once the site has it too.
+    void did_verify_user(u64 verification_id, bool is_verified, bool can_save_credentials);
 
 private:
     virtual bool can_verify_user() override;
@@ -43,6 +44,7 @@ private:
 
     u64 m_next_verification_id { 1 };
     u64 m_open_verification_id { 0 };
+    bool m_can_save_credentials { false };
     Function<void(bool)> m_on_verified;
 };
 

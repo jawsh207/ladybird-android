@@ -2321,6 +2321,12 @@ void ViewImplementation::complete_external_url_request()
     });
 }
 
+static void report_external_url_failure(u64 view_id, URL::URL const& url)
+{
+    if (auto view = ViewImplementation::find_view_by_id(view_id); view.has_value() && view->on_external_url_failure)
+        view->on_external_url_failure(url);
+}
+
 void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator_origin, bool has_transient_activation)
 {
     if (m_external_url_confirmation_pending)
@@ -2376,6 +2382,7 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
                 auto warning = MUST(String::formatted("No application is registered to open {}: URLs", url.scheme()));
                 document->host()->async_log_console_warning(document->id(), warning);
             }
+            report_external_url_failure(view_id, url);
             if (auto current_view = ViewImplementation::find_view_by_id(view_id); current_view.has_value())
                 current_view->complete_external_url_request();
             return;
@@ -2389,9 +2396,11 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
         }
 
         if (action == ExternalURLAction::Launch) {
-            handler->launch(url, [view_id](bool success) {
+            handler->launch(url, [view_id, url](bool success) {
                 if (!success && ViewImplementation::find_view_by_id(view_id).has_value())
                     Application::the().display_error_dialog("Unable to open external URL"sv);
+                if (!success)
+                    report_external_url_failure(view_id, url);
             });
             if (auto current_view = ViewImplementation::find_view_by_id(view_id); current_view.has_value())
                 current_view->complete_external_url_request();
@@ -2411,9 +2420,11 @@ void ViewImplementation::handle_external_url(URL::URL url, URL::Origin initiator
                 return;
 
             if (accepted) {
-                handler->launch(url, [view_id](bool success) {
+                handler->launch(url, [view_id, url](bool success) {
                     if (!success && ViewImplementation::find_view_by_id(view_id).has_value())
                         Application::the().display_error_dialog("Unable to open external URL"sv);
+                    if (!success)
+                        report_external_url_failure(view_id, url);
                 });
             }
             if (auto current_view = ViewImplementation::find_view_by_id(view_id); current_view.has_value())
