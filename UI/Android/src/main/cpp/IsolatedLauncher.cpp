@@ -107,6 +107,7 @@ void find_fastest_cores()
     if (CPU_COUNT(&s_fastest_cores) == cores_seen)
         CPU_ZERO(&s_fastest_cores);
     ++s_looks_at_cores;
+    LOG("FASTCORE look %d: saw %d of %ld cores, %d fast", s_looks_at_cores, cores_seen, sysconf(_SC_NPROCESSORS_CONF), CPU_COUNT(&s_fastest_cores));
 }
 
 // Whether looking for the fastest cores again could find any. Android keeps a process off them until it counts as part of
@@ -128,6 +129,11 @@ void keep_pages_on_fastest_cores(bool keep)
     if (sched_setaffinity(s_child, sizeof(cpu_set_t), keep ? &s_fastest_cores : &s_all_cores) < 0) {
         LOG("Could not choose the cores of the helper: %s", strerror(errno));
         return;
+    }
+    static int s_logged_keep = -1;
+    if (s_logged_keep != keep) {
+        s_logged_keep = keep;
+        LOG("FASTCORE page %s", keep ? "on the fast cores" : "on any core");
     }
     auto const path = "/proc/" + std::to_string(s_child) + "/task";
     auto* threads = opendir(path.c_str());
