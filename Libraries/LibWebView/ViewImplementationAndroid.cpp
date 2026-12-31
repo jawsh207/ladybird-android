@@ -15,7 +15,7 @@ namespace WebView {
 
 void ViewImplementation::request_page_content(u64 request_id)
 {
-    page().async_get_page_content(request_id);
+    page().request_page_content(request_id);
 }
 
 void ViewImplementation::autofill(Web::HTML::CrossProcessId document_id, Vector<Web::HTML::AutofillValue> values)

@@ -121,6 +121,7 @@ private:
     virtual void view_favicon_change(u64, Optional<Gfx::ShareableBitmap>, Optional<URL::URL>, Vector<URL::URL>) override;
     virtual void view_theme_color_change(u64, Gfx::Color) override;
     virtual void view_scrolled_to_top_change(u64, bool) override;
+    virtual void view_external_url_failed(u64, URL::URL) override;
     virtual void view_finish_handling_mouse_event(u64, u64, Web::MouseEvent, Web::EventResult) override;
     virtual void view_input_method_state_change(u64) override;
     virtual void view_autofill_form_change(u64, Optional<WebView::AutofillFormOfSite>) override;

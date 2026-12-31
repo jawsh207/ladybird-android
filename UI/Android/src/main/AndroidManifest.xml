@@ -155,6 +155,12 @@
             android:exported="false"
             android:isolatedProcess="true"
             android:process=":isolated" />
+        <!-- Decodes the icons of sites that the user installs, isolated from the app too (IconDecoder.kt). -->
+        <service
+            android:name=".IconDecoder"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":icons" />
         <!-- Closes the incognito tabs when the user taps their notification (IncognitoTabs.kt). -->
         <receiver
             android:name=".IncognitoTabsReceiver"

@@ -6,6 +6,7 @@
 
 #include <AK/AnyOf.h>
 #include <AK/Array.h>
+#include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
 #include <LibURL/Site.h>
@@ -30,6 +31,14 @@ bool LocalNetworkGuard::remember_host(String const&, HostLocation) { return fals
 
 static constexpr size_t maximum_remembered_hosts = 16384;
 
+// Once this many hosts had an address on the internet, all hosts of the registrable domain with the most of them are taken
+// to have had one. This is remembered as the domain with a dot before it, see is_among_hosts(). One site with names
+// without end can't fill the memory this way, which would keep the user from every device of the local network that has a
+// name.
+// NB: Not earlier, as it keeps the user from devices with a name in that domain, which may be the user's own. And not
+//     only once the memory is full, as the UI process passes no further hosts on then.
+static constexpr size_t maximum_ungrouped_hosts = maximum_remembered_hosts / 4 * 3;
+
 // The registrable domains of hosts with a local address that the user navigated to. The hosts of one belong together, such
 // as those of services on the same network that share a login.
 static HashTable<String>& navigated_local_domains()
@@ -45,15 +54,64 @@ static HashTable<String>& public_hosts()
     return hosts;
 }
 
+static String registrable_domain_of(String const& host)
+{
+    return URL::Host { String { host } }.registrable_domain().value_or(host);
+}
+
+static HashMap<String, size_t>& public_hosts_per_domain()
+{
+    static auto& counts = *new HashMap<String, size_t>;
+    return counts;
+}
+
+static String all_hosts_of(String const& domain)
+{
+    return MUST(String::formatted(".{}", domain));
+}
+
 bool LocalNetworkGuard::remember_host(String const& host, HostLocation location)
 {
     auto& hosts = location == HostLocation::Internet ? public_hosts() : navigated_local_domains();
     if (hosts.contains(host))
         return false;
-    if (hosts.size() >= maximum_remembered_hosts)
+    auto name = host.bytes_as_string_view();
+    auto is_group = name.starts_with('.');
+    if (location == HostLocation::Internet) {
+        if (is_group) {
+            hosts.remove_all_matching([&](auto const& other) { return is_among_hosts(other.bytes_as_string_view(), name); });
+            public_hosts_per_domain().remove_all_matching([&](auto const& other, auto) { return is_among_hosts(other.bytes_as_string_view(), name); });
+        } else if (hosts.contains(all_hosts_of(registrable_domain_of(host)))) {
+            return false;
+        }
+    }
+    if (hosts.size() >= maximum_remembered_hosts) {
+        // NB: A site can make up any number of names, so it must not get an earlier one forgotten. Once there are too
+        //     many, was_on_internet() takes every name for one of these.
+        if (location == HostLocation::Internet)
+            return false;
         hosts.clear();
+    }
     hosts.set(host);
+    if (location == HostLocation::Internet && !is_group)
+        ++public_hosts_per_domain().ensure(registrable_domain_of(host));
     return true;
+}
+
+// The domain with the most hosts of the internet, once there are so many hosts that these should become one entry.
+static Optional<String> domain_to_group()
+{
+    if (public_hosts().size() < maximum_ungrouped_hosts)
+        return {};
+    Optional<String> domain;
+    size_t most_hosts = 1;
+    for (auto const& [other, count] : public_hosts_per_domain()) {
+        if (count > most_hosts) {
+            most_hosts = count;
+            domain = other;
+        }
+    }
+    return domain;
 }
 
 void LocalNetworkGuard::did_reach_host(HostLocation location) const
@@ -61,11 +119,16 @@ void LocalNetworkGuard::did_reach_host(HostLocation location) const
     // Addresses stay what they are.
     if (!m_is_domain)
         return;
-    auto const& host = location == HostLocation::Internet ? m_host : m_domain;
-    if (!remember_host(host, location))
-        return;
     // The service tells the UI process, which passes it on to the other RequestServers of the session.
-    requestserver_service_did_reach_host(host.bytes().data(), host.bytes().size(), to_underlying(location));
+    auto remember = [&](String const& host) {
+        if (remember_host(host, location))
+            requestserver_service_did_reach_host(host.bytes().data(), host.bytes().size(), to_underlying(location));
+    };
+    remember(location == HostLocation::Internet ? m_host : m_domain);
+    if (location == HostLocation::Internet) {
+        if (auto domain = domain_to_group(); domain.has_value())
+            remember(all_hosts_of(*domain));
+    }
 }
 
 static bool is_enabled()
@@ -157,6 +220,13 @@ static bool names_a_local_host(URL::Host const& host)
     return !name.contains('.') || any_of(suffixes, [&](auto suffix) { return name.ends_with(suffix); });
 }
 
+static bool was_on_internet(String const& host)
+{
+    if (public_hosts().contains(host) || public_hosts().contains(all_hosts_of(registrable_domain_of(host))))
+        return true;
+    return public_hosts().size() >= maximum_remembered_hosts && !names_a_local_host(URL::Host { String { host } });
+}
+
 RefPtr<LocalNetworkGuard> LocalNetworkGuard::create(URL::URL const& request_url, Optional<IsolationKey> const& key, CausedBy caused_by)
 {
     if (!is_enabled() || !request_url.host().has_value())
@@ -209,7 +279,7 @@ bool LocalNetworkGuard::may_connect_to(bool address_is_local)
 
     // A name that moves from the internet to the local network can take the pages that came from it along, which are
     // then of the same origin as the local device. TLS tells the device apart, but without it, nothing does.
-    if (m_is_domain && !m_is_authenticated && public_hosts().contains(m_host))
+    if (m_is_domain && !m_is_authenticated && was_on_internet(m_host))
         return false;
 
     switch (m_access) {

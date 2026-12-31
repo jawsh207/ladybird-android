@@ -87,9 +87,15 @@ object Passkeys {
         }
     }
 
-    fun save(activity: Activity, json: ByteArray) {
+    /**
+     * Whether passkeys can be saved now, which is only known by doing it. The site gets a new passkey as soon as the
+     * engine made it, so the engine has to know before, or the user could be left without the passkey that the site asks for.
+     */
+    fun canSave(activity: Activity): Boolean = load(activity)?.let { save(activity, it) } ?: false
+
+    fun save(activity: Activity, json: ByteArray): Boolean {
         val atomicFile = AtomicFile(file(activity))
-        try {
+        return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, existingKey() ?: newKey())
             val iv = cipher.iv
@@ -105,8 +111,10 @@ object Passkeys {
                 atomicFile.failWrite(stream)
                 throw e
             }
+            true
         } catch (e: Exception) {
             Log.w(TAG, "Could not save the passkeys: $e")
+            false
         }
     }
 

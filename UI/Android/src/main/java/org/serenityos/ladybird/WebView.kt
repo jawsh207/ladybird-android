@@ -21,6 +21,7 @@ import android.util.SparseArray
 import android.view.GestureDetector
 import android.view.ActionMode
 import android.view.HapticFeedbackConstants
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
@@ -56,13 +57,15 @@ interface WebViewClient {
     fun onPullToRefresh(progress: Float)
     /** The pull ended, refreshing the page if it went far enough. */
     fun onPullToRefreshEnd(refresh: Boolean)
+    /** No app opened the link. */
+    fun onExternalUrlFailed(url: String)
     fun onNewWebView(activate: Boolean, pageIndex: Long): String?
     fun onCloseRequested()
     fun onActivateRequested()
     fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean)
-    fun onRequestAlert(message: String)
-    fun onRequestConfirm(message: String)
-    fun onRequestPrompt(message: String, default: String)
+    fun onRequestAlert(origin: String, message: String)
+    fun onRequestConfirm(origin: String, message: String)
+    fun onRequestPrompt(origin: String, message: String, default: String)
     fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
     /** MIME types, which can end in a wildcard, or extensions such as .pdf; none for any file. */
     fun onRequestFilePicker(types: Array<String>, multiple: Boolean)
@@ -917,10 +920,15 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         if (event.isMetaPressed) modifiers = modifiers or MOD_SUPER
 
         val special = specialKeys[event.keyCode]
-        val unicode = event.unicodeChar
+        // With Ctrl, Alt or Meta held, most keys type nothing, but pages and the engine still have to know which they are.
+        val typed = event.unicodeChar
+        val unicode = if (typed != 0) typed else event.getUnicodeChar(event.metaState and KEY_COMBINATION_META.inv())
+            .takeIf { it and KeyCharacterMap.COMBINING_ACCENT == 0 } ?: 0
         val codePoint = when {
             event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER -> '\n'.code
             special != null -> 0
+            // The engine would type the character with Alt, as it's how some keyboards have more characters.
+            typed == 0 && event.isAltPressed -> 0
             else -> unicode
         }
         val key = special ?: keyCodeForCodePoint(unicode)
@@ -1004,6 +1012,9 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         const val KEY_RETURN = 0x0D
         const val KEY_ESCAPE = 0x1B
         const val KEY_DELETE = 0x2E
+
+        /** The keys that make a shortcut of another. Shift and Caps Lock only choose another character. */
+        private const val KEY_COMBINATION_META = KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK or KeyEvent.META_META_MASK
 
         // Web::UIEvents::KeyModifier values.
         const val MOD_ALT = 1

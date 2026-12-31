@@ -488,8 +488,14 @@ void RequestServerManager::did_reach_host(RequestServerInstance& reaching_instan
     auto& hosts = location == RequestServer::HostLocation::Internet ? session->hosts_reached_on_internet : session->navigated_local_domains;
     if (hosts.contains(host))
         return;
-    if (hosts.size() >= maximum_remembered_hosts)
+    if (location == RequestServer::HostLocation::Internet && host.bytes_as_string_view().starts_with('.'))
+        hosts.remove_all_matching([&](auto const& other) { return RequestServer::is_among_hosts(other.bytes_as_string_view(), host.bytes_as_string_view()); });
+    if (hosts.size() >= maximum_remembered_hosts) {
+        // A RequestServer that has as many takes every name for one of these.
+        if (location == RequestServer::HostLocation::Internet)
+            return;
         hosts.clear();
+    }
     hosts.set(host);
 
     for (auto& instance : m_instances) {

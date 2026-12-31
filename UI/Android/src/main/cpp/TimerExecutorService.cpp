@@ -19,17 +19,10 @@ Java_org_serenityos_ladybird_TimerExecutorService_00024Timer_nativeRun(JNIEnv*, 
     static Core::EventLoop s_event_loop; // Here to exist for this thread
 
     auto& event_loop_impl = *reinterpret_cast<Ladybird::ALooperEventLoopImplementation*>(native_data);
-    auto& thread_data = event_loop_impl.thread_data();
-
-    if (auto timer_data = thread_data.timers.get(id); timer_data.has_value()) {
-        auto receiver = timer_data->receiver.strong_ref();
-        if (!receiver)
-            return;
-
-        // NB: This runs on the timer service's thread, so the event goes to the queue of the thread that owns the timer.
-        thread_data.thread_queue->post_timer_event(receiver.ptr(), timer_data->generation);
-        event_loop_impl.wake();
-    }
+    // NB: This runs on the timer service's thread, so the thread that owns the timer has to look it up.
+    event_loop_impl.thread_data().did_fire_timer(id);
+    Core::EventLoopManager::the().did_post_event();
+    event_loop_impl.wake();
     // Flush the event loop on this thread to keep any garbage from building up
     if (auto num_events = s_event_loop.pump(Core::EventLoop::WaitMode::PollForEvents); num_events != 0) {
         dbgln("BUG: Processed {} events on Timer thread!", num_events);

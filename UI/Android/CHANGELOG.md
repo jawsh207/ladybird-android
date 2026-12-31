@@ -11,9 +11,30 @@ explains how releases are made.
 - On phones with one or more cores much faster than the others, such as the Pixel 10 Pro XL, the page on screen stays on
   those, which makes it faster.
 
+## 0.4.5.3 (2026-12-31)
+
 ### Fixed
 - The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
   storage.
+- A page's other videos no longer stop when the phone's decoder fails at the end of an H.264 or H.265 video.
+- The app no longer freezes for a while when a large download is done.
+- A finished download is no longer lost if the app closes while it copies the file into the Downloads folder.
+- The app no longer crashes when the phone's storage is full.
+- The reader view no longer stays empty for some pages.
+- A message of a page names the site that shows it, also when that's another site's frame in the page.
+- Files that you pick for a site, or to import, are only taken from other apps.
+- Installed sites always have an icon of their own on the home screen.
+- Bookmarks and installed sites are no longer lost if the phone turns off just as the app saves them.
+- Files that a page makes itself, such as pictures, are no longer damaged when you download them from a `data:` address.
+- A site no longer gets a new passkey that the phone couldn't save.
+- Installing a site no longer closes the browser if its icon is a very long image.
+- A custom DNS server can be an IPv6 address, with brackets around it if a port follows.
+- Ctrl+A, Ctrl+C, Ctrl+V and other shortcuts of a hardware keyboard work in pages.
+- Text that you copy or cut with a keyboard, or with a site's copy button, is now on the phone's clipboard.
+- The popup of an extension no longer hangs when it shows a message or a list to choose from.
+- The page that a link to a missing app opens instead no longer replaces another tab.
+- A site whose bad certificate you chose to trust is shown as not secure.
+- History that you clear stays gone, even if the phone's storage is full.
 
 ## 0.4.5.2 (2026-12-30)
 

@@ -28,6 +28,28 @@ EventLoopThreadData::~EventLoopThreadData()
     Core::ThreadEventQueue::destroy_current();
 }
 
+void EventLoopThreadData::did_fire_timer(long timer_id)
+{
+    MutexLocker locker(fired_timers_mutex);
+    fired_timers.append(timer_id);
+}
+
+void EventLoopThreadData::post_events_of_fired_timers()
+{
+    Vector<long> timer_ids;
+    {
+        MutexLocker locker(fired_timers_mutex);
+        timer_ids = move(fired_timers);
+    }
+    for (auto timer_id : timer_ids) {
+        auto timer = timers.get(timer_id);
+        if (!timer.has_value())
+            continue;
+        if (auto receiver = timer->receiver.strong_ref())
+            thread_queue->post_timer_event(receiver.ptr(), timer->generation);
+    }
+}
+
 static ALooperEventLoopImplementation& current_impl()
 {
     return as<ALooperEventLoopImplementation>(Core::EventLoop::current().impl());
@@ -101,7 +123,7 @@ intptr_t ALooperEventLoopManager::register_timer(Core::EventReceiver& receiver, 
     long millis = interval.to_ceiled_milliseconds();
     long timer_id = env.get()->CallLongMethod(m_timer_service, m_register_timer, timer, !should_reload, millis);
 
-    // FIXME: Is there a race condition here? Maybe we should take a lock on the timers...
+    // NB: The timer can have fired by now, but this thread only looks at that the next time that it pumps its events.
     thread_data.timers.set(timer_id, { receiver.make_weak_ptr(), receiver.timer_generation() });
 
     return timer_id;
@@ -173,6 +195,7 @@ int ALooperEventLoopImplementation::exec()
 
 size_t ALooperEventLoopImplementation::pump(Core::EventLoopImplementation::PumpMode mode)
 {
+    m_thread_data->post_events_of_fired_timers();
     auto num_events = Core::ThreadEventQueue::current().process();
 
     int timeout_ms = mode == Core::EventLoopImplementation::PumpMode::WaitForEvents ? -1 : 0;
@@ -187,6 +210,7 @@ size_t ALooperEventLoopImplementation::pump(Core::EventLoopImplementation::PumpM
     if (ret == ALOOPER_POLL_ERROR)
         m_exit_requested.store(true, MemoryOrder::memory_order_release);
 
+    m_thread_data->post_events_of_fired_timers();
     num_events += Core::ThreadEventQueue::current().process();
     return num_events;
 }

@@ -24,9 +24,9 @@ interface TabHost {
     fun onTabRequestsClose(tab: Tab)
     fun onTabRequestsActivate(tab: Tab)
     fun onTabContextMenu(tab: Tab, kind: Int, url: String?, hasImage: Boolean)
-    fun onTabAlert(tab: Tab, message: String)
-    fun onTabConfirm(tab: Tab, message: String)
-    fun onTabPrompt(tab: Tab, message: String, default: String)
+    fun onTabAlert(tab: Tab, origin: String, message: String)
+    fun onTabConfirm(tab: Tab, origin: String, message: String)
+    fun onTabPrompt(tab: Tab, origin: String, message: String, default: String)
     fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int)
     fun onTabFilePicker(tab: Tab, types: Array<String>, multiple: Boolean)
     fun onTabColorPicker(tab: Tab, color: Int)
@@ -49,6 +49,7 @@ interface TabHost {
     fun configureNewView(tab: Tab, view: WebView)
     fun onTabPullToRefresh(tab: Tab, progress: Float)
     fun onTabPullToRefreshEnd(tab: Tab, refresh: Boolean)
+    fun onTabExternalUrlFailed(tab: Tab, url: String)
 }
 
 /**
@@ -88,6 +89,10 @@ class Tab(
     val isUnloaded get() = view == null && !isCrashed && url != NEW_TAB_URL
     /** The page failed to load and Ladybird shows its error page (whose own URL is about:error). */
     var isErrorPage = false
+    /** Whether the page's connection keeps what's sent private, and shows that the site is the one of the address. */
+    val isConnectionSecure get() =
+        if (isReaderView) isReaderOfSecurePage else url.startsWith("https://", ignoreCase = true) && view?.impl?.hasCertificateException != true
+    private var isReaderOfSecurePage = false
     /** The page whose article the tab shows in reader view, while it's on the reader page. */
     var readerOf: String? = null
     val isReaderView get() = readerOf != null && url == ABOUT_SRCDOC
@@ -178,8 +183,9 @@ class Tab(
     }
 
     /** Shows the reader view of a page. */
-    fun loadReaderView(context: Context, html: String, sourceUrl: String) {
+    fun loadReaderView(context: Context, html: String, sourceUrl: String, isSourceSecure: Boolean) {
         readerOf = sourceUrl
+        isReaderOfSecurePage = isSourceSecure
         url = ABOUT_SRCDOC
         navigatingTo = ABOUT_SRCDOC
         ensureView(context).impl.loadHtml(html)
@@ -350,6 +356,8 @@ class Tab(
 
     override fun onPullToRefreshEnd(refresh: Boolean) = host.onTabPullToRefreshEnd(this, refresh)
 
+    override fun onExternalUrlFailed(url: String) = host.onTabExternalUrlFailed(this, url)
+
     override fun onThemeColorChange(color: Int) {
         // Pages without <meta name="theme-color"> report a transparent color.
         themeColor = if (android.graphics.Color.alpha(color) < 255) null else color
@@ -366,9 +374,9 @@ class Tab(
 
     override fun onContextMenu(kind: Int, url: String?, x: Int, y: Int, hasImage: Boolean) = host.onTabContextMenu(this, kind, url, hasImage)
 
-    override fun onRequestAlert(message: String) = host.onTabAlert(this, message)
-    override fun onRequestConfirm(message: String) = host.onTabConfirm(this, message)
-    override fun onRequestPrompt(message: String, default: String) = host.onTabPrompt(this, message, default)
+    override fun onRequestAlert(origin: String, message: String) = host.onTabAlert(this, origin, message)
+    override fun onRequestConfirm(origin: String, message: String) = host.onTabConfirm(this, origin, message)
+    override fun onRequestPrompt(origin: String, message: String, default: String) = host.onTabPrompt(this, origin, message, default)
 
     override fun onRequestSelectDropdown(labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) =
         host.onTabSelectDropdown(this, labels, ids, enabled, selectedIndex)

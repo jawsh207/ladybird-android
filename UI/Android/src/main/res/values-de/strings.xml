@@ -119,6 +119,7 @@
     <string name="action_switch">Wechseln</string>
     <string name="block_more_dialogs">Diese Seite keine weiteren Dialoge anzeigen lassen</string>
     <string name="page_dialog_title">%1$s meldet</string>
+    <string name="unnamed_page_dialog_title">Eine Seite meldet</string>
     <string name="no_file_picker">Keine App kann Dateien auswählen</string>
     <string name="file_open_failed">Eine Datei konnte nicht geöffnet werden</string>
     <string name="color_red">Rot</string>

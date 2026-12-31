@@ -367,7 +367,7 @@ endpoint HubServer
     view_allow_host_without_https(u64 view_id, String host) =|
     media_resume_paused() =|
     platform_authenticator_set_state(bool can_verify_user, Optional<ByteString> credentials_json) =|
-    platform_authenticator_user_verified(u64 verification_id, bool is_verified) =|
+    platform_authenticator_user_verified(u64 verification_id, bool is_verified, bool can_save_credentials) =|
     view_request_page_content(u64 view_id, u64 request_id) =|
     // Shows HTML that has no address of its own, such as the reader view of a page.
     view_load_html(u64 view_id, ByteString html) =|

@@ -125,6 +125,7 @@
     <string name="action_switch">Switch</string>
     <string name="block_more_dialogs">Don\'t let this page show more dialogs</string>
     <string name="page_dialog_title">%1$s says</string>
+    <string name="unnamed_page_dialog_title">A page says</string>
     <string name="no_file_picker">No app can pick files</string>
     <string name="file_open_failed">Couldn\'t open a file</string>
     <string name="color_red">Red</string>

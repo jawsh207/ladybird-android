@@ -226,6 +226,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
 
         downloads = Downloads(this)
+        downloads.takeImportsLeftByLastRun().forEach(::importDownload)
         nativeSetUpgradesToHttps(store.httpsFirst)
         WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
         if (!store.turnedOnGlobalPrivacyControl) {
@@ -1807,17 +1808,17 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val url = tab.url
             binding.urlField.setText(when {
                 url == Tab.NEW_TAB_URL -> ""
-                tab.isReaderView -> displayUrl(tab.pageUrl)
-                webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) -> webApp.name
-                customTab != null -> displayUrl(Regex("^https?://[^/?#]*", RegexOption.IGNORE_CASE).find(url)?.value ?: url)
-                else -> displayUrl(url)
+                tab.isReaderView -> displayUrl(tab.pageUrl, tab.isConnectionSecure)
+                webApp != null && webApp.isInScope(url) && WebApps.isSecure(url) && (tab.isConnectionSecure || !url.startsWith("https://")) -> webApp.name
+                customTab != null -> displayUrl(Regex("^https?://[^/?#]*", RegexOption.IGNORE_CASE).find(url)?.value ?: url, tab.isConnectionSecure)
+                else -> displayUrl(url, tab.isConnectionSecure)
             })
             binding.securityIcon.setImageResource(
                 when {
                     url == Tab.NEW_TAB_URL -> if (tab.isIncognito) R.drawable.ic_incognito else R.drawable.ic_search
                     tab.isReaderView -> R.drawable.ic_list
                     tab.isErrorPage -> R.drawable.ic_info
-                    url.startsWith("https://") -> R.drawable.ic_lock
+                    tab.isConnectionSecure -> R.drawable.ic_lock
                     else -> R.drawable.ic_info
                 }
             )
@@ -1836,12 +1837,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * The address as the address bar shows it. The end of the host tells whose site it is, so a host that doesn't fit
      * loses its start, and the user name that can come before the host, which can look like another site, is left out.
      */
-    private fun displayUrl(url: String): CharSequence {
+    private fun displayUrl(url: String, isSecure: Boolean): CharSequence {
         val match = Regex("^(https?://)([^/?#]*)(.*)$", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).find(url)
             ?: return url.removeSuffix("/")
-        val (scheme, authority, rest) = match.destructured
+        val (_, authority, rest) = match.destructured
         val host = authority.substringAfterLast('@')
-        val isSecure = scheme.equals("https://", ignoreCase = true)
         val prefix = if (isSecure) "" else getString(R.string.not_secure) + "  "
         val field = binding.urlField
         val room = field.width - field.paddingStart - field.paddingEnd - field.paint.measureText(prefix)
@@ -2310,39 +2310,39 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             .show()
     }
 
-    override fun onTabAlert(tab: Tab, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.alertClosed() }) {
+    override fun onTabAlert(tab: Tab, origin: String, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.alertClosed() }) {
         val stop = stopDialogsBox(tab)
         menuDialog()
-            .setTitle(dialogTitle(tab))
+            .setTitle(dialogTitle(origin))
             .setMessage(message)
             .apply { stop?.let { setView(pageDialogView(it)) } }
             .setPositiveButton(android.R.string.ok, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.alertClosed() }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabAlert(tab, message) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.alertClosed() }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabAlert(tab, origin, message) }
     }
 
-    override fun onTabConfirm(tab: Tab, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.confirmClosed(false) }) {
+    override fun onTabConfirm(tab: Tab, origin: String, message: String): Unit = showPageDialog(tab, { tab.view?.impl?.confirmClosed(false) }) {
         val stop = stopDialogsBox(tab)
         var accepted = false
         menuDialog()
-            .setTitle(dialogTitle(tab))
+            .setTitle(dialogTitle(origin))
             .setMessage(message)
             .apply { stop?.let { setView(pageDialogView(it)) } }
             .setPositiveButton(android.R.string.ok) { _, _ -> accepted = true }
             .setNegativeButton(android.R.string.cancel, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.confirmClosed(accepted) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabConfirm(tab, message) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.confirmClosed(accepted) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabConfirm(tab, origin, message) }
     }
 
-    override fun onTabPrompt(tab: Tab, message: String, default: String): Unit = showPageDialog(tab, { tab.view?.impl?.promptClosed(null) }) {
+    override fun onTabPrompt(tab: Tab, origin: String, message: String, default: String): Unit = showPageDialog(tab, { tab.view?.impl?.promptClosed(null) }) {
         val stop = stopDialogsBox(tab)
         val input = EditText(this).apply { setText(default) }
         var response: String? = null
         menuDialog()
-            .setTitle(dialogTitle(tab))
+            .setTitle(dialogTitle(origin))
             .setMessage(message)
             .setView(pageDialogView(input, stop))
             .setPositiveButton(android.R.string.ok) { _, _ -> response = input.text.toString() }
             .setNegativeButton(android.R.string.cancel, null)
-            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.promptClosed(response) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabPrompt(tab, message, input.text.toString()) }
+            .showForPage({ stopDialogsIfChecked(tab, stop); tab.view?.impl?.promptClosed(response) }, tab to WebViewImplementation.QUESTION_DIALOG) { onTabPrompt(tab, origin, message, input.text.toString()) }
     }
 
     /** Dialogs of pages in tabs that aren't on screen, which wait for the user to go to their tab. */
@@ -2437,7 +2437,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         binding.root.postDelayed({ buttons.forEach { it.isEnabled = true } }, DIALOG_BUTTON_DELAY_MS)
     }
 
-    private fun dialogTitle(tab: Tab) = getString(R.string.page_dialog_title, BrowserStore.hostOf(tab.documentUrl))
+    /** Names the site of a dialog, which can be that of a frame. Some documents have none, whose origin is "null". */
+    private fun dialogTitle(origin: String): String {
+        val host = if (origin == "null") "" else BrowserStore.hostOf(origin)
+        return if (host.isEmpty()) getString(R.string.unnamed_page_dialog_title) else getString(R.string.page_dialog_title, host)
+    }
 
     override fun onTabSelectDropdown(tab: Tab, labels: Array<String>, ids: IntArray, enabled: BooleanArray, selectedIndex: Int) {
         var chosen = -1
@@ -2512,7 +2516,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             val fds = mutableListOf<Int>()
             for (uri in uris) {
                 try {
-                    val fd = resolver.openFileDescriptor(uri, "r")?.detachFd() ?: continue
+                    val fd = resolver.openFileDescriptor(PickedFiles.require(applicationContext, uri), "r")?.detachFd() ?: continue
                     names.add(displayName(uri))
                     fds.add(fd)
                 } catch (e: Exception) {
@@ -3796,7 +3800,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val tab = activeTab ?: return
         if (tab.url == Tab.NEW_TAB_URL)
             return
-        val secure = tab.url.startsWith("https://")
+        val secure = tab.isConnectionSecure
         val host = BrowserStore.hostOf(tab.url)
         val origin = BrowserStore.originOf(tab.url)
         val (rows, refresh) = SettingsPage.rows(this) {
@@ -4276,13 +4280,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 when (which) {
                     0 -> settings.setDnsServer(null)
                     labels.size - 1 -> {
-                        promptForText(getString(R.string.custom_dns_title), getString(R.string.custom_dns_hint), current?.let { "${it.server}:${it.port}" } ?: "") { text ->
-                            val server = text.trim().substringBeforeLast(':').ifEmpty { text.trim() }
-                            val port = text.trim().substringAfterLast(':', "").toIntOrNull()
-                            if (server.isNotEmpty()) {
-                                val overTls = port == null || port == 853
-                                settings.setDnsServer(EngineSettings.DnsServer(server, port ?: 853, overTls, current?.dnssec ?: false))
-                            }
+                        promptForText(getString(R.string.custom_dns_title), getString(R.string.custom_dns_hint), current?.address ?: "") { text ->
+                            EngineSettings.DnsServer.parse(text, current?.dnssec ?: false)?.let { settings.setDnsServer(it) }
                             refreshSettingsPages()
                         }
                         return@setSingleChoiceItems
@@ -4452,6 +4451,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     /** Opens the page's article in a tab of its own, which Back closes. */
     private fun openReaderView(tab: Tab) {
+        // The tab can go on to another page while this one's content is on its way.
+        val wasSecure = tab.isConnectionSecure
         tab.requestPageContent { content ->
             if (content == null || content.html.isEmpty() || !BrowserStore.isRecordable(content.url)) {
                 makeSnackbar(getString(R.string.reader_unavailable), Snackbar.LENGTH_LONG).show()
@@ -4459,9 +4460,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             if (isDestroyed)
                 return@requestPageContent
+            val isSecure = wasSecure && tab.isConnectionSecure && content.url.startsWith("https://")
             val reader = createTab(null, activate = true, opener = tab)
             reader.title = content.title
-            reader.loadReaderView(this, Reader.page(this, content), content.url)
+            reader.loadReaderView(this, Reader.page(this, content), content.url, isSecure)
             showActiveTab()
         }
     }
@@ -4486,7 +4488,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             Thread {
                 val manifest = WebApps.fetchManifest(manifestUrl, content.url)
-                val icon = manifest?.let { WebApps.fetchIcon(it, content.url) }
+                val icon = manifest?.let { WebApps.fetchIcon(this, it, content.url) }
                 runOnUiThread {
                     if (isDestroyed)
                         return@runOnUiThread
@@ -4532,14 +4534,16 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     .setData(android.net.Uri.parse(installed.startUrl))
                     .putExtra(EXTRA_SHORTCUT_TOKEN, store.shortcutToken)
                     .putExtra(EXTRA_WEB_APP, installed.id)
-                val info = android.content.pm.ShortcutInfo.Builder(this, "app:${installed.id.hashCode()}")
+                // A site installed before keeps its icon on the home screen, which gets the new name and icon. Shortcuts made
+                // by older versions have another kind of id, so what they open tells whose they are.
+                val pinnedId = shortcuts.pinnedShortcuts.find { it.intent?.getStringExtra(EXTRA_WEB_APP) == installed.id }?.id
+                val info = android.content.pm.ShortcutInfo.Builder(this, pinnedId ?: "app:${WebApps.keyOf(installed.id)}")
                     .setShortLabel(installed.shortName)
                     .setLongLabel(installed.name)
                     .setIcon(Icon.createWithAdaptiveBitmap(icon))
                     .setIntent(intent)
                     .build()
-                // A site installed before keeps its icon on the home screen, which gets the new name and icon.
-                if (shortcuts.pinnedShortcuts.any { it.id == info.id })
+                if (pinnedId != null)
                     shortcuts.updateShortcuts(listOf(info))
                 else
                     shortcuts.requestPinShortcut(info, null)
@@ -4920,7 +4924,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private val bookmarkImportPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri ?: return@registerForActivityResult
         Thread {
-            val html = runCatching { contentResolver.openInputStream(uri)!!.use { it.readBytesUpTo(MAX_BOOKMARK_FILE_SIZE) } }
+            val html = runCatching { contentResolver.openInputStream(PickedFiles.require(this, uri))!!.use { it.readBytesUpTo(MAX_BOOKMARK_FILE_SIZE) } }
                 .onFailure { android.util.Log.w("Ladybird", "The file of bookmarks can't be read: ${it.message}") }.getOrNull()?.decodeToString()
             val bookmarks = html?.let { BookmarkFile.read(it, System.currentTimeMillis()) }
             runOnUiThread {
@@ -4941,7 +4945,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val html = BookmarkFile.write(store.bookmarks)
         Thread {
             // "t" empties a file that the user chose to replace.
-            val written = runCatching { contentResolver.openOutputStream(uri, "wt")!!.use { it.write(html.encodeToByteArray()) } }
+            val written = runCatching { contentResolver.openOutputStream(PickedFiles.require(this, uri), "wt")!!.use { it.write(html.encodeToByteArray()) } }
                 .onFailure { android.util.Log.w("Ladybird", "The bookmarks can't be exported: ${it.message}") }.isSuccess
             runOnUiThread {
                 Toast.makeText(this, if (written) R.string.bookmarks_exported else R.string.bookmarks_export_failed, Toast.LENGTH_LONG).show()
@@ -5085,7 +5089,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 // The Hub keeps a file of its own once it has installed one, and doesn't say when it's done with this.
                 directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > DateUtils.HOUR_IN_MILLIS }?.forEach { it.delete() }
                 val file = File(directory, "install-${System.currentTimeMillis()}.xpi")
-                contentResolver.openInputStream(uri)!!.use { input -> file.outputStream().use { input.copyTo(it) } }
+                contentResolver.openInputStream(PickedFiles.require(this, uri))!!.use { input -> file.outputStream().use { input.copyTo(it) } }
                 file
             } catch (e: Exception) {
                 null
@@ -5117,7 +5121,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         extensionPopup?.dismiss()
-        extensionPopup = ExtensionPopup(this, viewId, name, tab.isIncognito, height) { popup ->
+        extensionPopup = ExtensionPopup(this, viewId, name, tab.isIncognito, height, { menuDialog() }, { onTabExternalUrlFailed(tab, it) }) { popup ->
             nativeExtensionPopupDismissed(popup.viewId)
             if (extensionPopup === popup)
                 extensionPopup = null
@@ -5524,6 +5528,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun setClipboardText(text: String) = copyToClipboard(text)
 
+    /** Text that a page copied or cut. The engine only lets it after the user touched the page or pressed a key. */
+    private fun onCopiedText(text: String) {
+        // More than Android's clipboard takes throws, which a page must not close the browser with.
+        runCatching { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text)) }
+            .onFailure { android.util.Log.w("Ladybird", "Couldn't copy ${text.length} characters: ${it.message}") }
+    }
+
     private fun clipboardText(): String {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip ?: return ""
         if (clip.itemCount == 0)
@@ -5551,14 +5562,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val tab = hubDownloadTabs.remove(id) ?: activeTab
                 // The file stays among the app's own until it may go into the Downloads folder.
                 askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) {
-                    try {
-                        val entry = downloads.importFile(file, url, isPrivate)
-                        makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
-                            .setAction(getString(R.string.action_open)) { openDownload(entry) }
-                            .show()
-                    } catch (e: Exception) {
-                        makeSnackbar(getString(R.string.save_failed, file.name, e.message), Snackbar.LENGTH_LONG).show()
-                    }
+                    importDownload(downloads.startImport(file, url, isPrivate))
                 }
             }
             // A download the engine paused by itself has an error; one paused on request has none.
@@ -5577,6 +5581,29 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     makeSnackbar(getString(R.string.download_failed_hub, File(destination).name), Snackbar.LENGTH_LONG).show()
             }
         }
+    }
+
+    /** Copies a finished download into the Downloads folder, which takes a while for a large file. */
+    private fun importDownload(import: UnfinishedImports.Import) {
+        Thread {
+            val result = runCatching { downloads.importFile(import) }
+            runOnUiThread {
+                // Another activity may have taken this one's place by now, with a list of downloads of its own.
+                val activity = current ?: this
+                val entry = result.getOrNull()
+                if (entry != null)
+                    activity.downloads.add(entry)
+                if (activity.isDestroyed)
+                    return@runOnUiThread
+                if (entry != null) {
+                    activity.makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
+                        .setAction(getString(R.string.action_open)) { activity.openDownload(entry) }
+                        .show()
+                } else {
+                    activity.makeSnackbar(getString(R.string.save_failed, import.source.name, result.exceptionOrNull()?.message), Snackbar.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     /** Media started playing in the first tab or stopped playing in the last one. */
@@ -5681,14 +5708,18 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     @Suppress("unused") // Called from native code.
     private fun onPasskeyVerifyUser(verificationId: Long, action: String) {
-        Passkeys.verifyUser(this, verificationId, action) { verified -> nativePasskeyUserVerified(verificationId, verified) }
+        Passkeys.verifyUser(this, verificationId, action) { verified ->
+            nativePasskeyUserVerified(verificationId, verified, canSave = verified && Passkeys.canSave(this))
+        }
     }
 
     @Suppress("unused") // Called from native code.
     private fun onPasskeyCancelUserVerification(verificationId: Long) = Passkeys.cancelVerification(verificationId)
 
     @Suppress("unused") // Called from native code.
-    private fun onPasskeysSave(credentialsJson: ByteArray) = Passkeys.save(this, credentialsJson)
+    private fun onPasskeysSave(credentialsJson: ByteArray) {
+        Passkeys.save(this, credentialsJson)
+    }
 
     private val passkeyPrompts = mutableMapOf<Tab, Dialog>()
 
@@ -5828,7 +5859,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         val resolution = ExternalApps.resolve(this, url)
         if (resolution == null) {
             nativeExternalUrlHandlerResolved(requestId, -1, "")
-            noAppOpens(url)
             return
         }
         val handler = nextExternalUrlHandler++
@@ -5839,8 +5869,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun onLaunchExternalUrl(handler: Long, requestId: Long, url: String) {
         val intent = externalUrlHandlers[handler] ?: ExternalApps.intentFor(this, url)
         val launched = intent != null && runCatching { startActivity(intent) }.isSuccess
-        if (!launched)
-            noAppOpens(url)
         nativeExternalUrlLaunched(requestId, launched)
     }
 
@@ -5849,13 +5877,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /** Opens the web page that an intent: link names instead, or says that no app opens the link. */
-    private fun noAppOpens(url: String) {
+    override fun onTabExternalUrlFailed(tab: Tab, url: String) {
         val fallback = ExternalApps.fallbackUrl(url)
         if (fallback != null) {
-            activeTab?.load(this, fallback)
+            tab.load(this, fallback)
             return
         }
-        if (ExternalApps.intentFor(this, url) != null)
+        if (tab === activeTab && ExternalApps.intentFor(this, url) != null)
             makeSnackbar(getString(R.string.no_app_for_link), Snackbar.LENGTH_LONG).show()
     }
 
@@ -6032,7 +6060,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         private const val PASSKEY_OTHER_WAYS_TO_CREATE = 5
 
         @JvmStatic private external fun nativePasskeysState(canVerifyUser: Boolean, credentialsJson: ByteArray?)
-        @JvmStatic private external fun nativePasskeyUserVerified(verificationId: Long, verified: Boolean)
+        @JvmStatic private external fun nativePasskeyUserVerified(verificationId: Long, verified: Boolean, canSave: Boolean)
 
         @JvmStatic private external fun nativeTranslatorLanguageDetected(requestId: Long, language: String?)
         @JvmStatic private external fun nativeTranslatorTargetLanguagesReady(requestId: Long, languages: Array<String>, needsDownload: BooleanArray, downloading: BooleanArray)

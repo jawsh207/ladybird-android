@@ -36,6 +36,7 @@ static jmethodID s_open_url_in_new_tab_method;
 static jmethodID s_set_clipboard_text_method;
 static jmethodID s_clipboard_text_method;
 static jmethodID s_did_copy_image_method;
+static jmethodID s_did_copy_text_method;
 static jmethodID s_download_changed_method;
 static jmethodID s_media_playing_changed_method;
 static jmethodID s_media_session_changed_method;
@@ -262,6 +263,14 @@ String AndroidApplication::clipboard_text()
     auto text = byte_string_from_jstring(env.get(), jtext);
     env.get()->DeleteLocalRef(jtext);
     return String::from_utf8_with_replacement_character(text);
+}
+
+void AndroidApplication::did_copy_text(String const& text)
+{
+    JavaEnvironment env(global_vm);
+    auto jtext = env.jstring_from_ak_string(text);
+    env.get()->CallVoidMethod(s_java_instance, s_did_copy_text_method, jtext);
+    env.get()->DeleteLocalRef(jtext);
 }
 
 void AndroidApplication::did_copy_image(ReadonlyBytes png)
@@ -649,6 +658,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     s_set_clipboard_text_method = env->GetMethodID(clazz, "setClipboardText", "(Ljava/lang/String;)V");
     s_clipboard_text_method = env->GetMethodID(clazz, "clipboardText", "()Ljava/lang/String;");
     s_did_copy_image_method = env->GetMethodID(clazz, "onCopiedImage", "([B)V");
+    s_did_copy_text_method = env->GetMethodID(clazz, "onCopiedText", "(Ljava/lang/String;)V");
     s_download_changed_method = env->GetMethodID(clazz, "onDownloadChanged", "(JLjava/lang/String;Ljava/lang/String;IJJZLjava/lang/String;)V");
     s_media_playing_changed_method = env->GetMethodID(clazz, "onMediaPlayingChanged", "(Z)V");
     s_media_session_changed_method = env->GetMethodID(clazz, "onMediaSessionChanged", "(ZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;[IIIZJJFI)V");
@@ -695,6 +705,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_initNativeCode(JNIEnv* env, jobjec
     VERIFY(s_translator_detect_language_method && s_translator_target_languages_method && s_translator_create_session_method && s_translator_close_session_method);
     VERIFY(s_translator_translate_method && s_translator_open_settings_method && s_has_translator_method && s_preferred_languages_method);
     VERIFY(s_schedule_event_loop_method && s_open_url_in_new_tab_method && s_set_clipboard_text_method && s_clipboard_text_method && s_download_changed_method);
+    VERIFY(s_did_copy_image_method && s_did_copy_text_method);
     env->DeleteLocalRef(clazz);
 
     // An activity before this one may have got this far, but failed to start the Hub.
@@ -1093,7 +1104,7 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeTranslatorLanguagesChanged(J
 }
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeysState(JNIEnv*, jclass, jboolean, jbyteArray);
-extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong, jboolean);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong, jboolean, jboolean);
 
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeAddIsolatedLauncher(JNIEnv*, jclass, jint);
 
@@ -1119,10 +1130,10 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeysState(JNIEnv* env, j
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong verification_id, jboolean is_verified)
+Java_org_serenityos_ladybird_LadybirdActivity_nativePasskeyUserVerified(JNIEnv*, jclass, jlong verification_id, jboolean is_verified, jboolean can_save_credentials)
 {
     if (s_hub_connection)
-        s_hub_connection->async_platform_authenticator_user_verified(static_cast<u64>(verification_id), is_verified);
+        s_hub_connection->async_platform_authenticator_user_verified(static_cast<u64>(verification_id), is_verified, can_save_credentials);
 }
 
 extern "C" JNIEXPORT void JNICALL

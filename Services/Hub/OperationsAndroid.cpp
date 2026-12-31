@@ -24,10 +24,10 @@ void hub_platform_authenticator_set_state(bool can_verify_user, Arguments::Platf
     PlatformAuthenticatorInUI::set_state(can_verify_user, move(arguments.credentials_json));
 }
 
-void hub_platform_authenticator_user_verified(u64 verification_id, bool is_verified)
+void hub_platform_authenticator_user_verified(u64 verification_id, bool is_verified, bool can_save_credentials)
 {
     if (auto* authenticator = PlatformAuthenticatorInUI::the())
-        authenticator->did_verify_user(verification_id, is_verified);
+        authenticator->did_verify_user(verification_id, is_verified, can_save_credentials);
 }
 
 void hub_set_upgrades_to_https(bool upgrades)
