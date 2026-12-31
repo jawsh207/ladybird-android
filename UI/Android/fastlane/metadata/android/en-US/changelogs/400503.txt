@@ -1,0 +1,6 @@
+- The Ladybird engine as of 30 December 2026: pages load sooner.
+- The new tab page shows your bookmarks.
+- Copying with a keyboard or a site's copy button works.
+- A finished download is no longer lost if the app closes, and large ones no longer freeze it.
+- The app starts from a memory card used as internal storage.
+- Many smaller fixes for downloads, bookmarks, passkeys and extensions.

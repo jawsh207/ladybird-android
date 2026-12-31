@@ -7,6 +7,8 @@ explains how releases are made.
 
 ## Unreleased
 
+## 0.4.5.3 (2026-12-31)
+
 ### Fixed
 - The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
   storage.
