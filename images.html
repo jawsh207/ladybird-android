@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Images test</title>
+<style>
+body { margin: 0; padding: 14px; font: 15px/1.45 sans-serif; background: #fff; color: #222; }
+canvas { width: 50px; height: 50px; }
+#stage { height: 110px; overflow: hidden; line-height: 0; }
+#result { white-space: pre-line; font-weight: bold; }
+</style>
+<div id="stage"></div>
+<div id="result">Starting…</div>
+<script>
+// Times the steps of a script that changes each pixel of small canvases at every frame.
+const SIZE = 50, BYTES = SIZE * SIZE * 4, ROW = SIZE * 4;
+const result = document.getElementById("result");
+const stage = document.getElementById("stage");
+const lines = [];
+const show = line => { lines.push(line); result.textContent = lines.join("\n"); };
+const nextFrame = () => new Promise(done => requestAnimationFrame(done));
+const rest = time => new Promise(done => setTimeout(done, time));
+let seed = 49734321;
+const Pseudo = {
+    random() {
+        seed = ((seed + 0x7ed55d16) + (seed << 12)) & 0xffffffff;
+        seed = ((seed ^ 0xc761c23c) ^ (seed >>> 19)) & 0xffffffff;
+        seed = ((seed + 0x165667b1) + (seed << 5)) & 0xffffffff;
+        seed = ((seed + 0xd3a2646c) ^ (seed << 9)) & 0xffffffff;
+        seed = ((seed + 0xfd7046c5) + (seed << 3)) & 0xffffffff;
+        seed = ((seed ^ 0xb55a4f09) ^ (seed >>> 16)) & 0xffffffff;
+        return (seed & 0xfffffff) / 0x10000000;
+    }
+};
+
+const picture = document.createElement("canvas");
+picture.width = picture.height = SIZE;
+{
+    const context = picture.getContext("2d");
+    context.fillStyle = "#28c";
+    context.beginPath();
+    context.arc(25, 25, 22, 0, 7);
+    context.fill();
+    context.fillStyle = "#fc3";
+    context.fillRect(15, 15, 20, 20);
+}
+
+function makeCanvas() {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = SIZE;
+    stage.append(canvas);
+    return canvas.getContext("2d");
+}
+
+function neighbor(index) {
+    const x = Math.floor((Pseudo.random() - 0.04) / 0.92);
+    const y = Math.floor((Pseudo.random() - 0.04) / 0.92);
+    return (index + 4 * x + ROW * y) % BYTES;
+}
+
+// Reads the array anew for each use, as MotionMark does.
+function changePixels(image) {
+    let changed = 0;
+    for (let i = 0; i < BYTES; i += 4) {
+        if (image.data[i + 3] === 0)
+            continue;
+        const from = neighbor(i);
+        image.data[i] = image.data[from];
+        image.data[i + 1] = image.data[from + 1];
+        image.data[i + 2] = image.data[from + 2];
+        image.data[i + 3] = image.data[from + 3];
+        ++changed;
+    }
+    return changed;
+}
+
+function median(values) {
+    values.sort((a, b) => a - b);
+    return values[values.length >> 1];
+}
+
+// The time of one run in microseconds, from the median of a few batches.
+async function time(count, task) {
+    const times = [];
+    for (let batch = 0; batch < 7; ++batch) {
+        const start = performance.now();
+        for (let i = 0; i < count; ++i)
+            task(i);
+        times.push((performance.now() - start) * 1000 / count);
+        await nextFrame();
+    }
+    return median(times);
+}
+
+async function steps() {
+    const N = 40000;
+    const image = new ImageData(SIZE, SIZE);
+    const data = image.data;
+    let sink = 0;
+    const nano = async loop => (await time(1, loop)) * 1000 / N;
+    const empty = await nano(() => { for (let i = 0; i < N; ++i) sink ^= i; });
+    const element = await nano(() => { for (let i = 0; i < N; ++i) sink ^= data[i & 8191]; });
+    const getter = await nano(() => { for (let i = 0; i < N; ++i) sink ^= image.data[i & 8191]; });
+    const store = await nano(() => { for (let i = 0; i < N; ++i) data[i & 8191] = i; });
+    const random = await nano(() => { for (let i = 0; i < N; ++i) sink ^= Pseudo.random(); });
+    const floor = await nano(() => { for (let i = 0; i < N; ++i) sink ^= Math.floor(i / 0.92); });
+    show(`Script, ns each: loop ${empty.toFixed(0)}, read ${(element - empty).toFixed(0)}, image.data ${(getter - element).toFixed(0)}, write ${(store - empty).toFixed(0)}, random ${(random - empty).toFixed(0)}, floor ${(floor - empty).toFixed(0)}`);
+
+    const full = new ImageData(SIZE, SIZE);
+    full.data.fill(255);
+    show(`Change all pixels of a picture: ${((await time(3, () => changePixels(full))) / 1000).toFixed(2)} ms`);
+
+    const context = makeCanvas();
+    context.drawImage(picture, 0, 0);
+    let kept = context.getImageData(0, 0, SIZE, SIZE);
+    context.putImageData(kept, 0, 0);
+    await nextFrame();
+    const get = await time(20, () => { kept = context.getImageData(0, 0, SIZE, SIZE); });
+    const put = await time(20, () => context.putImageData(kept, 0, 0));
+    const both = await time(20, () => { kept = context.getImageData(0, 0, SIZE, SIZE); context.putImageData(kept, 0, 0); });
+    show(`Read ${(get / 1000).toFixed(3)} ms, write ${(put / 1000).toFixed(3)} ms, both ${(both / 1000).toFixed(3)} ms`);
+
+    const redraws = [];
+    for (let i = 0; i < 15; ++i) {
+        await nextFrame();
+        context.clearRect(0, 0, SIZE, SIZE);
+        const start = performance.now();
+        context.drawImage(picture, 0, 0);
+        kept = context.getImageData(0, 0, SIZE, SIZE);
+        redraws.push(performance.now() - start);
+    }
+    const slowest = Math.max(...redraws);
+    show(`Read after drawing: ${median(redraws).toFixed(2)} ms, slowest ${slowest.toFixed(1)} ms`);
+    stage.textContent = "";
+    return sink;
+}
+
+async function run(count) {
+    const contexts = Array.from({ length: count }, makeCanvas);
+    let readTime = 0, changeTime = 0, writeTime = 0, drawTime = 0, redraws = 0;
+    const gaps = [], scripts = [];
+    let last;
+    const start = await nextFrame();
+    for (;;) {
+        const now = await nextFrame();
+        const begin = performance.now();
+        for (const context of contexts) {
+            const a = performance.now();
+            const image = context.getImageData(0, 0, SIZE, SIZE);
+            const b = performance.now();
+            const changed = changePixels(image);
+            const c = performance.now();
+            if (changed)
+                context.putImageData(image, 0, 0);
+            else {
+                context.drawImage(picture, 0, 0);
+                ++redraws;
+            }
+            const d = performance.now();
+            readTime += b - a;
+            changeTime += c - b;
+            if (changed)
+                writeTime += d - c;
+            else
+                drawTime += d - c;
+        }
+        scripts.push(performance.now() - begin);
+        if (last !== undefined)
+            gaps.push(now - last);
+        last = now;
+        if (now - start > 5000)
+            break;
+    }
+    const frames = scripts.length;
+    const average = gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+    const each = total => (total / frames).toFixed(1);
+    const sorted = [...scripts].sort((a, b) => a - b);
+    show(`${count} pictures: ${(1000 / average).toFixed(1)} fps, longest ${Math.max(...gaps).toFixed(0)} ms
+   a frame: read ${each(readTime)}, change ${each(changeTime)}, write ${each(writeTime)}, draw ${each(drawTime)} ms
+   script ${sorted[frames >> 1].toFixed(1)} ms, 1 in 20 over ${sorted[Math.floor(frames * 0.95)].toFixed(1)}, slowest ${sorted[frames - 1].toFixed(1)}, redraws ${redraws}`);
+    stage.textContent = "";
+    await rest(500);
+}
+
+(async () => {
+    await rest(1000);
+    lines.length = 0;
+    await steps();
+    for (const count of [4, 8, 12, 24])
+        await run(count);
+    show("Done");
+})();
+</script>
