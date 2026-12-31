@@ -6,6 +6,11 @@
 
 <p align="center">An experimental web browser for Android, based on <a href="https://github.com/kleops9/ladybird-android">Vedalia</a> and <a href="https://ladybird.org">Ladybird</a>.</p>
 
+<p align="center">
+  <img src="../UI/Android/adalia/images/new-tab-light.png" width="260" alt="The new tab page of Adalia in the light theme, with a red band, its icon and a search field">
+  <img src="../UI/Android/adalia/images/new-tab-dark.png" width="260" alt="The same page in the dark theme, with a darker red band">
+</p>
+
 > [!WARNING]
 > **Adalia is alpha software and an experiment.** Expect crashes, sites that don't work, and lost tabs or settings.
 > Don't use it for banking, passwords, private accounts or anything else that matters. Keep another browser for those.
