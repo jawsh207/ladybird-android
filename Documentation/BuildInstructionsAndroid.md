@@ -60,6 +60,9 @@ the engine's log and the tombstones of crashes. `./gradlew testDebugUnitTest` ru
 
 A test also fails when a process of the engine crashed in it, even if the app went on.
 
+At the end, one test runs again with the app moved to a memory card that Android uses as internal storage, which the
+script makes of a part of the emulator's own storage. Android starts programs differently there.
+
 The workflow [android-test.yml](../.github/workflows/android-test.yml) does the same on Android 11 and 15 for each pull
 request into `android` and each push to it, and builds arm64-v8a. Its job `android-tests` passes only if all of that
 did. A failed run has the same files as its artifact, and each run keeps the arm64-v8a debug APK for a week.

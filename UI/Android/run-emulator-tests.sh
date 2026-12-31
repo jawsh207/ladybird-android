@@ -10,6 +10,9 @@
 #
 # A test also fails when a process of the engine crashed in it, even if the app went on.
 #
+# The last one runs with the app moved to a memory card that Android uses as internal storage, which the emulator makes of
+# a part of its own storage.
+#
 # A failed test leaves a directory (Build/android-test-failures/<test> by default) with the test's output, logcat, the
 # engine's log (cache/ladybird.log), the tombstones of crashes and, unless the app itself ended, a screenshot.
 
@@ -21,6 +24,8 @@ APKS="$SCRIPT_DIR/build/outputs/apk"
 APP=org.unllock.ladybird.debug
 RUNNER=$APP.test/androidx.test.runner.AndroidJUnitRunner
 RESTART_TEST=org.serenityos.ladybird.RestartTest
+# Starts nearly every process of the engine.
+ADOPTED_TEST=org.serenityos.ladybird.IsolationTest#isolatesWhatReadsPages
 TEST_TIMEOUT=240
 ADB=$(command -v adb || echo "${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools/adb")
 
@@ -49,7 +54,7 @@ printf '### Android %s\n\n| Test | Result | Time | Crashes |\n|-|-|-|-|\n' "$("$
 FAILED=0
 
 run_test() {
-    local test=$1 name=${1##*.} start=$SECONDS output result=passed crashes
+    local test=$1 name=${2:-${1##*.}} start=$SECONDS output result=passed crashes
     "$ADB" logcat -c
     "$ADB" shell 'rm -f /data/tombstones/* 2>/dev/null'
     output=$(timeout "$TEST_TIMEOUT" "$ADB" shell am instrument -w -e class "$test" "$RUNNER" 2>&1 | tr -d '\r')
@@ -89,6 +94,40 @@ collect() {
     find "$directory" -type f -empty ! -name ladybird.log -delete
 }
 
+# What the given command of the emulator prints, once it prints something.
+wait_for() {
+    local output
+    for _ in $(seq 30); do
+        output=$("$ADB" shell "$1" | tr -d '\r')
+        if [ -n "$output" ]; then
+            echo "$output"
+            return
+        fi
+        sleep 1
+    done
+    echo "Nothing came of: $1" >&2
+    return 1
+}
+
+# The system's linker has other settings for the programs of an app on such a card, under /mnt/expand, so the engine's
+# processes can fail to start there.
+run_on_adopted_storage() {
+    local disk uuid
+    "$ADB" shell sm set-virtual-disk true
+    disk=$(wait_for 'sm list-disks adoptable') || return 1
+    "$ADB" shell sm partition "$disk" private || return 1
+    # The internal storage is "private", and the card "private:<device>".
+    uuid=$(wait_for "sm list-volumes private | awk '/^private:.* mounted / { print \$3 }'") || return 1
+    "$ADB" shell pm clear "$APP" > /dev/null
+    "$ADB" shell pm move-package "$APP" "$uuid"
+    if "$ADB" shell pm path "$APP" | grep -q '^package:/mnt/expand/'; then
+        run_test "$ADOPTED_TEST" "${ADOPTED_TEST##*.} on adopted storage"
+    else
+        echo "The app didn't move to the card." >&2
+        return 1
+    fi
+}
+
 for test in $TESTS; do
     [ "${test%%#*}" = "$RESTART_TEST" ] && continue
     "$ADB" shell pm clear "$APP" > /dev/null
@@ -102,5 +141,14 @@ for test in $(grep "^$RESTART_TEST#" <<< "$TESTS"); do
     "$ADB" shell am force-stop "$APP"
 done
 
-echo "$(wc -w <<< "$TESTS") tests ran, $FAILED failed."
+if ! run_on_adopted_storage; then
+    FAILED=$((FAILED + 1))
+    echo "FAILED: the tests on adopted storage couldn't run."
+    echo "| adopted storage | FAILED | | |" >> "$SUMMARY"
+fi
+# Leaves the emulator as it was. Forgetting the card would take the app with it, so the app moves back first.
+"$ADB" shell pm move-package "$APP" internal > /dev/null 2>&1
+"$ADB" shell sm set-virtual-disk false
+
+echo "$(($(wc -w <<< "$TESTS") + 1)) tests ran, $FAILED failed."
 [ "$FAILED" -eq 0 ]
