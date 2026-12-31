@@ -10,11 +10,13 @@
 
 #include <android/api-level.h>
 #include <android/log.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -53,6 +55,94 @@ constexpr int descriptor_base = 1000;
 int s_fd = -1;
 pthread_mutex_t s_write_lock = PTHREAD_MUTEX_INITIALIZER;
 pid_t s_child = 0;
+
+// The cores that are much faster than the others, or none when the phone has none, or none that are known.
+cpu_set_t s_fastest_cores;
+cpu_set_t s_all_cores;
+// How often it looked for them since the pages came to the foreground.
+int s_looks_at_cores = 0;
+
+// Whether a kind of core is one of ARM's Cortex-X, from the register that says what a core is.
+bool is_fastest_kind_of_core(uint64_t kind)
+{
+    constexpr uint64_t arm = 0x41;
+    if ((kind >> 24 & 0xff) != arm)
+        return false;
+    switch (kind >> 4 & 0xfff) {
+    case 0xd44: // X1
+    case 0xd4c: // X1C
+    case 0xd48: // X2
+    case 0xd4e: // X3
+    case 0xd82: // X4
+    case 0xd85: // X925
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Moves the calling thread to each core to see what it is, as Android may not let the process read the list of them.
+void find_fastest_cores()
+{
+    CPU_ZERO(&s_fastest_cores);
+    CPU_ZERO(&s_all_cores);
+    int cores_seen = 0;
+#if defined(__aarch64__)
+    for (int core = 0; core < 32; ++core) {
+        CPU_SET(core, &s_all_cores);
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(core, &one);
+        if (sched_setaffinity(0, sizeof(one), &one) < 0)
+            continue;
+        ++cores_seen;
+        uint64_t kind;
+        asm volatile("mrs %0, midr_el1" : "=r"(kind));
+        if (is_fastest_kind_of_core(kind))
+            CPU_SET(core, &s_fastest_cores);
+    }
+    sched_setaffinity(0, sizeof(s_all_cores), &s_all_cores);
+#endif
+    // Where all cores are that fast, there is nothing to choose.
+    if (CPU_COUNT(&s_fastest_cores) == cores_seen)
+        CPU_ZERO(&s_fastest_cores);
+    ++s_looks_at_cores;
+}
+
+// Whether looking for the fastest cores again could find any. Android keeps a process off them until it counts as part of
+// the app on screen, which takes a moment, and may not tell how many cores there are. So this only gives up after a while.
+bool may_find_fastest_cores()
+{
+    constexpr int maximum_looks = 10;
+    return CPU_COUNT(&s_fastest_cores) == 0 && s_looks_at_cores < maximum_looks;
+}
+
+// Keeps the thread of the helper that runs its pages on the fastest cores, or lets it run on any again. A thread that
+// this one starts begins where it runs, so the others are let go.
+void keep_pages_on_fastest_cores(bool keep)
+{
+    if (keep && may_find_fastest_cores())
+        find_fastest_cores();
+    if (CPU_COUNT(&s_fastest_cores) == 0)
+        return;
+    if (sched_setaffinity(s_child, sizeof(cpu_set_t), keep ? &s_fastest_cores : &s_all_cores) < 0) {
+        LOG("Could not choose the cores of the helper: %s", strerror(errno));
+        return;
+    }
+    auto const path = "/proc/" + std::to_string(s_child) + "/task";
+    auto* threads = opendir(path.c_str());
+    if (!threads)
+        return;
+    while (auto* entry = readdir(threads)) {
+        auto const thread = static_cast<pid_t>(atoi(entry->d_name));
+        cpu_set_t cores;
+        if (thread <= 0 || thread == s_child || sched_getaffinity(thread, sizeof(cores), &cores) < 0)
+            continue;
+        if (CPU_EQUAL(&cores, &s_fastest_cores))
+            sched_setaffinity(thread, sizeof(s_all_cores), &s_all_cores);
+    }
+    closedir(threads);
+}
 
 bool write_message(uint32_t type, int32_t value)
 {
@@ -292,6 +382,8 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
     env->CallVoidMethod(listener, on_taken);
     if (env->ExceptionCheck())
         env->ExceptionClear();
+    Reader reader { payload };
+    bool const runs_pages = reader.string().find("ladybird-render") != std::string::npos;
     auto pid = spawn(payload, descriptors);
     close_all(descriptors);
     if (pid <= 0)
@@ -305,7 +397,21 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
 
     // The Hub asks for signals for the helper and tells when it is in the background. The launcher ends with the
     // connection.
+    bool in_background = false;
+    // The helper starts most of its threads first.
+    int until_next_look = 500;
     for (;;) {
+        bool const looks_again = runs_pages && !in_background
+            && (may_find_fastest_cores() || CPU_COUNT(&s_fastest_cores) > 0);
+        pollfd connection { s_fd, POLLIN, 0 };
+        auto const ready = poll(&connection, 1, looks_again ? until_next_look : -1);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready == 0) {
+            keep_pages_on_fastest_cores(true);
+            until_next_look = until_next_look < 4000 ? until_next_look * 2 : 4000;
+            continue;
+        }
         MessageHeader header {};
         if (!read_exactly(&header, sizeof(header)))
             break;
@@ -315,6 +421,11 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
         if (!read_exactly(&value, sizeof(value)))
             break;
         if (header.type == Background) {
+            in_background = value != 0;
+            until_next_look = 500;
+            s_looks_at_cores = 0;
+            if (runs_pages)
+                keep_pages_on_fastest_cores(!in_background);
             // Only the app can have Android schedule this process, and with it the helper, in another way.
             env->CallVoidMethod(listener, on_background_changed, static_cast<jboolean>(value != 0));
             if (env->ExceptionCheck())
