@@ -61,6 +61,11 @@ private:
     // ^WebView::Application
     virtual void create_platform_arguments(Core::ArgsParser&) override;
     virtual Optional<WebView::ViewImplementation&> active_web_view() const override;
+#if defined(AK_OS_ANDROID)
+    // The app starts one Hub, which ends with it, so there's no other browser to find. The socket that one would be found
+    // by doesn't fit where the path of an app on adopted storage is too long for one.
+    virtual bool should_coordinate_browser_process() const override { return false; }
+#endif
     virtual bool ui_places_tabs_in_windows() const override;
     virtual Optional<WebView::ViewImplementation&> open_blank_new_tab(Web::HTML::ActivateTab, WebView::ViewImplementation const* related_view = nullptr, MayBePrivate = MayBePrivate::Yes) const override;
     virtual void open_url_in_new_tab(URL::URL const&, Web::HTML::ActivateTab, WebView::ViewImplementation const* source_view = nullptr) const override;
