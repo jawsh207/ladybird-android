@@ -589,7 +589,8 @@ impl Pointers {
     /// that this process does not host takes no input where `outcome` is none.
     ///
     /// A UI that scrolls by the drag of a finger does so unless the page cancels the touchstart or touchmove event of the
-    /// touch, as YouTube's progress bar does to seek: it learns of that as the result of the input.
+    /// touch, as YouTube's progress bar does to seek, or has `touch-action: none` where it starts, as the buttons of games
+    /// do: it learns of that as the result of the input.
     pub(super) fn handle_pointer_input(
         &self,
         vm: &Vm,
@@ -1085,6 +1086,10 @@ impl Pointers {
             } else {
                 fly_string_raw!("touchmove")
             };
+            // NB: This is of the style before the listeners of the touchstart event change it.
+            if is_press && is_connected(vm, target) && pointer_input::touch_action_is_none(cx, target.cell()) {
+                self.touch_event_was_canceled.set(true);
+            }
             let is_allowed = self.dispatch_touch_event(
                 vm,
                 document,

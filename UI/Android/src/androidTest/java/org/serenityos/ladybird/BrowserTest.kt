@@ -107,6 +107,40 @@ internal abstract class BrowserTest {
         inject(MotionEvent.ACTION_UP)
     }
 
+    /**
+     * Holds a finger on the left half of the page for [milliseconds], and taps the right half with another one before the
+     * first lifts.
+     */
+    protected fun holdLeftAndTapRight(scenario: ActivityScenario<LadybirdActivity>, milliseconds: Long) {
+        val area = pageArea(scenario)
+        val downTime = SystemClock.uptimeMillis()
+        fun inject(action: Int, fingers: Int) {
+            val properties = Array(fingers) { finger ->
+                MotionEvent.PointerProperties().apply { id = finger; toolType = MotionEvent.TOOL_TYPE_FINGER }
+            }
+            val positions = Array(fingers) { finger ->
+                MotionEvent.PointerCoords().apply {
+                    x = area.left + area.width() * (if (finger == 0) 0.25f else 0.75f)
+                    y = area.exactCenterY()
+                    pressure = 1f
+                    size = 1f
+                }
+            }
+            val event = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, fingers, properties, positions,
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
+            assertTrue("The touch didn't reach the app", instrumentation.uiAutomation.injectInputEvent(event, true))
+            event.recycle()
+        }
+        val second = 1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT
+        inject(MotionEvent.ACTION_DOWN, 1)
+        SystemClock.sleep(milliseconds)
+        inject(MotionEvent.ACTION_POINTER_DOWN or second, 2)
+        SystemClock.sleep(50)
+        inject(MotionEvent.ACTION_POINTER_UP or second, 2)
+        SystemClock.sleep(50)
+        inject(MotionEvent.ACTION_UP, 1)
+    }
+
     private fun pageArea(scenario: ActivityScenario<LadybirdActivity>): Rect {
         val area = Rect()
         scenario.onActivity { it.findViewById<View>(R.id.web_container).getGlobalVisibleRect(area) }
