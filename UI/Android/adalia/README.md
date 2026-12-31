@@ -7,6 +7,9 @@ not have yet. It has its own name, icon, colors and app ID (`app.adalia.browser`
 - The branch `adalia` is Vedalia's `android` with those changes merged, and this directory.
 - `brand.py` turns a checkout of it into Adalia. Builds run it, and nothing that it changes is committed.
 
+The repository's page shows [.github/README.md](../../../.github/README.md), which GitHub prefers to Vedalia's in the root.
+Its list of what Vedalia doesn't have yet has to stay true: when Vedalia merges one of the changes, it goes from the list.
+
 ## Releases
 
 [adalia.yml](../../../.github/workflows/adalia.yml) builds and tests each push to `adalia`. It makes releases once these are

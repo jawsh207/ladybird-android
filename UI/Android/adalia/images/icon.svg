@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="18 18 72 72" width="288" height="288" role="img" aria-label="Adalia's icon: a red-orange circle with two black dots and a line between them">
+  <clipPath id="circle"><circle cx="54" cy="54" r="36"/></clipPath>
+  <g clip-path="url(#circle)">
+    <rect x="18" y="18" width="72" height="72" fill="#E8401C"/>
+    <path d="M52.7 18h2.6v72h-2.6z" fill="#1E1310"/>
+    <circle cx="38.5" cy="54" r="8.4" fill="#1E1310"/>
+    <circle cx="69.5" cy="54" r="8.4" fill="#1E1310"/>
+  </g>
+</svg>
