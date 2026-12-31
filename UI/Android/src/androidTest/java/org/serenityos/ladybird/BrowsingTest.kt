@@ -12,6 +12,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
+import android.widget.ImageView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -66,6 +67,12 @@ internal class BrowsingTest : BrowserTest() {
 
             onView(withId(R.id.tab_switcher_button)).perform(click())
             onView(allOf(withId(R.id.card_title), withText("First page"))).check(matches(isDisplayed()))
+            onView(allOf(withId(R.id.card_close), hasSibling(withText("Second page")))).check { view, missing ->
+                if (missing != null)
+                    throw missing
+                val tint = (view as ImageView).imageTintList?.defaultColor
+                assertEquals("The button that closes the tab doesn't have the color of icons", view.context.getColor(R.color.icon_tint), tint)
+            }
             onView(allOf(withId(R.id.card_close), hasSibling(withText("Second page")))).perform(click())
             onView(allOf(withId(R.id.card_title), withText("Second page"))).check(doesNotExist())
             onView(allOf(withId(R.id.card_title), withText("First page"))).perform(click())
