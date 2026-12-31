@@ -9,16 +9,21 @@
 
 use core::ptr::NonNull;
 
+use crate::css::css_enums::keyword;
 use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states;
+use crate::css::property_metadata::property_id;
 use crate::css::style::arrival_walk::record_hover;
+use crate::css::style::computed_style_read::computed_style_value;
 use crate::css::style::style_nodes::node_for_style_node;
 use crate::css::style::tree::StyleNodeID;
+use crate::css::style_value::StyleValueData;
 use crate::dom::bindings::{OnMainThread, main_thread_and_node};
 use crate::dom::cssom_view::{
     ContentNavigablePointer, MouseEventGeometry, document_and_host, forced_read, layout_node,
 };
 use crate::dom::document::{self, UpdateLayoutReason};
+use crate::dom::editability::is_editable_or_editing_host;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::dom::visual_viewport;
@@ -30,6 +35,7 @@ use crate::html::navigable_container::natural_size_of_shown_content_document;
 use crate::html::offset_parent::flat_tree_parent_element;
 pub use crate::html::popover::LightDismissEventType;
 pub use crate::html::select_rendering::{choose_pressed_list_box_option, report_list_box_choice};
+use crate::html::text_control::{is_text_control, text_node};
 use crate::html::{dialog, focus, mouse_selection, press_targets};
 use crate::layout::node_data::{
     GENERATED_FOR_AFTER, GENERATED_FOR_BACKDROP, GENERATED_FOR_BEFORE, NodeKind, NodeSlotId,
@@ -417,6 +423,46 @@ pub fn set_node_and_ancestors_being_activated(cx: impl OnMainThread, node: &Node
 pub fn is_in_link(cx: impl OnMainThread, node: &NodeCell) -> bool {
     let (main_thread, node) = main_thread_and_node(cx, node);
     enclosing_link_element(&main_thread, node).is_some()
+}
+
+/// Whether `touch-action: none` leaves the drags and pinches of a touch on `node` to the page.
+/// https://w3c.github.io/pointerevents/#determining-supported-direct-manipulation-behavior
+/// FIXME: Leave the drags in the directions that other values name to the page as well.
+pub fn touch_action_is_none(cx: impl OnMainThread, node: &NodeCell) -> bool {
+    let (main_thread, node) = main_thread_and_node(cx, node);
+    let first = if node.is_element() {
+        Some(node)
+    } else {
+        flat_tree_parent_element(node)
+    };
+    // When a user interacts with an element using a direct manipulation pointer, the effect of that input is determined
+    // by the value of the touch-action property, and the default direct manipulation behaviors of the element and its
+    // ancestors, up to the nearest one that implements the behavior.
+    for element in core::iter::successors(first, |&element| flat_tree_parent_element(element)) {
+        // NB: A UI selects text and offers to paste by a long press, which a text field needs whatever the page around it
+        //     does with touches.
+        if is_editable_or_editing_host(&main_thread, element)
+            || (is_text_control(&element) && text_node(&element).is_some())
+        {
+            return false;
+        }
+        let element = element.read(&main_thread);
+        let Some(style) = element.as_element().and_then(|element| element.installed_style()) else {
+            continue;
+        };
+        let has_keyword = |property, keywords: &[u16]| {
+            computed_style_value(style, property).is_some_and(
+                |value| matches!(&*value, StyleValueData::Keyword { keyword } if keywords.contains(keyword)),
+            )
+        };
+        if has_keyword(property_id::TOUCH_ACTION, &[keyword::NONE]) {
+            return true;
+        }
+        if !has_keyword(property_id::OVERFLOW_X, &[keyword::VISIBLE, keyword::CLIP]) {
+            return false;
+        }
+    }
+    false
 }
 
 /// `node` and its shadow-including ancestors, innermost first.

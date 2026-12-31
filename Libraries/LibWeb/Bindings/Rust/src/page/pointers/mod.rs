@@ -363,7 +363,8 @@ pub(crate) struct Pointers {
     has_started_auto_scroll: Cell<bool>,
     /// The drag-and-drop operation in progress.
     drag_and_drop: GcRefCell<Option<DragAndDropOperationRef>>,
-    /// Whether the page canceled the touchstart or touchmove event of the input that is being handled.
+    /// Whether the page canceled the touchstart or touchmove event of the input that is being handled, or keeps the touch
+    /// that it starts by `touch-action: none`.
     #[gc(untraced)]
     touch_event_was_canceled: Cell<bool>,
 }

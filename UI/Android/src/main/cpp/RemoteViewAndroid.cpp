@@ -567,9 +567,9 @@ void RemoteViewAndroid::mouse_event(Web::MouseEvent::Type type, float x, float y
     HubConnection::the().async_view_enqueue_mouse_event(m_view_id, m_next_input_id++, event);
 }
 
-// The finger on the page, as the one touch pointer the page sees. It returns the event's input ID, by which the page's
-// answer comes back: whether it cancelled the touch, which then scrolls nothing.
-u64 RemoteViewAndroid::touch_event(Web::MouseEvent::Type type, float x, float y, float screen_x, float screen_y)
+// A finger on the page, by the ID that Android gives it while it's down. It returns the event's input ID, by which the
+// page's answer comes back: whether it keeps the touch, which then scrolls nothing.
+u64 RemoteViewAndroid::touch_event(Web::MouseEvent::Type type, int finger, float x, float y, float screen_x, float screen_y)
 {
     auto pressed = type == Web::MouseEvent::Type::MouseDown || type == Web::MouseEvent::Type::MouseMove;
     Web::MouseEvent event {
@@ -581,9 +581,9 @@ u64 RemoteViewAndroid::touch_event(Web::MouseEvent::Type type, float x, float y,
     };
     if (type == Web::MouseEvent::Type::MouseDown || type == Web::MouseEvent::Type::MouseUp)
         event.click_count = 1;
-    // NB: See mouse_event() for the pointer's ID and pressure.
+    // NB: See mouse_event() for the first finger's ID, which is 0 for Android, and the pressure.
     event.pointer_data = Web::PointerInputData { Web::PointerProperties {
-        .pointer_id = 2,
+        .pointer_id = 2 + finger,
         .pointer_type = Web::PointerType::Touch,
         .pressure = pressed ? 0.5 : 0.0,
     } };

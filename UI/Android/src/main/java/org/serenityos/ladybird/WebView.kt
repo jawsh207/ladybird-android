@@ -15,6 +15,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.os.SystemClock
 import android.text.InputType
 import android.util.SparseArray
@@ -377,7 +378,8 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     //
     // The finger goes to the page as a touch: touchstart as it lands, touchend as it lifts, and a tap is the page's
     // click. A drag scrolls, unless the page cancels the touchstart or the drag's first touchmove, as YouTube's progress
-    // bar does to seek. The drag is then the page's, which hears every move of it. As in Chrome, the drag waits for the
+    // bar does to seek, or keeps it with "touch-action: none", as the buttons of games do. The drag is then the page's,
+    // which hears every move of it, and of the fingers that land after it. As in Chrome, the drag waits for the
     // page's answer before it scrolls. The page hears its pointer cancelled once it does, but goes on hearing the touch
     // until the finger lifts: YouTube's Shorts move with the finger and go to the next one as it lifts, without
     // cancelling anything, as they have nothing to scroll.
@@ -393,9 +395,17 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     private var heldScrollY = 0f
     private var heldScrollEvent: MotionEvent? = null
 
-    private fun sendTouch(type: Int, event: MotionEvent): Long = impl.touchEvent(type, event.x, event.y, event.rawX, event.rawY)
+    /** Whether the page has answered the touchstart. A second finger that lands before it did waits for the answer. */
+    private var touchStartAnswered = false
+    /** The fingers on the page once a second one landed on a page that keeps the touch, and where the page saw them last. */
+    private val pageFingers = mutableMapOf<Int, PointF>()
+
+    private fun sendTouch(type: Int, event: MotionEvent, index: Int = 0): Long =
+        impl.touchEvent(type, event.getPointerId(index), event.getX(index), event.getY(index), event.getRawX(index), event.getRawY(index))
 
     private fun startTouch(event: MotionEvent) {
+        pageFingers.clear()
+        touchStartAnswered = false
         touchStartInputId = sendTouch(WebViewImplementation.TOUCH_DOWN, event)
         touchInPage = true
         drag = Drag.UNDECIDED
@@ -408,6 +418,55 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
             return
         touchInPage = false
         sendTouch(type, event)
+    }
+
+    /** Sends the page its fingers, if it has more than one. Returns whether the event was of those. */
+    private fun sendPageFingers(event: MotionEvent): Boolean {
+        val index = event.actionIndex
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> return false
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (pageFingers.isEmpty()) {
+                    if (!touchInPage || !(drag == Drag.PAGE || (drag == Drag.UNDECIDED && !touchStartAnswered && heldScrollEvent == null)))
+                        return false
+                    // No long press or scroll starts any more.
+                    cancelGesture()
+                    val first = if (index == 0) 1 else 0
+                    pageFingers[event.getPointerId(first)] = PointF(event.getX(first), event.getY(first))
+                }
+                pageFingers[event.getPointerId(index)] = PointF(event.getX(index), event.getY(index))
+                sendTouch(WebViewImplementation.TOUCH_DOWN, event, index)
+            }
+            else -> if (pageFingers.isEmpty())
+                return false
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> for (moved in 0 until event.pointerCount) {
+                val position = pageFingers[event.getPointerId(moved)] ?: continue
+                if (position.equals(event.getX(moved), event.getY(moved)))
+                    continue
+                position.set(event.getX(moved), event.getY(moved))
+                sendTouch(WebViewImplementation.TOUCH_MOVE, event, moved)
+            }
+            // The touch lasts until the last finger lifts.
+            MotionEvent.ACTION_POINTER_UP -> sendTouch(WebViewImplementation.TOUCH_UP, event, index)
+            MotionEvent.ACTION_UP -> {
+                sendTouch(WebViewImplementation.TOUCH_UP, event, index)
+                pageFingers.clear()
+                touchInPage = false
+            }
+            MotionEvent.ACTION_CANCEL -> cancelPageFingers()
+        }
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_UP)
+            pageFingers.remove(event.getPointerId(index))
+        return true
+    }
+
+    private fun cancelPageFingers() {
+        for ((finger, position) in pageFingers)
+            impl.touchEvent(WebViewImplementation.TOUCH_CANCEL, finger, position.x, position.y, position.x, position.y)
+        pageFingers.clear()
+        touchInPage = false
     }
 
     private fun clearHeldScroll() {
@@ -428,12 +487,22 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     }
 
     fun onTouchEventHandled(inputId: Long, result: Int) {
-        if (!touchInPage || drag != Drag.UNDECIDED || inputId < touchStartInputId || result == WebViewImplementation.TOUCH_RESULT_DROPPED)
+        if (inputId == touchStartInputId)
+            touchStartAnswered = true
+        if (!touchInPage || drag != Drag.UNDECIDED || inputId < touchStartInputId)
             return
-        if (result == WebViewImplementation.TOUCH_RESULT_CANCELLED)
+        if (result == WebViewImplementation.TOUCH_RESULT_CANCELLED) {
             givePageTheDrag()
-        else if (inputId != touchStartInputId)
+        } else if (pageFingers.isNotEmpty()) {
+            // The page doesn't keep the first finger, so the two pinch.
+            if (inputId == touchStartInputId) {
+                cancelPageFingers()
+                drag = Drag.SCROLL
+                touchIsMultiFinger = true
+            }
+        } else if (inputId != touchStartInputId && result != WebViewImplementation.TOUCH_RESULT_DROPPED) {
             scrollTheDrag()
+        }
     }
 
     /** The page cancelled the touch: its drag is the page's, and taps and long presses of it are too. */
@@ -441,6 +510,11 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
         drag = Drag.PAGE
         removeCallbacks(scrollUnansweredDrag)
         clearHeldScroll()
+        cancelGesture()
+    }
+
+    /** Stops the taps, long presses and scrolls that the gesture detector may see in the finger. */
+    private fun cancelGesture() {
         val now = SystemClock.uptimeMillis()
         val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
         gestureDetector.onTouchEvent(cancel)
@@ -734,12 +808,14 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
             dragSelection(event)
             return true
         }
+        if (sendPageFingers(event))
+            return true
         scaleDetector.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> touchIsMultiFinger = false
             MotionEvent.ACTION_POINTER_DOWN -> if (!touchIsMultiFinger) {
                 touchIsMultiFinger = true
-                // The page sees one finger, which the pinch takes from it.
+                // The page doesn't keep the first finger, so the pinch takes it from it.
                 endTouch(WebViewImplementation.TOUCH_CANCEL, event)
                 drag = Drag.SCROLL
                 clearHeldScroll()

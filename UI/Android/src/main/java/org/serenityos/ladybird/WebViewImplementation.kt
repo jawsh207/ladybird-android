@@ -131,9 +131,9 @@ class WebViewImplementation(private val view: WebView) {
     fun mouseEvent(type: Int, x: Float, y: Float, rawX: Float, rawY: Float, button: Int, wheelX: Int = 0, wheelY: Int = 0) =
         nativeMouseEvent(nativeInstance, type, x, y, rawX, rawY, button, wheelX, wheelY)
 
-    /** The finger on the page, with one of the TOUCH_* types. Returns the input ID that its answer comes back with. */
-    fun touchEvent(type: Int, x: Float, y: Float, rawX: Float, rawY: Float): Long =
-        nativeTouchEvent(nativeInstance, type, x, y, rawX, rawY)
+    /** A finger on the page, with one of the TOUCH_* types. Returns the input ID that its answer comes back with. */
+    fun touchEvent(type: Int, finger: Int, x: Float, y: Float, rawX: Float, rawY: Float): Long =
+        nativeTouchEvent(nativeInstance, type, finger, x, y, rawX, rawY)
 
     fun keyEvent(down: Boolean, key: Int, modifiers: Int, codePoint: Int) =
         nativeKeyEvent(nativeInstance, down, key, modifiers, codePoint)
@@ -395,7 +395,7 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeDocumentUrl(instance: Long): String
     private external fun nativeScrollGesture(instance: Long, phase: Int, x: Float, y: Float, rawX: Float, rawY: Float, deltaX: Float, deltaY: Float, flingDuration: Int)
     private external fun nativeMouseEvent(instance: Long, type: Int, x: Float, y: Float, rawX: Float, rawY: Float, button: Int, wheelX: Int, wheelY: Int)
-    private external fun nativeTouchEvent(instance: Long, type: Int, x: Float, y: Float, rawX: Float, rawY: Float): Long
+    private external fun nativeTouchEvent(instance: Long, type: Int, finger: Int, x: Float, y: Float, rawX: Float, rawY: Float): Long
     private external fun nativeKeyEvent(instance: Long, down: Boolean, key: Int, modifiers: Int, codePoint: Int)
     private external fun nativeAlertClosed(instance: Long)
     private external fun nativeConfirmClosed(instance: Long, accepted: Boolean)
