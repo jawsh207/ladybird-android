@@ -226,6 +226,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         SystemCertificates.refreshInBackground(File(filesDir, "cacert.pem"))
 
         downloads = Downloads(this)
+        downloads.takeImportsLeftByLastRun().forEach(::importDownload)
         nativeSetUpgradesToHttps(store.httpsFirst)
         WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
         if (!store.turnedOnGlobalPrivacyControl) {
@@ -5560,7 +5561,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val file = File(destination)
                 val tab = hubDownloadTabs.remove(id) ?: activeTab
                 // The file stays among the app's own until it may go into the Downloads folder.
-                askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) { importDownload(file, url, isPrivate) }
+                askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) {
+                    importDownload(downloads.startImport(file, url, isPrivate))
+                }
             }
             // A download the engine paused by itself has an error; one paused on request has none.
             // Its file is incomplete until it resumes: even its size is the final one from the start, as the parts
@@ -5581,9 +5584,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     }
 
     /** Copies a finished download into the Downloads folder, which takes a while for a large file. */
-    private fun importDownload(file: File, url: String, isPrivate: Boolean) {
+    private fun importDownload(import: UnfinishedImports.Import) {
         Thread {
-            val result = runCatching { downloads.importFile(file, url, isPrivate) }
+            val result = runCatching { downloads.importFile(import) }
             runOnUiThread {
                 // Another activity may have taken this one's place by now, with a list of downloads of its own.
                 val activity = current ?: this
@@ -5597,7 +5600,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                         .setAction(getString(R.string.action_open)) { activity.openDownload(entry) }
                         .show()
                 } else {
-                    activity.makeSnackbar(getString(R.string.save_failed, file.name, result.exceptionOrNull()?.message), Snackbar.LENGTH_LONG).show()
+                    activity.makeSnackbar(getString(R.string.save_failed, import.source.name, result.exceptionOrNull()?.message), Snackbar.LENGTH_LONG).show()
                 }
             }
         }.start()

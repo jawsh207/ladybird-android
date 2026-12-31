@@ -10,6 +10,7 @@ explains how releases are made.
 ### Fixed
 - A page's other videos no longer stop when the phone's decoder fails at the end of an H.264 or H.265 video.
 - The app no longer freezes for a while when a large download is done.
+- A finished download is no longer lost if the app closes while it copies the file into the Downloads folder.
 - The app no longer crashes when the phone's storage is full.
 - The reader view no longer stays empty for some pages.
 - A message of a page names the site that shows it, also when that's another site's frame in the page.

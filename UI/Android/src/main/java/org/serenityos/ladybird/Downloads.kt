@@ -48,6 +48,7 @@ class Downloads(private val context: Context) {
 
     private val manager = context.getSystemService(DownloadManager::class.java)
     private val file = JsonFile(File(context.filesDir, "downloads.json"))
+    private val unfinishedImports = unfinishedImports(context)
     val entries = mutableListOf<Entry>()
 
     init {
@@ -147,16 +148,37 @@ class Downloads(private val context: Context) {
             entry.contentUri?.let { runCatching { context.contentResolver.delete(Uri.parse(it), null, null) } }
     }
 
+    /** Has [importFile] still to move this file that the Hub downloaded, even if the app ends before it did. */
+    fun startImport(source: File, url: String, isPrivate: Boolean) =
+        UnfinishedImports.Import(source, url, isPrivate).also(unfinishedImports::add)
+
+    /** The files that [importFile] was still moving when the app last ended. Only the first call returns them. */
+    fun takeImportsLeftByLastRun(): List<UnfinishedImports.Import> = unfinishedImports.takeLeftByLastRun()
+
     /**
      * Moves a file that the Hub downloaded into the public Downloads folder, and returns its entry for [add]. This takes a
      * while for a large file, so call it off the main thread.
      */
-    fun importFile(source: File, url: String, isPrivate: Boolean): Entry {
-        val name = sanitize(source.name)
-        val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
-        val uri = createFile(name, type) { output -> source.inputStream().use { it.copyTo(output) } }
-        source.delete()
-        return Entry(-1, name, url, type, System.currentTimeMillis(), uri.toString(), isPrivate)
+    fun importFile(import: UnfinishedImports.Import): Entry {
+        try {
+            val source = import.source
+            val name = sanitize(source.name)
+            val type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(source.extension.lowercase()) ?: ""
+            // The app may have ended after it copied some of the file, or all of it.
+            val lastCopy = import.contentUri?.let(Uri::parse)
+            val uri = if (lastCopy != null && isComplete(lastCopy)) {
+                lastCopy
+            } else {
+                lastCopy?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+                createFile(name, type, { unfinishedImports.setContentUri(import, it.toString()) }) { output ->
+                    source.inputStream().use { it.copyTo(output) }
+                }
+            }
+            source.delete()
+            return Entry(-1, name, import.url, type, System.currentTimeMillis(), uri.toString(), import.isPrivate)
+        } finally {
+            unfinishedImports.remove(import)
+        }
     }
 
     /** Records a file that [importFile] moved. */
@@ -165,8 +187,12 @@ class Downloads(private val context: Context) {
         save()
     }
 
+    private fun isComplete(uri: Uri) = runCatching {
+        context.contentResolver.query(uri, arrayOf(MediaStore.Downloads.IS_PENDING), null, null, null)?.use { it.moveToFirst() && it.getInt(0) == 0 }
+    }.getOrNull() ?: false
+
     /** Writes a file into the public Downloads folder, where others see it once it's complete. */
-    private fun createFile(name: String, type: String, write: (OutputStream) -> Unit): Uri {
+    private fun createFile(name: String, type: String, onCreated: (Uri) -> Unit = {}, write: (OutputStream) -> Unit): Uri {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             if (type.isNotEmpty())
@@ -176,6 +202,7 @@ class Downloads(private val context: Context) {
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: error(context.getString(R.string.file_create_failed))
         try {
+            onCreated(uri)
             resolver.openOutputStream(uri)?.use(write) ?: error(context.getString(R.string.file_write_failed))
             resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
         } catch (e: Exception) {
@@ -207,6 +234,14 @@ class Downloads(private val context: Context) {
 
     companion object {
         private const val MAX_ENTRIES = 200
+
+        private var unfinishedImports: UnfinishedImports? = null
+
+        @Synchronized
+        private fun unfinishedImports(context: Context) = unfinishedImports
+            ?: UnfinishedImports(File(context.filesDir, UNFINISHED_IMPORTS_FILE)).also { unfinishedImports = it }
+
+        internal const val UNFINISHED_IMPORTS_FILE = "unfinished-imports.json"
 
         /** The name that [start] gives the file. */
         fun fileNameFor(url: String, contentDisposition: String, mimeType: String) =
