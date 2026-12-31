@@ -15,7 +15,7 @@ button { font: bold 20px sans-serif; padding: 14px 22px; margin: 8px 0; }
 </style>
 <div id="bar">Battery test</div>
 <div id="page">
-<p>Does the same work on a fixed schedule: opens an article, scrolls it, searches it and pauses to read.</p>
+<p>Does the same work on a fixed schedule: opens an article, scrolls it, searches it and pauses to read. It goes full screen, which keeps the screen on.</p>
 <button id="start">Start</button>
 </div>
 <script>
@@ -72,12 +72,16 @@ function flick(distance, duration) {
 }
 
 async function keepScreenOn() {
+    // Vedalia for Android keeps the screen on in full screen, other browsers with the lock.
+    let kept = false;
+    try {
+        await document.documentElement.requestFullscreen();
+        kept = true;
+    } catch (error) { }
     try {
         lock = await navigator.wakeLock.request("screen");
-        lockNote = "";
-    } catch (error) {
-        lockNote = "\nCould not keep the screen on: set the screen timeout to 30 minutes and touch it now and then.";
-    }
+    } catch (error) { }
+    lockNote = kept ? "" : "\nNo full screen: the phone may lock during the test.";
 }
 
 document.addEventListener("visibilitychange", () => {
@@ -85,8 +89,10 @@ document.addEventListener("visibilitychange", () => {
         return;
     if (document.hidden)
         ++left;
-    else
-        keepScreenOn();
+});
+document.addEventListener("fullscreenchange", () => {
+    if (started && !document.fullscreenElement)
+        ++left;
 });
 
 async function run() {
@@ -114,9 +120,11 @@ async function run() {
     started = started.toLocaleTimeString();
     page.innerHTML = "<p>Write down the battery percentage now.</p>";
     scrollTo(0, 0);
-    bar.textContent = `Done: ${CYCLES} rounds in ${minutes.toFixed(1)} min\nStarted ${started}, ended ${new Date().toLocaleTimeString()}\nPage work: ${(busy / CYCLES).toFixed(0)} ms a round\nLate frames: ${lateFrames} of ${frames}${left ? `\nNot valid: the page was left ${left} times` : ""}`;
+    bar.textContent = `Done: ${CYCLES} rounds in ${minutes.toFixed(1)} min\nStarted ${started}, ended ${new Date().toLocaleTimeString()}\nPage work: ${(busy / CYCLES).toFixed(0)} ms a round\nLate frames: ${lateFrames} of ${frames}${left ? `\nNot valid: the page or full screen was left ${left} times` : ""}`;
     started = undefined;
     lock?.release();
+    if (document.fullscreenElement)
+        document.exitFullscreen();
 }
 document.getElementById("start").onclick = run;
 </script>
