@@ -8,7 +8,7 @@ name: Android build
 
 on:
   push:
-    branches: [upstream-merge]
+    branches: [android-liballocator]
   workflow_dispatch:
 
 concurrency:
@@ -20,11 +20,19 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
+    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia' || github.repository == 'jawsh207/ladybird-android'
     runs-on: ubuntu-24.04
     # The first build, with nothing cached, takes hours on the runner's 4 cores.
     timeout-minutes: 330
+    # Two apps that install side by side and only differ in how Rust is compiled, to compare them on a phone.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - allocator: ticks2
+            options: ''
     env:
+      LADYBIRD_CMAKE_ARGS: -DENABLE_LADYBIRD_ALLOCATOR=OFF ${{ matrix.options }}
       ABI: arm64-v8a
       CCACHE_MAXSIZE: 4G
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -88,24 +96,23 @@ jobs:
       - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ env.ABI }}-${{ github.sha }}
-          restore-keys: ccache-${{ env.ABI }}-
-
-      # The libraries that Gradle downloads, which android-test.yml saves.
-      - uses: actions/cache/restore@v6.1.0
-        with:
-          path: |
-            ~/.gradle/caches/modules-2/files-*
-            ~/.gradle/caches/modules-2/metadata-*
-          key: gradle-${{ hashFiles('UI/Android/*.gradle.kts', 'UI/Android/gradle.properties', 'UI/Android/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: gradle-
+          key: ccache-${{ env.ABI }}-${{ matrix.allocator }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ env.ABI }}-${{ matrix.allocator }}-
+            ccache-${{ env.ABI }}-ticks-
 
       - name: Build the native code
         id: native
         run: |
+          sudo fallocate -l 16G /mnt/more-swap && sudo chmod 600 /mnt/more-swap && sudo mkswap /mnt/more-swap > /dev/null && sudo swapon /mnt/more-swap || true
+          free -h
           ccache --zero-stats
           UI/Android/build-native.sh "$ABI"
           ccache --show-stats
+          grep -E 'ENABLE_LADYBIRD_ALLOCATOR|LADYBIRD_ENABLE_RUST_LTO|ENABLE_JS_JIT' "Build/android-$ABI/CMakeCache.txt" || true
+          R="Build/android-$ABI/cargo/replay/records.jsonl"
+          echo "Recorded rustc commands: $(grep -c '"kind": "rustc"' "$R" || true), with lto=thin: $(grep -c '"lto=thin"' "$R" || true)"
+          grep '"lto=thin"' "$R" | grep -o '"--crate-name", "[^"]*"' | sort | uniq -c || true
 
       # Kept when the build fails too, as what was built still makes the next try quicker.
       - uses: actions/cache/save@v6.1.0
@@ -118,15 +125,15 @@ jobs:
         if: always() && steps.native.outcome != 'skipped'
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-${{ env.ABI }}-${{ github.sha }}
+          key: ccache-${{ env.ABI }}-${{ matrix.allocator }}-${{ github.sha }}
 
       - name: Build the APK
         working-directory: UI/Android
-        run: ./gradlew --no-daemon assembleDebug "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI"
+        run: ./gradlew --no-daemon assembleDebug "-PladybirdNativeBuildDir=$GITHUB_WORKSPACE/Build/android-$ABI" "-PladybirdVariant=${{ matrix.allocator }}"
 
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: Vedalia-debug-${{ env.ABI }}-${{ github.sha }}
+          name: Vedalia-${{ matrix.allocator }}-${{ env.ABI }}-${{ github.sha }}
           path: UI/Android/build/outputs/apk/debug/Ladybird-debug.apk
           retention-days: 7
           # An APK is a zip already.
