@@ -29,6 +29,8 @@ public:
     Core::EventLoop& event_loop;
     Function<void(MonotonicTime)> tick_callback;
     Atomic<bool> tick_requested { false };
+    // Whether the time of the next refresh is wanted, even if no tick is.
+    Atomic<bool> refresh_time_requested { false };
     Atomic<bool> stopping { false };
     Atomic<bool> valid { true };
     Atomic<i64> most_recent_tick_time_nanoseconds { 0 };
@@ -47,6 +49,7 @@ static void choreographer_frame_callback(int64_t frame_time_nanoseconds, void* d
     auto now = MonotonicTime::now();
     auto frame_time = now - AK::Duration::from_nanoseconds(max<i64>(0, now.nanoseconds() - frame_time_nanoseconds));
     state.most_recent_tick_time_nanoseconds.store(frame_time.nanoseconds());
+    state.refresh_time_requested.store(false);
     if (!state.tick_requested.exchange(false))
         return;
     state.event_loop.deferred_invoke([state = NonnullRefPtr { state }, frame_time] {
@@ -65,7 +68,7 @@ static void* choreographer_thread(void* data)
     state->looper.store(looper);
     state->started.store(state->choreographer ? 1 : -1);
     while (state->choreographer && !state->stopping.load()) {
-        if (state->tick_requested.load() && !state->callback_posted) {
+        if ((state->tick_requested.load() || state->refresh_time_requested.load()) && !state->callback_posted) {
             state->callback_posted = true;
             AChoreographer_postFrameCallback64(state->choreographer, choreographer_frame_callback, state.ptr());
         }
@@ -123,11 +126,17 @@ public:
         auto tick_time_nanoseconds = m_state->most_recent_tick_time_nanoseconds.load();
         if (tick_time_nanoseconds == 0 || tick_time_nanoseconds > now.nanoseconds())
             return {};
-        auto age_nanoseconds = now.nanoseconds() - tick_time_nanoseconds;
-        auto frame_interval_nanoseconds = static_cast<i64>((1'000'000'000.0 / refresh_rate) + 0.5);
-        if (age_nanoseconds >= frame_interval_nanoseconds)
+        // The Choreographer only tells of the refreshes that something asked for before them. A frame that took longer
+        // than one asks after the next has passed, whose time follows from the last one that is known.
+        static constexpr i64 longest_time_without_refresh_time_nanoseconds = 100'000'000;
+        auto age = AK::Duration::from_nanoseconds(now.nanoseconds() - tick_time_nanoseconds);
+        if (age.to_nanoseconds() >= longest_time_without_refresh_time_nanoseconds)
             return {};
-        return now - AK::Duration::from_nanoseconds(age_nanoseconds);
+        auto frame_interval = AK::Duration::from_nanoseconds(static_cast<i64>((1'000'000'000.0 / refresh_rate) + 0.5));
+        // The times drift away from the display's while they are only worked out, so the next one comes from it again.
+        if (age >= frame_interval && !m_state->refresh_time_requested.exchange(true))
+            ALooper_wake(m_state->looper.load());
+        return refresh_at_or_before(now, now - age, frame_interval);
     }
 
 private:

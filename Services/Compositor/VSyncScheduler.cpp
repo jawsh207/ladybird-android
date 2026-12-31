@@ -112,11 +112,7 @@ private:
 
     MonotonicTime refresh_at_or_before(MonotonicTime time) const
     {
-        auto interval = frame_interval().to_nanoseconds();
-        auto nanoseconds_since_refresh = (time - *m_refresh_time).to_nanoseconds() % interval;
-        if (nanoseconds_since_refresh < 0)
-            nanoseconds_since_refresh += interval;
-        return time - AK::Duration::from_nanoseconds(nanoseconds_since_refresh);
+        return Compositor::refresh_at_or_before(time, *m_refresh_time, frame_interval());
     }
 
     void arm_timer()

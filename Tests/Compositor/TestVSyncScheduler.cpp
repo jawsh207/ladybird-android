@@ -67,3 +67,19 @@ TEST_CASE(a_refresh_rate_change_rearms_the_pending_tick)
 
     EXPECT_EQ(tick_count, 1);
 }
+
+TEST_CASE(refreshes_are_whole_intervals_away_from_any_other)
+{
+    auto const refresh = MonotonicTime::now();
+    auto const interval = AK::Duration::from_milliseconds(10);
+    auto milliseconds_until_refresh_before = [&](i64 milliseconds) {
+        auto time = refresh + AK::Duration::from_milliseconds(milliseconds);
+        return (Compositor::refresh_at_or_before(time, refresh, interval) - refresh).to_milliseconds();
+    };
+    EXPECT_EQ(milliseconds_until_refresh_before(0), 0);
+    EXPECT_EQ(milliseconds_until_refresh_before(9), 0);
+    EXPECT_EQ(milliseconds_until_refresh_before(10), 10);
+    EXPECT_EQ(milliseconds_until_refresh_before(57), 50);
+    EXPECT_EQ(milliseconds_until_refresh_before(-1), -10);
+    EXPECT_EQ(milliseconds_until_refresh_before(-10), -10);
+}

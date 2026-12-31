@@ -30,6 +30,16 @@ protected:
     VSyncScheduler() = default;
 };
 
+// When the display last refreshed until `time`, from the time of any of its refreshes.
+inline MonotonicTime refresh_at_or_before(MonotonicTime time, MonotonicTime any_refresh, AK::Duration frame_interval)
+{
+    auto interval = frame_interval.to_nanoseconds();
+    auto nanoseconds_since_refresh = (time - any_refresh).to_nanoseconds() % interval;
+    if (nanoseconds_since_refresh < 0)
+        nanoseconds_since_refresh += interval;
+    return time - AK::Duration::from_nanoseconds(nanoseconds_since_refresh);
+}
+
 OwnPtr<VSyncScheduler> create_vsync_scheduler(Optional<u64> display_id, Function<void(MonotonicTime)>&&);
 
 #if defined(AK_OS_ANDROID)

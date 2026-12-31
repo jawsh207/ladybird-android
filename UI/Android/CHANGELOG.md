@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Animations and games that take a little longer than one refresh of the screen for a picture show more of them.
+
 ### Fixed
 - The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
   storage.
