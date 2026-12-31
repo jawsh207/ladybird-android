@@ -1303,7 +1303,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             tile.findViewById<TextView>(R.id.tile_title).text = title.ifBlank { host }
             tile.setOnClickListener { navigate(url) }
-            tile.layoutParams = GridLayout.LayoutParams().apply { width = columnWidth }
+            tile.layoutParams = GridLayout.LayoutParams().apply {
+                width = columnWidth
+                // Names have one line or two, and the icons of a row stay level.
+                setGravity(Gravity.TOP)
+            }
             grid.addView(tile)
         }
     }

@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
+
 ## 0.4.5.3 (2026-12-31)
 
 ### Fixed
