@@ -31,18 +31,18 @@ ABOUT_TEXT = (
     f"ladybird.org · github.com/{UPSTREAM_REPOSITORY} · github.com/{REPOSITORY}"
 )
 
-# The colors of the brand: the black of the ladybird's spots around the page, and the red-orange of its wings for what
-# can be pressed. Text passes WCAG's 4.5:1 on each. Vedalia's names for them stay, as layouts use them.
+# The colors of the brand: the red of a two-spot ladybird's wings around the page, which is darker in the dark theme,
+# and for what can be pressed. Text passes WCAG's 4.5:1 on each. Vedalia's names for them stay, as layouts use them.
 COLORS = {
     "values": {
-        "brand_indigo": "#FF2A1A15",
-        "brand_indigo_900": "#FF1A100D",
+        "brand_indigo": "#FFB12D0F",
+        "brand_indigo_900": "#FF4A1306",
         "brand_violet_100": "#FFFFB59E",
         "brand_violet_10": "#FFFFD9CC",
         "accent": "#FFC0330F",
         "accent_tint": "#14C0330F",
-        "ntp_hero_bottom": "#FF0D0705",
-        "ntp_hero_light": "#40E8401C",
+        "ntp_hero_bottom": "#FF3A0D04",
+        "ntp_hero_light": "#40FF8A5C",
         "ntp_card": "#FFFFF1EC",
         "tile_1": "#FFB12D0F",
         "tile_2": "#FF8F2A12",
@@ -132,7 +132,7 @@ def main():
     for directory, colors in COLORS.items():
         for name, value in colors.items():
             replace_color(RESOURCES / directory / "colors.xml", name, value)
-    replace_once(RESOURCES / "drawable/bg_frame_rate.xml", "#B3190C4A", "#B31A100D")
+    replace_once(RESOURCES / "drawable/bg_frame_rate.xml", "#B3190C4A", "#B34A1306")
 
     # A debug build has the same icon. Its label tells it apart.
     (ANDROID / "src/debug/res/drawable/ic_launcher_background.xml").unlink(missing_ok=True)
