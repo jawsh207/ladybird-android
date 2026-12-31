@@ -31,13 +31,29 @@ public:
     Atomic<bool> tick_requested { false };
     Atomic<bool> stopping { false };
     Atomic<bool> valid { true };
+    // The display's last refresh, or zero while its refreshes aren't followed.
     Atomic<i64> most_recent_tick_time_nanoseconds { 0 };
+    // The last refresh that a frame started at.
+    Atomic<i64> last_used_tick_time_nanoseconds { 0 };
     Atomic<ALooper*> looper { nullptr };
     Atomic<int> started { 0 }; // 0 while starting, 1 once the Choreographer runs, -1 if there is none.
     // Only the Choreographer thread uses these.
     AChoreographer* choreographer { nullptr };
     bool callback_posted { false };
 };
+
+// The Choreographer only tells of a refresh that something asked for before it. A frame that takes longer than one asks
+// for its next one after the refresh, and starts it at once only if that refresh is known. So the refreshes that follow
+// one that a frame started at are asked for too, for as long as such a frame may take.
+static constexpr i64 time_to_follow_refreshes_nanoseconds = 50'000'000;
+
+static void choreographer_frame_callback(int64_t frame_time_nanoseconds, void* data);
+
+static void post_choreographer_frame_callback(ChoreographerState& state)
+{
+    state.callback_posted = true;
+    AChoreographer_postFrameCallback64(state.choreographer, choreographer_frame_callback, &state);
+}
 
 static void choreographer_frame_callback(int64_t frame_time_nanoseconds, void* data)
 {
@@ -47,7 +63,14 @@ static void choreographer_frame_callback(int64_t frame_time_nanoseconds, void* d
     auto now = MonotonicTime::now();
     auto frame_time = now - AK::Duration::from_nanoseconds(max<i64>(0, now.nanoseconds() - frame_time_nanoseconds));
     state.most_recent_tick_time_nanoseconds.store(frame_time.nanoseconds());
-    if (!state.tick_requested.exchange(false))
+    auto const tick_was_requested = state.tick_requested.exchange(false);
+    if (tick_was_requested)
+        state.last_used_tick_time_nanoseconds.store(frame_time.nanoseconds());
+    if (!state.stopping.load() && frame_time.nanoseconds() - state.last_used_tick_time_nanoseconds.load() < time_to_follow_refreshes_nanoseconds)
+        post_choreographer_frame_callback(state);
+    else
+        state.most_recent_tick_time_nanoseconds.store(0);
+    if (!tick_was_requested)
         return;
     state.event_loop.deferred_invoke([state = NonnullRefPtr { state }, frame_time] {
         if (state->valid.load())
@@ -65,10 +88,8 @@ static void* choreographer_thread(void* data)
     state->looper.store(looper);
     state->started.store(state->choreographer ? 1 : -1);
     while (state->choreographer && !state->stopping.load()) {
-        if (state->tick_requested.load() && !state->callback_posted) {
-            state->callback_posted = true;
-            AChoreographer_postFrameCallback64(state->choreographer, choreographer_frame_callback, state.ptr());
-        }
+        if (state->tick_requested.load() && !state->callback_posted)
+            post_choreographer_frame_callback(*state);
         ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
     }
     // NB: A posted callback still points at the state, so the looper stops only after it ran.
@@ -118,16 +139,15 @@ public:
             ALooper_wake(m_state->looper.load());
     }
 
-    virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double refresh_rate) override
+    virtual Optional<MonotonicTime> most_recent_tick_time(MonotonicTime now, double) override
     {
+        // NB: The refresh rate that the caller knows is the highest the display has, not always the one it runs at, so
+        //     the age of the refresh doesn't tell whether another came after it.
         auto tick_time_nanoseconds = m_state->most_recent_tick_time_nanoseconds.load();
         if (tick_time_nanoseconds == 0 || tick_time_nanoseconds > now.nanoseconds())
             return {};
-        auto age_nanoseconds = now.nanoseconds() - tick_time_nanoseconds;
-        auto frame_interval_nanoseconds = static_cast<i64>((1'000'000'000.0 / refresh_rate) + 0.5);
-        if (age_nanoseconds >= frame_interval_nanoseconds)
-            return {};
-        return now - AK::Duration::from_nanoseconds(age_nanoseconds);
+        m_state->last_used_tick_time_nanoseconds.store(tick_time_nanoseconds);
+        return now - AK::Duration::from_nanoseconds(now.nanoseconds() - tick_time_nanoseconds);
     }
 
 private:
