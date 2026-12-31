@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Colors of the dark theme that Vedalia has only for both themes. -->
+<resources>
+    <!-- The cards of the new tab page, which are too bright on its black page otherwise -->
+    <color name="ntp_card">#FF24130F</color>
+    <color name="ntp_card_border">#FF4A2A20</color>
+</resources>
