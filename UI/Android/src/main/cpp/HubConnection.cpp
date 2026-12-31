@@ -253,12 +253,18 @@ void HubConnection::app_read_clipboard_item(IPC::Reply<Web::Clipboard::SystemCli
     reply(item);
 }
 
-// Of what the browser copies, the UI only takes the images it asked for, which have a PNG.
+// A page's copy or cut comes here with its text. Of images, which have a PNG, Kotlin only takes those it asked for.
 void HubConnection::app_insert_clipboard_item(Web::Clipboard::SystemClipboardItem item)
 {
     for (auto const& representation : item.system_clipboard_representations) {
         if (representation.name == "image/png"sv && representation.data.has<ByteString>()) {
             AndroidApplication::did_copy_image(representation.data.get<ByteString>().bytes());
+            return;
+        }
+    }
+    for (auto const& representation : item.system_clipboard_representations) {
+        if (representation.name == "text/plain"sv && representation.data.has<ByteString>()) {
+            AndroidApplication::did_copy_text(String::from_utf8_with_replacement_character(representation.data.get<ByteString>()));
             return;
         }
     }

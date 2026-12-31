@@ -141,6 +141,11 @@ internal class BrowsingTest : BrowserTest() {
             server.waitForReport("key", "Ctrl+a")
             pressWithCtrl(KeyEvent.KEYCODE_X)
             server.waitForReport("value", "[]")
+            var copied: String? = null
+            assertTrue("The clipboard has '$copied' after cutting", waitUntil {
+                scenario.onActivity { copied = it.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString() }
+                copied == "Vedalia"
+            })
             pressWithCtrl(KeyEvent.KEYCODE_V)
             server.waitForReport("value", "[Vedalia]")
             pressWithCtrl(KeyEvent.KEYCODE_Z)

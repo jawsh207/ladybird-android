@@ -5527,6 +5527,13 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun setClipboardText(text: String) = copyToClipboard(text)
 
+    /** Text that a page copied or cut. The engine only lets it after the user touched the page or pressed a key. */
+    private fun onCopiedText(text: String) {
+        // More than Android's clipboard takes throws, which a page must not close the browser with.
+        runCatching { getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Text", text)) }
+            .onFailure { android.util.Log.w("Ladybird", "Couldn't copy ${text.length} characters: ${it.message}") }
+    }
+
     private fun clipboardText(): String {
         val clip = getSystemService(ClipboardManager::class.java).primaryClip ?: return ""
         if (clip.itemCount == 0)

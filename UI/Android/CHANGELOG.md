@@ -21,6 +21,7 @@ explains how releases are made.
 - Installing a site no longer closes the browser if its icon is a very long image.
 - A custom DNS server can be an IPv6 address, with brackets around it if a port follows.
 - Ctrl+A, Ctrl+C, Ctrl+V and other shortcuts of a hardware keyboard work in pages.
+- Text that you copy or cut with a keyboard, or with a site's copy button, is now on the phone's clipboard.
 - The popup of an extension no longer hangs when it shows a message or a list to choose from.
 - The page that a link to a missing app opens instead no longer replaces another tab.
 - A site whose bad certificate you chose to trust is shown as not secure.
