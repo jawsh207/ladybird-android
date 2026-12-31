@@ -11,6 +11,7 @@ explains how releases are made.
 - On phones with one or more cores much faster than the others, such as the Pixel 10 Pro XL, the page on screen stays on
   those, which makes it faster.
 - Animations and games that take a little longer than one refresh of the screen for a picture show more of them.
+- Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
 
 ### Fixed
 - Games with buttons on the screen are playable: a button stays pressed for as long as you hold it, and you can press

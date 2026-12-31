@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
+import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -78,6 +79,26 @@ internal class BrowsingTest : BrowserTest() {
             onView(allOf(withId(R.id.card_title), withText("First page"))).perform(click())
             waitForTabCount(scenario, 1)
             waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    @Test
+    fun keepsLongNamesOnTheNewTabPageOffTheEdge() = PageServer().use { server ->
+        val title = "Results at SomeSearchEngine"
+        server.servePage("/long", title, color = "rgb(200, 30, 30)")
+        browse(server.url("/long")) { scenario ->
+            server.waitForReport("shown", "/long")
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(withId(R.id.switcher_new_tab)).perform(click())
+            onView(allOf(withId(R.id.tile_title), withText(title))).check { view, missing ->
+                if (missing != null)
+                    throw missing
+                val position = IntArray(2).also { view.getLocationOnScreen(it) }
+                val space = position[0] / view.resources.displayMetrics.density
+                assertTrue("The name is only $space dp from the edge of the screen", space >= 8)
+                assertEquals("The name doesn't have two lines", 2, (view as TextView).lineCount)
+            }
         }
     }
 

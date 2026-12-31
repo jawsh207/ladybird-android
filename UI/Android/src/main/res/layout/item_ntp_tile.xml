@@ -27,16 +27,16 @@
             android:textStyle="bold" />
     </FrameLayout>
 
+    <!-- Its width keeps a long name away from the edge of the screen, and from the names beside it. -->
     <TextView
         android:id="@+id/tile_title"
-        android:layout_width="match_parent"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
         android:ellipsize="end"
         android:gravity="center"
-        android:paddingStart="4dp"
-        android:paddingEnd="4dp"
-        android:singleLine="true"
+        android:maxLines="2"
+        android:maxWidth="@dimen/ntp_tile_title"
         android:textAppearance="@style/TextAppearance.Ladybird.Muted"
         android:textColor="@color/ntp_label"
         android:textSize="12sp" />
