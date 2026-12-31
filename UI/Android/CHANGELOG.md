@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Animations and games that take a little longer than one refresh of the screen for a picture show more of them.
+
 ## 0.4.5.3 (2026-12-31)
 
 ### Fixed
