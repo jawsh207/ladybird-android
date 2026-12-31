@@ -15,17 +15,17 @@ button { font: bold 20px sans-serif; padding: 14px 22px; margin: 8px 0; }
 </style>
 <div id="bar">Battery test</div>
 <div id="page">
-<p>Does the same work on a fixed schedule: opens an article, scrolls it, searches it and pauses to read. It goes full screen, which keeps the screen on.</p>
+<p>Does the same work on a fixed schedule: opens an article, scrolls it, searches it and pauses to read.</p>
 <button id="start">Start</button>
 </div>
 <script>
-const MINUTES = Number(new URLSearchParams(location.search).get("minutes")) || 45;
+const MINUTES = Number(new URLSearchParams(location.search).get("minutes")) || 30;
 const CYCLE = 15000;
 const CYCLES = Math.max(1, Math.round(MINUTES * 60000 / CYCLE));
 const WORDS = "river stone market window garden letter morning engine paper winter coffee bridge harbor music simple number valley silver candle forest".split(" ");
 const bar = document.getElementById("bar");
 const page = document.getElementById("page");
-let seed = 1, busy = 0, left = 0, lateFrames = 0, frames = 0, started, lock, lockNote = "";
+let seed = 1, busy = 0, left = 0, lateFrames = 0, frames = 0, started;
 const random = () => (seed = seed * 16807 % 2147483647) / 2147483647;
 const word = () => WORDS[Math.floor(random() * WORDS.length)];
 const words = count => Array.from({ length: count }, word).join(" ");
@@ -71,38 +71,18 @@ function flick(distance, duration) {
     });
 }
 
-async function keepScreenOn() {
-    // Vedalia for Android keeps the screen on in full screen, other browsers with the lock.
-    let kept = false;
-    try {
-        await document.documentElement.requestFullscreen();
-        kept = true;
-    } catch (error) { }
-    try {
-        lock = await navigator.wakeLock.request("screen");
-    } catch (error) { }
-    lockNote = kept ? "" : "\nNo full screen: the phone may lock during the test.";
-}
-
 document.addEventListener("visibilitychange", () => {
-    if (!started)
-        return;
-    if (document.hidden)
-        ++left;
-});
-document.addEventListener("fullscreenchange", () => {
-    if (started && !document.fullscreenElement)
+    if (started && document.hidden)
         ++left;
 });
 
 async function run() {
-    await keepScreenOn();
     started = new Date();
     const begin = performance.now();
     for (let cycle = 0; cycle < CYCLES; ++cycle) {
         const at = begin + cycle * CYCLE;
         await until(at);
-        bar.textContent = `Running, ${Math.ceil((CYCLES - cycle) * CYCLE / 60000)} min left${lockNote}`;
+        bar.textContent = `Running, ${Math.ceil((CYCLES - cycle) * CYCLE / 60000)} min left`;
         // As much work as a heavy page takes to load, in parts, as its scripts and data come in.
         for (let i = 0; i < 8; ++i) {
             await until(at + i * 150);
@@ -124,11 +104,8 @@ async function run() {
     started = started.toLocaleTimeString();
     page.innerHTML = "<p>Write down the battery percentage now.</p>";
     scrollTo(0, 0);
-    bar.textContent = `Done: ${CYCLES} rounds in ${minutes.toFixed(1)} min\nStarted ${started}, ended ${new Date().toLocaleTimeString()}\nPage work: ${(busy / CYCLES).toFixed(0)} ms a round\nLate frames: ${lateFrames} of ${frames}${left ? `\nNot valid: the page or full screen was left ${left} times` : ""}`;
+    bar.textContent = `Done: ${CYCLES} rounds in ${minutes.toFixed(1)} min\nStarted ${started}, ended ${new Date().toLocaleTimeString()}\nPage work: ${(busy / CYCLES).toFixed(0)} ms a round\nLate frames: ${lateFrames} of ${frames}${left ? `\nNot valid: the page was left ${left} times` : ""}`;
     started = undefined;
-    lock?.release();
-    if (document.fullscreenElement)
-        document.exitFullscreen();
 }
 document.getElementById("start").onclick = run;
 </script>
