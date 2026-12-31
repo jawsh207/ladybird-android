@@ -7,6 +7,10 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- On phones with one or more cores much faster than the others, such as the Pixel 10 Pro XL, the page on screen stays on
+  those, which makes it faster.
+
 ### Fixed
 - The app couldn't start its browser process when it was on a memory card that the phone or tablet uses as internal
   storage.
