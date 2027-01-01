@@ -502,6 +502,7 @@ private:
     void release_memory_of_hidden_tabs();
     RefPtr<Core::Timer> m_release_memory_of_hidden_tabs_timer;
 
+    bool shows_a_page() const;
     bool may_run_in_background() const;
     void run_in_background_if_possible();
     RefPtr<Core::Timer> m_run_in_background_timer;

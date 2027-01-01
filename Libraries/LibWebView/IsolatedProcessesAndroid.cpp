@@ -36,6 +36,8 @@ enum MessageType : u32 {
     Exited = 4,
     // Hub to launcher: an i32 that is 1 when the helper can give way to those of the page on screen, and 0 when not.
     Background = 5,
+    // Hub to launcher: an i32 that is 1 when the user sees a page of the helper, and 0 when not.
+    ShowsPage = 6,
 };
 
 struct [[gnu::packed]] MessageHeader {
@@ -50,6 +52,7 @@ struct RunningHelper {
     int fd { -1 };
     RefPtr<Core::Notifier> notifier;
     bool runs_in_background { false };
+    bool shows_a_page { false };
 };
 
 static Vector<int>& spare_launchers()
@@ -90,21 +93,38 @@ static Optional<ErrorOr<void>> terminate(pid_t pid, Core::Process::TerminationMo
     return ErrorOr<void> {};
 }
 
+// Tells the launcher of the helper something that is on or off.
+static ErrorOr<void> tell_launcher(RunningHelper const& helper, MessageType type, bool on)
+{
+    struct [[gnu::packed]] {
+        MessageHeader header;
+        i32 on;
+    } message { { type, sizeof(i32) }, on ? 1 : 0 };
+    auto sent = ::send(helper.fd, &message, sizeof(message), MSG_NOSIGNAL);
+    if (sent < 0)
+        return Error::from_syscall("send"sv, errno);
+    if (sent != static_cast<ssize_t>(sizeof(message)))
+        return Error::from_string_literal("The launcher did not take the whole message");
+    return {};
+}
+
 ErrorOr<void> set_runs_in_background(pid_t pid, bool runs_in_background)
 {
     auto helper = running_helpers().find(pid);
     if (helper == running_helpers().end() || helper->value.runs_in_background == runs_in_background)
         return {};
-    struct [[gnu::packed]] {
-        MessageHeader header;
-        i32 runs_in_background;
-    } message { { Background, sizeof(i32) }, runs_in_background ? 1 : 0 };
-    auto sent = ::send(helper->value.fd, &message, sizeof(message), MSG_NOSIGNAL);
-    if (sent < 0)
-        return Error::from_syscall("send"sv, errno);
-    if (sent != static_cast<ssize_t>(sizeof(message)))
-        return Error::from_string_literal("The launcher did not take the whole message");
+    TRY(tell_launcher(helper->value, Background, runs_in_background));
     helper->value.runs_in_background = runs_in_background;
+    return {};
+}
+
+ErrorOr<void> set_shows_a_page(pid_t pid, bool shows_a_page)
+{
+    auto helper = running_helpers().find(pid);
+    if (helper == running_helpers().end() || helper->value.shows_a_page == shows_a_page)
+        return {};
+    TRY(tell_launcher(helper->value, ShowsPage, shows_a_page));
+    helper->value.shows_a_page = shows_a_page;
     return {};
 }
 
