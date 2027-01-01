@@ -35,6 +35,7 @@ import android.view.View
 import android.view.ViewStructure
 import android.view.WindowManager
 import android.view.autofill.AutofillValue
+import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
