@@ -127,13 +127,21 @@ internal class BrowsingTest : BrowserTest() {
 
     /** As a game with a button to walk and one to jump has it: the first stays held, whatever a second finger does. */
     @Test
-    fun holdsAButtonWhileAnotherIsTapped() = PageServer().use { server ->
+    fun holdsAButtonWhileAnotherIsTapped() = holdOneButtonAndTapAnother("div { touch-action: none }")
+
+    /** Many games hide what overflows the box that they are in, which doesn't make it one that a finger scrolls. */
+    @Test
+    fun holdsAButtonInABoxThatHidesItsOverflow() = holdOneButtonAndTapAnother("html { touch-action: none } main { overflow: hidden }")
+
+    private fun holdOneButtonAndTapAnother(style: String) = PageServer().use { server ->
         server.servePage("/buttons", "Buttons", color = "rgb(200, 30, 30)", body = """
             <style>
-                div { position: absolute; top: 0; width: 50%; height: 100%; touch-action: none }
+                main { position: relative; height: 100%; }
+                div { position: absolute; top: 0; width: 50%; height: 100% }
                 #jump { left: 50% }
+                $style
             </style>
-            <div id="walk"></div><div id="jump"></div>
+            <main><div id="walk"></div><div id="jump"></div></main>
             <script>
                 const events = [];
                 for (const type of ["pointerdown", "pointerup", "pointercancel", "contextmenu"])
