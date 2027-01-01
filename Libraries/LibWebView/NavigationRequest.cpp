@@ -18,6 +18,7 @@
 #include <LibWebView/CanonicalWindow.h>
 #include <LibWebView/NavigationRequest.h>
 #include <LibWebView/ServiceWorkerRegistry.h>
+#include <LibWebView/ViewImplementation.h>
 
 namespace WebView {
 
@@ -137,6 +138,11 @@ ErrorOr<NonnullRefPtr<Web::Fetch::Infrastructure::Request>> create_a_navigation_
         // 3. Set request's referrer to "no-referrer".
         request->set_referrer(Web::Fetch::Infrastructure::Request::Referrer::NoReferrer);
     }
+
+    // AD-HOC: A service worker is one for all tabs of its site, and fetches with the browser's User-Agent. So the documents
+    //         of a tab with a User-Agent of its own go without, or they'd be those for the other one.
+    if (auto view = navigable.top_level_traversable().view(); view.has_value() && view->user_agent_override().has_value())
+        request->set_service_workers_mode(Web::Fetch::Infrastructure::Request::ServiceWorkersMode::None);
 
     // AD-HOC: A traversal or reload is fetched with the document that asked for it, or navigable's active document, as
     //         the request's client, whose origin need not be that of the document whose navigation created the entry.

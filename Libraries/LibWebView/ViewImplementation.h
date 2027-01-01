@@ -295,6 +295,10 @@ public:
     // process anyway, such as a tab that the user sees.
     Optional<Vector<u64>> other_tabs_to_unload_by_user(MonotonicTime now) const;
     void unload_by_user();
+    // The tab's own User-Agent, if it has one other than the browser's. Its pages keep what they loaded with the one
+    // before until they are reloaded.
+    void set_user_agent_override(Optional<String>);
+    Optional<String> const& user_agent_override() const { return m_user_agent_override; }
     void set_pinned(bool pinned);
     bool is_pinned() const { return m_pinned; }
     void set_auto_discardable(bool);
@@ -1711,6 +1715,7 @@ protected:
     RefPtr<Gfx::Bitmap const> m_favicon;
     Optional<URL::URL> m_favicon_url;
     mutable Optional<ByteString> m_encoded_resource_favicon;
+    Optional<String> m_user_agent_override;
     bool m_pinned { false };
     bool m_auto_discardable { true };
     // NB: The current tab of a minimized window is hidden, but the user sees it again as soon as they bring the window

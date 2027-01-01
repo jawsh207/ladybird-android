@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
+#include <AK/Diagnostics.h>
 #include <AK/MutexProtected.h>
 #include <AK/NeverDestroyed.h>
 #include <AK/RefPtr.h>
@@ -30,9 +31,30 @@ static MutexProtected<NonnullRefPtr<LoaderConfigSnapshot const>>& loader_config(
     return *loader_config;
 }
 
+static Optional<String>& user_agent_of_this_thread()
+{
+#ifdef AK_COMPILER_CLANG
+    AK_IGNORE_DIAGNOSTIC("-Wexit-time-destructors", static thread_local Optional<String> user_agent)
+#else
+    static thread_local Optional<String> user_agent;
+#endif
+    return user_agent;
+}
+
+void set_user_agent_of_this_thread(String user_agent)
+{
+    user_agent_of_this_thread() = move(user_agent);
+}
+
 NonnullRefPtr<LoaderConfigSnapshot const> current_loader_config()
 {
-    return loader_config().with_locked([](auto const& snapshot) { return snapshot; });
+    auto snapshot = loader_config().with_locked([](auto const& snapshot) { return snapshot; });
+    auto const& user_agent = user_agent_of_this_thread();
+    if (!user_agent.has_value() || *user_agent == snapshot->config.user_agent)
+        return snapshot;
+    auto config = snapshot->config;
+    config.user_agent = *user_agent;
+    return make_ref_counted<LoaderConfigSnapshot>(move(config));
 }
 
 void update_loader_config(Function<void(LoaderConfig&)> const& change)

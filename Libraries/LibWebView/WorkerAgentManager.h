@@ -67,7 +67,7 @@ public:
     };
     StartedWorkerAgent start_worker_agent(WebContentClient&, Web::PageId page_id, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest);
 
-    void register_dedicated_worker(WebContentClient&, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
+    void register_dedicated_worker(WebContentClient&, Optional<String> const& user_agent_override, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
     void register_dedicated_worker(WebWorkerClient&, CanonicalWorkerEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
 
     // A service worker runs on a thread of a WebContent process of its own, which has no pages.
@@ -132,6 +132,7 @@ private:
         WebContentClient& process;
         RequestServerSiteBindings const& request_server_site_bindings;
         bool may_read_local_files { false };
+        Optional<String> user_agent_override;
     };
     void register_dedicated_worker(DedicatedWorkerOwner const&, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest, IPC::ChannelEnd<WebWorkerClientEndpoint> end);
 
