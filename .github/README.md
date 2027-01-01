@@ -51,9 +51,9 @@ That's one phone and a few runs, so yours may differ. Chrome and the browsers ba
 
 ## Trying it
 
-There's no release yet. Once there is one, its APK will be under
-[Releases](https://github.com/jawsh207/ladybird-android/releases). It will need a 64-bit ARM phone with Android 11 or
-later.
+Get the APK from [Releases](https://github.com/jawsh207/ladybird-android/releases/latest), or add
+`https://github.com/jawsh207/ladybird-android` to [Obtainium](https://github.com/ImranR98/Obtainium), which tells you about
+new versions. It needs a 64-bit ARM phone with Android 11 or later.
 
 If you want the more tested app, use [Vedalia](https://github.com/kleops9/ladybird-android). It's alpha software as well.
 

@@ -3,8 +3,6 @@
 repository: https://github.com/jawsh207/ladybird-android
 release_filter: '^adalia-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
 match: '^Adalia-[0-9.]+-arm64-v8a\.apk$'
-# Adalia's releases are all marked as pre-releases on GitHub, as it's alpha software.
-prerelease_channel: alpha
 
 name: Adalia
 summary: An experimental web browser based on Ladybird. Alpha software.

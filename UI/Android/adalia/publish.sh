@@ -54,9 +54,10 @@ SHA256=$(sha256sum "$APK" | cut -d' ' -f1)
     echo "**SHA-256:** \`$SHA256\`"
 } > notes.md
 
-OPTIONS=(--prerelease)
+# Not a pre-release, though it's alpha software: Obtainium and Zapstore leave those out unless they're told otherwise.
+OPTIONS=(--latest)
 if [ "${DRAFT:-false}" = true ]; then
-    OPTIONS+=(--draft)
+    OPTIONS=(--draft)
 fi
 URL=$(gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${OPTIONS[@]}" --target "$GITHUB_SHA" \
     --title "Adalia $VERSION" --notes-file notes.md "$APK")
