@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Fixed
+- The buttons that close tabs in the tab switcher can be seen in the light theme.
+
 ## 0.4.5.3 (2026-12-31)
 
 ### Fixed
