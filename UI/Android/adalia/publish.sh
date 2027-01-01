@@ -1,8 +1,9 @@
 #!/bin/bash
 #
-# Makes a draft of a release with a signed APK of Adalia, in the place of older drafts:
+# Publishes a signed APK of Adalia as a release on GitHub, and deletes older drafts. What's in NOTES goes above the list of
+# changes. With DRAFT=true, it's a draft, which only the repository's owners see:
 #
-#   UI/Android/adalia/draft.sh <signed APK>
+#   UI/Android/adalia/publish.sh <signed APK>
 #
 # Fails if another key signed the last release, as Android wouldn't install this one over it.
 
@@ -40,6 +41,9 @@ SHA256=$(sha256sum "$APK" | cut -d' ' -f1)
 {
     echo "Adalia is an unofficial version of [Vedalia](https://github.com/kleops9/ladybird-android), the Android port of [Ladybird](https://ladybird.org). It's experimental: don't use it for anything sensitive."
     echo
+    if [ -n "${NOTES:-}" ]; then
+        printf '%s\n\n' "$NOTES"
+    fi
     echo "**Based on:** Vedalia $VEDALIA"
     echo
     echo "**Changes since Vedalia $VEDALIA:**"
@@ -50,10 +54,15 @@ SHA256=$(sha256sum "$APK" | cut -d' ' -f1)
     echo "**SHA-256:** \`$SHA256\`"
 } > notes.md
 
-gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --target "$GITHUB_SHA" \
-    --title "Adalia $VERSION" --notes-file notes.md "$APK"
+OPTIONS=(--prerelease)
+if [ "${DRAFT:-false}" = true ]; then
+    OPTIONS+=(--draft)
+fi
+URL=$(gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${OPTIONS[@]}" --target "$GITHUB_SHA" \
+    --title "Adalia $VERSION" --notes-file notes.md "$APK")
 {
-    echo "# Try the draft of Adalia $VERSION"
+    echo "# [Adalia $VERSION]($URL)"
     echo
-    echo "It's under [Releases]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases), and isn't public. Install its APK on a phone. If it works, edit the draft there and publish it. If it doesn't, delete it."
+    echo "Signed by the certificate with the SHA-256 \`$CERTIFICATES\`."
 } >> "$GITHUB_STEP_SUMMARY"
+echo "Published $URL, signed by $CERTIFICATES"

@@ -12,13 +12,14 @@ Its list of what Vedalia doesn't have yet has to stay true: when Vedalia merges 
 
 ## Releases
 
-[adalia.yml](../../../.github/workflows/adalia.yml) builds and tests each push to `adalia`. When that passed,
-[adalia-sign.yml](../../../.github/workflows/adalia-sign.yml) signs the APK, once its owner approves it, and attaches it to a
-draft that isn't public. Publishing the draft on GitHub is the release.
+[adalia.yml](../../../.github/workflows/adalia.yml) builds and tests each push to `adalia`. Once that passed, **Actions ›
+Release Adalia** ([adalia-release.yml](../../../.github/workflows/adalia-release.yml)) signs its APK and publishes it on
+GitHub. Nothing is released until someone starts that.
 
-It needs an environment called `adalia-release` in the repository's settings, with its owner as a required reviewer, and
+It needs an environment called `adalia-release` in the repository's settings, with
 these secrets in it: `ADALIA_KEYSTORE_BASE64` (the keystore, as `base64 -w0` prints it), `ADALIA_KEYSTORE_PASSWORD` and
-`ADALIA_KEY_ALIAS`. The key has the keystore's password.
+`ADALIA_KEY_ALIAS`. The key has the keystore's password. With a required reviewer in the environment,
+each release waits for an approval.
 
 Keep copies of the keystore and its password in two safe places. Without them, no later version installs over the ones
 that people have. Never commit them, and don't paste them in a chat or an issue.

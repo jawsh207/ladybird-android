@@ -1,0 +1,85 @@
+name: Release Adalia
+
+# Signs the APK of a run of adalia.yml that passed, and publishes it as a release on GitHub. Start it by hand, from the
+# branch adalia: nothing is released without that.
+#
+# The key is in the environment "adalia-release" (see UI/Android/adalia/README.md). If that has a required reviewer, the
+# run waits for an approval.
+#
+# The release's tag is on the newest commit of the branch, and not on the one that was built: GitHub refuses a workflow
+# to tag a commit whose workflows differ from the branch's. So a run only counts if nothing of the app changed since.
+
+on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: What's new, in Markdown, above the list of changes
+        default: ''
+      run:
+        description: The number in the address of the run of "Adalia" to release (the newest that passed by default)
+        default: ''
+      draft:
+        description: Only make a draft, which isn't public
+        type: boolean
+        default: false
+
+concurrency:
+  group: adalia-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Sign and publish
+    if: github.repository == 'jawsh207/ladybird-android' && github.ref == 'refs/heads/adalia'
+    environment: adalia-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: UI/Android
+
+      - name: Find the run
+        env:
+          RUN: ${{ inputs.run }}
+        run: UI/Android/adalia/find-run.sh
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-apk
+          path: unsigned
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+
+      - name: Read the version
+        run: |
+          set -euo pipefail
+          apk=$(ls unsigned/Adalia-*-arm64-v8a-unsigned.apk)
+          version=$(basename "$apk" -arm64-v8a-unsigned.apk)
+          aapt2=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/aapt2
+          code=$("$aapt2" dump badging "$apk" | sed -n "1s/.* versionCode='\([0-9]*\)'.*/\1/p")
+          [ -n "$code" ]
+          echo "VERSION=${version#Adalia-}" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=$code" >> "$GITHUB_ENV"
+
+      - name: Sign it
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ADALIA_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ADALIA_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ADALIA_KEY_ALIAS }}
+        run: UI/Android/adalia/sign.sh "unsigned/Adalia-$VERSION-arm64-v8a-unsigned.apk" "Adalia-$VERSION-arm64-v8a.apk"
+
+      - name: Publish it
+        env:
+          NOTES: ${{ inputs.notes }}
+          DRAFT: ${{ inputs.draft }}
+        run: UI/Android/adalia/publish.sh "Adalia-$VERSION-arm64-v8a.apk"

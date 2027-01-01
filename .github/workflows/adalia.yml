@@ -6,7 +6,7 @@ name: Adalia
 #    release APK for phones.
 # 2. "test" runs Vedalia's tests of the app on Android 11 and 15.
 #
-# Once both passed, adalia-sign.yml signs the APK. Nothing here has a secret.
+# Nothing here has a secret, and nothing is released: adalia-release.yml does that, when it's started by hand.
 #
 # The version is the date and the number of the run.
 
@@ -17,9 +17,10 @@ on:
     paths-ignore:
       - '**.md'
       - UI/Android/adalia/images/**
+      - UI/Android/adalia/*.sh
       - zapstore.yaml
       - .github/zapstore/**
-      - .github/workflows/adalia-sign.yml
+      - .github/workflows/adalia-release.yml
       - .github/workflows/zapstore-*.yml
   workflow_dispatch:
 
