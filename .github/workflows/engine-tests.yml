@@ -34,7 +34,7 @@ jobs:
   # branch has a run already.
   changes:
     name: Look at what changed
-    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
+    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'jawsh207/ladybird-android'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -217,7 +217,7 @@ jobs:
   # would otherwise pass there before the run of the push, which is on the same commit, has tested anything.
   engine-tests:
     name: ${{ needs.changes.outputs.run == 'on-push' && 'engine-tests of the push' || 'engine-tests' }}
-    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
+    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'jawsh207/ladybird-android')
     needs: [changes, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
