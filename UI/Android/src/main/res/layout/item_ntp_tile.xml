@@ -27,7 +27,8 @@
             android:textStyle="bold" />
     </FrameLayout>
 
-    <!-- Its width keeps a long name away from the edge of the screen, and from the names beside it. -->
+    <!-- Its width keeps a long name away from the edge of the screen, and its padding from the names beside it, which are
+         close on a narrow screen. -->
     <TextView
         android:id="@+id/tile_title"
         android:layout_width="wrap_content"
@@ -37,6 +38,8 @@
         android:gravity="center"
         android:maxLines="2"
         android:maxWidth="@dimen/ntp_tile_title"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp"
         android:textAppearance="@style/TextAppearance.Ladybird.Muted"
         android:textColor="@color/ntp_label"
         android:textSize="12sp" />
