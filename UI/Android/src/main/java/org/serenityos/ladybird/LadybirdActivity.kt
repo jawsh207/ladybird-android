@@ -3466,7 +3466,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             } else {
                 holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_selected else R.drawable.bg_card)
                 holder.title.setTextColor(getColor(R.color.text_primary))
-                holder.close.imageTintList = null
+                // Without a tint, an icon is white, as it has none of its own any more.
+                holder.close.imageTintList = ColorStateList.valueOf(getColor(R.color.icon_tint))
             }
             holder.title.text = tab.displayTitle
             holder.favicon.imageTintList = null
@@ -3476,7 +3477,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     holder.favicon.setImageResource(R.drawable.ic_incognito)
                     holder.favicon.imageTintList = ColorStateList.valueOf(getColor(R.color.incognito_text_secondary))
                 }
-                else -> holder.favicon.setImageResource(R.drawable.ic_public)
+                else -> {
+                    holder.favicon.setImageResource(R.drawable.ic_public)
+                    holder.favicon.imageTintList = ColorStateList.valueOf(getColor(R.color.icon_tint))
+                }
             }
             if (tab.isNewTabPage && tab.isIncognito) {
                 holder.thumbnail.setImageDrawable(ColorDrawable(getColor(R.color.incognito_toolbar)))
@@ -3509,7 +3513,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             } else {
                 holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_selected else R.drawable.bg_card)
                 holder.name.setTextColor(getColor(R.color.text_primary))
-                holder.close.imageTintList = null
+                // Without a tint, an icon is white, as it has none of its own any more.
+                holder.close.imageTintList = ColorStateList.valueOf(getColor(R.color.icon_tint))
             }
             val name = group.displayName(this@LadybirdActivity, members.size)
             holder.name.text = name
