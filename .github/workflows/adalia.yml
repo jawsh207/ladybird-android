@@ -1,27 +1,25 @@
 name: Adalia
 
-# Builds Adalia (UI/Android/adalia) from each push to the branch adalia, tests it on emulators, and makes a draft of a
-# release.
+# Builds Adalia (UI/Android/adalia) from each push to the branch adalia, and tests it on emulators.
 #
 # 1. "build" turns the checkout into Adalia with brand.py, and builds the app for the tests' emulators and an unsigned
-#    release APK for phones. Neither has a secret.
+#    release APK for phones.
 # 2. "test" runs Vedalia's tests of the app on Android 11 and 15.
-# 3. "sign" only runs once the repository's variable ADALIA_RELEASES is "true", and waits for an approval in the
-#    environment "adalia-release", which has the key. It attaches the signed APK to a draft release. A draft isn't
-#    public: only people who can push to the repository see it. Publishing it on GitHub is the release.
 #
-# The version is the date and the number of the run. The secrets and the environment are in UI/Android/adalia/README.md.
+# Once both passed, adalia-sign.yml signs the APK. Nothing here has a secret.
+#
+# The version is the date and the number of the run.
 
 on:
   push:
     branches: [adalia]
-    # These aren't in the app, and a new run would end one that waits for its approval.
-    paths-ignore: ['**.md', UI/Android/adalia/images/**]
+    # These aren't in the app.
+    paths-ignore: ['**.md', UI/Android/adalia/images/**, .github/workflows/adalia-sign.yml]
   workflow_dispatch:
 
 concurrency:
   group: adalia
-  # A newer push takes the place of a run, also of one that waits for its approval.
+  # A newer push takes the place of a run.
   cancel-in-progress: true
 
 permissions:
@@ -262,38 +260,3 @@ jobs:
           name: test-failures-android-${{ matrix.version }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/failures
           retention-days: 14
-
-  sign:
-    name: Sign the APK and make a draft
-    needs: [version, build, test]
-    if: vars.ADALIA_RELEASES == 'true'
-    environment: adalia-release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.version.outputs.name }}
-      VERSION_CODE: ${{ needs.version.outputs.code }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: UI/Android
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: unsigned-apk
-          path: unsigned
-
-      - name: Sign it
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ADALIA_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ADALIA_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ADALIA_KEY_ALIAS }}
-        run: UI/Android/adalia/sign.sh "unsigned/Adalia-$VERSION-arm64-v8a-unsigned.apk" "Adalia-$VERSION-arm64-v8a.apk"
-
-      - name: Make the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: UI/Android/adalia/draft.sh "Adalia-$VERSION-arm64-v8a.apk"
