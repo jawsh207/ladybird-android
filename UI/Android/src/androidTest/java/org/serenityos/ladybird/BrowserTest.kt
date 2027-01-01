@@ -107,7 +107,7 @@ internal abstract class BrowserTest {
         inject(MotionEvent.ACTION_UP)
     }
 
-    private fun pageArea(scenario: ActivityScenario<LadybirdActivity>): Rect {
+    protected fun pageArea(scenario: ActivityScenario<LadybirdActivity>): Rect {
         val area = Rect()
         scenario.onActivity { it.findViewById<View>(R.id.web_container).getGlobalVisibleRect(area) }
         assertTrue("The page area is empty", !area.isEmpty)
