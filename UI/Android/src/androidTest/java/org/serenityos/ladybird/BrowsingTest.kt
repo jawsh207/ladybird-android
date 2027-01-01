@@ -102,6 +102,55 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** Neither a tab that it opens, which the same process can show, nor one opened later becomes one for computers. */
+    @Test
+    fun showsTheDesktopSiteInOneTabOnly() = PageServer().use { server ->
+        server.serve("/worker.js", "text/javascript", "postMessage(navigator.userAgent)".toByteArray())
+        for ((path, color) in listOf("/one" to "rgb(200, 30, 30)", "/popup" to "rgb(30, 200, 30)", "/two" to "rgb(30, 30, 200)"))
+            server.servePage(path, path, color, body = """
+                <script>
+                    const kind = userAgent => userAgent.includes("Mobile") ? "phone" : "computer";
+                    new Worker("/worker.js").onmessage = event =>
+                        report(location.pathname, [kind(navigator.userAgent), kind(event.data), innerWidth >= 900 ? "wide" : "narrow"].join(" "));
+                    if (location.pathname === "/one")
+                        onclick = () => open("/popup");
+                </script>
+            """)
+        fun assertAskedFor(path: String, mobile: Boolean) {
+            val userAgent = server.userAgentFor(path).orEmpty()
+            assertEquals("$path was asked for with '$userAgent'", mobile, "Mobile" in userAgent)
+        }
+        browse(server.url("/one")) { scenario ->
+            assertEquals("phone phone narrow", server.nextReport("/one"))
+            assertAskedFor("/one", mobile = true)
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+
+            onView(withId(R.id.menu_button)).perform(click())
+            onView(withText(R.string.desktop_site)).inRoot(isPlatformPopup()).perform(click())
+            assertEquals("computer computer wide", server.nextReport("/one"))
+            assertAskedFor("/one", mobile = false)
+            assertEquals("The tab wasn't saved as one for computers", listOf(true), BrowserStore(instrumentation.targetContext).loadTabs().first.map { it.desktopSite })
+
+            touchPage(scenario)
+            assertEquals("phone phone narrow", server.nextReport("/popup"))
+            assertAskedFor("/popup", mobile = true)
+            waitForTabCount(scenario, 2)
+
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(withId(R.id.switcher_new_tab)).perform(click())
+            onView(withId(R.id.url_field)).perform(click(), replaceText(server.url("/two")), pressImeActionButton())
+            assertEquals("phone phone narrow", server.nextReport("/two"))
+            assertAskedFor("/two", mobile = true)
+
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(allOf(withId(R.id.card_title), withText("/one"))).perform(click())
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onView(withId(R.id.menu_button)).perform(click())
+            onView(withId(R.id.menu_reload)).inRoot(isPlatformPopup()).perform(click())
+            assertEquals("computer computer wide", server.nextReport("/one"))
+        }
+    }
+
     @Test
     fun goesBackAndForward() = PageServer().use { server ->
         server.servePage("/start", "Start", color = "rgb(200, 30, 30)",

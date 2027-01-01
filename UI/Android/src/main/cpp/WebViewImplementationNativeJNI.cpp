@@ -171,10 +171,18 @@ LADYBIRD_JNI_STATIC(jstring, nativeUserAgent, JNIEnv*, jobject, jboolean mobile)
     return jenv.jstring_from_ak_string(MUST(String::from_utf8(user_agent_for(mobile))));
 }
 
-// The user agent is the browser's, not a tab's, so this changes it for every tab.
-LADYBIRD_JNI_STATIC(void, nativeSetMobileUserAgent, JNIEnv*, jobject, jboolean mobile)
+// The user agent of every tab that has none of its own.
+LADYBIRD_JNI_STATIC(void, nativeUseMobileUserAgent, JNIEnv*, jobject)
 {
-    HubConnection::the().async_set_user_agent_string(MUST(String::from_utf8(user_agent_for(mobile))));
+    HubConnection::the().async_set_user_agent_string(MUST(String::from_utf8(mobile_user_agent)));
+}
+
+LADYBIRD_JNI(void, nativeSetDesktopUserAgent, JNIEnv*, jobject, jlong instance, jboolean desktop)
+{
+    Optional<String> user_agent;
+    if (desktop)
+        user_agent = MUST(String::from_utf8(desktop_user_agent));
+    view_from(instance).set_user_agent_override(move(user_agent));
 }
 
 // Forgets the cookies and site storage of private tabs. Called when the last private tab closes.
@@ -274,9 +282,9 @@ LADYBIRD_JNI(void, nativeLoadHtml, JNIEnv* env, jobject, jlong instance, jstring
     view_from(instance).load_html(string_from_jstring(env, html));
 }
 
-LADYBIRD_JNI(void, nativeReload, JNIEnv*, jobject, jlong instance)
+LADYBIRD_JNI(void, nativeReload, JNIEnv*, jobject, jlong instance, jboolean bypass_cache)
 {
-    view_from(instance).reload();
+    view_from(instance).reload(bypass_cache);
 }
 
 LADYBIRD_JNI(void, nativeStopLoading, JNIEnv*, jobject, jlong instance)
