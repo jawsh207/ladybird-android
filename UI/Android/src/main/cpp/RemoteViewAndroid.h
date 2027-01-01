@@ -42,7 +42,8 @@ public:
     // Calls from Kotlin.
     void load(StringView url);
     void load_html(String const& html);
-    void reload();
+    void reload(bool bypass_cache);
+    void set_user_agent_override(Optional<String>);
     void stop_loading();
     void traverse_history(int delta);
     void zoom(int direction);
