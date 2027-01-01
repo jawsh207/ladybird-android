@@ -19,6 +19,7 @@ explains how releases are made.
 - Games with buttons on the screen are playable: a button stays pressed for as long as you hold it, and you can press
   several at once.
 - The buttons that close tabs in the tab switcher can be seen in the light theme.
+- The keyboard comes back when you tap a page that handles touches itself, such as some editors, while a field has the focus.
 
 ## 0.4.5.3 (2026-12-31)
 
