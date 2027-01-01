@@ -33,6 +33,10 @@ WEBVIEW_API void set_exit_handler(Function<void(pid_t, int wait_status)>);
 // a helper that runs in no isolated process.
 WEBVIEW_API ErrorOr<void> set_runs_in_background(pid_t, bool);
 
+// Tells whether the user sees a page of the helper with the PID, which then gets the phone's fastest cores. Does nothing
+// for a helper that runs in no isolated process.
+WEBVIEW_API ErrorOr<void> set_shows_a_page(pid_t, bool);
+
 // Starts the helper in an isolated process, with the descriptors and environment of the options.
 WEBVIEW_API ErrorOr<Core::Process> spawn(Core::ProcessSpawnOptions const&);
 
