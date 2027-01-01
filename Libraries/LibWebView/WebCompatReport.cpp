@@ -59,7 +59,7 @@ WebCompatReport::Page WebCompatReport::describe_page(ViewImplementation const& v
 
     return {
         .url = view.url(),
-        .user_agent = Application::the().user_agent_string(),
+        .user_agent = view.user_agent_override().value_or_lazy_evaluated([] { return Application::the().user_agent_string(); }),
         .viewport_size = viewport_size,
         .device_pixel_ratio = view.device_pixel_ratio(),
         .zoom_level = view.zoom_level(),

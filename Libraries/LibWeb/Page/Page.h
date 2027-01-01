@@ -15,6 +15,7 @@
 #include <AK/JsonValue.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/Queue.h>
+#include <AK/String.h>
 #include <AK/Time.h>
 #include <AK/Utf16String.h>
 #include <AK/Variant.h>
@@ -511,6 +512,10 @@ public:
     void set_media_playback_rate(double);
     void set_picture_in_picture_window_controls_in_use(bool);
 
+    // The User-Agent of the page's tab, if it has one other than the browser's.
+    Optional<String> const& user_agent_override() const { return m_user_agent_override; }
+    void set_user_agent_override(Optional<String> user_agent) { m_user_agent_override = move(user_agent); }
+
     Optional<Utf16String> const& user_style() const { return m_user_style_sheet_source; }
     void set_user_style(Utf16String source);
     enum class RefreshRemovalRules : u8 {
@@ -706,6 +711,7 @@ private:
 
     size_t m_active_screen_wake_lock_count { 0 };
 
+    Optional<String> m_user_agent_override;
     Optional<Utf16String> m_user_style_sheet_source;
 
     bool m_content_blocking_enabled { true };

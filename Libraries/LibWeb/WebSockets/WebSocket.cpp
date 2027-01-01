@@ -206,7 +206,7 @@ ErrorOr<void> WebSocketConnection::establish_web_socket_connection(URL::URL cons
     // FIXME: Fetch request as per the remaining steps of https://websockets.spec.whatwg.org/#concept-websocket-establish
     // AD-HOC: Until the opening handshake goes through fetch, append `Accept-Language` and run the blocking checks
     //         and the HSTS upgrade of main fetch here.
-    auto loader_config = current_loader_config();
+    auto loader_config = Fetch::Fetching::loader_config_for(client);
     Fetch::Fetching::append_accept_language_header_if_missing(*request, loader_config->config);
 
     request->set_policy_container(client.policy_container()->clone());

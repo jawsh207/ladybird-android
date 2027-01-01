@@ -16,6 +16,7 @@
 #include <LibWeb/Forward.h>
 #include <LibWeb/HTML/Scripting/FetchClient.h>
 #include <LibWebCommon/Forward.h>
+#include <LibWebCommon/Loader/LoaderConfigSnapshot.h>
 
 namespace Web::Fetch::Fetching {
 
@@ -35,6 +36,9 @@ namespace Web::Fetch::Fetching {
 [[nodiscard]] WEB_API NonnullRefPtr<Infrastructure::ReservedClientContextSnapshot const> snapshot_reserved_client_context(HTML::EnvironmentSettingsObject const&);
 
 [[nodiscard]] WEB_API Optional<Infrastructure::NetworkPartitionKey> determine_the_network_partition_key(HTML::EnvironmentSettingsObject const&);
+// The loader configuration for what the environment fetches: the process's, with the User-Agent of the environment's tab.
+[[nodiscard]] NonnullRefPtr<LoaderConfigSnapshot const> loader_config_for(HTML::EnvironmentSettingsObject const&);
+
 [[nodiscard]] String environment_default_user_agent_value(LoaderConfig const&, HTML::EnvironmentSettingsObject const&);
 
 }

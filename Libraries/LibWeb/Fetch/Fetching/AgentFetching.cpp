@@ -116,7 +116,8 @@ void web_fetch_request_fields_to_match_with_vary(Infrastructure::Request const& 
     auto request = original_request.clone();
     if (!request->client_snapshot())
         populate_request_from_client(request, resolve_fetch_client(request));
-    auto loader_config = current_loader_config();
+    auto client = resolve_client(original_request);
+    auto loader_config = client ? loader_config_for(*client) : current_loader_config();
 
     // https://fetch.spec.whatwg.org/#concept-main-fetch
     // 5. Upgrade request to a potentially trustworthy URL, if appropriate.
@@ -292,7 +293,7 @@ static GC::Ref<Infrastructure::FetchController> fetch_with_body_streams(HTML::En
     auto& agent = HTML::relevant_agent(settings_object);
     VERIFY(agent.fetch_executor);
     auto controller = Infrastructure::FetchController::create(agent.fetch_controller_registry);
-    auto fetch_params = controller->create_fetch_params(request, algorithms, timing_info, current_loader_config());
+    auto fetch_params = controller->create_fetch_params(request, algorithms, timing_info, loader_config_for(settings_object));
     controller->set_settings_object(settings_object);
     controller->set_create_body_stream_steps(create_body_stream_steps);
     controller->set_task_destination(task_destination);
