@@ -14,7 +14,13 @@ on:
   push:
     branches: [adalia]
     # These aren't in the app.
-    paths-ignore: ['**.md', UI/Android/adalia/images/**, .github/workflows/adalia-sign.yml]
+    paths-ignore:
+      - '**.md'
+      - UI/Android/adalia/images/**
+      - zapstore.yaml
+      - .github/zapstore/**
+      - .github/workflows/adalia-sign.yml
+      - .github/workflows/zapstore-*.yml
   workflow_dispatch:
 
 concurrency:

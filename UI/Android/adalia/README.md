@@ -22,3 +22,18 @@ these secrets in it: `ADALIA_KEYSTORE_BASE64` (the keystore, as `base64 -w0` pri
 
 Keep copies of the keystore and its password in two safe places. Without them, no later version installs over the ones
 that people have. Never commit them, and don't paste them in a chat or an issue.
+
+## Zapstore
+
+Adalia is set up for [Zapstore](https://zapstore.dev), the Nostr app store, as jawsh207's other apps are.
+[zapstore.yaml](../../../zapstore.yaml) is the listing. Releases get there by **Actions › Zapstore publish**, run after each
+one is published on GitHub. It needs a signer app with the Nostr key, such as Amber:
+
+1. In the signer, make a bunker connection and copy its `bunker://` link. The link that the other apps use works too.
+2. Add it to the environment `adalia-release` as a secret called `SIGN_WITH`.
+3. Run **Zapstore publish** from the branch `adalia` with the `npub`, and approve it in the environment. Keep the signer
+   open: it asks for the connection, within three minutes, and then for each signature.
+
+The first run also claims the app for that key, for about two years. **Dry run** checks the listing, the APK and the claim,
+and sends nothing. **Zapstore claim** does the claim alone, for the button on zapstore.dev. Both use the release key, which
+stays in the run.

@@ -1,0 +1,32 @@
+# Adalia's listing on Zapstore (zapstore.dev). New releases come from this repository's GitHub releases: Zapstore reads
+# each release's notes and its signed APK. See UI/Android/adalia/README.md.
+repository: https://github.com/jawsh207/ladybird-android
+release_filter: '^adalia-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
+match: '^Adalia-[0-9.]+-arm64-v8a\.apk$'
+# Adalia's releases are all marked as pre-releases on GitHub, as it's alpha software.
+prerelease_channel: alpha
+
+name: Adalia
+summary: An experimental web browser based on Ladybird. Alpha software.
+description: |
+  **Adalia is alpha software and an experiment.** Expect crashes, sites that don't work, and lost tabs or settings. Don't use it for banking, passwords, private accounts or anything else that matters. Keep another browser for those.
+
+  Adalia is an unofficial version of [Vedalia](https://github.com/kleops9/ladybird-android), the Android port of [Ladybird](https://ladybird.org), a browser with an engine of its own. Neither project makes or supports it. Please report problems with it to [Adalia](https://github.com/jawsh207/ladybird-android/issues).
+
+  It has Vedalia's features, and a few changes that Vedalia may not have yet:
+
+  - Faster pages on phones with a few cores much faster than the others.
+  - Smoother animations.
+  - Games with buttons on the screen: hold one, and press several at once.
+  - A look of its own.
+
+  The name comes from Adalia bipunctata, the two-spot ladybird. It needs a 64-bit ARM phone with Android 11 or later.
+license: BSD-2-Clause
+website: https://github.com/jawsh207/ladybird-android
+tags: [browser, web, ladybird, alpha]
+icon: ./UI/Android/adalia/images/icon.png
+images:
+  - ./UI/Android/adalia/images/screenshot-light.png
+  - ./UI/Android/adalia/images/screenshot-dark.png
+# Everything is above. The repository also has Vedalia's own texts and pictures, which aren't Adalia's.
+metadata_sources: []
