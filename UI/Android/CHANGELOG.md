@@ -7,7 +7,11 @@ explains how releases are made.
 
 ## Unreleased
 
+### Changed
+- Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
+
 ### Fixed
+- The buttons that close tabs in the tab switcher can be seen in the light theme.
 - Games with buttons on the screen are playable: a button stays pressed for as long as you hold it, and you can press
   several at once.
 
