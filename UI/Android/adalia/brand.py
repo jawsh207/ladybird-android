@@ -45,6 +45,9 @@ COLORS = {
         "ntp_hero_bottom": "#FF3A0D04",
         "ntp_hero_light": "#40FF8A5C",
         "ntp_card": "#FFFFF1EC",
+        # Darker than the toolbar, and not lighter as Vedalia's: its white text would be hard to read on a lighter red.
+        "chrome_omnibox": "#2E000000",
+        "chrome_omnibox_focused": "#42000000",
         "tile_1": "#FFB12D0F",
         "tile_2": "#FF8F2A12",
         "tile_3": "#FFD0431C",
@@ -61,6 +64,44 @@ COLORS = {
         "accent_tint": "#24FF9A7A",
     },
 }
+
+
+# What is read on what in the light theme, by the names above. A color that lets another one through is on that one.
+READ_ON = [
+    ("#FFFFFFFF", "brand_indigo", None),
+    ("brand_violet_10", "brand_indigo", None),
+    ("#FFFFFFFF", "chrome_omnibox", "brand_indigo"),
+    ("brand_violet_10", "chrome_omnibox", "brand_indigo"),
+    ("#FFFFFFFF", "chrome_omnibox_focused", "brand_indigo"),
+    ("brand_violet_10", "chrome_omnibox_focused", "brand_indigo"),
+    ("#FFFFFFFF", "accent", None),
+    *(("#FFFFFFFF", f"tile_{number}", None) for number in range(1, 7)),
+]
+
+
+def channels(color):
+    value = COLORS["values"].get(color, color).removeprefix("#")
+    return [int(value[index : index + 2], 16) / 255 for index in range(0, 8, 2)]
+
+
+def contrast(text, background, behind):
+    """The contrast that WCAG defines, from 1 to 21."""
+
+    def luminance(rgb):
+        linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in rgb]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    alpha, *rgb = channels(background)
+    if behind:
+        rgb = [value * alpha + other * (1 - alpha) for value, other in zip(rgb, channels(behind)[1:])]
+    darker, lighter = sorted((luminance(channels(text)[1:]), luminance(rgb)))
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def check_contrast():
+    for text, background, behind in READ_ON:
+        if (ratio := contrast(text, background, behind)) < 4.5:
+            sys.exit(f"{text} has a contrast of only {ratio:.2f} on {background}")
 
 
 def edit(path, change):
@@ -100,6 +141,7 @@ def rename(text):
 
 
 def main():
+    check_contrast()
     if 'applicationId = "org.unllock.ladybird"' not in (ANDROID / "build.gradle.kts").read_text(encoding="utf-8"):
         sys.exit("build.gradle.kts doesn't have Vedalia's app ID. Was this run before?")
 
