@@ -1,0 +1,25 @@
+name: Test release rights
+on:
+  push:
+    branches: [test-release-rights]
+permissions:
+  contents: write
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: repos/${{ github.repository }}
+    steps:
+      - run: |
+          head=$(gh api "$R/branches/adalia" --jq .commit.sha)
+          for target in ea9d88f7e451ac72b60c940ae6c562d8c6bc5bc5 "$head" adalia; do
+            echo "== draft at $target"
+            id=$(gh api -X POST "$R/releases" -f tag_name="test-rights" -f target_commitish="$target" -F draft=true -f name=test --jq .id) && echo "draft ok" && gh api -X DELETE "$R/releases/$id"
+          done
+          for sha in ea9d88f7e451ac72b60c940ae6c562d8c6bc5bc5 "$head"; do
+            echo "== tag at $sha"
+            gh api -X POST "$R/git/refs" -f ref=refs/tags/test-rights -f sha="$sha" --jq .ref && echo "tag ok" && gh api -X DELETE "$R/git/refs/tags/test-rights"
+          done
+          exit 0
