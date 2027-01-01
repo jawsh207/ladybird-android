@@ -58,17 +58,18 @@ jobs:
           PASS: ${{ secrets.ADALIA_KEYSTORE_PASSWORD }}
           # The key's own password is the store's, as in the build.
           KEYPASS: ''
-          ALIAS: adalia
+          ALIAS: ${{ secrets.ADALIA_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          if [ -z "$KEY" ] || [ -z "$PASS" ]; then
-            echo "::error title=Release key missing::The environment adalia-release must have the ADALIA_KEYSTORE_BASE64 and ADALIA_KEYSTORE_PASSWORD secrets."
+          if [ -z "$KEY" ] || [ -z "$PASS" ] || [ -z "$ALIAS" ]; then
+            echo "::error title=Release key missing::The environment adalia-release must have the ADALIA_KEYSTORE_BASE64, ADALIA_KEYSTORE_PASSWORD and ADALIA_KEY_ALIAS secrets."
             exit 1
           fi
           # Copying from a phone can add spaces, line breaks and invisible marks to a pasted
           # secret, so only base64's own characters are kept from the key, as the build does.
           KEY=$(printf '%s' "$KEY" | LC_ALL=C tr -cd 'A-Za-z0-9+/=')
           PASS=$(printf '%s' "$PASS" | LC_ALL=C tr -cd '\041-\176')
+          ALIAS=$(printf '%s' "$ALIAS" | LC_ALL=C tr -cd '\041-\176')
           KEYPASS=$(printf '%s' "$KEYPASS" | LC_ALL=C tr -cd '\041-\176')
           KEYPASS=${KEYPASS:-$PASS}
           WORK="$RUNNER_TEMP/claim"
