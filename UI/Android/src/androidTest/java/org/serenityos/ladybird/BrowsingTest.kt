@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import android.widget.TextView
@@ -95,9 +96,26 @@ internal class BrowsingTest : BrowserTest() {
                 if (missing != null)
                     throw missing
                 val position = IntArray(2).also { view.getLocationOnScreen(it) }
-                val space = position[0] / view.resources.displayMetrics.density
+                val space = (position[0] + view.paddingLeft) / view.resources.displayMetrics.density
                 assertTrue("The name is only $space dp from the edge of the screen", space >= 8)
                 assertEquals("The name doesn't have two lines", 2, (view as TextView).lineCount)
+            }
+        }
+    }
+
+    /** On a phone that is 360dp wide, the columns of the new tab page are as narrow as this. */
+    @Test
+    fun keepsNamesOnTheNewTabPageApart() = PageServer().use { server ->
+        server.servePage("/page", "Page")
+        browse(server.url("/page")) { scenario ->
+            scenario.onActivity { activity ->
+                val density = activity.resources.displayMetrics.density
+                val tile = activity.layoutInflater.inflate(R.layout.item_ntp_tile, activity.findViewById<ViewGroup>(R.id.web_container), false)
+                val name = tile.findViewById<TextView>(R.id.tile_title).apply { text = "Results at SomeVeryLongSearchEngineName" }
+                val columnWidth = (84 * density).toInt()
+                tile.measure(View.MeasureSpec.makeMeasureSpec(columnWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+                val space = (columnWidth - (name.measuredWidth - name.paddingLeft - name.paddingRight)) / density
+                assertTrue("The names beside each other are only $space dp apart", space >= 7.5f)
             }
         }
     }
