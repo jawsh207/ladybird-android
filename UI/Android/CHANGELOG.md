@@ -13,6 +13,7 @@ explains how releases are made.
 
 ### Fixed
 - The buttons that close tabs in the tab switcher can be seen in the light theme.
+- The keyboard comes back when you tap a page that handles touches itself, such as some editors, while a field has the focus.
 
 ## 0.4.5.3 (2026-12-31)
 

@@ -31,6 +31,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewStructure
 import android.view.WindowManager
 import android.view.autofill.AutofillValue
@@ -395,7 +396,15 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     private fun sendTouch(type: Int, event: MotionEvent): Long = impl.touchEvent(type, event.x, event.y, event.rawX, event.rawY)
 
+    /** Where the finger landed, and whether it was ever further from there than in a tap. */
+    private var touchStartX = 0f
+    private var touchStartY = 0f
+    private var touchMovedAway = false
+
     private fun startTouch(event: MotionEvent) {
+        touchStartX = event.x
+        touchStartY = event.y
+        touchMovedAway = false
         touchStartInputId = sendTouch(WebViewImplementation.TOUCH_DOWN, event)
         touchInPage = true
         drag = Drag.UNDECIDED
@@ -488,13 +497,7 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
         // The touch that lifted was the page's click.
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            requestFocus()
-            // Tapping an input that already has focus doesn't send a focus change, so bring the keyboard back here. The
-            // tap moves the caret, or focuses another field of the same type, which sends no focus change either.
-            if (isFocusedEditable) {
-                resetInputMethod()
-                context.getSystemService(InputMethodManager::class.java).showSoftInput(this@WebView, 0)
-            }
+            pageWasTapped()
             return true
         }
 
@@ -530,6 +533,23 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
             sendClick(e, WebViewImplementation.BUTTON_SECONDARY)
         }
     })
+
+    private fun pageWasTapped() {
+        requestFocus()
+        // Tapping an input that already has focus doesn't send a focus change, so bring the keyboard back here. The tap
+        // moves the caret, or focuses another field of the same type, which sends no focus change either.
+        if (isFocusedEditable) {
+            resetInputMethod()
+            context.getSystemService(InputMethodManager::class.java).showSoftInput(this, 0)
+        }
+    }
+
+    /** Whether the finger that lifts only tapped, which the gesture detector doesn't tell of a touch that the page keeps. */
+    private fun isTap(up: MotionEvent): Boolean {
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        return !touchMovedAway && up.eventTime - up.downTime < ViewConfiguration.getLongPressTimeout()
+            && hypot(up.x - touchStartX, up.y - touchStartY) <= slop
+    }
 
     /** The page moved the caret or the selection: the word that the keyboard was composing no longer applies. */
     private fun resetInputMethod() {
@@ -761,6 +781,8 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                 startTouch(event)
             }
             MotionEvent.ACTION_MOVE -> if (drag == Drag.PAGE) {
+                if (hypot(event.x - touchStartX, event.y - touchStartY) > ViewConfiguration.get(context).scaledTouchSlop)
+                    touchMovedAway = true
                 if (touchInPage)
                     sendTouch(WebViewImplementation.TOUCH_MOVE, event)
                 return true
@@ -770,8 +792,11 @@ class WebView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
                 if (drag == Drag.UNDECIDED && heldScrollEvent != null)
                     scrollTheDrag()
                 endTouch(WebViewImplementation.TOUCH_UP, event)
-                if (drag == Drag.PAGE)
+                if (drag == Drag.PAGE) {
+                    if (isTap(event))
+                        pageWasTapped()
                     return true
+                }
             }
             MotionEvent.ACTION_CANCEL -> endTouch(WebViewImplementation.TOUCH_CANCEL, event)
         }
