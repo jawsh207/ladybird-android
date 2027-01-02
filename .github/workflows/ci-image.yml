@@ -13,9 +13,6 @@ on:
       - 'Meta/Docker/ci/**'
       - 'rust-toolchain.toml'
   workflow_dispatch:
-  schedule:
-    # Keep image build breakage visible before dependency changes block regular CI.
-    - cron: '0 0 * * 1'
 
 permissions:
   contents: read

@@ -10,6 +10,10 @@ not have yet. It has its own name, icon, colors and app ID (`app.adalia.browser`
 The repository's page shows [.github/README.md](../../../.github/README.md), which GitHub prefers to Vedalia's in the root.
 Its list of what Vedalia doesn't have yet has to stay true: when Vedalia merges one of the changes, it goes from the list.
 
+Vedalia's and Ladybird's workflows have no `schedule` here. They skip themselves in this repository, but GitHub turns off
+the workflows of forks that run some on a schedule. When a merge brings a schedule back or a new one, remove it. If GitHub
+did turn them off, the button on the **Actions** tab turns them on again.
+
 ## Releases
 
 [adalia.yml](../../../.github/workflows/adalia.yml) builds and tests each push to `adalia`. Once that passed, **Actions ›

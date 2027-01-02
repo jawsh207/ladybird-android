@@ -12,10 +12,6 @@ name: Merge upstream
 # which only the android branch can use, so that workflows on other branches can't read it.
 
 on:
-  schedule:
-    # Sunday, Tuesday and Thursday: the days before Claude's upstream task (.claude/automation/upstream.md), so that
-    # this doesn't move the branch while that tests it.
-    - cron: '17 4 * * 0,2,4'
   workflow_dispatch:
 
 concurrency:

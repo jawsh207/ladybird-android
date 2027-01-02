@@ -13,9 +13,6 @@ name: Weekly release
 # UI/Android/upload-signing-secrets.sh sets the secrets.
 
 on:
-  schedule:
-    # Sundays. GitHub can start scheduled runs hours late, so nothing here goes by the time it runs at.
-    - cron: '23 4 * * 0'
   workflow_dispatch:
     inputs:
       security_release:
