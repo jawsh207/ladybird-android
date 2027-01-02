@@ -148,6 +148,9 @@ internal class BrowsingTest : BrowserTest() {
             onView(withId(R.id.menu_button)).perform(click())
             onView(withId(R.id.menu_reload)).inRoot(isPlatformPopup()).perform(click())
             assertEquals("computer computer wide", server.nextReport("/one"))
+        }
+    }
+
     /** On a phone that is 360dp wide, the columns of the new tab page are as narrow as this. */
     @Test
     fun keepsNamesOnTheNewTabPageApart() = PageServer().use { server ->
