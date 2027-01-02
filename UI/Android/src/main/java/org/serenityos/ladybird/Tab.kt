@@ -68,7 +68,11 @@ class Tab(
     val isIncognito: Boolean = false,
     /** The [TabGroup] the tab is in, if any. */
     var groupId: Long? = null,
+    /** Whether the tab shows pages as a computer does. It's only this tab's, and the tabs that it opens start without. */
+    desktopSite: Boolean = false,
 ) : WebViewClient {
+    var desktopSite = desktopSite
+        private set
     var view: WebView? = null
         private set
     var favicon: Bitmap? = null
@@ -165,6 +169,7 @@ class Tab(
             discardedStateId = -1
         }
         newView.isIncognito = isIncognito
+        applyDesktopSite(newView)
         view = newView
         viewCreatedAt = SystemClock.elapsedRealtime()
         isCrashed = false
@@ -180,6 +185,22 @@ class Tab(
         isLoading = true
         loadProgress = 0.1f
         host.onTabStateChanged(this)
+    }
+
+    /** Shows the tab's page as a computer does, or as a phone does again. */
+    fun showDesktopSite(desktop: Boolean) {
+        if (desktopSite == desktop)
+            return
+        desktopSite = desktop
+        val v = view ?: return
+        applyDesktopSite(v)
+        // A site may have sent the page for the other one before, without a word about that.
+        v.impl.reload(bypassCache = true)
+    }
+
+    private fun applyDesktopSite(view: WebView) {
+        view.desktopLayout = desktopSite
+        view.impl.setDesktopUserAgent(desktopSite)
     }
 
     /** Shows the reader view of a page. */

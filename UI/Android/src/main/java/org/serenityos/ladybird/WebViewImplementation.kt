@@ -72,10 +72,13 @@ class WebViewImplementation(private val view: WebView) {
         nativeLoadHtml(nativeInstance, html)
     }
 
-    fun reload() {
+    fun reload(bypassCache: Boolean = false) {
         view.autofill.cancel()
-        nativeReload(nativeInstance)
+        nativeReload(nativeInstance, bypassCache)
     }
+
+    /** Has this tab ask for the pages that computers get, from its next load on, or for those for phones again. */
+    fun setDesktopUserAgent(desktop: Boolean) = nativeSetDesktopUserAgent(nativeInstance, desktop)
 
     fun stopLoading() = nativeStopLoading(nativeInstance)
     fun traverseHistory(delta: Int) {
@@ -387,7 +390,8 @@ class WebViewImplementation(private val view: WebView) {
     private external fun nativeSetVisible(instance: Long, visible: Boolean)
     private external fun nativeLoadURL(instance: Long, url: String)
     private external fun nativeLoadHtml(instance: Long, html: String)
-    private external fun nativeReload(instance: Long)
+    private external fun nativeReload(instance: Long, bypassCache: Boolean)
+    private external fun nativeSetDesktopUserAgent(instance: Long, desktop: Boolean)
     private external fun nativeStopLoading(instance: Long)
     private external fun nativeTraverseHistory(instance: Long, delta: Int)
     private external fun nativeZoom(instance: Long, direction: Int): Float
@@ -494,8 +498,8 @@ class WebViewImplementation(private val view: WebView) {
         fun searchURL(text: String, searchEngine: String): String? = nativeSearchURL(text, searchEngine)
         fun searchEngineNames(): Array<String> = nativeSearchEngineNames()
         fun userAgent(mobile: Boolean): String = nativeUserAgent(mobile)
-        /** The user agent belongs to the browser, so this changes it for every tab. */
-        fun setMobileUserAgent(mobile: Boolean) = nativeSetMobileUserAgent(mobile)
+        /** Has the browser ask for pages for phones, in every tab that isn't set to another user agent. */
+        fun useMobileUserAgent() = nativeUseMobileUserAgent()
         fun forgetStateOfDiscardedTab(id: Long) = nativeForgetStateOfDiscardedTab(id)
         /** Forgets incognito cookies and site storage; call when the last incognito tab has closed. */
         fun clearPrivateBrowsingData() = nativeClearPrivateBrowsingData()
@@ -510,7 +514,7 @@ class WebViewImplementation(private val view: WebView) {
         private external fun nativeSearchURL(text: String, searchEngine: String): String?
         private external fun nativeSearchEngineNames(): Array<String>
         private external fun nativeUserAgent(mobile: Boolean): String
-        private external fun nativeSetMobileUserAgent(mobile: Boolean)
+        private external fun nativeUseMobileUserAgent()
         private external fun nativeClearPrivateBrowsingData()
         private external fun nativeForgetStateOfDiscardedTab(id: Long)
 

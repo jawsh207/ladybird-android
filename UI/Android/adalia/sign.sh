@@ -12,6 +12,12 @@ UNSIGNED=$1
 SIGNED=$2
 TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
 
+# Copying from a phone can add spaces, line breaks and invisible marks to a pasted secret. The Zapstore workflows drop them
+# in the same way.
+KEYSTORE_BASE64=$(printf '%s' "${KEYSTORE_BASE64:-}" | LC_ALL=C tr -cd 'A-Za-z0-9+/=')
+KEYSTORE_PASSWORD=$(printf '%s' "${KEYSTORE_PASSWORD:-}" | LC_ALL=C tr -cd '\041-\176')
+KEY_ALIAS=$(printf '%s' "${KEY_ALIAS:-}" | LC_ALL=C tr -cd '\041-\176')
+
 if [ -z "${KEYSTORE_BASE64:-}" ] || [ -z "${KEYSTORE_PASSWORD:-}" ] || [ -z "${KEY_ALIAS:-}" ]; then
     echo "::error::The environment adalia-release has no signing key. See UI/Android/adalia/README.md."
     exit 1

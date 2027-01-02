@@ -4,5 +4,5 @@
          names below those have at most -->
     <dimen name="ntp_margin">24dp</dimen>
     <dimen name="ntp_tile_icon">60dp</dimen>
-    <dimen name="ntp_tile_title">88dp</dimen>
+    <dimen name="ntp_tile_title">96dp</dimen>
 </resources>

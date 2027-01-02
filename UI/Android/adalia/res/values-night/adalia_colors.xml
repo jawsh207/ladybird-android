@@ -4,4 +4,7 @@
     <!-- The cards of the new tab page, which are too bright on its black page otherwise -->
     <color name="ntp_card">#FF24130F</color>
     <color name="ntp_card_border">#FF4A2A20</color>
+    <!-- The address bar on the dark toolbar, which a darker one wouldn't stand out from -->
+    <color name="chrome_omnibox">#2EFFFFFF</color>
+    <color name="chrome_omnibox_focused">#42FFFFFF</color>
 </resources>

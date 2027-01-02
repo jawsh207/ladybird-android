@@ -1283,6 +1283,25 @@ void ViewImplementation::report_permission_presence()
     session().permission_manager->set_view_presence(view_id(), permission_origin(), visible);
 }
 
+static void send_user_agent_override(WebContentPage const& page, Optional<String> const& user_agent)
+{
+    page.async_debug_request("override-user-agent"sv, user_agent.has_value() ? user_agent->to_byte_string() : ByteString {});
+}
+
+void ViewImplementation::set_user_agent_override(Optional<String> user_agent)
+{
+    if (m_user_agent_override == user_agent)
+        return;
+    m_user_agent_override = move(user_agent);
+    if (!has_traversable())
+        return;
+    traversable().for_each_hosting_page([&](WebContentPage& page) {
+        send_user_agent_override(page, m_user_agent_override);
+        // What was fetched with the User-Agent before is not for the tab any more.
+        page.async_debug_request("clear-cache"sv, ""sv);
+    });
+}
+
 // NB: The Hub may have asked the UI to discard the tab before the UI learned of the pin, which the UI then declined. The
 //     tab is asked about again once it is unpinned.
 void ViewImplementation::set_pinned(bool pinned)
@@ -5483,6 +5502,7 @@ void ViewImplementation::prepare_page_for_navigable(WebContentPage& page)
     if (Application::browser_options().webdriver_browser_endpoint.has_value())
         Application::the().push_webdriver_session_config(page);
     Application::the().apply_view_options({}, page);
+    send_user_agent_override(page, m_user_agent_override);
     send_force_dark(page);
     send_preferences_to_page(page);
     if (auto screens = screen_rects(); screens.has_value())

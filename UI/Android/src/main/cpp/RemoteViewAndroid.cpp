@@ -272,9 +272,14 @@ void RemoteViewAndroid::load_html(String const& html)
     HubConnection::the().async_view_load_html(m_view_id, html.to_byte_string());
 }
 
-void RemoteViewAndroid::reload()
+void RemoteViewAndroid::reload(bool bypass_cache)
 {
-    HubConnection::the().async_view_reload(m_view_id, WebView::BypassCache::No);
+    HubConnection::the().async_view_reload(m_view_id, bypass_cache ? WebView::BypassCache::Yes : WebView::BypassCache::No);
+}
+
+void RemoteViewAndroid::set_user_agent_override(Optional<String> user_agent)
+{
+    HubConnection::the().async_view_set_user_agent_override(m_view_id, move(user_agent));
 }
 
 void RemoteViewAndroid::stop_loading()

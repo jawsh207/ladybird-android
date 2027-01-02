@@ -86,10 +86,11 @@ jobs:
         env:
           KEY: ${{ secrets.ADALIA_KEYSTORE_BASE64 }}
           PASS: ${{ secrets.ADALIA_KEYSTORE_PASSWORD }}
+          ALIAS: ${{ secrets.ADALIA_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          if [ -z "$KEY" ] || [ -z "$PASS" ]; then
-            echo "::error title=Release key missing::The environment adalia-release must have the ADALIA_KEYSTORE_BASE64 and ADALIA_KEYSTORE_PASSWORD secrets."
+          if [ -z "$KEY" ] || [ -z "$PASS" ] || [ -z "$ALIAS" ]; then
+            echo "::error title=Release key missing::The environment adalia-release must have the ADALIA_KEYSTORE_BASE64, ADALIA_KEYSTORE_PASSWORD and ADALIA_KEY_ALIAS secrets."
             exit 1
           fi
           # As in the build: copying from a phone can add spaces and invisible marks to a secret.
@@ -105,11 +106,12 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           KEYSTORE_PASSWORD: ${{ secrets.ADALIA_KEYSTORE_PASSWORD }}
           # The key password is the store password, as in the build.
-          ZSP_CI_KEY_ALIAS: adalia
+          ZSP_CI_KEY_ALIAS: ${{ secrets.ADALIA_KEY_ALIAS }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           export ZSP_CI_KEYSTORE="$RUNNER_TEMP/release.keystore"
+          export ZSP_CI_KEY_ALIAS=$(printf '%s' "$ZSP_CI_KEY_ALIAS" | LC_ALL=C tr -cd '\041-\176')
           export KEYSTORE_PASSWORD=$(printf '%s' "$KEYSTORE_PASSWORD" | LC_ALL=C tr -cd '\041-\176')
           export KEYSTORE_KEY_PASSWORD=${KEYSTORE_KEY_PASSWORD:-$KEYSTORE_PASSWORD}
           if [ "$DRY_RUN" = "true" ]; then

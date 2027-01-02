@@ -8,6 +8,7 @@
 // keeps the isolated process's user, and tells the Hub when it ends. It links nothing of Ladybird, as the isolated
 // process only has to start the helper.
 
+#include <algorithm>
 #include <android/api-level.h>
 #include <android/log.h>
 #include <dirent.h>
@@ -38,6 +39,7 @@ enum MessageType : uint32_t {
     Spawned = 3,
     Exited = 4,
     Background = 5,
+    ShowsPage = 6,
 };
 
 struct [[gnu::packed]] MessageHeader {
@@ -59,7 +61,7 @@ pid_t s_child = 0;
 // The cores that are much faster than the others, or none when the phone has none, or none that are known.
 cpu_set_t s_fastest_cores;
 cpu_set_t s_all_cores;
-// How often it looked for them since the pages came to the foreground.
+// How often it looked for them since a page was shown.
 int s_looks_at_cores = 0;
 
 #if defined(__aarch64__)
@@ -115,35 +117,37 @@ void find_fastest_cores()
 // the app on screen, which takes a moment, and may not tell how many cores there are. So this only gives up after a while.
 bool may_find_fastest_cores()
 {
-    constexpr int maximum_looks = 10;
+    constexpr int maximum_looks = 20;
     return CPU_COUNT(&s_fastest_cores) == 0 && s_looks_at_cores < maximum_looks;
 }
 
 // Keeps the thread of the helper that runs its pages on the fastest cores, or lets it run on any again. A thread that
-// this one starts begins where it runs, so the others are let go.
-void keep_pages_on_fastest_cores(bool keep)
+// this one starts begins where it runs, so the others are let go. Returns whether there were any to let go.
+bool keep_page_on_fastest_cores(bool keep)
 {
     if (keep && may_find_fastest_cores())
         find_fastest_cores();
     if (CPU_COUNT(&s_fastest_cores) == 0)
-        return;
+        return false;
     if (sched_setaffinity(s_child, sizeof(cpu_set_t), keep ? &s_fastest_cores : &s_all_cores) < 0) {
         LOG("Could not choose the cores of the helper: %s", strerror(errno));
-        return;
+        return false;
     }
+    bool let_any_go = false;
     auto const path = "/proc/" + std::to_string(s_child) + "/task";
     auto* threads = opendir(path.c_str());
     if (!threads)
-        return;
+        return false;
     while (auto* entry = readdir(threads)) {
         auto const thread = static_cast<pid_t>(atoi(entry->d_name));
         cpu_set_t cores;
         if (thread <= 0 || thread == s_child || sched_getaffinity(thread, sizeof(cores), &cores) < 0)
             continue;
-        if (CPU_EQUAL(&cores, &s_fastest_cores))
-            sched_setaffinity(thread, sizeof(s_all_cores), &s_all_cores);
+        if (CPU_EQUAL(&cores, &s_fastest_cores) && sched_setaffinity(thread, sizeof(s_all_cores), &s_all_cores) == 0)
+            let_any_go = true;
     }
     closedir(threads);
+    return let_any_go;
 }
 
 bool write_message(uint32_t type, int32_t value)
@@ -397,41 +401,47 @@ Java_org_serenityos_ladybird_IsolatedHelperService_nativeRunLauncher(JNIEnv* env
     pthread_t waiter;
     pthread_create(&waiter, nullptr, wait_for_child, nullptr);
 
-    // The Hub asks for signals for the helper and tells when it is in the background. The launcher ends with the
-    // connection.
-    bool in_background = false;
-    // The helper starts most of its threads first.
-    int until_next_look = 500;
+    // The Hub asks for signals for the helper, and tells when it is in the background and when the user sees its page. The
+    // launcher ends with the connection.
+    // NB: Only the page that the user sees gets the fastest cores. A phone may have just one, and a hidden tab that plays
+    //     or loads something would take its time from that page.
+    bool shows_page = false;
+    // A page starts its threads in bursts, mostly as it loads. Until they are let go, they wait for the core that runs the
+    // page, so the launcher looks again soon after it found some, and less often while there are none.
+    constexpr int shortest_time_between_looks = 100;
+    constexpr int longest_time_between_looks = 1000;
+    int until_next_look = shortest_time_between_looks;
     for (;;) {
-        bool const looks_again = runs_pages && !in_background
+        bool const looks_again = runs_pages && shows_page
             && (may_find_fastest_cores() || CPU_COUNT(&s_fastest_cores) > 0);
         pollfd connection { s_fd, POLLIN, 0 };
         auto const ready = poll(&connection, 1, looks_again ? until_next_look : -1);
         if (ready < 0 && errno == EINTR)
             continue;
         if (ready == 0) {
-            keep_pages_on_fastest_cores(true);
-            until_next_look = until_next_look < 4000 ? until_next_look * 2 : 4000;
+            bool const let_any_go = keep_page_on_fastest_cores(true);
+            until_next_look = let_any_go ? shortest_time_between_looks : std::min(until_next_look * 2, longest_time_between_looks);
             continue;
         }
         MessageHeader header {};
         if (!read_exactly(&header, sizeof(header)))
             break;
-        if ((header.type != Signal && header.type != Background) || header.length != sizeof(int32_t))
+        if ((header.type != Signal && header.type != Background && header.type != ShowsPage) || header.length != sizeof(int32_t))
             break;
         int32_t value = 0;
         if (!read_exactly(&value, sizeof(value)))
             break;
         if (header.type == Background) {
-            in_background = value != 0;
-            until_next_look = 500;
-            s_looks_at_cores = 0;
-            if (runs_pages)
-                keep_pages_on_fastest_cores(!in_background);
             // Only the app can have Android schedule this process, and with it the helper, in another way.
             env->CallVoidMethod(listener, on_background_changed, static_cast<jboolean>(value != 0));
             if (env->ExceptionCheck())
                 env->ExceptionClear();
+        } else if (header.type == ShowsPage) {
+            shows_page = value != 0;
+            until_next_look = shortest_time_between_looks;
+            s_looks_at_cores = 0;
+            if (runs_pages)
+                keep_page_on_fastest_cores(shows_page);
         } else if (value == SIGTERM || value == SIGKILL) {
             kill(s_child, value);
         }

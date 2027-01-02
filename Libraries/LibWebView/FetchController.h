@@ -104,7 +104,8 @@ public:
     // The content blocker does not filter a request whose top-level creation URL's site is one of these hosts.
     void set_sites_without_content_blocking(HashTable<String> sites) { m_sites_without_content_blocking = move(sites); }
 
-    // The settings its fetches read: the UI process's, with the site compatibility data a test gave, if any.
+    // The settings its fetches read: the UI process's, with the User-Agent of the view it loads for, and the site
+    // compatibility data a test gave, if any.
     NonnullRefPtr<Web::LoaderConfigSnapshot const> loader_config() const;
     void set_site_compatibility_data_for_testing(NonnullRefPtr<Web::SharedSiteCompatibilityData const> data) { m_site_compatibility_data_for_testing = move(data); }
 
@@ -140,6 +141,7 @@ private:
     bool m_uses_proxy_autoconfig { false };
     RefPtr<Web::SharedSiteCompatibilityData const> m_site_compatibility_data_for_testing;
     HashTable<String> m_sites_without_content_blocking;
+    Optional<String> m_user_agent_override;
 };
 
 // The most that the Hub reads of a worker's script, which it holds whole.

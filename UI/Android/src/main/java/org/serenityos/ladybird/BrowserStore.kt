@@ -64,10 +64,6 @@ class BrowserStore(context: Context) {
         get() = ToolbarButton.of(prefs.getString("secondToolbarButton", null)) ?: ToolbarButton.NONE
         set(value) = prefs.edit().putString("secondToolbarButton", value.key).apply()
 
-    var desktopSiteByDefault: Boolean
-        get() = prefs.getBoolean("desktopSite", false)
-        set(value) = prefs.edit().putBoolean("desktopSite", value).apply()
-
     /** Rasterize pages on the CPU instead of the GPU. The engine reads it when the app starts. */
     var cpuPainting: Boolean
         get() = prefs.getBoolean(KEY_CPU_PAINTING, false)
@@ -318,7 +314,7 @@ class BrowserStore(context: Context) {
 
     // --- Open tabs ---
 
-    data class SavedTab(val url: String, val title: String, val webAppId: String? = null, val groupId: Long? = null)
+    data class SavedTab(val url: String, val title: String, val webAppId: String? = null, val groupId: Long? = null, val desktopSite: Boolean = false)
 
     data class SavedTabGroup(val id: Long, val name: String, val color: Int)
 
@@ -327,6 +323,7 @@ class BrowserStore(context: Context) {
             JSONObject().put("url", tab.url).put("title", tab.title).apply {
                 tab.webAppId?.let { put("webApp", it) }
                 tab.groupId?.let { put("group", it) }
+                if (tab.desktopSite) put("desktopSite", true)
             }
         })
         tabGroupsFile.write(groups.map { JSONObject().put("id", it.id).put("name", it.name).put("color", it.color) })
@@ -335,7 +332,7 @@ class BrowserStore(context: Context) {
 
     fun loadTabs(): Pair<List<SavedTab>, Int> {
         val tabs = tabsFile.read {
-            SavedTab(it.getString("url"), it.optString("title"), it.optString("webApp").ifEmpty { null }, if (it.has("group")) it.optLong("group") else null)
+            SavedTab(it.getString("url"), it.optString("title"), it.optString("webApp").ifEmpty { null }, if (it.has("group")) it.optLong("group") else null, it.optBoolean("desktopSite"))
         }
         return Pair(tabs, prefs.getInt("activeTab", 0))
     }

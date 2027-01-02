@@ -5,7 +5,8 @@
 #
 #   UI/Android/adalia/publish.sh <signed APK>
 #
-# Fails if another key signed the last release, as Android wouldn't install this one over it.
+# Fails if another key signed the last release, or if that has the same version code or a higher one, as Android wouldn't
+# install this one over it, and apps that look for updates wouldn't offer it.
 
 set -euo pipefail
 
@@ -20,6 +21,10 @@ certificates() {
 
 RELEASES=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100")
 PREVIOUS_TAG=$(jq -r '[.[] | select((.draft | not) and (.tag_name | startswith("adalia-")))] | sort_by(.published_at) | last | .tag_name // empty' <<< "$RELEASES")
+version_code() {
+    "$TOOLS/aapt2" dump badging "$1" | sed -n "1s/.* versionCode='\([0-9]*\)'.*/\1/p"
+}
+
 CERTIFICATES=$(certificates "$APK")
 [ -n "$CERTIFICATES" ]
 if [ -n "$PREVIOUS_TAG" ]; then
@@ -27,6 +32,12 @@ if [ -n "$PREVIOUS_TAG" ]; then
     gh release download "$PREVIOUS_TAG" --repo "$GITHUB_REPOSITORY" --pattern '*-arm64-v8a.apk' --dir "$PREVIOUS"
     if [ "$(certificates "$PREVIOUS"/*.apk)" != "$CERTIFICATES" ]; then
         echo "::error::Another key signed $PREVIOUS_TAG, so Android wouldn't install this APK over it."
+        exit 1
+    fi
+    CODE=$(version_code "$APK")
+    PREVIOUS_CODE=$(version_code "$PREVIOUS"/*.apk)
+    if ! [ "$CODE" -gt "$PREVIOUS_CODE" ]; then
+        echo "::error::The version code $CODE isn't higher than $PREVIOUS_CODE, which $PREVIOUS_TAG has. Release a newer run."
         exit 1
     fi
 fi

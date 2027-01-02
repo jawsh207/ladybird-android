@@ -640,6 +640,7 @@ impl Handler for Rc<Service> {
         view_set_screen_rects => ViewSetScreenRects,
         view_allow_scripts_to_close => ViewAllowScriptsToClose,
         view_set_pinned => ViewSetPinned,
+        view_set_user_agent_override => ViewSetUserAgentOverride,
         view_set_current_tab_of_window => ViewSetCurrentTabOfWindow,
         view_get_source => ViewGetSource,
         view_debug_request => ViewDebugRequest,

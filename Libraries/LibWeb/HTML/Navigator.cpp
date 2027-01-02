@@ -29,7 +29,7 @@ u64 web_html_physical_memory_bytes();
 
 void web_html_environment_default_user_agent_value(EnvironmentSettingsObject* settings, void* context, void (*on_value)(void*, ReadonlyBytes))
 {
-    auto user_agent = Fetch::Fetching::environment_default_user_agent_value(current_loader_config()->config, *settings);
+    auto user_agent = Fetch::Fetching::environment_default_user_agent_value(Fetch::Fetching::loader_config_for(*settings)->config, *settings);
     on_value(context, user_agent.bytes());
 }
 

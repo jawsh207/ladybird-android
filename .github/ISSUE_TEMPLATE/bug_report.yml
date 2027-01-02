@@ -1,26 +1,26 @@
 name: Report a bug
-description: Tell us about something that doesn't work in Ladybird for Android.
+description: Tell us about something that doesn't work in Adalia.
 body:
   - type: markdown
     attributes:
       value: |
-        This is the tracker of Ladybird for Android, an unofficial port. Please report problems with the app here, not to the Ladybird project.
+        This is the tracker of Adalia, an unofficial version of Vedalia. Please report problems with the app here, not to Vedalia or the Ladybird project.
 
-        **Is it a security problem?** Issues are public, so please [report it privately](https://github.com/kleops9/ladybird-android/security/advisories/new) instead.
+        **Is it a security problem?** Issues are public, so please [report it privately](https://github.com/jawsh207/ladybird-android/security/advisories/new) instead.
   - type: textarea
     id: summary
     attributes:
       label: Summary
       description: Describe the problem in one or two short sentences.
-      placeholder: When I … in Ladybird for Android, …
+      placeholder: When I … in Adalia, …
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: App version
-      description: Menu › Settings › About Ladybird shows it.
-      placeholder: "0.1.0"
+      description: Menu › Settings › About Adalia shows it.
+      placeholder: "2026.12.31.3"
     validations:
       required: true
   - type: input

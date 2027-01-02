@@ -458,7 +458,9 @@ pub fn touch_action_is_none(cx: impl OnMainThread, node: &NodeCell) -> bool {
         if has_keyword(property_id::TOUCH_ACTION, &[keyword::NONE]) {
             return true;
         }
-        if !has_keyword(property_id::OVERFLOW_X, &[keyword::VISIBLE, keyword::CLIP]) {
+        // NB: A box that hides what overflows it is no scroller to the user, and games have one around their buttons.
+        let scrolls = [keyword::AUTO, keyword::SCROLL];
+        if has_keyword(property_id::OVERFLOW_X, &scrolls) || has_keyword(property_id::OVERFLOW_Y, &scrolls) {
             return false;
         }
     }

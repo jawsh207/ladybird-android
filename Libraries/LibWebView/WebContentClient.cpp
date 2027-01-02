@@ -530,8 +530,27 @@ bool WebContentClient::may_run_in_background() const
     return true;
 }
 
+// Whether the user sees a page of this process. A tab that plays or loads something while it is hidden doesn't count.
+bool WebContentClient::shows_a_page() const
+{
+    for (auto const& [page_id, page] : m_pages) {
+        if (!page->is_open() || !page->has_traversable() || page->traversable().system_visibility_state() == Web::HTML::VisibilityState::Hidden)
+            continue;
+        if (auto view = page->traversable().view(); view.has_value() && !view->is_extension_background_page())
+            return true;
+    }
+    return false;
+}
+
 void WebContentClient::did_change_activity()
 {
+#if defined(AK_OS_ANDROID)
+    if (is_open()) {
+        if (auto result = IsolatedProcesses::set_shows_a_page(pid(), shows_a_page()); result.is_error())
+            warnln("Could not tell WebContent process {} whether its page is shown: {}", pid(), result.error());
+    }
+#endif
+
     // NB: This process raises the other one, as one in the background may not get to run for long enough to raise itself.
     if (m_runs_in_background && is_open()) {
         // NB: If this fails, the next change tries again.

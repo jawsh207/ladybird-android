@@ -162,6 +162,8 @@ NonnullRefPtr<NetworkLoader> NetworkLoader::create(BrowsingSession& session, Vie
         network_loader->set_uses_proxy_autoconfig();
     if (view && view->disk_cache_enabled_for_navigations_for_testing())
         network_loader->set_disk_cache_enabled_for_testing();
+    if (view)
+        network_loader->m_user_agent_override = view->user_agent_override();
     network_loader->set_sites_without_content_blocking(Application::the().sites_without_content_blocking());
     return network_loader;
 }
@@ -169,10 +171,13 @@ NonnullRefPtr<NetworkLoader> NetworkLoader::create(BrowsingSession& session, Vie
 NonnullRefPtr<Web::LoaderConfigSnapshot const> NetworkLoader::loader_config() const
 {
     auto snapshot = Web::current_loader_config();
-    if (!m_site_compatibility_data_for_testing)
+    if (!m_site_compatibility_data_for_testing && !m_user_agent_override.has_value())
         return snapshot;
     auto config = snapshot->config;
-    config.site_compatibility = *m_site_compatibility_data_for_testing;
+    if (m_site_compatibility_data_for_testing)
+        config.site_compatibility = *m_site_compatibility_data_for_testing;
+    if (m_user_agent_override.has_value())
+        config.user_agent = *m_user_agent_override;
     return make_ref_counted<Web::LoaderConfigSnapshot>(move(config));
 }
 

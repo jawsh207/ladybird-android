@@ -604,6 +604,12 @@ void WebWorkerClient::did_call_service_worker_skip_waiting(IPC::Reply<> reply)
         registry->service_worker_did_call_skip_waiting(m_agent_id, move(reply));
 }
 
+void WebWorkerClient::set_user_agent_override(String user_agent)
+{
+    async_set_user_agent(user_agent);
+    m_user_agent_override = move(user_agent);
+}
+
 void WebWorkerClient::register_dedicated_worker(Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
     auto outside_settings = hosted_environment(request.outside_settings.id);

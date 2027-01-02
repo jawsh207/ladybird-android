@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import android.widget.TextView
@@ -95,10 +96,76 @@ internal class BrowsingTest : BrowserTest() {
                 if (missing != null)
                     throw missing
                 val position = IntArray(2).also { view.getLocationOnScreen(it) }
-                val space = position[0] / view.resources.displayMetrics.density
+                val space = (position[0] + view.paddingLeft) / view.resources.displayMetrics.density
                 assertTrue("The name is only $space dp from the edge of the screen", space >= 8)
                 assertEquals("The name doesn't have two lines", 2, (view as TextView).lineCount)
             }
+        }
+    }
+
+    /** On a phone that is 360dp wide, the columns of the new tab page are as narrow as this. */
+    @Test
+    fun keepsNamesOnTheNewTabPageApart() = PageServer().use { server ->
+        server.servePage("/page", "Page")
+        browse(server.url("/page")) { scenario ->
+            scenario.onActivity { activity ->
+                val density = activity.resources.displayMetrics.density
+                val tile = activity.layoutInflater.inflate(R.layout.item_ntp_tile, activity.findViewById<ViewGroup>(R.id.web_container), false)
+                val name = tile.findViewById<TextView>(R.id.tile_title).apply { text = "Results at SomeVeryLongSearchEngineName" }
+                val columnWidth = (84 * density).toInt()
+                tile.measure(View.MeasureSpec.makeMeasureSpec(columnWidth, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+                val space = (columnWidth - (name.measuredWidth - name.paddingLeft - name.paddingRight)) / density
+                assertTrue("The names beside each other are only $space dp apart", space >= 7.5f)
+            }
+        }
+    }
+
+    /** Neither a tab that it opens, which the same process can show, nor one opened later becomes one for computers. */
+    @Test
+    fun showsTheDesktopSiteInOneTabOnly() = PageServer().use { server ->
+        server.serve("/worker.js", "text/javascript", "postMessage(navigator.userAgent)".toByteArray())
+        for ((path, color) in listOf("/one" to "rgb(200, 30, 30)", "/popup" to "rgb(30, 200, 30)", "/two" to "rgb(30, 30, 200)"))
+            server.servePage(path, path, color, body = """
+                <script>
+                    const kind = userAgent => userAgent.includes("Mobile") ? "phone" : "computer";
+                    new Worker("/worker.js").onmessage = event =>
+                        report(location.pathname, [kind(navigator.userAgent), kind(event.data), innerWidth >= 900 ? "wide" : "narrow"].join(" "));
+                    if (location.pathname === "/one")
+                        onclick = () => open("/popup");
+                </script>
+            """)
+        fun assertAskedFor(path: String, mobile: Boolean) {
+            val userAgent = server.userAgentFor(path).orEmpty()
+            assertEquals("$path was asked for with '$userAgent'", mobile, "Mobile" in userAgent)
+        }
+        browse(server.url("/one")) { scenario ->
+            assertEquals("phone phone narrow", server.nextReport("/one"))
+            assertAskedFor("/one", mobile = true)
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+
+            onView(withId(R.id.menu_button)).perform(click())
+            onView(withText(R.string.desktop_site)).inRoot(isPlatformPopup()).perform(click())
+            assertEquals("computer computer wide", server.nextReport("/one"))
+            assertAskedFor("/one", mobile = false)
+            assertEquals("The tab wasn't saved as one for computers", listOf(true), BrowserStore(instrumentation.targetContext).loadTabs().first.map { it.desktopSite })
+
+            touchPage(scenario)
+            assertEquals("phone phone narrow", server.nextReport("/popup"))
+            assertAskedFor("/popup", mobile = true)
+            waitForTabCount(scenario, 2)
+
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(withId(R.id.switcher_new_tab)).perform(click())
+            onView(withId(R.id.url_field)).perform(click(), replaceText(server.url("/two")), pressImeActionButton())
+            assertEquals("phone phone narrow", server.nextReport("/two"))
+            assertAskedFor("/two", mobile = true)
+
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(allOf(withId(R.id.card_title), withText("/one"))).perform(click())
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onView(withId(R.id.menu_button)).perform(click())
+            onView(withId(R.id.menu_reload)).inRoot(isPlatformPopup()).perform(click())
+            assertEquals("computer computer wide", server.nextReport("/one"))
         }
     }
 
@@ -127,13 +194,21 @@ internal class BrowsingTest : BrowserTest() {
 
     /** As a game with a button to walk and one to jump has it: the first stays held, whatever a second finger does. */
     @Test
-    fun holdsAButtonWhileAnotherIsTapped() = PageServer().use { server ->
+    fun holdsAButtonWhileAnotherIsTapped() = holdOneButtonAndTapAnother("div { touch-action: none }")
+
+    /** Many games hide what overflows the box that they are in, which doesn't make it one that a finger scrolls. */
+    @Test
+    fun holdsAButtonInABoxThatHidesItsOverflow() = holdOneButtonAndTapAnother("html { touch-action: none } main { overflow: hidden }")
+
+    private fun holdOneButtonAndTapAnother(style: String) = PageServer().use { server ->
         server.servePage("/buttons", "Buttons", color = "rgb(200, 30, 30)", body = """
             <style>
-                div { position: absolute; top: 0; width: 50%; height: 100%; touch-action: none }
+                main { position: relative; height: 100%; }
+                div { position: absolute; top: 0; width: 50%; height: 100% }
                 #jump { left: 50% }
+                $style
             </style>
-            <div id="walk"></div><div id="jump"></div>
+            <main><div id="walk"></div><div id="jump"></div></main>
             <script>
                 const events = [];
                 for (const type of ["pointerdown", "pointerup", "pointercancel", "contextmenu"])
@@ -148,6 +223,19 @@ internal class BrowsingTest : BrowserTest() {
             waitForPageColor(scenario, Color.rgb(200, 30, 30))
             holdLeftAndTapRight(scenario, milliseconds = 2L * ViewConfiguration.getLongPressTimeout())
             server.waitForReport("events", "walk pointerdown, jump pointerdown, jump pointerup, walk pointerup")
+        }
+    }
+
+    /** Without the focus, the page's view couldn't bring the keyboard back for the field that the page has focused. */
+    @Test
+    fun focusesAPageThatKeepsTouchesWithATap() = PageServer().use { server ->
+        server.servePage("/canvas", "Canvas", color = "rgb(200, 30, 30)", head = "<style>html { touch-action: none }</style>")
+        browse(server.url("/canvas")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onPageView(scenario) { it.clearFocus() }
+            assertTrue("The page kept the focus", waitUntil { onPageView(scenario) { !it.hasFocus() } })
+            touchPage(scenario)
+            assertTrue("The tap didn't focus the page", waitUntil { onPageView(scenario) { it.hasFocus() } })
         }
     }
 
