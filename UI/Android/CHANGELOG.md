@@ -10,6 +10,11 @@ explains how releases are made.
 ### Changed
 - On phones with one or more cores much faster than the others, such as the Pixel 10 Pro XL, the page on screen stays on
   those, which makes it faster.
+- Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
+- Scrollbars only show while you scroll. Turn on "Always show scrollbars" in `about:settings` to keep them on screen.
+
+### Fixed
+- The buttons that close tabs in the tab switcher can be seen in the light theme.
 
 ## 0.4.5.3 (2026-12-31)
 
