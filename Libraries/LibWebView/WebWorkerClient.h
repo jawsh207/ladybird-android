@@ -65,6 +65,10 @@ public:
     WebContentClient* host() const { return m_host.ptr(); }
     void set_host(WebContentClient&);
 
+    // The User-Agent of the tab that the worker runs for, if it has one other than the browser's.
+    Optional<String> const& user_agent_override() const { return m_user_agent_override; }
+    void set_user_agent_override(String);
+
     Optional<CanonicalWorkerEnvironmentSettingsObject const&> hosted_environment(Web::HTML::EnvironmentId const& environment_id) const;
 
     void set_inside_settings(NonnullOwnPtr<CanonicalWorkerEnvironmentSettingsObject>, bool may_read_local_files);
@@ -146,6 +150,7 @@ private:
     OwnPtr<CanonicalWorkerEnvironmentSettingsObject> m_inside_settings;
     Optional<URL::Origin> m_top_level_origin;
     bool m_may_read_local_files { false };
+    Optional<String> m_user_agent_override;
     // Keeps the blob URL entry of the worker's script alive until the script is loaded, so that the owner can
     // revoke the URL right after constructing the worker.
     BlobURLHandle m_script_blob_url;

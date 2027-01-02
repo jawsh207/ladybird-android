@@ -1606,6 +1606,11 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
         return;
     }
 
+    if (request == "override-user-agent") {
+        page->page().set_user_agent_override(argument.is_empty() ? Optional<String> {} : MUST(String::from_byte_string(argument)));
+        return;
+    }
+
     if (request == "scripting") {
         page->page().set_is_scripting_enabled(argument == "on");
         page->page().invalidate_style_for_preference_change();

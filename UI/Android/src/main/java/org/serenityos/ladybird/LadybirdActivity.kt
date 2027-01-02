@@ -228,7 +228,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         downloads = Downloads(this)
         downloads.takeImportsLeftByLastRun().forEach(::importDownload)
         nativeSetUpgradesToHttps(store.httpsFirst)
-        WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
+        WebViewImplementation.useMobileUserAgent()
         if (!store.turnedOnGlobalPrivacyControl) {
             engineSettings.setGlobalPrivacyControl(true)
             store.turnedOnGlobalPrivacyControl = true
@@ -1894,7 +1894,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         // Incognito tabs are never written to disk.
         val normal = if (store.closeTabsOnExit) emptyList() else tabs.filter { !it.isIncognito }
-        val saved = normal.map { BrowserStore.SavedTab(it.pageUrl, it.title, it.webApp?.id, it.groupId) }
+        val saved = normal.map { BrowserStore.SavedTab(it.pageUrl, it.title, it.webApp?.id, it.groupId, it.desktopSite) }
         val groups = tabGroups.filter { group -> !group.isIncognito && normal.any { it.groupId == group.id } }
         store.saveTabs(saved, normal.indexOf(activeTab).coerceAtLeast(0), groups.map { BrowserStore.SavedTabGroup(it.id, it.name, it.color) })
     }
@@ -1909,7 +1909,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         for (s in saved) {
             // Restored tabs stay unloaded until they are shown.
             val groupId = s.groupId?.takeIf { id -> tabGroups.any { it.id == id } }
-            tabs.add(Tab(nextTabId++, this, url = s.url, title = s.title, groupId = groupId).apply { webApp = s.webAppId?.let { webApps[it] } })
+            tabs.add(Tab(nextTabId++, this, url = s.url, title = s.title, groupId = groupId, desktopSite = s.desktopSite).apply { webApp = s.webAppId?.let { webApps[it] } })
         }
         val active = tabs.getOrNull(activeIndex.coerceIn(0, maxOf(0, tabs.size - 1)))
         keepGroupsTogether()
@@ -1920,7 +1920,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     // --- TabHost ---
 
     override fun configureNewView(tab: Tab, view: WebView) {
-        view.desktopLayout = store.desktopSiteByDefault
         view.presize(binding.webContainer.width, binding.webContainer.height)
         // A tab gets its view when it first loads a page, after it was shown on the new tab page. The Hub doesn't paint a
         // view it thinks is hidden.
@@ -2975,7 +2974,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun startDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String, referrer: String) {
         // FIXME: Have the Hub download links too, so that it sends the page's cookies.
         val cookies: String? = null
-        val userAgent = WebViewImplementation.userAgent(!store.desktopSiteByDefault)
+        val userAgent = WebViewImplementation.userAgent(mobile = !tab.desktopSite)
         try {
             val entry = downloads.start(downloadUrl(tab, url), contentDisposition, mimeType, cookies, userAgent, referrer, tab.isIncognito)
             makeSnackbar(getString(R.string.downloading_file, entry.fileName), Snackbar.LENGTH_LONG)
@@ -3689,14 +3688,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         fun addDesktopSite() {
             val row = add(R.drawable.ic_desktop, R.string.desktop_site) {
-                store.desktopSiteByDefault = !store.desktopSiteByDefault
-                WebViewImplementation.setMobileUserAgent(!store.desktopSiteByDefault)
-                for (t in tabs)
-                    t.view?.desktopLayout = store.desktopSiteByDefault
-                tab.view?.impl?.reload()
+                tab.showDesktopSite(!tab.desktopSite)
+                saveTabs()
             }
             row.findViewById<LinearLayout>(R.id.menu_item_trailing).addView(CheckBox(this).apply {
-                isChecked = store.desktopSiteByDefault
+                isChecked = tab.desktopSite
                 isClickable = false
             })
         }

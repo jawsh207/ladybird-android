@@ -138,7 +138,8 @@ void ConnectionFromClient::set_permission_snapshot(Web::Permissions::PermissionS
 
 void ConnectionFromClient::set_user_agent(String user_agent)
 {
-    Web::update_loader_config([&](auto& config) { config.user_agent = move(user_agent); });
+    // NB: The process may host pages too, of tabs with another User-Agent.
+    Web::set_user_agent_of_this_thread(move(user_agent));
 }
 
 void ConnectionFromClient::set_navigator_compatibility_mode(Web::NavigatorCompatibilityMode mode)

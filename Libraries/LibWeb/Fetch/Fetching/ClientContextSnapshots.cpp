@@ -6,6 +6,7 @@
 
 #include <LibFetch/Fetch/Infrastructure/HTTP.h>
 #include <LibFetch/Fetch/Infrastructure/HTTP/Requests.h>
+#include <LibFetch/Loader/LoaderConfig.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Fetch/Fetching/ClientContextSnapshots.h>
 #include <LibWeb/HTML/LocalNavigable.h>
@@ -14,6 +15,7 @@
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/WorkerGlobalScope.h>
 #include <LibWeb/MixedContent/SettingsObject.h>
+#include <LibWeb/Page/Page.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerGlobalScope.h>
 #include <LibWebCommon/HTML/BrowsingContext.h>
 
@@ -171,6 +173,21 @@ NonnullRefPtr<Infrastructure::ReservedClientContextSnapshot const> snapshot_rese
 Optional<Infrastructure::NetworkPartitionKey> determine_the_network_partition_key(HTML::EnvironmentSettingsObject const& environment)
 {
     return Infrastructure::determine_the_network_partition_key(environment.serialized_environment(), settings_object_context(environment));
+}
+
+NonnullRefPtr<LoaderConfigSnapshot const> loader_config_for(HTML::EnvironmentSettingsObject const& environment)
+{
+    auto snapshot = current_loader_config();
+    // NB: A worker's thread has the User-Agent of its tab.
+    auto const* window = as_if<HTML::Window>(environment.global_object_impl());
+    if (!window)
+        return snapshot;
+    auto const& user_agent = window->associated_document().page().user_agent_override();
+    if (!user_agent.has_value())
+        return snapshot;
+    auto config = snapshot->config;
+    config.user_agent = *user_agent;
+    return make_ref_counted<LoaderConfigSnapshot>(move(config));
 }
 
 // https://fetch.spec.whatwg.org/#environment-default-user-agent-value

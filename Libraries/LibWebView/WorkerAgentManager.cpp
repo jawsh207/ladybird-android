@@ -222,13 +222,14 @@ WorkerAgentManager::StartedWorkerAgent WorkerAgentManager::start_worker_agent(We
 }
 
 // NB: The owner names outside settings, an environment it hosts.
-void WorkerAgentManager::register_dedicated_worker(WebContentClient& owner_client, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
+void WorkerAgentManager::register_dedicated_worker(WebContentClient& owner_client, Optional<String> const& user_agent_override, CanonicalEnvironmentSettingsObject const& outside_settings, Web::HTML::WorkerAgentStartRequest request, IPC::ChannelEnd<WebWorkerClientEndpoint> end)
 {
     DedicatedWorkerOwner owner {
         .is_private = owner_client.is_private(),
         .process = owner_client,
         .request_server_site_bindings = owner_client.request_server_site_bindings(),
         .may_read_local_files = owner_client.may_read_local_files(),
+        .user_agent_override = user_agent_override,
     };
     register_dedicated_worker(owner, outside_settings, move(request), move(end));
 }
@@ -243,6 +244,7 @@ void WorkerAgentManager::register_dedicated_worker(WebWorkerClient& owner_client
         .process = *host,
         .request_server_site_bindings = owner_client.request_server_site_bindings(),
         .may_read_local_files = owner_client.may_read_local_files(),
+        .user_agent_override = owner_client.user_agent_override(),
     };
     register_dedicated_worker(owner, outside_settings, move(request), move(end));
 }
@@ -267,6 +269,8 @@ void WorkerAgentManager::register_dedicated_worker(DedicatedWorkerOwner const& o
     }
 
     auto client = client_or_error.release_value();
+    if (owner.user_agent_override.has_value())
+        client->set_user_agent_override(*owner.user_agent_override);
     set_up_worker(*client, request, outside_settings, owner.may_read_local_files);
     auto serialized_outside_settings = outside_settings.serialize(request.outside_settings);
     start_worker(*client, move(request), serialized_outside_settings, false, Web::HighResolutionTime::unsafe_shared_current_time(), {});
@@ -754,7 +758,8 @@ void WorkerAgentManager::update_site_compatibility_data(JsonValue const& data)
 void WorkerAgentManager::update_user_agent(String const& user_agent)
 {
     for_each_client_with_inside_settings([&](WebWorkerClient& client, auto const&) {
-        client.async_set_user_agent(user_agent);
+        if (!client.user_agent_override().has_value())
+            client.async_set_user_agent(user_agent);
         return IterationDecision::Continue;
     });
 }

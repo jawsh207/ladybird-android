@@ -10,6 +10,8 @@ explains how releases are made.
 ### Changed
 - Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
 - Scrollbars only show while you scroll. Turn on "Always show scrollbars" in `about:settings` to keep them on screen.
+- "Desktop site" is for the tab that you turn it on in, and stays on there until you turn it off. Other tabs, and new ones,
+  show pages for phones.
 
 ### Fixed
 - The buttons that close tabs in the tab switcher can be seen in the light theme.

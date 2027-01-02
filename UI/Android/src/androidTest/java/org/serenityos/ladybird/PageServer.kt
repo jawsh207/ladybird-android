@@ -22,6 +22,7 @@ internal class PageServer(port: Int = 0) : Closeable {
     private val socket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
     private val resources = ConcurrentHashMap<String, Resource>()
     private val reports = ConcurrentHashMap<String, LinkedBlockingQueue<String>>()
+    private val userAgents = ConcurrentHashMap<String, String>()
 
     init {
         serve("/test.js", "text/javascript", SCRIPT.toByteArray())
@@ -66,10 +67,14 @@ internal class PageServer(port: Int = 0) : Closeable {
     fun nextReport(name: String, timeoutSeconds: Long = REPORT_TIMEOUT_SECONDS): String =
         reportsOf(name).poll(timeoutSeconds, TimeUnit.SECONDS) ?: throw AssertionError("The page didn't report '$name' within $timeoutSeconds s")
 
+    /** The User-Agent that [path] was last asked for with. */
+    fun userAgentFor(path: String) = userAgents[path]
+
     private fun reportsOf(name: String) = reports.getOrPut(name) { LinkedBlockingQueue() }
 
     private fun answer(client: Socket) {
-        val requestLine = client.getInputStream().bufferedReader().readLine() ?: return
+        val reader = client.getInputStream().bufferedReader()
+        val requestLine = reader.readLine() ?: return
         val target = requestLine.split(' ').getOrNull(1) ?: return
         val path = target.substringBefore('?')
         if (path == "/report") {
@@ -80,6 +85,8 @@ internal class PageServer(port: Int = 0) : Closeable {
             respond(client, "204 No Content", "text/plain", ByteArray(0))
             return
         }
+        generateSequence { reader.readLine()?.ifEmpty { null } }.firstOrNull { it.startsWith("User-Agent:", ignoreCase = true) }
+            ?.let { userAgents[path] = it.substringAfter(':').trim() }
         val resource = resources[path]
         if (resource != null)
             respond(client, "200 OK", resource.type, resource.body)
