@@ -453,6 +453,35 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    @Test
+    fun hidesTheScrollbarAtRestUnlessAsked() = PageServer().use { server ->
+        server.servePage("/long", "Long", color = "rgb(200, 30, 30)", body = "<div style='height: 1000vh'></div>")
+        browse(server.url("/long")) { scenario ->
+            server.waitForReport("shown", "/long")
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            assertTrue("The scrollbar shows at rest", waitUntil { !showsScrollbar(scenario) })
+            try {
+                scenario.onActivity { it.engineSettings.set("appearance.alwaysShowScrollbars", true) }
+                assertTrue("The scrollbar doesn't show", waitUntil { showsScrollbar(scenario) })
+            } finally {
+                scenario.onActivity { it.engineSettings.set("appearance.alwaysShowScrollbars", false) }
+            }
+            assertTrue("The scrollbar still shows", waitUntil { !showsScrollbar(scenario) })
+        }
+    }
+
+    /** Whether something other than the red page shows at its right edge, near the top, where its scrollbar starts. */
+    private fun showsScrollbar(scenario: ActivityScenario<LadybirdActivity>): Boolean {
+        val area = pageArea(scenario)
+        val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: return false
+        try {
+            val y = area.top + area.height() * 3 / 100
+            return (area.right - area.width() / 25 until area.right).any { Color.red(screenshot.getPixel(it, y)) < 180 }
+        } finally {
+            screenshot.recycle()
+        }
+    }
+
     private fun string(id: Int) = instrumentation.targetContext.getString(id)
 
     /** Waits for a dialog that says [message], and presses its button [text]. */
