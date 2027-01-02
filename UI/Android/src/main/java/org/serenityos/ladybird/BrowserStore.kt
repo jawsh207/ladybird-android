@@ -164,6 +164,11 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("turnedOnGlobalPrivacyControl", false)
         set(value) = prefs.edit().putBoolean("turnedOnGlobalPrivacyControl", value).apply()
 
+    /** Whether the scrollbars, which the engine always shows, were set to hide at rest once. Then about:settings decides. */
+    var turnedOffRestingScrollbars: Boolean
+        get() = prefs.getBoolean("turnedOffRestingScrollbars", false)
+        set(value) = prefs.edit().putBoolean("turnedOffRestingScrollbars", value).apply()
+
     var showFrameRate: Boolean
         get() = prefs.getBoolean("showFrameRate", false)
         set(value) = prefs.edit().putBoolean("showFrameRate", value).apply()

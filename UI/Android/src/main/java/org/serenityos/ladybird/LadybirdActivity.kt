@@ -233,6 +233,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             engineSettings.setGlobalPrivacyControl(true)
             store.turnedOnGlobalPrivacyControl = true
         }
+        if (!store.turnedOffRestingScrollbars) {
+            engineSettings.set("appearance.alwaysShowScrollbars", false)
+            store.turnedOffRestingScrollbars = true
+        }
         setDarkMode(isNight)
         // The volume keys change how loud pages are, also while nothing plays.
         volumeControlStream = AudioManager.STREAM_MUSIC

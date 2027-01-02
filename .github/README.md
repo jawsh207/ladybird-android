@@ -39,7 +39,6 @@ What Adalia has that Vedalia doesn't yet:
 - **Smoother animations:** a picture that takes a little too long is drawn right away, rather than one refresh later.
 - **Playable games:** buttons on the screen stay pressed while you hold them, and you can press several at once.
 - **Desktop site for one tab:** turning it on changes that tab, and not all the others.
-- **The tab switcher in light mode:** the buttons that close tabs can be seen.
 - **Its own look:** another name, icon and colors, so that you can have both apps and tell them apart.
 
 On one phone, a Pixel 10 Pro XL at 60 Hz with JavaScript's JIT compiler off:
