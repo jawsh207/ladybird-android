@@ -2923,6 +2923,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * an app. Then [keep] or [refuse] it.
      */
     private fun askBeforeDownload(tab: Tab?, fileName: String, mimeType: String, byUser: Boolean, refuse: () -> Unit = {}, keep: () -> Unit) {
+        // Downloads go on after the user closed the app, and then there's nobody to ask.
+        if (isDestroyed) {
+            if (byUser || !Downloads.installsApp(fileName, mimeType)) keep() else refuse()
+            return
+        }
         val site = tab?.let { BrowserStore.hostOf(it.documentUrl) }
         // The answer is for this site, even if the tab shows another once the user gives it.
         val requests = tab?.siteRequests?.takeIf { !byUser }
@@ -5560,6 +5565,12 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 hubDownloadsByUser.add(id)
             (chosen?.tab ?: activeTab)?.let { hubDownloadTabs[id] = it }
         }
+        if (status == 0) {
+            ActiveDownloads.update(this, id, ActiveDownloads.Download(File(destination).name, downloaded, total, isPrivate))
+            askToPostDownloadNotification(id)
+        } else {
+            ActiveDownloads.remove(this, id)
+        }
         if (!hubDownloadsAnnounced.contains(id) && status == 0) {
             hubDownloadsAnnounced.add(id)
             makeSnackbar(getString(R.string.downloading_file_hub, File(destination).name), Snackbar.LENGTH_SHORT).show()
@@ -5567,11 +5578,14 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         when (status) {
             2 -> {
                 hubDownloadsAnnounced.remove(id)
+                hubDownloadsStarted.remove(id)
                 val file = File(destination)
                 val tab = hubDownloadTabs.remove(id) ?: activeTab
                 // The file stays among the app's own until it may go into the Downloads folder.
                 askBeforeDownload(tab, file.name, "", byUser = hubDownloadsByUser.remove(id), refuse = { file.delete() }) {
-                    importDownload(downloads.startImport(file, url, isPrivate))
+                    // Saving a large file takes a while, and is part of the download for the user.
+                    ActiveDownloads.update(this, id, ActiveDownloads.Download(file.name, file.length(), 0, isPrivate))
+                    importDownload(downloads.startImport(file, url, isPrivate)) { ActiveDownloads.remove(this, id) }
                 }
             }
             // A download the engine paused by itself has an error; one paused on request has none.
@@ -5582,19 +5596,45 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     .setAction(getString(R.string.resume)) { nativeResumeDownload(id) }
                     .apply { view.findViewById<TextView>(com.google.android.material.R.id.snackbar_text).maxLines = 4 }
                     .show()
+                notifyOfDownloadIfOutOfSight(getString(R.string.download_paused, File(destination).name, error), isPrivate)
             }
             3, 4 -> {
                 hubDownloadsAnnounced.remove(id)
                 hubDownloadTabs.remove(id)
                 hubDownloadsByUser.remove(id)
-                if (status == 4)
+                hubDownloadsStarted.remove(id)
+                if (status == 4) {
                     makeSnackbar(getString(R.string.download_failed_hub, File(destination).name), Snackbar.LENGTH_LONG).show()
+                    notifyOfDownloadIfOutOfSight(getString(R.string.download_failed_hub, File(destination).name), isPrivate)
+                }
             }
         }
     }
 
-    /** Copies a finished download into the Downloads folder, which takes a while for a large file. */
-    private fun importDownload(import: UnfinishedImports.Import) {
+    /** Tells of what happened to a download by a notification if the user can't see the app. Incognito ones aren't named. */
+    private fun notifyOfDownloadIfOutOfSight(text: String, isPrivate: Boolean, intent: Intent? = null) {
+        if (!isPrivate && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            ActiveDownloads.notifyEnded(applicationContext, text, intent)
+    }
+
+    /**
+     * Asks Android, once, to let the app post notifications, when a download takes long enough to be worth one. Without
+     * that, downloads go on all the same.
+     */
+    private fun askToPostDownloadNotification(id: Long) {
+        val startedAt = hubDownloadsStarted.getOrPut(id) { SystemClock.elapsedRealtime() }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || SystemClock.elapsedRealtime() - startedAt < LONG_DOWNLOAD_MS)
+            return
+        if (store.askedToNotifyOfDownloads || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+            return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+            return
+        store.askedToNotifyOfDownloads = true
+        withAndroidPermission(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) {}
+    }
+
+    /** Copies a finished download into the Downloads folder, which takes a while for a large file, and calls [then]. */
+    private fun importDownload(import: UnfinishedImports.Import, then: () -> Unit = {}) {
         Thread {
             val result = runCatching { downloads.importFile(import) }
             runOnUiThread {
@@ -5603,6 +5643,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val entry = result.getOrNull()
                 if (entry != null)
                     activity.downloads.add(entry)
+                then()
+                if (entry != null)
+                    activity.notifyOfDownloadIfOutOfSight(getString(R.string.download_done, entry.fileName), entry.isPrivate, activity.downloads.intentToOpen(entry))
+                else
+                    activity.notifyOfDownloadIfOutOfSight(getString(R.string.save_failed, import.source.name, result.exceptionOrNull()?.message), import.isPrivate)
                 if (activity.isDestroyed)
                     return@runOnUiThread
                 if (entry != null) {
@@ -5658,6 +5703,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private val hubDownloadsSeen = mutableSetOf<Long>()
     private val hubDownloadsByUser = mutableSetOf<Long>()
+    /** When each was first seen to run, in [SystemClock.elapsedRealtime]. */
+    private val hubDownloadsStarted = mutableMapOf<Long, Long>()
     private val hubDownloadsAnnounced = mutableSetOf<Long>()
     /** The downloads that the engine paused by itself and that we told the user of, until they go on or end. */
     private val hubDownloadsPausedByError = mutableSetOf<Long>()
@@ -6077,6 +6124,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         @JvmStatic private external fun nativeAddIsolatedLauncher(fd: Int)
 
+        fun cancelDownload(id: Long) = nativeCancelDownload(id)
+        @JvmStatic private external fun nativeCancelDownload(id: Long)
+
         /** Whether the engine has the passkeys, which it keeps while it runs and so outlives the activity. */
         private var passkeysGiven = false
 
@@ -6160,6 +6210,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         /** How long the server of a download that the user chose may take to answer. */
         private const val CHOSEN_DOWNLOAD_EXPIRY_MS = 60_000L
+
+        /** A download that takes longer than this is worth asking for a notification. */
+        private const val LONG_DOWNLOAD_MS = 3_000L
 
         /** Public DNS resolvers that answer over TLS, by the addresses their certificates name. */
         private val DNS_PRESETS = listOf(

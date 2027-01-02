@@ -100,14 +100,17 @@ class Downloads(private val context: Context) {
             save()
     }
 
-    /** Opens a finished download in an app that can show it. Returns false if none can. */
-    fun open(entry: Entry): Boolean {
-        val uri = if (entry.id >= 0) manager.getUriForDownloadedFile(entry.id) else entry.contentUri?.let(Uri::parse)
-        uri ?: return false
+    fun intentToOpen(entry: Entry): Intent? {
+        val uri = (if (entry.id >= 0) manager.getUriForDownloadedFile(entry.id) else entry.contentUri?.let(Uri::parse)) ?: return null
         val type = (if (entry.id >= 0) manager.getMimeTypeForDownloadedFile(entry.id) else null) ?: entry.mimeType.ifEmpty { "*/*" }
-        val intent = Intent(Intent.ACTION_VIEW)
+        return Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, type)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    /** Opens a finished download in an app that can show it. Returns false if none can. */
+    fun open(entry: Entry): Boolean {
+        val intent = intentToOpen(entry) ?: return false
         return try {
             context.startActivity(intent)
             true

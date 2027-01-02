@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Added
+- A notification shows how far downloads are, and can cancel them. They go on while you use other apps or the screen is off.
+
 ### Changed
 - Long names of sites on the new tab page have two lines, and no longer come close to the edge of the screen.
 - Scrollbars only show while you scroll. Turn on "Always show scrollbars" in `about:settings` to keep them on screen.

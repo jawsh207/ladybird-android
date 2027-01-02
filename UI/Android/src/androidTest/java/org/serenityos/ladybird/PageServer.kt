@@ -21,6 +21,7 @@ internal class PageServer(port: Int = 0) : Closeable {
 
     private val socket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
     private val resources = ConcurrentHashMap<String, Resource>()
+    private val slowResources = ConcurrentHashMap<String, Pair<Int, ByteArray>>()
     private val reports = ConcurrentHashMap<String, LinkedBlockingQueue<String>>()
 
     init {
@@ -42,6 +43,11 @@ internal class PageServer(port: Int = 0) : Closeable {
     /** Serves what only those get who send [cookie], as a site does for those who are logged in. */
     fun serveWithCookie(path: String, type: String, cookie: String, body: ByteArray) {
         resources[path] = Resource(type, body, cookie)
+    }
+
+    /** Serves a file that takes about [seconds] to arrive. */
+    fun serveSlowly(path: String, seconds: Int, body: ByteArray) {
+        slowResources[path] = Pair(seconds, body)
     }
 
     /** Serves a page that fills the screen with [color], and reports its path as "shown" each time it's shown. */
@@ -88,6 +94,17 @@ internal class PageServer(port: Int = 0) : Closeable {
         }
         val cookies = generateSequence { reader.readLine()?.ifEmpty { null } }.filter { it.startsWith("Cookie:", ignoreCase = true) }
             .flatMap { it.substringAfter(':').split(';') }.map { it.trim() }.toList()
+        slowResources[path]?.let { (seconds, body) ->
+            client.getOutputStream().run {
+                write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                for (part in body.toList().chunked((body.size + seconds * 4 - 1) / (seconds * 4))) {
+                    write(part.toByteArray())
+                    flush()
+                    Thread.sleep(250)
+                }
+            }
+            return
+        }
         val resource = resources[path]
         if (resource?.cookie != null && resource.cookie !in cookies)
             respond(client, "403 Forbidden", "text/plain", "Log in first".toByteArray())
