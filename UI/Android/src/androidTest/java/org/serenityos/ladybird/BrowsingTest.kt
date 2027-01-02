@@ -188,6 +188,19 @@ internal class BrowsingTest : BrowserTest() {
         }
     }
 
+    /** Without the focus, the page's view couldn't bring the keyboard back for the field that the page has focused. */
+    @Test
+    fun focusesAPageThatKeepsTouchesWithATap() = PageServer().use { server ->
+        server.servePage("/canvas", "Canvas", color = "rgb(200, 30, 30)", head = """<script>addEventListener("touchstart", event => event.preventDefault(), { passive: false });</script>""")
+        browse(server.url("/canvas")) { scenario ->
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onPageView(scenario) { it.clearFocus() }
+            assertTrue("The page kept the focus", waitUntil { onPageView(scenario) { !it.hasFocus() } })
+            touchPage(scenario)
+            assertTrue("The tap didn't focus the page", waitUntil { onPageView(scenario) { it.hasFocus() } })
+        }
+    }
+
     @Test
     fun typesInAForm() = PageServer().use { server ->
         server.servePage("/form", "Form", body = """
