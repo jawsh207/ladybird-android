@@ -17,7 +17,7 @@ import kotlin.concurrent.thread
  * Each test gets a port of its own, unless it needs its pages at the same address again after a restart.
  */
 internal class PageServer(port: Int = 0) : Closeable {
-    private class Resource(val type: String, val body: ByteArray)
+    private class Resource(val type: String, val body: ByteArray, val cookie: String? = null)
 
     private val socket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
     private val resources = ConcurrentHashMap<String, Resource>()
@@ -37,6 +37,11 @@ internal class PageServer(port: Int = 0) : Closeable {
 
     fun serve(path: String, type: String, body: ByteArray) {
         resources[path] = Resource(type, body)
+    }
+
+    /** Serves what only those get who send [cookie], as a site does for those who are logged in. */
+    fun serveWithCookie(path: String, type: String, cookie: String, body: ByteArray) {
+        resources[path] = Resource(type, body, cookie)
     }
 
     /** Serves a page that fills the screen with [color], and reports its path as "shown" each time it's shown. */
@@ -69,7 +74,8 @@ internal class PageServer(port: Int = 0) : Closeable {
     private fun reportsOf(name: String) = reports.getOrPut(name) { LinkedBlockingQueue() }
 
     private fun answer(client: Socket) {
-        val requestLine = client.getInputStream().bufferedReader().readLine() ?: return
+        val reader = client.getInputStream().bufferedReader()
+        val requestLine = reader.readLine() ?: return
         val target = requestLine.split(' ').getOrNull(1) ?: return
         val path = target.substringBefore('?')
         if (path == "/report") {
@@ -80,8 +86,12 @@ internal class PageServer(port: Int = 0) : Closeable {
             respond(client, "204 No Content", "text/plain", ByteArray(0))
             return
         }
+        val cookies = generateSequence { reader.readLine()?.ifEmpty { null } }.filter { it.startsWith("Cookie:", ignoreCase = true) }
+            .flatMap { it.substringAfter(':').split(';') }.map { it.trim() }.toList()
         val resource = resources[path]
-        if (resource != null)
+        if (resource?.cookie != null && resource.cookie !in cookies)
+            respond(client, "403 Forbidden", "text/plain", "Log in first".toByteArray())
+        else if (resource != null)
             respond(client, "200 OK", resource.type, resource.body)
         else
             respond(client, "404 Not Found", "text/plain", ByteArray(0))

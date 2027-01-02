@@ -13,6 +13,8 @@ explains how releases are made.
 
 ### Fixed
 - The buttons that close tabs in the tab switcher can be seen in the light theme.
+- "Download link" and "Download image" work on sites where you're logged in. They used to save the page that asks to log in,
+  or nothing.
 
 ## 0.4.5.3 (2026-12-31)
 

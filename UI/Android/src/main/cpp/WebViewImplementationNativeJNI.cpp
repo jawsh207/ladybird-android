@@ -450,6 +450,11 @@ LADYBIRD_JNI(void, nativeRequestContextMenuImage, JNIEnv*, jobject, jlong instan
     view_from(instance).request_context_menu_image();
 }
 
+LADYBIRD_JNI(void, nativeDownloadFromContextMenu, JNIEnv*, jobject, jlong instance, jboolean is_image)
+{
+    view_from(instance).download_from_context_menu(is_image);
+}
+
 LADYBIRD_JNI(void, nativeSelectAll, JNIEnv*, jobject, jlong instance)
 {
     view_from(instance).select_all();

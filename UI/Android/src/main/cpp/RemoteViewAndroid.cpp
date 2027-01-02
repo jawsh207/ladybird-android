@@ -1052,6 +1052,7 @@ void RemoteViewAndroid::did_request_close()
 // Context menu kinds, mirrored in WebViewImplementation.kt. Editable text has its selected text in place of a URL.
 void RemoteViewAndroid::did_request_context_menu(WebView::ContextMenuRequest const& request)
 {
+    m_context_menu_id = request.id;
     int kind = 0;
     Optional<URL::URL> url;
     if (request.kind == WebView::ContextMenuKind::Image && request.resource_url.has_value()) {
@@ -1079,6 +1080,13 @@ void RemoteViewAndroid::did_request_context_menu(WebView::ContextMenuRequest con
 void RemoteViewAndroid::request_context_menu_image()
 {
     HubConnection::the().async_view_copy_context_menu_image(m_view_id);
+}
+
+// Has the Hub download the image or link of the context menu, as the page would: with its cookies and referrer.
+void RemoteViewAndroid::download_from_context_menu(bool is_image)
+{
+    auto target = is_image ? WebView::ContextMenuNavigationTarget::Resource : WebView::ContextMenuNavigationTarget::Link;
+    HubConnection::the().async_view_do_context_menu_navigation_action(m_view_id, m_context_menu_id, target, WebView::ContextMenuNavigationAction::Download);
 }
 
 void RemoteViewAndroid::did_request_alert(URL::Origin const& origin, Utf16String const& message, IPC::Reply<> reply)

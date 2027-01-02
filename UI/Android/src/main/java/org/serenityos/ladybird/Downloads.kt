@@ -12,25 +12,22 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
 import android.webkit.MimeTypeMap
-import android.webkit.URLUtil
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
-import java.net.URLDecoder
 
 /**
- * Downloads files for the browser. Network downloads go through the system DownloadManager (which shows progress in
- * the notification shade and keeps going in the background) with the page's cookies and user agent; data: URLs are
- * decoded and written straight to the Downloads collection. Both end up in the public Downloads folder.
+ * The browser's downloads, in the public Downloads folder. The Hub downloads files, and [importFile] moves them there.
+ * What data: URLs hold is written there straight away. Versions before had Android's DownloadManager download links, and
+ * their files are still in the list.
  */
 class Downloads(private val context: Context) {
     data class Entry(
-        /** DownloadManager id, or -1 for a file written directly (data: URLs). */
+        /** DownloadManager id, or -1 for a file that the browser wrote. */
         val id: Long,
         val fileName: String,
         val url: String,
@@ -56,28 +53,20 @@ class Downloads(private val context: Context) {
             .let(entries::addAll)
     }
 
-    /** Starts a download and returns its entry, or throws with a message suitable for the user. */
-    fun start(url: String, contentDisposition: String, mimeType: String, cookies: String?, userAgent: String, referrer: String?, isPrivate: Boolean): Entry {
-        val type = mimeType.ifEmpty { guessMimeType(url) }
-        val name = suggestedFileName(url, contentDisposition, type)
-        val entry = if (url.startsWith("data:", ignoreCase = true)) {
-            saveDataUrl(url, name, type, isPrivate)
-        } else {
-            val request = DownloadManager.Request(Uri.parse(url))
-                .setTitle(name)
-                .setDescription(BrowserStore.hostOf(url))
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-                .addRequestHeader("User-Agent", userAgent)
-            if (type.isNotEmpty())
-                request.setMimeType(type)
-            if (!cookies.isNullOrEmpty())
-                request.addRequestHeader("Cookie", cookies)
-            referrerFor(url, referrer)?.let { request.addRequestHeader("Referer", it) }
-            Entry(manager.enqueue(request), name, url, type, System.currentTimeMillis(), isPrivate = isPrivate)
-        }
-        entries.add(0, entry)
-        save()
+    /** Writes what a data: address holds into the Downloads folder, or throws with a message suitable for the user. */
+    fun saveDataUrl(url: String, isPrivate: Boolean): Entry {
+        // data:[<mediatype>][;base64],<data>
+        val comma = url.indexOf(',')
+        require(comma > 0) { "This data: URL is malformed" }
+        val header = url.substring(5, comma)
+        val payload = percentDecode(url.substring(comma + 1))
+        val bytes = if (header.endsWith(";base64", ignoreCase = true)) Base64.decode(payload, Base64.DEFAULT) else payload
+
+        val name = fileNameForDataUrl(url)
+        val type = mimeTypeOfDataUrl(url)
+        val uri = createFile(name, type) { it.write(bytes) }
+        val entry = Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString(), isPrivate)
+        add(entry)
         return entry
     }
 
@@ -213,18 +202,6 @@ class Downloads(private val context: Context) {
         return uri
     }
 
-    private fun saveDataUrl(url: String, name: String, type: String, isPrivate: Boolean): Entry {
-        // data:[<mediatype>][;base64],<data>
-        val comma = url.indexOf(',')
-        require(comma > 0) { "This data: URL is malformed" }
-        val header = url.substring(5, comma)
-        val payload = percentDecode(url.substring(comma + 1))
-        val bytes = if (header.endsWith(";base64", ignoreCase = true)) Base64.decode(payload, Base64.DEFAULT) else payload
-
-        val uri = createFile(name, type) { it.write(bytes) }
-        return Entry(-1, name, "data:", type, System.currentTimeMillis(), uri.toString(), isPrivate)
-    }
-
     private fun save() {
         file.write(entries.filter { !it.isPrivate }.take(MAX_ENTRIES).map {
             JSONObject().put("id", it.id).put("fileName", it.fileName).put("url", it.url).put("mimeType", it.mimeType)
@@ -243,41 +220,18 @@ class Downloads(private val context: Context) {
 
         internal const val UNFINISHED_IMPORTS_FILE = "unfinished-imports.json"
 
-        /** The name that [start] gives the file. */
-        fun fileNameFor(url: String, contentDisposition: String, mimeType: String) =
-            suggestedFileName(url, contentDisposition, mimeType.ifEmpty { guessMimeType(url) })
+        /** The name that [saveDataUrl] gives the file. */
+        fun fileNameForDataUrl(url: String): String {
+            val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeTypeOfDataUrl(url))
+            return "download" + (extension?.let { ".$it" } ?: "")
+        }
+
+        private fun mimeTypeOfDataUrl(url: String) = url.substring(5).substringBefore(',').substringBefore(';').ifEmpty { "text/plain" }
 
         /** Whether opening the file can install an app: the kinds that Android's installer and app stores open. */
         fun installsApp(fileName: String, mimeType: String) =
             mimeType.equals("application/vnd.android.package-archive", ignoreCase = true) ||
                 fileName.substringAfterLast('.', "").lowercase() in setOf("apk", "apks", "apkm", "xapk", "aab")
-
-        fun suggestedFileName(url: String, contentDisposition: String, mimeType: String): String {
-            // A name the server (or a download attribute) gives is used as-is; guessFileName() would swap its
-            // extension for one matching the MIME type (report.txt served as JSON would become report.json).
-            fileNameFromDisposition(contentDisposition)?.let { return sanitize(it) }
-            if (url.startsWith("data:", ignoreCase = true)) {
-                val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
-                return sanitize("download" + (extension?.let { ".$it" } ?: ""))
-            }
-            return sanitize(URLUtil.guessFileName(url, null, mimeType.ifEmpty { null }))
-        }
-
-        /** What a page tells the server of a download about itself: strict-origin-when-cross-origin, the web's default. */
-        fun referrerFor(url: String, referrer: String?): String? {
-            if (referrer == null || !BrowserStore.isRecordable(referrer))
-                return null
-            val from = Uri.parse(referrer)
-            val to = Uri.parse(url)
-            if (from.scheme == "https" && to.scheme != "https")
-                return null
-            val host = from.encodedAuthority?.substringAfterLast('@') ?: return null
-            val origin = "${from.scheme}://$host/"
-            val isSameOrigin = from.scheme == to.scheme && host == to.encodedAuthority?.substringAfterLast('@')
-            if (!isSameOrigin)
-                return origin
-            return origin + from.encodedPath.orEmpty().removePrefix("/") + (from.encodedQuery?.let { "?$it" } ?: "")
-        }
 
         /** The bytes that a part of an address stands for, which needn't be text. A "%" without two digits is itself. */
         fun percentDecode(text: String): ByteArray {
@@ -296,26 +250,6 @@ class Downloads(private val context: Context) {
                 }
             }
             return decoded.toByteArray()
-        }
-
-        private fun fileNameFromDisposition(contentDisposition: String): String? {
-            // RFC 6266: filename*=UTF-8''percent-encoded takes precedence over filename="..." or filename=token.
-            Regex("filename\\*\\s*=\\s*([^']*)'[^']*'([^;]+)", RegexOption.IGNORE_CASE).find(contentDisposition)?.let {
-                val charset = it.groupValues[1].ifEmpty { "UTF-8" }
-                return runCatching { URLDecoder.decode(it.groupValues[2].trim().replace("+", "%2B"), charset) }.getOrNull()
-            }
-            Regex("filename\\s*=\\s*(\"([^\"]*)\"|[^;]+)", RegexOption.IGNORE_CASE).find(contentDisposition)?.let {
-                val quoted = it.groupValues[2]
-                return (if (it.groupValues[1].startsWith("\"")) quoted else it.groupValues[1]).trim().ifEmpty { null }
-            }
-            return null
-        }
-
-        private fun guessMimeType(url: String): String {
-            if (url.startsWith("data:", ignoreCase = true))
-                return url.substring(5).substringBefore(',').substringBefore(';').ifEmpty { "text/plain" }
-            val extension = MimeTypeMap.getFileExtensionFromUrl(url)
-            return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: ""
         }
 
         private fun sanitize(name: String) = name.replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f]"), "_").trim().ifEmpty { "download" }.take(120)

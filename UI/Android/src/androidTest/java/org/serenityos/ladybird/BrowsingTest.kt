@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -444,6 +445,33 @@ internal class BrowsingTest : BrowserTest() {
             return (area.right - area.width() / 25 until area.right).any { Color.red(screenshot.getPixel(it, y)) < 180 }
         } finally {
             screenshot.recycle()
+        }
+    }
+
+    /** Twice, as the site's own downloads after the first need the user's permission, and the user's don't. */
+    @Test
+    fun downloadsALinkWithThePagesCookies() = PageServer().use { server ->
+        server.serveWithCookie("/only-for-members.bin", "application/octet-stream", "member=yes", "All of the file".toByteArray())
+        server.servePage("/members", "Members", body = """
+            <script>document.cookie = "member=yes";</script>
+            <a href="/only-for-members.bin" style="display: block; height: 100vh; background: rgb(200, 230, 200)"></a>
+        """)
+        val context = instrumentation.targetContext
+        fun files() = Downloads(context).entries.filter { it.fileName.startsWith("only-for-members") }
+        try {
+            browse(server.url("/members")) { scenario ->
+                waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                for (count in 1..2) {
+                    touchPage(scenario, milliseconds = 1500)
+                    assertTrue("There's no button to download the link", pressButton(string(R.string.ctx_download_link), timeoutSeconds = 20))
+                    assertTrue("Only ${files().size} of $count files were downloaded", waitUntil(timeoutSeconds = 30) { files().size == count })
+                    waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                }
+            }
+            for (file in files())
+                assertEquals("All of the file", context.contentResolver.openInputStream(Uri.parse(file.contentUri))!!.use { it.reader().readText() })
+        } finally {
+            files().forEach { context.contentResolver.delete(Uri.parse(it.contentUri), null, null) }
         }
     }
 
