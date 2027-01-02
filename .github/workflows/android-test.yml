@@ -27,7 +27,7 @@ permissions:
 
 jobs:
   build:
-    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia'
+    if: github.repository == 'kleops9/ladybird-android' || github.repository == 'jawsh207/ladybird-android'
     name: Build for ${{ matrix.abi }}
     runs-on: ubuntu-24.04
     # A build with nothing cached takes hours on the runner's 4 cores.
@@ -252,7 +252,7 @@ jobs:
   # when the build fails, so this one always runs, and only passes if every other job did.
   android-tests:
     name: android-tests
-    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'kleops9/vedalia')
+    if: always() && (github.repository == 'kleops9/ladybird-android' || github.repository == 'jawsh207/ladybird-android')
     needs: [build, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
