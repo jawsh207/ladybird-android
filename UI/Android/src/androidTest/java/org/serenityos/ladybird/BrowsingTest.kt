@@ -11,6 +11,8 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.ImageView
+import android.widget.TextView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -65,11 +67,37 @@ internal class BrowsingTest : BrowserTest() {
 
             onView(withId(R.id.tab_switcher_button)).perform(click())
             onView(allOf(withId(R.id.card_title), withText("First page"))).check(matches(isDisplayed()))
+            onView(allOf(withId(R.id.card_close), hasSibling(withText("Second page")))).check { view, missing ->
+                if (missing != null)
+                    throw missing
+                val tint = (view as ImageView).imageTintList?.defaultColor
+                assertEquals("The button that closes the tab doesn't have the color of icons", view.context.getColor(R.color.icon_tint), tint)
+            }
             onView(allOf(withId(R.id.card_close), hasSibling(withText("Second page")))).perform(click())
             onView(allOf(withId(R.id.card_title), withText("Second page"))).check(doesNotExist())
             onView(allOf(withId(R.id.card_title), withText("First page"))).perform(click())
             waitForTabCount(scenario, 1)
             waitForPageColor(scenario, Color.rgb(200, 30, 30))
+        }
+    }
+
+    @Test
+    fun keepsLongNamesOnTheNewTabPageOffTheEdge() = PageServer().use { server ->
+        val title = "Results at SomeSearchEngine"
+        server.servePage("/long", title, color = "rgb(200, 30, 30)")
+        browse(server.url("/long")) { scenario ->
+            server.waitForReport("shown", "/long")
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            onView(withId(R.id.tab_switcher_button)).perform(click())
+            onView(withId(R.id.switcher_new_tab)).perform(click())
+            onView(allOf(withId(R.id.tile_title), withText(title))).check { view, missing ->
+                if (missing != null)
+                    throw missing
+                val position = IntArray(2).also { view.getLocationOnScreen(it) }
+                val space = position[0] / view.resources.displayMetrics.density
+                assertTrue("The name is only $space dp from the edge of the screen", space >= 8)
+                assertEquals("The name doesn't have two lines", 2, (view as TextView).lineCount)
+            }
         }
     }
 
@@ -387,6 +415,35 @@ internal class BrowsingTest : BrowserTest() {
                     it.engineSettings.setCustomFilters("")
                 }
             }
+        }
+    }
+
+    @Test
+    fun hidesTheScrollbarAtRestUnlessAsked() = PageServer().use { server ->
+        server.servePage("/long", "Long", color = "rgb(200, 30, 30)", body = "<div style='height: 1000vh'></div>")
+        browse(server.url("/long")) { scenario ->
+            server.waitForReport("shown", "/long")
+            waitForPageColor(scenario, Color.rgb(200, 30, 30))
+            assertTrue("The scrollbar shows at rest", waitUntil { !showsScrollbar(scenario) })
+            try {
+                scenario.onActivity { it.engineSettings.set("appearance.alwaysShowScrollbars", true) }
+                assertTrue("The scrollbar doesn't show", waitUntil { showsScrollbar(scenario) })
+            } finally {
+                scenario.onActivity { it.engineSettings.set("appearance.alwaysShowScrollbars", false) }
+            }
+            assertTrue("The scrollbar still shows", waitUntil { !showsScrollbar(scenario) })
+        }
+    }
+
+    /** Whether something other than the red page shows at its right edge, near the top, where its scrollbar starts. */
+    private fun showsScrollbar(scenario: ActivityScenario<LadybirdActivity>): Boolean {
+        val area = pageArea(scenario)
+        val screenshot = instrumentation.uiAutomation.takeScreenshot() ?: return false
+        try {
+            val y = area.top + area.height() * 3 / 100
+            return (area.right - area.width() / 25 until area.right).any { Color.red(screenshot.getPixel(it, y)) < 180 }
+        } finally {
+            screenshot.recycle()
         }
     }
 

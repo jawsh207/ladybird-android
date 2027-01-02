@@ -233,6 +233,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             engineSettings.setGlobalPrivacyControl(true)
             store.turnedOnGlobalPrivacyControl = true
         }
+        if (!store.turnedOffRestingScrollbars) {
+            engineSettings.set("appearance.alwaysShowScrollbars", false)
+            store.turnedOffRestingScrollbars = true
+        }
         setDarkMode(isNight)
         // The volume keys change how loud pages are, also while nothing plays.
         volumeControlStream = AudioManager.STREAM_MUSIC
@@ -1303,7 +1307,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
             tile.findViewById<TextView>(R.id.tile_title).text = title.ifBlank { host }
             tile.setOnClickListener { navigate(url) }
-            tile.layoutParams = GridLayout.LayoutParams().apply { width = columnWidth }
+            tile.layoutParams = GridLayout.LayoutParams().apply {
+                width = columnWidth
+                // Names have one line or two, and the icons of a row stay level.
+                setGravity(Gravity.TOP)
+            }
             grid.addView(tile)
         }
     }
@@ -3462,7 +3470,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             } else {
                 holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_selected else R.drawable.bg_card)
                 holder.title.setTextColor(getColor(R.color.text_primary))
-                holder.close.imageTintList = null
+                // Without a tint, an icon is white, as it has none of its own any more.
+                holder.close.imageTintList = ColorStateList.valueOf(getColor(R.color.icon_tint))
             }
             holder.title.text = tab.displayTitle
             holder.favicon.imageTintList = null
@@ -3472,7 +3481,10 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     holder.favicon.setImageResource(R.drawable.ic_incognito)
                     holder.favicon.imageTintList = ColorStateList.valueOf(getColor(R.color.incognito_text_secondary))
                 }
-                else -> holder.favicon.setImageResource(R.drawable.ic_public)
+                else -> {
+                    holder.favicon.setImageResource(R.drawable.ic_public)
+                    holder.favicon.imageTintList = ColorStateList.valueOf(getColor(R.color.icon_tint))
+                }
             }
             if (tab.isNewTabPage && tab.isIncognito) {
                 holder.thumbnail.setImageDrawable(ColorDrawable(getColor(R.color.incognito_toolbar)))
@@ -3505,7 +3517,8 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             } else {
                 holder.itemView.setBackgroundResource(if (selected) R.drawable.bg_card_selected else R.drawable.bg_card)
                 holder.name.setTextColor(getColor(R.color.text_primary))
-                holder.close.imageTintList = null
+                // Without a tint, an icon is white, as it has none of its own any more.
+                holder.close.imageTintList = ColorStateList.valueOf(getColor(R.color.icon_tint))
             }
             val name = group.displayName(this@LadybirdActivity, members.size)
             holder.name.text = name
