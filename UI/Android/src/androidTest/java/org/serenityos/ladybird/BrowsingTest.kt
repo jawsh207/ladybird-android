@@ -1,11 +1,16 @@
 package org.serenityos.ladybird
 
+import android.Manifest
 import android.accessibilityservice.AccessibilityService
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
@@ -38,6 +43,7 @@ import androidx.test.filters.LargeTest
 import java.net.URLEncoder
 import org.hamcrest.Matchers.allOf
 import org.hamcrest.Matchers.not
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -559,6 +565,66 @@ internal class BrowsingTest : BrowserTest() {
             return (area.right - area.width() / 25 until area.right).any { Color.red(screenshot.getPixel(it, y)) < 180 }
         } finally {
             screenshot.recycle()
+        }
+    }
+
+    /** Twice, as the site's own downloads after the first need the user's permission, and the user's don't. */
+    @Test
+    fun downloadsALinkWithThePagesCookies() = PageServer().use { server ->
+        server.serveWithCookie("/only-for-members.bin", "application/octet-stream", "member=yes", "All of the file".toByteArray())
+        server.servePage("/members", "Members", body = """
+            <script>document.cookie = "member=yes";</script>
+            <a href="/only-for-members.bin" style="display: block; height: 100vh; background: rgb(200, 230, 200)"></a>
+        """)
+        val context = instrumentation.targetContext
+        fun files() = Downloads(context).entries.filter { it.fileName.startsWith("only-for-members") }
+        try {
+            browse(server.url("/members")) { scenario ->
+                waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                for (count in 1..2) {
+                    touchPage(scenario, milliseconds = 1500)
+                    assertTrue("There's no button to download the link", pressButton(string(R.string.ctx_download_link), timeoutSeconds = 20))
+                    assertTrue("Only ${files().size} of $count files were downloaded", waitUntil(timeoutSeconds = 30) { files().size == count })
+                    waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                }
+            }
+            for (file in files())
+                assertEquals("All of the file", context.contentResolver.openInputStream(Uri.parse(file.contentUri))!!.use { it.reader().readText() })
+        } finally {
+            files().forEach { context.contentResolver.delete(Uri.parse(it.contentUri), null, null) }
+        }
+    }
+
+    @Test
+    fun goesOnDownloadingOutOfSight() = PageServer().use { server ->
+        val body = ByteArray(400_000) { (it % 251).toByte() }
+        server.serveSlowly("/slow.bin", seconds = 20, body)
+        server.servePage("/slow", "Slow", body = """
+            <a href="/slow.bin" style="display: block; height: 100vh; background: rgb(200, 230, 200)"></a>
+        """)
+        val context = instrumentation.targetContext
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            instrumentation.uiAutomation.grantRuntimePermission(context.packageName, Manifest.permission.POST_NOTIFICATIONS)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        fun titles() = manager.activeNotifications.map { it.notification.extras.getCharSequence(Notification.EXTRA_TITLE).toString() }
+        fun file() = Downloads(context).entries.find { it.fileName.startsWith("slow") }
+        try {
+            browse(server.url("/slow")) { scenario ->
+                waitForPageColor(scenario, Color.rgb(200, 230, 200))
+                touchPage(scenario, milliseconds = 1500)
+                assertTrue("There's no button to download the link", pressButton(string(R.string.ctx_download_link), timeoutSeconds = 20))
+                assertTrue("The service doesn't run", waitUntil { DownloadService.isRunning })
+                assertTrue(instrumentation.uiAutomation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME))
+                // Android shows the notification of a short service only after 10 seconds.
+                assertTrue("No notification shows the download, but ${titles()}", waitUntil { string(R.string.downloading_file).format("slow.bin") in titles() })
+                assertTrue("The file wasn't downloaded", waitUntil(timeoutSeconds = 60) { file() != null })
+                assertTrue("No notification tells that it's done, but ${titles()}", waitUntil { string(R.string.download_done).format("slow.bin") in titles() })
+                assertTrue("The service goes on", waitUntil { !DownloadService.isRunning })
+            }
+            assertArrayEquals(body, context.contentResolver.openInputStream(Uri.parse(file()!!.contentUri))!!.use { it.readBytes() })
+        } finally {
+            manager.cancelAll()
+            file()?.let { context.contentResolver.delete(Uri.parse(it.contentUri), null, null) }
         }
     }
 

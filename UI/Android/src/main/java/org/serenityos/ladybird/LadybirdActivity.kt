@@ -38,7 +38,6 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
-import android.net.InetAddresses
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -2169,16 +2168,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
     private fun allowedHostsWithoutHttps(tab: Tab) = if (tab.isIncognito) incognitoHostsWithoutHttps else hostsWithoutHttps
 
-    /** The address to download: Android's download manager doesn't know of the engine's upgrades to HTTPS. */
-    private fun downloadUrl(tab: Tab, url: String): String {
-        val uri = Uri.parse(url)
-        val host = uri.host?.lowercase()?.trimEnd('.') ?: return url
-        val isOnInternet = host.contains('.') && !InetAddresses.isNumericAddress(host) && LOCAL_SUFFIXES.none { host.endsWith(it) }
-        if (!store.httpsFirst || uri.scheme != "http" || !isOnInternet || host in allowedHostsWithoutHttps(tab))
-            return url
-        return uri.buildUpon().scheme("https").build().toString()
-    }
-
     /** A request to this host used HTTPS although it was asked for without. Pages can make many such requests. */
     private fun onUpgradedToHttps(host: String, isPrivate: Boolean) {
         val upgraded = if (isPrivate) incognitoUpgradedHosts else upgradedHosts
@@ -2272,7 +2261,7 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             }
         }
         item(R.drawable.ic_download, if (isImage) getString(R.string.ctx_download_image) else getString(R.string.ctx_download_link)) {
-            downloadFromTab(tab, url)
+            downloadFromContextMenu(tab, url, isImage)
         }
         // The image's pixels, which the page reads when they're asked for: no download, and it works for images that
         // only the page could fetch.
@@ -2906,10 +2895,24 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     // --- Downloads ---
 
     /** Downloads what a link or an image of a page leads to, which the user chose to. */
-    private fun downloadFromTab(tab: Tab, url: String) {
-        val referrer = tab.documentUrl
-        askBeforeDownload(tab, Downloads.fileNameFor(url, "", ""), "", byUser = true) {
-            startDownload(tab, url, "", "", referrer)
+    private fun downloadFromContextMenu(tab: Tab, url: String, isImage: Boolean) {
+        if (!url.startsWith("data:", ignoreCase = true)) {
+            val impl = tab.view?.impl ?: return
+            chosenDownloads.add(ChosenDownload(tab, url, SystemClock.elapsedRealtime()))
+            impl.downloadFromContextMenu(isImage)
+            // The Hub tells of the download once the server answers, which can take a while.
+            makeSnackbar(getString(R.string.downloading_file, Uri.parse(url).lastPathSegment ?: BrowserStore.hostOf(url)), Snackbar.LENGTH_SHORT).show()
+            return
+        }
+        askBeforeDownload(tab, Downloads.fileNameForDataUrl(url), "", byUser = true) {
+            try {
+                val entry = downloads.saveDataUrl(url, tab.isIncognito)
+                makeSnackbar(getString(R.string.download_done, entry.fileName), Snackbar.LENGTH_LONG)
+                    .setAction(R.string.downloads) { showDownloads() }
+                    .show()
+            } catch (e: Exception) {
+                makeSnackbar(getString(R.string.download_error, e.message ?: url), Snackbar.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -2919,6 +2922,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
      * an app. Then [keep] or [refuse] it.
      */
     private fun askBeforeDownload(tab: Tab?, fileName: String, mimeType: String, byUser: Boolean, refuse: () -> Unit = {}, keep: () -> Unit) {
+        // Downloads go on after the user closed the app, and then there's nobody to ask.
+        if (isDestroyed) {
+            if (byUser || !Downloads.installsApp(fileName, mimeType)) keep() else refuse()
+            return
+        }
         val site = tab?.let { BrowserStore.hostOf(it.documentUrl) }
         // The answer is for this site, even if the tab shows another once the user gives it.
         val requests = tab?.siteRequests?.takeIf { !byUser }
@@ -2969,20 +2977,6 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
             return
         }
         keep()
-    }
-
-    private fun startDownload(tab: Tab, url: String, contentDisposition: String, mimeType: String, referrer: String) {
-        // FIXME: Have the Hub download links too, so that it sends the page's cookies.
-        val cookies: String? = null
-        val userAgent = WebViewImplementation.userAgent(mobile = !tab.desktopSite)
-        try {
-            val entry = downloads.start(downloadUrl(tab, url), contentDisposition, mimeType, cookies, userAgent, referrer, tab.isIncognito)
-            makeSnackbar(getString(R.string.downloading_file, entry.fileName), Snackbar.LENGTH_LONG)
-                .setAction(R.string.downloads) { showDownloads() }
-                .show()
-        } catch (e: Exception) {
-            makeSnackbar(getString(R.string.download_error, e.message ?: url), Snackbar.LENGTH_LONG).show()
-        }
     }
 
     private fun openDownload(entry: Downloads.Entry) {
@@ -5558,20 +5552,36 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
     private fun onDownloadChanged(id: Long, url: String, destination: String, status: Int, downloaded: Long, total: Long, isPrivate: Boolean, error: String?) {
         if (status != 1)
             hubDownloadsPausedByError.remove(id)
+        if (!hubDownloadsSeen.contains(id)) {
+            hubDownloadsSeen.add(id)
+            // The Hub doesn't say which page started the download: take it for the one on screen, unless the user just
+            // chose to download something.
+            val chosen = takeChosenDownload(url)
+            if (chosen != null)
+                hubDownloadsByUser.add(id)
+            (chosen?.tab ?: activeTab)?.let { hubDownloadTabs[id] = it }
+        }
+        if (status == 0) {
+            ActiveDownloads.update(this, id, ActiveDownloads.Download(File(destination).name, downloaded, total, isPrivate))
+            askToPostDownloadNotification(id)
+        } else {
+            ActiveDownloads.remove(this, id)
+        }
         if (!hubDownloadsAnnounced.contains(id) && status == 0) {
             hubDownloadsAnnounced.add(id)
-            // The Hub doesn't say which page started the download: take it for the one on screen.
-            activeTab?.let { hubDownloadTabs[id] = it }
             makeSnackbar(getString(R.string.downloading_file_hub, File(destination).name), Snackbar.LENGTH_SHORT).show()
         }
         when (status) {
             2 -> {
                 hubDownloadsAnnounced.remove(id)
+                hubDownloadsStarted.remove(id)
                 val file = File(destination)
                 val tab = hubDownloadTabs.remove(id) ?: activeTab
                 // The file stays among the app's own until it may go into the Downloads folder.
-                askBeforeDownload(tab, file.name, "", byUser = false, refuse = { file.delete() }) {
-                    importDownload(downloads.startImport(file, url, isPrivate))
+                askBeforeDownload(tab, file.name, "", byUser = hubDownloadsByUser.remove(id), refuse = { file.delete() }) {
+                    // Saving a large file takes a while, and is part of the download for the user.
+                    ActiveDownloads.update(this, id, ActiveDownloads.Download(file.name, file.length(), 0, isPrivate))
+                    importDownload(downloads.startImport(file, url, isPrivate)) { ActiveDownloads.remove(this, id) }
                 }
             }
             // A download the engine paused by itself has an error; one paused on request has none.
@@ -5582,18 +5592,45 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                     .setAction(getString(R.string.resume)) { nativeResumeDownload(id) }
                     .apply { view.findViewById<TextView>(com.google.android.material.R.id.snackbar_text).maxLines = 4 }
                     .show()
+                notifyOfDownloadIfOutOfSight(getString(R.string.download_paused, File(destination).name, error), isPrivate)
             }
             3, 4 -> {
                 hubDownloadsAnnounced.remove(id)
                 hubDownloadTabs.remove(id)
-                if (status == 4)
+                hubDownloadsByUser.remove(id)
+                hubDownloadsStarted.remove(id)
+                if (status == 4) {
                     makeSnackbar(getString(R.string.download_failed_hub, File(destination).name), Snackbar.LENGTH_LONG).show()
+                    notifyOfDownloadIfOutOfSight(getString(R.string.download_failed_hub, File(destination).name), isPrivate)
+                }
             }
         }
     }
 
-    /** Copies a finished download into the Downloads folder, which takes a while for a large file. */
-    private fun importDownload(import: UnfinishedImports.Import) {
+    /** Tells of what happened to a download by a notification if the user can't see the app. Incognito ones aren't named. */
+    private fun notifyOfDownloadIfOutOfSight(text: String, isPrivate: Boolean, intent: Intent? = null) {
+        if (!isPrivate && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+            ActiveDownloads.notifyEnded(applicationContext, text, intent)
+    }
+
+    /**
+     * Asks Android, once, to let the app post notifications, when a download takes long enough to be worth one. Without
+     * that, downloads go on all the same.
+     */
+    private fun askToPostDownloadNotification(id: Long) {
+        val startedAt = hubDownloadsStarted.getOrPut(id) { SystemClock.elapsedRealtime() }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || SystemClock.elapsedRealtime() - startedAt < LONG_DOWNLOAD_MS)
+            return
+        if (store.askedToNotifyOfDownloads || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+            return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+            return
+        store.askedToNotifyOfDownloads = true
+        withAndroidPermission(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) {}
+    }
+
+    /** Copies a finished download into the Downloads folder, which takes a while for a large file, and calls [then]. */
+    private fun importDownload(import: UnfinishedImports.Import, then: () -> Unit = {}) {
         Thread {
             val result = runCatching { downloads.importFile(import) }
             runOnUiThread {
@@ -5602,6 +5639,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
                 val entry = result.getOrNull()
                 if (entry != null)
                     activity.downloads.add(entry)
+                then()
+                if (entry != null)
+                    activity.notifyOfDownloadIfOutOfSight(getString(R.string.download_done, entry.fileName), entry.isPrivate, activity.downloads.intentToOpen(entry))
+                else
+                    activity.notifyOfDownloadIfOutOfSight(getString(R.string.save_failed, import.source.name, result.exceptionOrNull()?.message), import.isPrivate)
                 if (activity.isDestroyed)
                     return@runOnUiThread
                 if (entry != null) {
@@ -5638,6 +5680,27 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         current?.updatePictureInPictureParams()
     }
 
+    /** A link or an image that the user chose to download at [time], in [SystemClock.elapsedRealtime]. */
+    private class ChosenDownload(val tab: Tab, val url: String, val time: Long)
+
+    /** What the user chose to download and the Hub hasn't told of yet. */
+    private val chosenDownloads = mutableListOf<ChosenDownload>()
+
+    /**
+     * What the user chose that a new download of the Hub is for, if anything. Its address differs if the server sent the
+     * request on to another. The Hub tells nothing of a download that a page's sandbox refuses, so the choice expires.
+     */
+    private fun takeChosenDownload(url: String): ChosenDownload? {
+        chosenDownloads.removeAll { SystemClock.elapsedRealtime() - it.time > CHOSEN_DOWNLOAD_EXPIRY_MS }
+        val chosen = chosenDownloads.find { it.url == url } ?: chosenDownloads.firstOrNull() ?: return null
+        chosenDownloads.remove(chosen)
+        return chosen
+    }
+
+    private val hubDownloadsSeen = mutableSetOf<Long>()
+    private val hubDownloadsByUser = mutableSetOf<Long>()
+    /** When each was first seen to run, in [SystemClock.elapsedRealtime]. */
+    private val hubDownloadsStarted = mutableMapOf<Long, Long>()
     private val hubDownloadsAnnounced = mutableSetOf<Long>()
     /** The downloads that the engine paused by itself and that we told the user of, until they go on or end. */
     private val hubDownloadsPausedByError = mutableSetOf<Long>()
@@ -6057,6 +6120,9 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
 
         @JvmStatic private external fun nativeAddIsolatedLauncher(fd: Int)
 
+        fun cancelDownload(id: Long) = nativeCancelDownload(id)
+        @JvmStatic private external fun nativeCancelDownload(id: Long)
+
         /** Whether the engine has the passkeys, which it keeps while it runs and so outlives the activity. */
         private var passkeysGiven = false
 
@@ -6138,8 +6204,11 @@ class LadybirdActivity : AppCompatActivity(), TabHost {
         /** How long after a request to a host a page that fails to load is taken to have failed for its upgrade. */
         private const val UPGRADE_MILLIS = 120_000L
 
-        /** The ends of names that aren't on the internet, as in RequestServerManager::upgrades_to_https(). */
-        private val LOCAL_SUFFIXES = listOf(".localhost", ".local", ".internal", ".home.arpa", ".lan", ".test", ".onion")
+        /** How long the server of a download that the user chose may take to answer. */
+        private const val CHOSEN_DOWNLOAD_EXPIRY_MS = 60_000L
+
+        /** A download that takes longer than this is worth asking for a notification. */
+        private const val LONG_DOWNLOAD_MS = 3_000L
 
         /** Public DNS resolvers that answer over TLS, by the addresses their certificates name. */
         private val DNS_PRESETS = listOf(

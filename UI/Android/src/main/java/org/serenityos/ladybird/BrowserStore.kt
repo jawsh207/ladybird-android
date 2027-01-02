@@ -132,6 +132,11 @@ class BrowserStore(context: Context) {
         get() = prefs.getBoolean("askedToNotifyOfIncognitoTabs", false)
         set(value) = prefs.edit().putBoolean("askedToNotifyOfIncognitoTabs", value).apply()
 
+    /** The same for the notification of downloads. */
+    var askedToNotifyOfDownloads: Boolean
+        get() = prefs.getBoolean("askedToNotifyOfDownloads", false)
+        set(value) = prefs.edit().putBoolean("askedToNotifyOfDownloads", value).apply()
+
     /** When the app last ended by a crash whose report it offered (CrashReports.kt). */
     var crashSeen: Long
         get() = prefs.getLong("crashSeen", 0)

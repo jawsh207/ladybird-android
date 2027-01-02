@@ -17,10 +17,11 @@ import kotlin.concurrent.thread
  * Each test gets a port of its own, unless it needs its pages at the same address again after a restart.
  */
 internal class PageServer(port: Int = 0) : Closeable {
-    private class Resource(val type: String, val body: ByteArray)
+    private class Resource(val type: String, val body: ByteArray, val cookie: String? = null)
 
     private val socket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
     private val resources = ConcurrentHashMap<String, Resource>()
+    private val slowResources = ConcurrentHashMap<String, Pair<Int, ByteArray>>()
     private val reports = ConcurrentHashMap<String, LinkedBlockingQueue<String>>()
     private val userAgents = ConcurrentHashMap<String, String>()
 
@@ -38,6 +39,16 @@ internal class PageServer(port: Int = 0) : Closeable {
 
     fun serve(path: String, type: String, body: ByteArray) {
         resources[path] = Resource(type, body)
+    }
+
+    /** Serves what only those get who send [cookie], as a site does for those who are logged in. */
+    fun serveWithCookie(path: String, type: String, cookie: String, body: ByteArray) {
+        resources[path] = Resource(type, body, cookie)
+    }
+
+    /** Serves a file that takes about [seconds] to arrive. */
+    fun serveSlowly(path: String, seconds: Int, body: ByteArray) {
+        slowResources[path] = Pair(seconds, body)
     }
 
     /** Serves a page that fills the screen with [color], and reports its path as "shown" each time it's shown. */
@@ -85,10 +96,25 @@ internal class PageServer(port: Int = 0) : Closeable {
             respond(client, "204 No Content", "text/plain", ByteArray(0))
             return
         }
-        generateSequence { reader.readLine()?.ifEmpty { null } }.firstOrNull { it.startsWith("User-Agent:", ignoreCase = true) }
-            ?.let { userAgents[path] = it.substringAfter(':').trim() }
+        val headers = generateSequence { reader.readLine()?.ifEmpty { null } }.toList()
+        fun header(name: String) = headers.filter { it.startsWith("$name:", ignoreCase = true) }.map { it.substringAfter(':').trim() }
+        header("User-Agent").firstOrNull()?.let { userAgents[path] = it }
+        val cookies = header("Cookie").flatMap { it.split(';') }.map { it.trim() }
+        slowResources[path]?.let { (seconds, body) ->
+            client.getOutputStream().run {
+                write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                for (part in body.toList().chunked((body.size + seconds * 4 - 1) / (seconds * 4))) {
+                    write(part.toByteArray())
+                    flush()
+                    Thread.sleep(250)
+                }
+            }
+            return
+        }
         val resource = resources[path]
-        if (resource != null)
+        if (resource?.cookie != null && resource.cookie !in cookies)
+            respond(client, "403 Forbidden", "text/plain", "Log in first".toByteArray())
+        else if (resource != null)
             respond(client, "200 OK", resource.type, resource.body)
         else
             respond(client, "404 Not Found", "text/plain", ByteArray(0))

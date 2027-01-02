@@ -606,6 +606,7 @@ extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeSetUpgradesToHttps(JNIEnv*, jobject, jboolean);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeResumePausedMedia(JNIEnv*, jobject);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeResumeDownload(JNIEnv*, jobject, jlong);
+extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeCancelDownload(JNIEnv*, jclass, jlong);
 extern "C" JNIEXPORT void JNICALL Java_org_serenityos_ladybird_LadybirdActivity_nativeMediaSessionAction(JNIEnv*, jclass, jint, jdouble, jdouble);
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -850,6 +851,13 @@ Java_org_serenityos_ladybird_LadybirdActivity_nativeResumeDownload(JNIEnv*, jobj
 {
     if (s_hub_connection)
         s_hub_connection->async_resume_download(static_cast<u64>(id));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_serenityos_ladybird_LadybirdActivity_nativeCancelDownload(JNIEnv*, jclass, jlong id)
+{
+    if (s_hub_connection)
+        s_hub_connection->async_cancel_download(static_cast<u64>(id));
 }
 
 // An action from Android's media controls for what plays now. NaN stands for an offset or a time that isn't given.

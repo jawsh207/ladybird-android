@@ -143,6 +143,7 @@ public:
     // Asks the page for the image of the last image context menu, which comes back as a PNG through the Hub's
     // app_insert_clipboard_item.
     void request_context_menu_image();
+    void download_from_context_menu(bool is_image);
     void translate_to(String const& language);
     void show_original();
     void download_translation_languages(String const& language);
@@ -185,6 +186,8 @@ private:
     void call_java_with_autofill_form(WebView::AutofillFormOfSite const&, bool is_submitted) const;
 
     jobject m_java_instance { nullptr };
+    // The last context menu, by which the Hub knows what its items are for.
+    u64 m_context_menu_id { 0 };
     u64 m_view_id { 0 };
     Optional<IPC::Reply<>> m_alert_reply;
     Optional<IPC::Reply<bool>> m_confirm_reply;

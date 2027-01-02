@@ -7,6 +7,9 @@ explains how releases are made.
 
 ## Unreleased
 
+### Added
+- A notification shows how far downloads are, and can cancel them. They go on while you use other apps or the screen is off.
+
 ### Changed
 - On phones with one or more cores much faster than the others, such as the Pixel 10 Pro XL, the page on screen stays on
   those, which makes it faster.
@@ -21,6 +24,8 @@ explains how releases are made.
   several at once.
 - The buttons that close tabs in the tab switcher can be seen in the light theme.
 - The keyboard comes back when you tap a page that handles touches itself, such as some editors, while a field has the focus.
+- "Download link" and "Download image" work on sites where you're logged in. They used to save the page that asks to log in,
+  or nothing.
 
 ## 0.4.5.3 (2026-12-31)
 
